@@ -64,12 +64,15 @@ pub struct SettingsWindow {
     selected: Option<String>,
     /// The hotkey as typed so far; saved once it reads as a hotkey.
     hotkey_draft: String,
+    /// While an item is dragged: its id, and the gap it would drop into (row, place in the row).
+    dragging: Option<String>,
+    slot: Option<(usize, usize)>,
 }
 
 impl SettingsWindow {
     fn new(selected: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)).detach();
-        SettingsWindow { selected, hotkey_draft: Store::get(cx).config.hotkey_text() }
+        SettingsWindow { selected, hotkey_draft: Store::get(cx).config.hotkey_text(), dragging: None, slot: None }
     }
 }
 
@@ -260,7 +263,13 @@ impl SettingsWindow {
                 },
             ),
         );
-        SettingPage::new("Look").group(SettingGroup::new().items([theme]))
+        let labels = switch(
+            "Names under deck icons",
+            "Off shows just the icons; hovering still shows the name.",
+            Config::deck_labels,
+            "deckLabels",
+        );
+        SettingPage::new("Look").group(SettingGroup::new().items([theme, labels]))
     }
 
     fn files_page(&self) -> SettingPage {
@@ -545,26 +554,23 @@ fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
         None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
         None => None,
     };
+    let tile = tile(cx.theme());
     if let Some(image) = app.and_then(|id| store.app_icons.get(id)) {
-        return gpui::img(image.clone()).size(px(CELL_ICON)).into_any_element();
+        return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.7))).into_any_element();
     }
     if let Some(image) = deck::site_host(item).and_then(|host| store.site_icons.get(&host)) {
-        return gpui::img(image.clone()).size(px(CELL_ICON * 0.75)).into_any_element();
+        return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element();
     }
     glyph_icon(&glyph(item), cx.theme())
 }
 
+/// The rounded square every deck icon sits on.
+fn tile(theme: &gpui_component::Theme) -> gpui::Div {
+    div().size(px(CELL_ICON)).flex().items_center().justify_center().rounded(px(CELL_ICON / 4.0)).bg(theme.border)
+}
+
 fn glyph_icon(text: &str, theme: &gpui_component::Theme) -> gpui::AnyElement {
-    div()
-        .size(px(CELL_ICON))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(CELL_ICON / 4.0))
-        .bg(theme.border)
-        .text_size(px(CELL_ICON * 0.5))
-        .child(text.to_string())
-        .into_any_element()
+    tile(theme).text_size(px(CELL_ICON * 0.5)).child(text.to_string()).into_any_element()
 }
 
 fn glyph(item: &DeckItem) -> String {
@@ -575,12 +581,16 @@ fn glyph(item: &DeckItem) -> String {
     }
 }
 
-/// Moves a dragged item in front of `target`, or to the end of `row` when there's no target.
-fn drop_item(dragged: &Dragged, target: Option<&str>, row: usize, cx: &mut App) {
+/// Moves the dragged item into the gap shown at (row, place), counting the row's other items.
+fn drop_item(view: &View, dragged: &Dragged, cx: &mut App) {
+    let slot = view.upgrade().and_then(|v| v.read(cx).slot);
+    set_drag(view, None, None, cx);
+    let Some((row, place)) = slot else { return };
     let mut deck = current_deck(cx);
     let Some(index) = deck.items.iter().position(|item| item.id == dragged.id) else { return };
-    match target.and_then(|t| deck.items.iter().position(|item| item.id == t)) {
-        Some(target) => {
+    let others: Vec<usize> = deck.rows()[row].iter().copied().filter(|&i| i != index).collect();
+    match others.get(place) {
+        Some(&target) => {
             deck.move_before(index, target);
         }
         None => {
@@ -588,6 +598,29 @@ fn drop_item(dragged: &Dragged, target: Option<&str>, row: usize, cx: &mut App) 
         }
     }
     save_deck(cx, &deck);
+}
+
+fn set_drag(view: &View, dragging: Option<String>, slot: Option<(usize, usize)>, cx: &mut App) {
+    if let Some(view) = view.upgrade() {
+        view.update(cx, |view, cx| {
+            if view.dragging != dragging || view.slot != slot {
+                view.dragging = dragging;
+                view.slot = slot;
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn set_slot(view: &View, slot: (usize, usize), cx: &mut App) {
+    if let Some(view) = view.upgrade() {
+        view.update(cx, |view, cx| {
+            if view.slot != Some(slot) {
+                view.slot = Some(slot);
+                cx.notify();
+            }
+        });
+    }
 }
 
 /// The deck as the launcher shows it: rows of items, a + at the end of each row for a new
@@ -618,27 +651,65 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .child("+")
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(title).build(window, cx))
     };
+    // While dragging, the dragged item leaves its place and a gap opens where it would land.
+    let (dragging, slot) = match view.upgrade() {
+        Some(v) if cx.has_active_drag() => (v.read(cx).dragging.clone(), v.read(cx).slot),
+        _ => (None, None),
+    };
+    let gap = || {
+        div()
+            .w(px(CELL_WIDTH))
+            .h(px(CELL_HEIGHT))
+            .flex_none()
+            .rounded(px(8.0))
+            .border_2()
+            .border_dashed()
+            .border_color(theme.accent)
+            .into_any_element()
+    };
     let board = v_flex().gap_2().children(rows.into_iter().enumerate().map(|(row, indexes)| {
-        let cells = indexes.into_iter().map(|index| {
-            let item = &deck.items[index];
-            let dragged = Dragged { id: item.id.clone(), icon: glyph(item) };
-            let on = chosen.as_deref() == Some(item.id.as_str());
-            let (click_view, click_id, target) = (view.clone(), item.id.clone(), item.id.clone());
-            let hover = theme.secondary;
-            let accent = theme.accent;
-            let label = SharedString::from(item.label.clone());
-            cell_face(item_icon(item, cx))
-                .id(SharedString::from(format!("cell-{}", item.id)))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(on, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
-                .when(!on, |cell| cell.hover(move |style| style.bg(hover)))
-                .on_click(move |_, _, cx| select(&click_view, Some(click_id.clone()), cx))
-                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| DragPreview(dragged.clone())))
-                .drag_over::<Dragged>(move |style, _, _, _| style.border_l_2().border_color(accent))
-                .on_drop(move |dragged: &Dragged, _, cx| drop_item(dragged, Some(&target), row, cx))
-        });
+        let shown: Vec<usize> =
+            indexes.into_iter().filter(|&i| dragging.as_deref() != Some(deck.items[i].id.as_str())).collect();
+        let count = shown.len();
+        let mut cells: Vec<gpui::AnyElement> = shown
+            .into_iter()
+            .enumerate()
+            .map(|(place, index)| {
+                let item = &deck.items[index];
+                let dragged = Dragged { id: item.id.clone(), icon: glyph(item) };
+                let on = chosen.as_deref() == Some(item.id.as_str());
+                let (click_view, click_id) = (view.clone(), item.id.clone());
+                let (start_view, move_view) = (view.clone(), view.clone());
+                let hover = theme.secondary;
+                let label = SharedString::from(item.label.clone());
+                cell_face(item_icon(item, cx))
+                    .id(SharedString::from(format!("cell-{}", item.id)))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(on, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
+                    .when(!on, |cell| cell.hover(move |style| style.bg(hover)))
+                    .on_click(move |_, _, cx| select(&click_view, Some(click_id.clone()), cx))
+                    .on_drag(dragged, move |dragged, _, _, cx| {
+                        set_drag(&start_view, Some(dragged.id.clone()), Some((row, place)), cx);
+                        cx.new(|_| DragPreview(dragged.clone()))
+                    })
+                    .on_drag_move::<Dragged>(move |event, _, cx| {
+                        let at = event.event.position;
+                        if event.bounds.contains(&at) {
+                            // The left half opens the gap before this item, the right half after it.
+                            let after = at.x > event.bounds.center().x;
+                            set_slot(&move_view, (row, place + usize::from(after)), cx);
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        if let Some((slot_row, place)) = slot
+            && slot_row == row
+        {
+            cells.insert(place.min(count), gap());
+        }
         let add_view = view.clone();
         let add = plus(SharedString::from(format!("add-{row}")), "Add an item to this row", &theme).on_click(
             move |_, _, cx| {
@@ -662,7 +733,8 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
                 },
             )
         });
-        let accent = theme.accent;
+        let (row_view, drop_view) = (view.clone(), view.clone());
+        let (slot_row, row_count_now) = (slot.map(|(r, _)| r), count);
         h_flex()
             .id(SharedString::from(format!("row-{row}")))
             .w_full()
@@ -671,8 +743,13 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .flex_wrap()
             .rounded(px(10.0))
             .bg(theme.muted)
-            .drag_over::<Dragged>(move |style, _, _, _| style.border_1().border_color(accent))
-            .on_drop(move |dragged: &Dragged, _, cx| drop_item(dragged, None, row, cx))
+            .on_drag_move::<Dragged>(move |event, _, cx| {
+                // Into another row: the gap starts at its end, then follows the items.
+                if event.bounds.contains(&event.event.position) && slot_row != Some(row) {
+                    set_slot(&row_view, (row, row_count_now), cx);
+                }
+            })
+            .on_drop(move |dragged: &Dragged, _, cx| drop_item(&drop_view, dragged, cx))
             .children(cells)
             .child(add)
             .children(remove_row)

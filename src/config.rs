@@ -92,6 +92,11 @@ impl Config {
         }
     }
 
+    /// Names under the deck's icons. On unless turned off.
+    pub fn deck_labels(&self) -> bool {
+        self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// Light or dark: "light", "dark", or "system" (the default) to follow Windows.
     pub fn theme(&self) -> &str {
         match self.root.get("theme").and_then(Value::as_str) {

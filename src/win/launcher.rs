@@ -61,6 +61,12 @@ const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
 const DECK_CELL_WIDTH: f32 = 68.0;
 const DECK_CELL_HEIGHT: f32 = 60.0;
+/// A cell without its label under the icon.
+const DECK_CELL_HEIGHT_BARE: f32 = 44.0;
+
+fn deck_cell_height(labels: bool) -> f32 {
+    if labels { DECK_CELL_HEIGHT } else { DECK_CELL_HEIGHT_BARE }
+}
 const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
@@ -96,6 +102,8 @@ pub struct Launcher {
     answer_at: std::cell::Cell<Option<Pixels>>,
     /// The config version last shown, to pick up changes made elsewhere.
     config_version: u64,
+    /// Whether deck cells show their names, from the config.
+    deck_labels: bool,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -219,6 +227,7 @@ impl Launcher {
             answer: None,
             answer_at: Default::default(),
             config_version: 0,
+            deck_labels: true,
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -262,7 +271,7 @@ impl Launcher {
         }
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
         if deck_rows > 0 {
-            height += deck_rows as f32 * DECK_CELL_HEIGHT + DECK_PADDING * 2.0;
+            height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
         }
         if self.status.is_some() {
             height += STATUS_HEIGHT;
@@ -331,6 +340,7 @@ impl Launcher {
     /// The deck from the config. A config without one gets the default deck, saved once the app
     /// list is known, so it can include the installed apps that have a preset.
     fn load_deck(&mut self, cx: &mut Context<Self>) {
+        self.deck_labels = Store::get(cx).config.deck_labels();
         match Store::get(cx).config.deck() {
             Some(deck) => self.deck = deck,
             None => {
@@ -853,43 +863,35 @@ impl Launcher {
     }
 
     /// An item's icon: its app's icon when it has one, else its glyph or first letter.
+    /// The item's icon on a rounded tile: the app's, the website's, or its glyph. Images sit
+    /// inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
         let app = match item.icon.strip_prefix("app:") {
             Some(id) => Some(id),
             None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
             None => None,
         };
-        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
-            return img(image.clone()).size(px(size)).flex_none().into_any_element();
-        }
-        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
-            // Favicons are small, so they sit a little inside the cell rather than blown up.
-            return div()
-                .size(px(size))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(img(image.clone()).size(px(size * 0.75)))
-                .into_any_element();
-        }
-        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
-            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-        } else {
-            item.icon.clone()
-        };
-        let theme = cx.theme();
-        div()
+        let tile = div()
             .size(px(size))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(size / 4.0))
-            .bg(theme.border)
-            .text_size(px(size * 0.5))
-            .child(glyph)
-            .into_any_element()
+            .bg(cx.theme().border);
+        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
+            return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
+        }
+        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
+            // Favicons are small, so they stay a little smaller than app icons.
+            return tile.child(img(image.clone()).size(px(size * 0.6))).into_any_element();
+        }
+        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
+            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+        } else {
+            item.icon.clone()
+        };
+        tile.text_size(px(size * 0.5)).child(glyph).into_any_element()
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -898,6 +900,7 @@ impl Launcher {
             return None;
         }
         let theme = cx.theme().clone();
+        let labels = Store::get(cx).config.deck_labels();
         let rows = rows.into_iter().map(|row| {
             div().flex().flex_row().children(row.into_iter().map(|index| {
                 let item = &self.deck.items[index];
@@ -905,7 +908,7 @@ impl Launcher {
                 div()
                     .id(("deck", index))
                     .w(px(DECK_CELL_WIDTH))
-                    .h(px(DECK_CELL_HEIGHT))
+                    .h(px(deck_cell_height(labels)))
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -915,7 +918,15 @@ impl Launcher {
                     .rounded(px(8.0))
                     .when(chosen, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
                     .child(self.item_icon(item, DECK_ICON, cx))
-                    .child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                    .when(labels, |cell| {
+                        cell.child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                    })
+                    .when(!labels, |cell| {
+                        let label = SharedString::from(item.label.clone());
+                        cell.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                        })
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
