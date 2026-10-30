@@ -17,6 +17,9 @@ pub struct Store {
     pub version: u64,
     /// The installed apps as (id, name), for picking one in settings; the launcher keeps it current.
     pub apps: Vec<(String, String)>,
+    /// The launcher's app icons by app id and website icons by host, for the settings window.
+    pub app_icons: std::collections::HashMap<String, std::sync::Arc<gpui::RenderImage>>,
+    pub site_icons: std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
 }
 
 impl Global for Store {}
@@ -31,6 +34,8 @@ impl Store {
             seen,
             version: 0,
             apps: Vec::new(),
+            app_icons: Default::default(),
+            site_icons: Default::default(),
         }
     }
 

@@ -239,6 +239,7 @@ impl Launcher {
         };
         this.load_deck(cx);
         this.publish_apps(cx);
+        cx.global_mut::<Store>().app_icons = this.icons.clone();
         this.config_version = Store::get(cx).version;
         this.refresh_results(window, cx);
         this
@@ -305,6 +306,7 @@ impl Launcher {
                 }
                 ScanResult::Icons(icons) => {
                     self.icons.extend(icons.into_iter().map(|(id, icon)| (id, render_image(icon))));
+                    cx.global_mut::<Store>().app_icons = self.icons.clone();
                 }
             }
         }
@@ -361,7 +363,8 @@ impl Launcher {
                 };
                 let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
                 _ = this.update(cx, |this, cx| {
-                    this.site_icons.insert(host, image);
+                    this.site_icons.insert(host.clone(), image.clone());
+                    cx.global_mut::<Store>().site_icons.insert(host, image);
                     cx.notify();
                 });
             })

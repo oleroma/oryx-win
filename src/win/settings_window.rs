@@ -512,16 +512,15 @@ fn pick(
     if description.is_empty() { item } else { item.description(description) }
 }
 
-const CELL_WIDTH: f32 = 76.0;
-const CELL_HEIGHT: f32 = 68.0;
-const CELL_ICON: f32 = 30.0;
+const CELL_WIDTH: f32 = 52.0;
+const CELL_HEIGHT: f32 = 52.0;
+const CELL_ICON: f32 = 32.0;
 
 /// An item being dragged, by id.
 #[derive(Clone)]
 struct Dragged {
     id: String,
     icon: String,
-    label: String,
 }
 
 /// What follows the mouse while an item is dragged.
@@ -529,31 +528,43 @@ struct DragPreview(Dragged);
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        cell_face(&self.0.icon, &self.0.label, cx.theme()).opacity(0.85).bg(cx.theme().secondary).rounded(px(8.0))
+        cell_face(glyph_icon(&self.0.icon, cx.theme())).opacity(0.85).bg(cx.theme().secondary).rounded(px(8.0))
     }
 }
 
-/// A deck cell's icon and name, as the launcher draws them.
-fn cell_face(icon: &str, label: &str, theme: &gpui_component::Theme) -> gpui::Div {
-    v_flex()
-        .w(px(CELL_WIDTH))
-        .h(px(CELL_HEIGHT))
-        .flex_none()
+/// A deck cell: just the icon; its name shows on hover.
+fn cell_face(icon: gpui::AnyElement) -> gpui::Div {
+    v_flex().w(px(CELL_WIDTH)).h(px(CELL_HEIGHT)).flex_none().items_center().justify_center().child(icon)
+}
+
+/// The item's icon as the launcher shows it: the app's, the website's, or its glyph.
+fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
+    let store = Store::get(cx);
+    let app = match item.icon.strip_prefix("app:") {
+        Some(id) => Some(id),
+        None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
+        None => None,
+    };
+    if let Some(image) = app.and_then(|id| store.app_icons.get(id)) {
+        return gpui::img(image.clone()).size(px(CELL_ICON)).into_any_element();
+    }
+    if let Some(image) = deck::site_host(item).and_then(|host| store.site_icons.get(&host)) {
+        return gpui::img(image.clone()).size(px(CELL_ICON * 0.75)).into_any_element();
+    }
+    glyph_icon(&glyph(item), cx.theme())
+}
+
+fn glyph_icon(text: &str, theme: &gpui_component::Theme) -> gpui::AnyElement {
+    div()
+        .size(px(CELL_ICON))
+        .flex()
         .items_center()
         .justify_center()
-        .gap_1()
-        .child(
-            div()
-                .size(px(CELL_ICON))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(CELL_ICON / 4.0))
-                .bg(theme.border)
-                .text_size(px(CELL_ICON * 0.5))
-                .child(icon.to_string()),
-        )
-        .child(div().w_full().px_1().text_xs().text_center().truncate().child(label.to_string()))
+        .rounded(px(CELL_ICON / 4.0))
+        .bg(theme.border)
+        .text_size(px(CELL_ICON * 0.5))
+        .child(text.to_string())
+        .into_any_element()
 }
 
 fn glyph(item: &DeckItem) -> String {
@@ -610,13 +621,15 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
     let board = v_flex().gap_2().children(rows.into_iter().enumerate().map(|(row, indexes)| {
         let cells = indexes.into_iter().map(|index| {
             let item = &deck.items[index];
-            let dragged = Dragged { id: item.id.clone(), icon: glyph(item), label: item.label.clone() };
+            let dragged = Dragged { id: item.id.clone(), icon: glyph(item) };
             let on = chosen.as_deref() == Some(item.id.as_str());
             let (click_view, click_id, target) = (view.clone(), item.id.clone(), item.id.clone());
             let hover = theme.secondary;
             let accent = theme.accent;
-            cell_face(&dragged.icon, &dragged.label, &theme)
+            let label = SharedString::from(item.label.clone());
+            cell_face(item_icon(item, cx))
                 .id(SharedString::from(format!("cell-{}", item.id)))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx))
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .when(on, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
