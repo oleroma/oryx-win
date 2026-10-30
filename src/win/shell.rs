@@ -55,11 +55,19 @@ struct Shared {
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
+static WINDOW: OnceLock<isize> = OnceLock::new();
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 fn send(event: ShellEvent) {
     if let Some(shared) = SHARED.get() {
         let _ = shared.events.unbounded_send(event);
+    }
+}
+
+/// A Windows notification from any thread, for results that arrive after the launcher hid.
+pub fn toast(text: &str) {
+    if let Some(&hwnd) = WINDOW.get() {
+        Shell { hwnd }.notify("Oryx", text, false);
     }
 }
 
@@ -78,7 +86,9 @@ impl Shell {
             .name("oryx-shell".into())
             .spawn(move || run(hotkey, ready_tx))
             .expect("couldn't start the shell thread");
-        Shell { hwnd: ready_rx.recv().expect("the shell thread stopped") }
+        let hwnd = ready_rx.recv().expect("the shell thread stopped");
+        let _ = WINDOW.set(hwnd);
+        Shell { hwnd }
     }
 
     fn hwnd(self) -> HWND {

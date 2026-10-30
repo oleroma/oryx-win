@@ -2,6 +2,7 @@
 
 mod autostart;
 mod catalog;
+mod handoff;
 mod instance;
 mod launch;
 mod launcher;
@@ -25,6 +26,11 @@ use store::Store;
 
 pub fn run() {
     let started = Instant::now();
+    if std::env::args().any(|arg| arg == "--scan") {
+        logger::init(&paths::log_dir());
+        catalog::scan_process();
+        return;
+    }
     let start = if std::env::args().any(|arg| arg == "--quit") {
         Start::Quit
     } else if std::env::args().any(|arg| arg == "--hidden") {

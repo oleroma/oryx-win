@@ -58,18 +58,11 @@ impl Scanner {
 }
 
 fn run(requests: Receiver<()>, results: UnboundedSender<ScanResult>) {
-    scan::init_com();
     std::thread::sleep(Duration::from_secs(3));
     loop {
-        let started = Instant::now();
-        let apps = clean(scan::scan());
-        log::info!("scan: {} apps in {}", apps.len(), ms(started.elapsed()));
-        if let Err(err) = Catalog::save(&apps, &paths::apps_cache()) {
-            log::warn!("scan: couldn't save the app cache: {err}");
+        if let Err(err) = scan_in_child(&results) {
+            log::warn!("scan: the scan process failed: {err}");
         }
-        let _ = results.unbounded_send(ScanResult::Apps(apps.clone()));
-        update_icons(&apps, &results);
-
         // Wait for the next request; several queued up make one scan.
         if requests.recv().is_err() {
             return;
@@ -78,8 +71,65 @@ fn run(requests: Receiver<()>, results: UnboundedSender<ScanResult>) {
     }
 }
 
+/// Runs a scan in a short-lived `--scan` process. Shell icon extraction loads shell extensions
+/// and their caches into the process that asks, and they never leave; in a child process they
+/// go away with it, which keeps resident Oryx small. The child writes the caches and names
+/// what changed on its output.
+fn scan_in_child(results: &UnboundedSender<ScanResult>) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let started = Instant::now();
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("--scan")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut new_icons = Vec::new();
+    for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
+        let line = line?;
+        if line == "apps" {
+            match Catalog::load(&paths::apps_cache()) {
+                Some(apps) => _ = results.unbounded_send(ScanResult::Apps(apps)),
+                None => log::warn!("scan: the new app cache doesn't read back"),
+            }
+        } else if let Some(id) = line.strip_prefix("icon ") {
+            new_icons.push(id.to_string());
+        }
+    }
+    let status = child.wait()?;
+    if !new_icons.is_empty() {
+        let mut cached = icons::read(&paths::icons_cache());
+        let icons = new_icons.into_iter().filter_map(|id| cached.remove(&id).map(|icon| (id, icon))).collect();
+        let _ = results.unbounded_send(ScanResult::Icons(icons));
+    }
+    log::info!("scan: the scan process ended ({status}) after {}", ms(started.elapsed()));
+    Ok(())
+}
+
+/// The `--scan` process: scans, writes the caches and prints what changed, then exits.
+pub fn scan_process() {
+    use std::io::Write;
+    scan::init_com();
+    let started = Instant::now();
+    let apps = clean(scan::scan());
+    log::info!("scan: {} apps in {}", apps.len(), ms(started.elapsed()));
+    let mut out = std::io::stdout().lock();
+    match Catalog::save(&apps, &paths::apps_cache()) {
+        Ok(()) => _ = writeln!(out, "apps").and_then(|_| out.flush()),
+        Err(err) => log::warn!("scan: couldn't save the app cache: {err}"),
+    }
+    for id in update_icons(&apps) {
+        let _ = writeln!(out, "icon {id}");
+    }
+    let _ = out.flush();
+}
+
 /// Extracts icons for apps the cache lacks, then rewrites the cache with just the current apps.
-fn update_icons(apps: &[AppEntry], results: &UnboundedSender<ScanResult>) {
+/// Returns the ids of the new icons.
+fn update_icons(apps: &[AppEntry]) -> Vec<String> {
     let started = Instant::now();
     let mut cached = icons::read(&paths::icons_cache());
     let before = cached.len();
@@ -92,14 +142,16 @@ fn update_icons(apps: &[AppEntry], results: &UnboundedSender<ScanResult>) {
         }
     }
     if new.is_empty() && cached.len() == before {
-        return;
+        return Vec::new();
     }
     log::info!("scan: {} new icons in {}", new.len(), ms(started.elapsed()));
-    cached.extend(new.iter().map(|(id, icon)| (id.clone(), icon.clone())));
+    let ids = new.iter().map(|(id, _)| id.clone()).collect();
+    cached.extend(new);
     if let Err(err) = icons::write(&paths::icons_cache(), &cached) {
         log::warn!("scan: couldn't save the icon cache: {err}");
+        return Vec::new();
     }
-    let _ = results.unbounded_send(ScanResult::Icons(new));
+    ids
 }
 
 /// Waits for files to come and go in the Start menu folders, then asks for a scan once they've

@@ -1,6 +1,7 @@
 //! The launcher window: the input, the results under it, and showing and hiding.
 
 use super::catalog::ScanResult;
+use super::handoff::{self, Job, Target};
 use super::store::Store;
 use super::{launch, reveal};
 use gpui::prelude::*;
@@ -11,6 +12,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Root, Sizable, Theme};
 use oryx_win::apps::{AppEntry, Catalog};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Method};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
@@ -20,7 +22,27 @@ use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
-actions!(oryx, [Dismiss, SelectNext, SelectPrevious, TogglePin, OpenSettings]);
+actions!(
+    oryx,
+    [
+        Dismiss,
+        SelectNext,
+        SelectPrevious,
+        TogglePin,
+        ToggleDeck,
+        OpenSettings,
+        BackspaceChip,
+        Deck1,
+        Deck2,
+        Deck3,
+        Deck4,
+        Deck5,
+        Deck6,
+        Deck7,
+        Deck8,
+        Deck9
+    ]
+);
 
 const CONTEXT: &str = "Launcher";
 /// The window's height in DIPs while it shows only the input.
@@ -30,6 +52,11 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
+const DECK_CELL_WIDTH: f32 = 68.0;
+const DECK_CELL_HEIGHT: f32 = 60.0;
+const DECK_ICON: f32 = 30.0;
+const DECK_PADDING: f32 = 6.0;
+const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 
 pub struct Launcher {
     hwnd: isize,
@@ -54,6 +81,10 @@ pub struct Launcher {
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
     scroll: ScrollHandle,
+    deck: Deck,
+    deck_scroll: ScrollHandle,
+    /// The deck item the typed text goes to, by id, shown as a chip before the input.
+    chip: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,6 +103,17 @@ impl Launcher {
             KeyBinding::new("down", SelectNext, input_context),
             KeyBinding::new("up", SelectPrevious, input_context),
             KeyBinding::new("ctrl-p", TogglePin, input_context),
+            KeyBinding::new("ctrl-d", ToggleDeck, input_context),
+            KeyBinding::new("backspace", BackspaceChip, input_context),
+            KeyBinding::new("ctrl-1", Deck1, input_context),
+            KeyBinding::new("ctrl-2", Deck2, input_context),
+            KeyBinding::new("ctrl-3", Deck3, input_context),
+            KeyBinding::new("ctrl-4", Deck4, input_context),
+            KeyBinding::new("ctrl-5", Deck5, input_context),
+            KeyBinding::new("ctrl-6", Deck6, input_context),
+            KeyBinding::new("ctrl-7", Deck7, input_context),
+            KeyBinding::new("ctrl-8", Deck8, input_context),
+            KeyBinding::new("ctrl-9", Deck9, input_context),
         ]);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -108,7 +150,7 @@ impl Launcher {
         let hwnd = hwnd_of(window);
         reveal::round_corners(HWND(hwnd as _));
         Theme::sync_system_appearance(Some(window), cx);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type an app name"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.refresh_results(window, cx),
@@ -141,8 +183,12 @@ impl Launcher {
             status_timer: None,
             max_height: 600.0,
             scroll: ScrollHandle::new(),
+            deck: Deck::default(),
+            deck_scroll: ScrollHandle::new(),
+            chip: None,
             _subscriptions: subscriptions,
         };
+        this.load_deck(cx);
         this.refresh_results(window, cx);
         this
     }
@@ -160,6 +206,10 @@ impl Launcher {
         let mut height = INPUT_HEIGHT;
         if !self.rows.is_empty() {
             height += self.rows.len() as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
+        }
+        let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
+        if deck_rows > 0 {
+            height += deck_rows as f32 * DECK_CELL_HEIGHT + DECK_PADDING * 2.0;
         }
         if self.status.is_some() {
             height += STATUS_HEIGHT;
@@ -197,6 +247,7 @@ impl Launcher {
                     self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
                     self.catalog = Catalog::new(apps);
                     self.loaded = true;
+                    self.load_deck(cx);
                 }
                 ScanResult::Icons(icons) => {
                     self.icons.extend(icons.into_iter().map(|(id, icon)| (id, render_image(icon))));
@@ -213,10 +264,49 @@ impl Launcher {
         self.input.read(cx).value().trim().to_string()
     }
 
+    /// The deck from the config. A config without one gets the default deck, saved once the app
+    /// list is known, so it can include the installed apps that have a preset.
+    fn load_deck(&mut self, cx: &mut Context<Self>) {
+        match Store::get(cx).config.deck() {
+            Some(deck) => self.deck = deck,
+            None => {
+                self.deck = deck::default_deck(|name| self.catalog.by_name(name).map(|app| app.id.clone()));
+                if self.loaded {
+                    let deck = self.deck.clone();
+                    Store::update_config(cx, |config| config.set_deck(&deck));
+                    log::info!("deck: saved the default deck, {} items", deck.items.len());
+                }
+            }
+        }
+        if self.chip.as_ref().is_some_and(|id| !self.deck.items.iter().any(|item| &item.id == id)) {
+            self.chip = None;
+        }
+    }
+
+    fn chip_item(&self) -> Option<&DeckItem> {
+        let id = self.chip.as_ref()?;
+        self.deck.items.iter().find(|item| &item.id == id)
+    }
+
+    fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.chip = chip;
+        let placeholder = match self.chip_item() {
+            Some(item) => format!("Text for {}", item.label),
+            None => PLACEHOLDER.to_string(),
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.focus(window, cx);
+        });
+        self.refresh_results(window, cx);
+    }
+
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
         let store = Store::get(cx);
-        self.rows = if query.is_empty() {
+        self.rows = if self.chip.is_some() {
+            Vec::new()
+        } else if query.is_empty() {
             let pins = store.config.pins();
             pins.iter().filter_map(|id| self.catalog.apps.iter().position(|a| &a.id == id)).collect()
         } else {
@@ -259,7 +349,7 @@ impl Launcher {
     /// Return: the first rule that applies, and exactly one thing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if query.is_empty() {
+        if self.chip.is_none() && query.is_empty() {
             return;
         }
         // Never treat an app name as a sentence because the list was still loading.
@@ -267,9 +357,148 @@ impl Launcher {
             self.submit_when_loaded = true;
             return;
         }
-        match self.highlighted(cx) {
-            Some(row) => self.open_row(row, window, cx),
-            None => self.show_status("Add an app to the deck in settings first", window, cx),
+        if let Some(item) = self.chip_item().cloned() {
+            self.run_item(item, query, window, cx);
+        } else if let Some(row) = self.highlighted(cx) {
+            self.open_row(row, window, cx);
+        } else if let Some(primary) = self.deck.primary() {
+            let item = self.deck.items[primary].clone();
+            self.run_item(item, query, window, cx);
+        } else {
+            self.show_status("Add an app to the deck in settings first", window, cx);
+        }
+    }
+
+    /// A click on a deck item, or Ctrl+1…9. With text typed it runs with it; with nothing typed
+    /// it becomes the chip the text goes to. Items that take no text run at once.
+    fn click_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.deck.items.get(index).cloned() else { return };
+        let text = self.query(cx);
+        let same = self.chip.as_ref() == Some(&item.id);
+        if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
+            if !self.loaded {
+                // Rare: clicked in the first seconds after the very first start.
+                self.show_status("Still reading the app list, try again in a moment", window, cx);
+                return;
+            }
+            self.run_item(item, text, window, cx);
+        } else {
+            self.set_chip(Some(item.id), window, cx);
+        }
+    }
+
+    fn click_nth(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(&index) = self.deck.ordered().get(n) {
+            self.click_item(index, window, cx);
+        }
+    }
+
+    /// Runs a deck item with the text, then hides. Problems that the user can fix right here
+    /// show in the status line and keep the window up.
+    fn run_item(&mut self, item: DeckItem, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let amazon = handoff::amazon_domain(Store::get(cx).config.amazon());
+        let typed = text.chars().count();
+        let job = match item.kind() {
+            Some(ItemKind::App) => {
+                let Some(app) = self.catalog.by_id(&item.app).cloned() else {
+                    let message = if item.app.is_empty() {
+                        format!("Pick an app for {} in settings", item.label)
+                    } else {
+                        format!("{} isn't installed", item.label)
+                    };
+                    return self.show_status(message, window, cx);
+                };
+                Store::record_launch(cx, &app.id);
+                if text.is_empty() {
+                    Job::Open(app.open.clone())
+                } else {
+                    let handoffs = deck::app_handoffs(&item, &app.name, &amazon, &text);
+                    Job::App { target: Target::of(&app), text, handoffs }
+                }
+            }
+            Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
+                Some(url) => Job::Open(url),
+                None => return self.show_status(format!("Type something for {}", item.label), window, cx),
+            },
+            Some(ItemKind::Copy) => {
+                let value = deck::fill(&item.template, &text);
+                if value.is_empty() {
+                    return self.show_status("Type something to copy", window, cx);
+                }
+                Job::Copy(value)
+            }
+            Some(ItemKind::Text) => {
+                let value = deck::stored_text(&item, &text);
+                match item.then.as_str() {
+                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                        Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
+                        _ => return self.show_status(format!("Type something for {}", item.label), window, cx),
+                    },
+                    deck::THEN_SEND => {
+                        let Some(app) = self.catalog.by_id(&item.app).cloned() else {
+                            return self.show_status(format!("Pick an app for {} in settings", item.label), window, cx);
+                        };
+                        if value.trim().is_empty() {
+                            Job::Open(app.open.clone())
+                        } else {
+                            let handoffs = vec![
+                                deck::Handoff { method: Method::Paste, value: String::new() },
+                                deck::Handoff { method: Method::Copy, value: String::new() },
+                            ];
+                            Job::App { target: Target::of(&app), text: value, handoffs }
+                        }
+                    }
+                    _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),
+                    _ => Job::Copy(value),
+                }
+            }
+            Some(ItemKind::Settings) => {
+                let page = item.template.trim();
+                Job::Open(if page.is_empty() { "ms-settings:".into() } else { page.to_string() })
+            }
+            Some(ItemKind::Screenshot) => Job::Open("ms-screenclip:".into()),
+            Some(kind @ (ItemKind::Terminal | ItemKind::Share | ItemKind::Timer | ItemKind::System)) => {
+                return self.show_status(format!("{} items come in a later build", kind.name()), window, cx);
+            }
+            None => {
+                return self.show_status(format!("{} has an unknown type \"{}\"", item.label, item.kind), window, cx);
+            }
+        };
+        log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
+        handoff::run(job, self.hwnd());
+        self.hide(window, cx);
+    }
+
+    /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
+    fn toggle_deck(&mut self, _: &ToggleDeck, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.highlighted(cx) else { return };
+        let Some(app) = self.rows.get(row).and_then(|&i| self.catalog.apps.get(i)).cloned() else { return };
+        let on_deck = |item: &DeckItem| item.kind() == Some(ItemKind::App) && item.app == app.id;
+        let message = if let Some(at) = self.deck.items.iter().position(on_deck) {
+            self.deck.items.remove(at);
+            format!("Took {} off the deck", app.name)
+        } else {
+            let mut item = DeckItem::new(ItemKind::App, &app.name);
+            item.app = app.id.clone();
+            self.deck.items.push(item);
+            format!("Added {} to the deck", app.name)
+        };
+        let deck = self.deck.clone();
+        Store::update_config(cx, |config| config.set_deck(&deck));
+        self.show_status(message, window, cx);
+    }
+
+    fn edit_item(&mut self, _index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The item editor comes with the settings window; until then it's the config file.
+        self.hide(window, cx);
+        super::open_settings(cx);
+    }
+
+    fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chip.is_some() && self.input.read(cx).value().is_empty() {
+            self.set_chip(None, window, cx);
+        } else {
+            cx.propagate();
         }
     }
 
@@ -327,6 +556,17 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
+        match Store::reload_if_changed(cx) {
+            Ok(true) => {
+                self.load_deck(cx);
+                self.refresh_results(window, cx);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                log::warn!("config: the edited file doesn't parse: {error}");
+                self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
+            }
+        }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
         if !shown.cloaked {
@@ -370,6 +610,10 @@ impl Launcher {
         }
         reveal::hide(self.hwnd());
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        if self.chip.is_some() {
+            self.chip = None;
+            self.input.update(cx, |input, cx| input.set_placeholder(PLACEHOLDER, window, cx));
+        }
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -377,13 +621,117 @@ impl Launcher {
         self.refresh_results(window, cx);
     }
 
+    /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide(window, cx);
+        if self.chip.is_some() {
+            self.set_chip(None, window, cx);
+        } else {
+            self.hide(window, cx);
+        }
+    }
+
+    /// An item's icon: its app's icon when it has one, else its glyph or first letter.
+    fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
+        let app = match item.icon.strip_prefix("app:") {
+            Some(id) => Some(id),
+            None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
+            None => None,
+        };
+        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
+            return img(image.clone()).size(px(size)).flex_none().into_any_element();
+        }
+        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
+            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+        } else {
+            item.icon.clone()
+        };
+        let theme = cx.theme();
+        div()
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(size / 4.0))
+            .bg(theme.border)
+            .text_size(px(size * 0.5))
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let rows: Vec<Vec<usize>> = self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let rows = rows.into_iter().map(|row| {
+            div().flex().flex_row().children(row.into_iter().map(|index| {
+                let item = &self.deck.items[index];
+                let chosen = self.chip.as_ref() == Some(&item.id);
+                div()
+                    .id(("deck", index))
+                    .w(px(DECK_CELL_WIDTH))
+                    .h(px(DECK_CELL_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .rounded(px(8.0))
+                    .when(chosen, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
+                    .child(self.item_icon(item, DECK_ICON, cx))
+                    .child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
+                    )
+            }))
+        });
+        Some(
+            div()
+                .id("deck")
+                .flex_none()
+                .w_full()
+                .px(px(DECK_PADDING))
+                .py(px(DECK_PADDING))
+                .border_t_1()
+                .border_color(theme.border)
+                .overflow_x_scroll()
+                .track_scroll(&self.deck_scroll)
+                .child(div().flex().flex_col().children(rows))
+                .into_any_element(),
+        )
     }
 }
 
 impl Render for Launcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let chip = self.chip_item().map(|item| {
+            div()
+                .id("chip")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.0))
+                .pl_1()
+                .pr_3()
+                .rounded(px(16.0))
+                .bg(theme.secondary)
+                .text_color(theme.secondary_foreground)
+                .child(self.item_icon(item, 24.0, cx))
+                .child(div().text_sm().child(item.label.clone()))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
+                .into_any_element()
+        });
+        let deck = self.render_deck(cx);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -427,6 +775,17 @@ impl Render for Launcher {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::toggle_deck))
+            .on_action(cx.listener(Self::backspace_chip))
+            .on_action(cx.listener(|this, _: &Deck1, window, cx| this.click_nth(0, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck2, window, cx| this.click_nth(1, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck3, window, cx| this.click_nth(2, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck4, window, cx| this.click_nth(3, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck5, window, cx| this.click_nth(4, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck6, window, cx| this.click_nth(5, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck7, window, cx| this.click_nth(6, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck8, window, cx| this.click_nth(7, window, cx)))
+            .on_action(cx.listener(|this, _: &Deck9, window, cx| this.click_nth(8, window, cx)))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
@@ -443,8 +802,10 @@ impl Render for Launcher {
                     .flex_none()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .px_3()
-                    .child(Input::new(&self.input).appearance(false).large()),
+                    .children(chip)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).large())),
             )
             .when(!self.rows.is_empty(), |this| {
                 this.child(
@@ -461,6 +822,7 @@ impl Render for Launcher {
                         .children(rows),
                 )
             })
+            .children(deck)
             .when_some(self.status.clone(), |this, status| {
                 this.child(
                     div()

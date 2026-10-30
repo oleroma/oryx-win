@@ -14,6 +14,9 @@ pub struct AppEntry {
     pub name: String,
     /// What the shell opens to launch it: `shell:AppsFolder\…` or a shortcut's path.
     pub open: String,
+    /// The program it starts, when known, to pass it arguments and find its windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 /// One thing the scan found, before cleanup.
@@ -40,7 +43,10 @@ pub fn clean(found: Vec<Found>) -> Vec<AppEntry> {
     found
         .into_iter()
         .filter(|f| seen.insert(crate::search::fold(f.name.trim())))
-        .map(|f| AppEntry { id: f.id, name: f.name.trim().to_string(), open: f.open })
+        .map(|f| {
+            let exe = f.target.filter(|t| t.to_ascii_lowercase().ends_with(".exe"));
+            AppEntry { id: f.id, name: f.name.trim().to_string(), open: f.open, exe }
+        })
         .collect()
 }
 
@@ -80,6 +86,12 @@ impl Catalog {
         self.apps.iter().find(|a| a.id == id)
     }
 
+    /// An app by its name, compared as search does.
+    pub fn by_name(&self, name: &str) -> Option<&AppEntry> {
+        let name = crate::search::fold(name.trim());
+        self.apps.iter().find(|a| crate::search::fold(&a.name) == name)
+    }
+
     /// The cached list from the last scan, so search works before the first scan finishes.
     pub fn load(path: &Path) -> Option<Vec<AppEntry>> {
         let text = fs::read_to_string(path).ok()?;
@@ -93,7 +105,7 @@ impl Catalog {
     }
 }
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
@@ -180,7 +192,7 @@ mod tests {
     fn caches_round_trip() {
         let dir = std::env::temp_dir().join(format!("oryx-test-cache-{}", std::process::id()));
         let path = dir.join("apps.json");
-        let apps = vec![AppEntry { id: "a".into(), name: "A".into(), open: "shell:AppsFolder\\a".into() }];
+        let apps = vec![AppEntry { id: "a".into(), name: "A".into(), open: "shell:AppsFolder\\a".into(), exe: None }];
         Catalog::save(&apps, &path).unwrap();
         assert_eq!(Catalog::load(&path).unwrap(), apps);
         let mut launches = Launches::default();
