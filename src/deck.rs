@@ -172,6 +172,21 @@ impl Deck {
         self.rows().concat()
     }
 
+    /// Tab and Shift+Tab: the next item to aim the text at, in deck order. The primary item is
+    /// skipped, since Return already sends there; past either end it comes back to None.
+    pub fn cycle(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let primary = self.primary();
+        let mut targets: Vec<usize> =
+            self.ordered().into_iter().filter(|&i| Some(i) != primary && self.items[i].takes_text()).collect();
+        if !forward {
+            targets.reverse();
+        }
+        match current.and_then(|c| targets.iter().position(|&t| t == c)) {
+            Some(at) => targets.get(at + 1).copied(),
+            None => targets.first().copied(),
+        }
+    }
+
     /// The first App, Link or Saved text item in deck order: it receives sentences that match no app.
     pub fn primary(&self) -> Option<usize> {
         self.ordered().into_iter().find(|&i| self.items[i].kind().is_some_and(ItemKind::receives_sentences))
@@ -567,6 +582,24 @@ mod tests {
         assert_eq!(deck.primary(), Some(2));
         let none = Deck { rows: 1, items: vec![item(ItemKind::Copy, 0), item(ItemKind::Timer, 0)] };
         assert_eq!(none.primary(), None);
+    }
+
+    #[test]
+    fn tab_cycles_past_the_primary_and_back_to_none() {
+        let deck = Deck {
+            rows: 2,
+            items: vec![
+                item(ItemKind::Link, 0),
+                item(ItemKind::System, 0),
+                item(ItemKind::App, 0),
+                item(ItemKind::Copy, 1),
+            ],
+        };
+        assert_eq!(deck.cycle(None, true), Some(2));
+        assert_eq!(deck.cycle(Some(2), true), Some(3));
+        assert_eq!(deck.cycle(Some(3), true), None);
+        assert_eq!(deck.cycle(None, false), Some(3));
+        assert_eq!(deck.cycle(Some(2), false), None);
     }
 
     #[test]

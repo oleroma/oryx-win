@@ -34,6 +34,8 @@ actions!(
         ToggleDeck,
         OpenSettings,
         BackspaceChip,
+        NextTarget,
+        PreviousTarget,
         Deck1,
         Deck2,
         Deck3,
@@ -127,6 +129,8 @@ impl Launcher {
             KeyBinding::new("ctrl-p", TogglePin, input_context),
             KeyBinding::new("ctrl-d", ToggleDeck, input_context),
             KeyBinding::new("backspace", BackspaceChip, input_context),
+            KeyBinding::new("tab", NextTarget, input_context),
+            KeyBinding::new("shift-tab", PreviousTarget, input_context),
             KeyBinding::new("ctrl-1", Deck1, input_context),
             KeyBinding::new("ctrl-2", Deck2, input_context),
             KeyBinding::new("ctrl-3", Deck3, input_context),
@@ -597,6 +601,13 @@ impl Launcher {
         super::open_settings(cx);
     }
 
+    /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
+    fn cycle_target(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
+        let next = self.deck.cycle(current, forward).map(|i| self.deck.items[i].id.clone());
+        self.set_chip(next, window, cx);
+    }
+
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
         if self.chip.is_some() && self.input.read(cx).value().is_empty() {
             self.set_chip(None, window, cx);
@@ -930,6 +941,8 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::toggle_deck))
             .on_action(cx.listener(Self::backspace_chip))
+            .on_action(cx.listener(|this, _: &NextTarget, window, cx| this.cycle_target(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTarget, window, cx| this.cycle_target(false, window, cx)))
             .on_action(cx.listener(|this, _: &Deck1, window, cx| this.click_nth(0, window, cx)))
             .on_action(cx.listener(|this, _: &Deck2, window, cx| this.click_nth(1, window, cx)))
             .on_action(cx.listener(|this, _: &Deck3, window, cx| this.click_nth(2, window, cx)))
