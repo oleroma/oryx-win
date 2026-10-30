@@ -14,7 +14,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Root, Sizable, Theme};
 use oryx_win::apps::{AppEntry, Catalog};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Method};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
@@ -555,8 +555,7 @@ impl Launcher {
                     Job::Open(app.open.clone())
                 } else {
                     let handoffs = deck::app_handoffs(&item, &app.name, &amazon, &text);
-                    let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
-                    Job::App { target: Target::of(&app), text, handoffs, fresh }
+                    Job::App { target: Target::of(&app), text, handoffs }
                 }
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
@@ -577,21 +576,6 @@ impl Launcher {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.show_status(format!("Type something for {}", item.label), window, cx),
                     },
-                    deck::THEN_SEND => {
-                        let Some(app) = self.catalog.by_id(&item.app).cloned() else {
-                            return self.show_status(format!("Pick an app for {} in settings", item.label), window, cx);
-                        };
-                        if value.trim().is_empty() {
-                            Job::Open(app.open.clone())
-                        } else {
-                            let handoffs = vec![
-                                deck::Handoff { method: Method::Paste, value: String::new() },
-                                deck::Handoff { method: Method::Copy, value: String::new() },
-                            ];
-                            let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
-                            Job::App { target: Target::of(&app), text: value, handoffs, fresh }
-                        }
-                    }
                     deck::THEN_SHARE if value.trim().is_empty() => {
                         return self.show_status("Type something to share", window, cx);
                     }

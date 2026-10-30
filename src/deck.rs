@@ -97,23 +97,18 @@ pub struct DeckItem {
     /// else is drawn as an emoji or up to three letters.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
-    /// Text items: what happens to the text: empty copies it, `share`, `send` to `app`, `open` as a link.
+    /// Text items: what happens to the text: empty copies it, `share`, `open` as a link.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub then: String,
     /// Text items: how typed text joins the saved text: empty adds a space, `newline`, `none`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sep: String,
-    /// App and Text items that paste: press Ctrl+N first, so the
-    /// text lands in a new tab or document. Unset follows the app's default ([fresh_by_default]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fresh: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
 pub const THEN_COPY: &str = "";
 pub const THEN_SHARE: &str = "share";
-pub const THEN_SEND: &str = "send";
 pub const THEN_OPEN: &str = "open";
 pub const SEP_NEWLINE: &str = "newline";
 pub const SEP_NONE: &str = "none";
@@ -285,8 +280,6 @@ pub enum Method {
     Protocol,
     /// Start the app with the text on its command line.
     Args,
-    /// Bring the app to front and paste the text into it.
-    Paste,
     /// Copy the text, open the app and say so.
     Copy,
 }
@@ -297,19 +290,18 @@ impl Method {
             Method::Url => "url",
             Method::Protocol => "protocol",
             Method::Args => "args",
-            Method::Paste => "paste",
             Method::Copy => "copy",
         }
     }
 
     pub fn parse(name: &str) -> Option<Method> {
-        [Method::Url, Method::Protocol, Method::Args, Method::Paste, Method::Copy]
+        [Method::Url, Method::Protocol, Method::Args, Method::Copy]
             .into_iter()
             .find(|m| m.name().eq_ignore_ascii_case(name.trim()))
     }
 }
 
-/// One step of an app handoff: the method and what it opens or passes (empty for paste and copy).
+/// One step of an app handoff: the method and what it opens or passes (empty for copy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     pub method: Method,
@@ -317,17 +309,18 @@ pub struct Handoff {
 }
 
 /// How an App item hands over `text`, in the order to try. The item's own method and template
-/// come first; otherwise the app's preset; otherwise paste. Copy always ends the list as the last resort.
+/// come first; otherwise the app's preset. Copy (copy the text, open the app) always ends the
+/// list, and is all an app without a link or command line gets: Oryx never types into other apps.
 pub fn app_handoffs(item: &DeckItem, app_name: &str, amazon: &str, text: &str) -> Vec<Handoff> {
     let picked = Method::parse(&item.method);
     let template = item.template.trim();
     let (method, template) = match (picked, template.is_empty()) {
         (Some(method), false) => (method, template.to_string()),
-        (Some(method @ (Method::Paste | Method::Copy)), true) => (method, String::new()),
+        (Some(Method::Copy), true) => (Method::Copy, String::new()),
         // A method that needs a template but has none: the preset's, if it uses the same method.
         (picked, true) => match preset_for_app(app_name, amazon) {
             Some((method, template)) if picked.is_none_or(|p| p == method) => (method, template),
-            _ => (Method::Paste, String::new()),
+            _ => (Method::Copy, String::new()),
         },
         (None, false) => (method_of_template(template), template.to_string()),
     };
@@ -371,7 +364,7 @@ pub fn fill_template(method: Method, template: &str, text: &str) -> String {
                 format!("{template} {value}").trim().to_string()
             }
         }
-        Method::Paste | Method::Copy => String::new(),
+        Method::Copy => String::new(),
     }
 }
 
@@ -482,14 +475,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset { name: "Spotify", aliases: &[], method: Method::Protocol, template: "spotify:search:{q}", icon: "" },
     Preset { name: "Everything", aliases: &[], method: Method::Args, template: "-search \"{q}\"", icon: "" },
-    Preset { name: "Visual Studio Code", aliases: &["vs code", "code"], method: Method::Paste, template: "", icon: "" },
 ];
-
-/// Apps that paste into a new tab unless the item says otherwise: editors whose open window
-/// holds the user's other text.
-pub fn fresh_by_default(app_name: &str) -> bool {
-    fold(app_name.trim()) == "notepad"
-}
 
 /// Presets that are web searches, offered as Link items.
 pub fn web_presets() -> impl Iterator<Item = &'static Preset> {
@@ -553,7 +539,7 @@ pub fn default_deck(find_app: impl Fn(&str) -> Option<String>) -> Deck {
     for name in ["Amazon", "Wikipedia", "Perplexity"] {
         items.push(link_item(name, 1));
     }
-    for name in ["Notepad", "Visual Studio Code", "Spotify", "Everything"] {
+    for name in ["Spotify", "Everything"] {
         if let Some(id) = find_app(name) {
             let mut item = DeckItem::new(ItemKind::App, name);
             item.app = id;
@@ -666,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn app_handoffs_follow_item_preset_then_paste() {
+    fn app_handoffs_follow_item_preset_then_copy() {
         let app = DeckItem::new(ItemKind::App, "Spotify");
         assert_eq!(
             app_handoffs(&app, "Spotify", "it", "daft punk"),
@@ -677,8 +663,7 @@ mod tests {
         );
         let amazon = app_handoffs(&app, "Amazon", "it", "usb c")[0].value.clone();
         assert_eq!(amazon, "https://www.amazon.it/s?k=usb%20c");
-        assert_eq!(app_handoffs(&app, "Notepad", "it", "hi")[0].method, Method::Paste);
-        assert!(fresh_by_default("Notepad") && !fresh_by_default("Notepad++"));
+        assert_eq!(app_handoffs(&app, "Notepad", "it", "hi"), [Handoff { method: Method::Copy, value: String::new() }]);
         let everything = app_handoffs(&app, "Everything", "it", "my \"file\"")[0].clone();
         assert_eq!(everything, Handoff { method: Method::Args, value: "-search \"my \\\"file\\\"\"".into() });
         let custom = DeckItem { template: "--new {q}".into(), ..app.clone() };
@@ -705,10 +690,10 @@ mod tests {
 
     #[test]
     fn default_deck_adds_installed_preset_apps() {
-        let deck = default_deck(|name| (name == "Notepad").then(|| "np".to_string()));
+        let deck = default_deck(|name| (name == "Spotify").then(|| "sp".to_string()));
         assert_eq!(deck.items[0].label, "Google");
         assert_eq!(deck.items[4].label, "Translate");
-        assert!(deck.items.iter().any(|i| i.app == "np" && i.kind() == Some(ItemKind::App)));
+        assert!(deck.items.iter().any(|i| i.app == "sp" && i.kind() == Some(ItemKind::App)));
         assert_eq!(deck.primary(), Some(0));
     }
 
