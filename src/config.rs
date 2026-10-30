@@ -139,6 +139,12 @@ impl Config {
         self.root.get("settingsSearchRow").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    /// Lock, Sleep, Play/Pause and the other Windows buttons as search matches. On unless
+    /// turned off.
+    pub fn shortcuts(&self) -> bool {
+        self.root.get("shortcuts").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
     pub fn amazon(&self) -> Option<String> {
         let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");

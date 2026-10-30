@@ -1,5 +1,8 @@
 //! System items: buttons Windows has, named in the item's template.
 
+/// The start of what shortcut search entries open.
+pub const SHORTCUT_PREFIX: &str = "oryx:shortcut:";
+
 /// One system action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemAction {
@@ -51,6 +54,34 @@ impl SystemAction {
         }
     }
 
+    /// The name search shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            SystemAction::Lock => "Lock",
+            SystemAction::Sleep => "Sleep",
+            SystemAction::ShowDesktop => "Show desktop",
+            SystemAction::TaskView => "Task View",
+            SystemAction::ActionCenter => "Quick settings",
+            SystemAction::Notifications => "Notification center",
+            SystemAction::VolumeUp => "Volume up",
+            SystemAction::VolumeDown => "Volume down",
+            SystemAction::Mute => "Mute",
+            SystemAction::PlayPause => "Play/Pause",
+            SystemAction::NextTrack => "Next track",
+            SystemAction::PreviousTrack => "Previous track",
+        }
+    }
+
+    /// What a search entry for this action opens; the launcher runs it itself.
+    pub fn open(self) -> String {
+        format!("{SHORTCUT_PREFIX}{}", self.name())
+    }
+
+    /// The action a search entry opens, if it is one.
+    pub fn from_open(open: &str) -> Option<SystemAction> {
+        SystemAction::parse(open.strip_prefix(SHORTCUT_PREFIX)?)
+    }
+
     /// Reads a template loosely: case, spaces, dashes and a few other words don't matter.
     pub fn parse(template: &str) -> Option<SystemAction> {
         let key: String =
@@ -74,6 +105,14 @@ impl SystemAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_entries_round_trip() {
+        for action in SystemAction::ALL {
+            assert_eq!(SystemAction::from_open(&action.open()), Some(action));
+        }
+        assert_eq!(SystemAction::from_open("ms-settings:"), None);
+    }
 
     #[test]
     fn parses_names_and_android_words() {

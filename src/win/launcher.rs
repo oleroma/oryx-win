@@ -203,7 +203,10 @@ impl Launcher {
             input,
             cloaked: false,
             stats: LatencyStats::default(),
-            catalog: Catalog::with_settings(cached_apps.unwrap_or_default(), catalog::settings_entries()),
+            catalog: Catalog::with_settings(
+                cached_apps.unwrap_or_default(),
+                catalog::settings_entries(Store::get(cx).config.shortcuts()),
+            ),
             loaded,
             icons,
             pending: Vec::new(),
@@ -693,6 +696,9 @@ impl Launcher {
                 if entry.open == settings::ORYX_SETTINGS {
                     self.hide(window, cx);
                     super::open_settings(cx);
+                } else if let Some(action) = SystemAction::from_open(&entry.open) {
+                    handoff::run(Job::System(action), self.hwnd());
+                    self.hide(window, cx);
                 } else {
                     // Passes the right to come to front on to the app while Oryx still has it, then hides.
                     launch::open(&entry.open);
@@ -773,6 +779,11 @@ impl Launcher {
         self.max_height = shown.max_height;
         match Store::reload_if_changed(cx) {
             Ok(true) => {
+                let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
+                if settings.len() != self.catalog.settings.len() {
+                    let apps = std::mem::take(&mut self.catalog.apps);
+                    self.catalog = Catalog::with_settings(apps, settings);
+                }
                 self.load_deck(cx);
                 self.refresh_results(window, cx);
             }
@@ -981,6 +992,7 @@ impl Render for Launcher {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
                     let icon = match self.icons.get(&entry.id) {
                         Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
+                        None if entry.id.starts_with("shortcut:") => glyph("⚡".into()),
                         None if self.catalog.is_setting(index) => glyph("⚙".into()),
                         None => {
                             glyph(entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())

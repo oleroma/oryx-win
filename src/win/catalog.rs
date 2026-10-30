@@ -6,6 +6,7 @@ use futures::channel::mpsc::UnboundedSender;
 use oryx_win::apps::{AppEntry, Catalog, clean};
 use oryx_win::icons::{self, IconPixels};
 use oryx_win::latency::ms;
+use oryx_win::system::SystemAction;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -28,17 +29,23 @@ pub fn load_cached() -> (Option<Vec<AppEntry>>, HashMap<String, IconPixels>) {
     (Catalog::load(&paths::apps_cache()), icons::read(&paths::icons_cache()))
 }
 
-/// The Settings pages and tools that exist on this Windows build, as search entries.
-pub fn settings_entries() -> Vec<AppEntry> {
+/// The Settings pages and tools that exist on this Windows build, then the shortcuts (Lock,
+/// Play/Pause and the like) when they're on, as search entries.
+pub fn settings_entries(shortcuts: bool) -> Vec<AppEntry> {
     let build = windows_build();
-    oryx_win::settings::pages_for(build)
-        .map(|page| AppEntry {
-            id: format!("setting:{}", page.name),
-            name: page.name.to_string(),
-            open: page.open.to_string(),
-            exe: None,
-        })
-        .collect()
+    let pages = oryx_win::settings::pages_for(build).map(|page| AppEntry {
+        id: format!("setting:{}", page.name),
+        name: page.name.to_string(),
+        open: page.open.to_string(),
+        exe: None,
+    });
+    let shortcuts = SystemAction::ALL.into_iter().filter(move |_| shortcuts).map(|action| AppEntry {
+        id: format!("shortcut:{}", action.name()),
+        name: action.label().to_string(),
+        open: action.open(),
+        exe: None,
+    });
+    pages.chain(shortcuts).collect()
 }
 
 /// The Windows build number, like 26100; 0 when unknown, which lists only pages every build has.
