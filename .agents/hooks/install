@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Installs the built oryx-win.exe for the user: stops the running Oryx, copies the exe to
+# %LOCALAPPDATA%\Programs\Oryx, adds it to the Start menu and starts it there. Autostart then points at that copy.
+# Usage: install <version>-<commit> <path to oryx-win.exe>
+set -euo pipefail
+build_id="$1"
+exe="$2"
+[ -n "${LOCALAPPDATA:-}" ] || { echo "note: Not installed: LOCALAPPDATA isn't set (not on Windows?)."; exit 0; }
+dest="$(cygpath -u "$LOCALAPPDATA")/Programs/Oryx"
+mkdir -p "$dest"
+
+# A running exe can't be replaced, so ask the installed Oryx to quit; it waits until it's gone.
+if [ -f "$dest/oryx-win.exe" ]; then
+  "$dest/oryx-win.exe" --quit || true
+fi
+cp -f "$exe" "$dest/oryx-win.exe"
+
+# A Start menu entry, so Oryx can be started (and pinned) like any app.
+win_exe="$(cygpath -w "$dest/oryx-win.exe")"
+lnk="$(cygpath -w "$APPDATA")\\Microsoft\\Windows\\Start Menu\\Programs\\Oryx.lnk"
+powershell.exe -NoProfile -NonInteractive -Command "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$lnk'); \$s.TargetPath = '$win_exe'; \$s.WorkingDirectory = '$(cygpath -w "$dest")'; \$s.Description = 'Oryx launcher'; \$s.Save()" </dev/null \
+  || echo "note: Couldn't create the Start menu shortcut."
+
+# Started hidden, like at login; the hotkey shows it.
+# Through "start", so it lives on after this script's shell ends. Its output goes nowhere:
+# agent-build reads this script's output until every writer closes it, and Oryx keeps running.
+MSYS_NO_PATHCONV=1 cmd.exe /c start "" "$(cygpath -w "$dest/oryx-win.exe")" --hidden </dev/null >/dev/null 2>&1
+echo "note: Oryx $build_id installed to $LOCALAPPDATA\\Programs\\Oryx, added to the Start menu and started in the tray."

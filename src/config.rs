@@ -1,0 +1,146 @@
+//! The user config: one hand-editable JSON file. Fields Oryx doesn't know are kept as they are.
+
+use crate::hotkey::Hotkey;
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    /// The whole file, so saving never drops a field this version doesn't know.
+    root: Map<String, Value>,
+}
+
+/// What loading found, so the app can tell the user about a broken file.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: Config,
+    /// Where an unreadable file was copied before falling back to defaults.
+    pub broken_copy: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(root)) => Ok(Config { root }),
+            Ok(_) => Err("the file isn't a JSON object".into()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Reads the file, or starts from defaults when there's none. A broken file is copied next to
+    /// itself first, so the user's edits are never lost.
+    pub fn load(path: &Path) -> Loaded {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Loaded { config: Config::default(), broken_copy: None, error: None };
+            }
+            Err(err) => {
+                return Loaded { config: Config::default(), broken_copy: None, error: Some(err.to_string()) };
+            }
+        };
+        match Config::parse(&text) {
+            Ok(config) => Loaded { config, broken_copy: None, error: None },
+            Err(error) => {
+                let copy = path.with_extension("broken.json");
+                let broken_copy = fs::copy(path, &copy).is_ok().then_some(copy);
+                Loaded { config: Config::default(), broken_copy, error: Some(error) }
+            }
+        }
+    }
+
+    /// Writes the file atomically, so a crash mid-save can't leave half a file.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut text = serde_json::to_string_pretty(&self.root)?;
+        text.push('\n');
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, text)?;
+        fs::rename(&temp, path)
+    }
+
+    /// The launcher hotkey as written, "Alt+Space" when unset.
+    pub fn hotkey_text(&self) -> String {
+        self.root.get("hotkey").and_then(Value::as_str).unwrap_or(Hotkey::DEFAULT).to_string()
+    }
+
+    /// The launcher hotkey; the default when the written one doesn't parse.
+    pub fn hotkey(&self) -> Hotkey {
+        Hotkey::parse(&self.hotkey_text()).unwrap_or_else(|| Hotkey::parse(Hotkey::DEFAULT).unwrap())
+    }
+
+    /// Whether Oryx starts hidden at login. On by default.
+    pub fn autostart(&self) -> bool {
+        self.root.get("autostart").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    pub fn set_autostart(&mut self, on: bool) {
+        self.root.insert("autostart".into(), Value::Bool(on));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oryx-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_when_empty() {
+        let config = Config::parse("{}").unwrap();
+        assert_eq!(config.hotkey_text(), "Alt+Space");
+        assert!(config.autostart());
+    }
+
+    #[test]
+    fn falls_back_to_the_default_hotkey_when_unparsable() {
+        let config = Config::parse(r#"{"hotkey": "Nonsense"}"#).unwrap();
+        assert_eq!(config.hotkey_text(), "Nonsense");
+        assert_eq!(config.hotkey().to_string(), "Alt+Space");
+    }
+
+    #[test]
+    fn keeps_unknown_fields() {
+        let dir = temp_dir("unknown");
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"future": {"a": [1, 2]}, "autostart": true}"#).unwrap();
+        let mut loaded = Config::load(&path);
+        assert!(loaded.error.is_none());
+        loaded.config.set_autostart(false);
+        loaded.config.save(&path).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["future"]["a"][1], 2);
+        assert_eq!(saved["autostart"], false);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn survives_a_broken_file() {
+        let dir = temp_dir("broken");
+        let path = dir.join("config.json");
+        fs::write(&path, "{ not json").unwrap();
+        let loaded = Config::load(&path);
+        assert!(loaded.error.is_some());
+        assert_eq!(loaded.config, Config::default());
+        let copy = loaded.broken_copy.unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "{ not json");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_not_an_error() {
+        let dir = temp_dir("missing");
+        let loaded = Config::load(&dir.join("config.json"));
+        assert!(loaded.error.is_none() && loaded.broken_copy.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

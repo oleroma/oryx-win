@@ -1,0 +1,163 @@
+//! The Win32 side of showing and hiding the launcher window, done directly for speed.
+
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+    SetProcessInformation,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+    ShowWindow,
+};
+use windows::core::BOOL;
+
+/// Width in DIPs, and how far down the work area the window's top sits.
+const WIDTH: f32 = 680.0;
+const TOP: f32 = 0.25;
+/// The tallest the window may grow, as a share of the work area.
+pub const MAX_HEIGHT: f32 = 0.70;
+
+/// Windows 11 throttles background processes (EcoQoS), which can slow the first frame after
+/// the hotkey. Oryx is idle while hidden anyway, so it opts out.
+pub fn opt_out_of_power_throttling() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let result = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if let Err(err) = result {
+        log::warn!("power throttling: couldn't opt out: {err}");
+    }
+}
+
+pub fn round_corners(hwnd: HWND) {
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of_val(&preference) as u32,
+        );
+    }
+}
+
+/// A cloaked window is shown and drawn, but DWM doesn't put it on screen. Showing cloaked and
+/// uncloaking after the first frame means no stale frame from the last time ever flashes.
+pub fn set_cloaked(hwnd: HWND, cloaked: bool) {
+    let value = BOOL::from(cloaked);
+    unsafe {
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&value as *const BOOL).cast(), size_of::<BOOL>() as u32);
+    }
+}
+
+pub fn is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn is_foreground(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// The monitor under the cursor: its work area in physical pixels and its scale factor.
+fn monitor_under_cursor() -> Option<(RECT, f32, u32)> {
+    unsafe {
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).ok()?;
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).ok().ok()?;
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        Some((info.rcWork, dpi_x as f32 / 96.0, dpi_x))
+    }
+}
+
+/// Places the window on the monitor under the cursor, `height` DIPs tall, and shows it without
+/// activating it. Returns the height limit for that monitor, in DIPs.
+pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
+    let Some((work, scale, dpi)) = monitor_under_cursor() else {
+        unsafe { _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA) };
+        return 600.0;
+    };
+    let work_w = (work.right - work.left) as f32;
+    let work_h = (work.bottom - work.top) as f32;
+    let max_height = work_h * MAX_HEIGHT / scale;
+    let w = (WIDTH * scale).round().min(work_w) as i32;
+    let h = (height.min(max_height) * scale).round() as i32;
+    let x = work.left + ((work_w - w as f32) / 2.0).round() as i32;
+    let y = work.top + (work_h * TOP).round() as i32;
+    unsafe {
+        // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
+        // the second call then sets the exact size.
+        if GetDpiForWindow(hwnd) != dpi {
+            _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    }
+    max_height
+}
+
+/// Brings the window to the front with keyboard focus. Windows may refuse, so this checks, tries
+/// once more through the foreground window's input queue, and logs who kept the front.
+pub fn bring_to_front(hwnd: HWND) -> bool {
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let foreground = GetForegroundWindow();
+        let their_thread = GetWindowThreadProcessId(foreground, None);
+        let our_thread = GetCurrentThreadId();
+        let attached = their_thread != 0
+            && their_thread != our_thread
+            && AttachThreadInput(our_thread, their_thread, true).as_bool();
+        _ = BringWindowToTop(hwnd);
+        _ = SetForegroundWindow(hwnd);
+        _ = SetFocus(Some(hwnd));
+        if attached {
+            _ = AttachThreadInput(our_thread, their_thread, false);
+        }
+        let ok = GetForegroundWindow() == hwnd;
+        if !ok {
+            log::warn!(
+                "show: Windows refused the foreground; it stays with a {} window",
+                class_name(GetForegroundWindow())
+            );
+        } else {
+            log::info!(
+                "show: needed the input-queue fallback to come to front over a {} window",
+                class_name(foreground)
+            );
+        }
+        ok
+    }
+}
+
+pub fn hide(hwnd: HWND) {
+    unsafe { _ = ShowWindow(hwnd, SW_HIDE) };
+}
+
+fn class_name(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return "(none)".into();
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
