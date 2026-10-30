@@ -50,7 +50,9 @@ pub fn init(dir: &Path) {
     if fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = fs::rename(&path, dir.join("oryx.old.log"));
     }
-    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
+    // Should the shared log be unopenable (another program holding it), log to a file of our own.
+    let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
+    let Ok(file) = open(&path).or_else(|_| open(&dir.join(format!("oryx-{}.log", std::process::id())))) else {
         return;
     };
     if log::set_boxed_logger(Box::new(FileLogger { file: Mutex::new(file) })).is_ok() {

@@ -1,0 +1,194 @@
+//! The app list: what the Start menu scan found, cleaned up, and the counts of launches.
+
+use crate::search::{Kind, Searchable};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::{fs, io};
+
+/// A launchable app.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppEntry {
+    /// Stable across scans; pins and launch counts refer to it.
+    pub id: String,
+    pub name: String,
+    /// What the shell opens to launch it: `shell:AppsFolder\…` or a shortcut's path.
+    pub open: String,
+}
+
+/// One thing the scan found, before cleanup.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    pub name: String,
+    pub id: String,
+    pub open: String,
+    /// Listed in `shell:AppsFolder`, which is preferred over a bare Start menu shortcut.
+    pub apps_folder: bool,
+    /// The program a shortcut points at, when known.
+    pub target: Option<String>,
+    /// False when the target is a local file that no longer exists.
+    pub target_exists: bool,
+}
+
+/// Drops uninstallers, help and readme entries, broken shortcuts and Oryx itself, and keeps one
+/// entry per name, preferring `shell:AppsFolder`. Sorted by name.
+pub fn clean(found: Vec<Found>) -> Vec<AppEntry> {
+    let mut found: Vec<Found> = found.into_iter().filter(|f| !skipped(f)).collect();
+    // Stable sort: within a name, AppsFolder entries come first and win the dedup.
+    found.sort_by_key(|f| (crate::search::fold(f.name.trim()), !f.apps_folder));
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter(|f| seen.insert(crate::search::fold(f.name.trim())))
+        .map(|f| AppEntry { id: f.id, name: f.name.trim().to_string(), open: f.open })
+        .collect()
+}
+
+fn skipped(found: &Found) -> bool {
+    let name = crate::search::fold(&found.name);
+    let target = found.target.as_deref().map(|t| t.to_lowercase()).unwrap_or_default();
+    let file = target.rsplit(['\\', '/']).next().unwrap_or("");
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    name.trim().is_empty()
+        || !found.target_exists
+        || name.contains("uninstall")
+        || file.starts_with("unins")
+        || file.starts_with("uninst")
+        || name.contains("readme")
+        || name.contains("read me")
+        || words.iter().any(|w| matches!(*w, "help" | "documentation" | "manual"))
+        || file.ends_with(".chm")
+        || file.ends_with(".txt")
+        || name == "oryx"
+        || file == "oryx-win.exe"
+}
+
+/// The app list with its search keys, ready for ranking.
+#[derive(Default)]
+pub struct Catalog {
+    pub apps: Vec<AppEntry>,
+    pub searchable: Vec<Searchable>,
+}
+
+impl Catalog {
+    pub fn new(apps: Vec<AppEntry>) -> Catalog {
+        let searchable = apps.iter().map(|a| Searchable::new(Kind::App, &a.name)).collect();
+        Catalog { apps, searchable }
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&AppEntry> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// The cached list from the last scan, so search works before the first scan finishes.
+    pub fn load(path: &Path) -> Option<Vec<AppEntry>> {
+        let text = fs::read_to_string(path).ok()?;
+        let cache: CacheFile = serde_json::from_str(&text).ok()?;
+        (cache.version == CACHE_VERSION).then_some(cache.apps)
+    }
+
+    pub fn save(apps: &[AppEntry], path: &Path) -> io::Result<()> {
+        let text = serde_json::to_string(&CacheFile { version: CACHE_VERSION, apps: apps.to_vec() })?;
+        write_atomically(path, &text)
+    }
+}
+
+const CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct CacheFile {
+    version: u32,
+    apps: Vec<AppEntry>,
+}
+
+/// How often each app was launched from Oryx, for ranking ties. Kept outside the config, since
+/// it's usage rather than settings.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Launches(HashMap<String, u32>);
+
+impl Launches {
+    pub fn load(path: &Path) -> Launches {
+        fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomically(path, &serde_json::to_string(&self.0)?)
+    }
+
+    pub fn get(&self, id: &str) -> u32 {
+        self.0.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn record(&mut self, id: &str) {
+        *self.0.entry(id.to_string()).or_default() += 1;
+    }
+}
+
+pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(name: &str, apps_folder: bool, target: Option<&str>) -> Found {
+        Found {
+            name: name.into(),
+            id: format!("{name}-{apps_folder}"),
+            open: String::new(),
+            apps_folder,
+            target: target.map(String::from),
+            target_exists: true,
+        }
+    }
+
+    #[test]
+    fn skips_uninstallers_help_broken_and_oryx() {
+        let mut broken = found("Old Tool", false, Some("C:\\gone.exe"));
+        broken.target_exists = false;
+        let all = vec![
+            found("Uninstall Foo", false, None),
+            found("Foo", false, Some("C:\\Foo\\unins000.exe")),
+            found("Foo Help", false, None),
+            found("README", false, None),
+            found("Foo Manual", false, Some("C:\\Foo\\manual.chm")),
+            found("Oryx", true, None),
+            broken,
+            found("Helper Studio", false, None),
+            found("Paint", true, None),
+        ];
+        let names: Vec<String> = clean(all).into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["Helper Studio", "Paint"]);
+    }
+
+    #[test]
+    fn dedups_by_name_preferring_apps_folder() {
+        let all = vec![found("Firefox", false, None), found("firefox ", true, None), found("Code", false, None)];
+        let apps = clean(all);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[1].id, "firefox -true");
+        assert_eq!(apps[1].name, "firefox");
+    }
+
+    #[test]
+    fn caches_round_trip() {
+        let dir = std::env::temp_dir().join(format!("oryx-test-cache-{}", std::process::id()));
+        let path = dir.join("apps.json");
+        let apps = vec![AppEntry { id: "a".into(), name: "A".into(), open: "shell:AppsFolder\\a".into() }];
+        Catalog::save(&apps, &path).unwrap();
+        assert_eq!(Catalog::load(&path).unwrap(), apps);
+        let mut launches = Launches::default();
+        launches.record("a");
+        launches.record("a");
+        launches.save(&dir.join("launches.json")).unwrap();
+        assert_eq!(Launches::load(&dir.join("launches.json")).get("a"), 2);
+        assert_eq!(Launches::load(&dir.join("missing.json")).get("a"), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

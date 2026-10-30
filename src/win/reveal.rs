@@ -1,10 +1,13 @@
 //! The Win32 side of showing and hiding the launcher window, done directly for speed.
 
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
@@ -15,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
     IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    ShowWindow,
+    ShowWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 
@@ -89,6 +92,19 @@ fn monitor_under_cursor() -> Option<(RECT, f32, u32)> {
     }
 }
 
+/// The height limit on the window's current monitor, in DIPs.
+fn current_max_height(hwnd: HWND) -> f32 {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return 600.0;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        (info.rcWork.bottom - info.rcWork.top) as f32 * MAX_HEIGHT / scale
+    }
+}
+
 /// Places the window on the monitor under the cursor, `height` DIPs tall, and shows it without
 /// activating it. Returns the height limit for that monitor, in DIPs.
 pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
@@ -149,8 +165,37 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
     }
 }
 
+/// Hides the window. Posted rather than sent, because it's called from inside GPUI updates,
+/// where a synchronous WM_SHOWWINDOW/WM_ACTIVATE would find GPUI's state already borrowed.
+/// It still takes effect before the next frame.
 pub fn hide(hwnd: HWND) {
-    unsafe { _ = ShowWindow(hwnd, SW_HIDE) };
+    unsafe { _ = ShowWindowAsync(hwnd, SW_HIDE) };
+}
+
+/// How a show went, for the launcher to finish it and log its latency.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub heard: Instant,
+    pub by: &'static str,
+    /// Shown cloaked from hidden; the launcher uncloaks it with the first frame.
+    pub cloaked: bool,
+    pub in_front: bool,
+    /// The tallest the window may be on its monitor, in DIPs.
+    pub max_height: f32,
+}
+
+/// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
+/// update, because Windows delivers the resulting messages to GPUI's window synchronously.
+pub fn begin_show(hwnd: HWND, height: f32, heard: Instant, by: &'static str) -> Shown {
+    let cloaked = !is_visible(hwnd);
+    let max_height = if cloaked {
+        set_cloaked(hwnd, true);
+        place_and_show(hwnd, height)
+    } else {
+        current_max_height(hwnd)
+    };
+    let in_front = bring_to_front(hwnd);
+    Shown { heard, by, cloaked, in_front, max_height }
 }
 
 fn class_name(hwnd: HWND) -> String {

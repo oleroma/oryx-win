@@ -26,6 +26,7 @@ pub enum ShellEvent {
     /// Tray click, tray "Open", or a second instance started by the user.
     Show(Instant),
     OpenSettings,
+    Rescan,
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
     HotkeyTaken(Hotkey),
@@ -203,8 +204,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         let Ok(menu) = CreatePopupMenu() else { return };
         _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open"));
         _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
-        // App search comes in the next milestone.
-        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_RESCAN, w!("Rescan apps"));
+        _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Rescan apps"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let check = if autostart { MF_CHECKED } else { MF_UNCHECKED };
         _ = AppendMenuW(menu, MF_STRING | check, MENU_AUTOSTART, w!("Start at login"));
@@ -220,6 +220,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         match chosen {
             MENU_OPEN => send(ShellEvent::Show(Instant::now())),
             MENU_SETTINGS => send(ShellEvent::OpenSettings),
+            MENU_RESCAN => send(ShellEvent::Rescan),
             MENU_AUTOSTART => send(ShellEvent::SetAutostart(!autostart)),
             MENU_QUIT => send(ShellEvent::Quit),
             _ => {}

@@ -1,13 +1,18 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
 mod autostart;
+mod catalog;
 mod instance;
+mod launch;
 mod launcher;
 mod logger;
 mod paths;
 mod reveal;
+mod scan;
 mod shell;
+mod store;
 
+use catalog::Scanner;
 use futures::StreamExt;
 use gpui::{App, Entity, QuitMode, WindowHandle};
 use gpui_component::Root;
@@ -15,7 +20,8 @@ use instance::Start;
 use launcher::Launcher;
 use oryx_win::config::Config;
 use shell::{Shell, ShellEvent};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use store::Store;
 
 pub fn run() {
     let started = Instant::now();
@@ -44,14 +50,23 @@ pub fn run() {
     autostart::sync(config.autostart());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+    if start == Start::Show {
+        let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
+    }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
 
+    let (cached_apps, cached_icons) = catalog::load_cached();
+    log::info!("cache: {} apps, {} icons", cached_apps.as_ref().map_or(0, Vec::len), cached_icons.len());
+    let (scans_tx, mut scans) = futures::channel::mpsc::unbounded();
+    let scanner = Scanner::start(scans_tx);
+
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         gpui_component::init(cx);
-        let (window, launcher) = match Launcher::open(cx) {
+        cx.set_global(Store::new(config, config_path));
+        let (window, launcher) = match Launcher::open(cached_apps, cached_icons, cx) {
             Ok(opened) => opened,
             Err(err) => {
                 log::error!("couldn't create the launcher window: {err:#}");
@@ -61,13 +76,37 @@ pub fn run() {
             }
         };
         log::info!("ready in {}", oryx_win::latency::ms(started.elapsed()));
-        if start == Start::Show {
-            with_launcher(cx, window, &launcher, |l, w, cx| l.show(Instant::now(), w, cx));
-        }
-        let mut app = AppState { config, config_path, shell };
+        let hwnd = launcher.read(cx).hwnd();
+        let scans_launcher = launcher.clone();
+        cx.spawn(async move |cx| {
+            while let Some(result) = scans.next().await {
+                cx.update(|cx| with_launcher(cx, window, &scans_launcher, |l, w, cx| l.scanned(result, w, cx)));
+            }
+        })
+        .detach();
+        let mut app = AppState { shell, scanner, last_scan: Instant::now() };
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
-                cx.update(|cx| app.handle(event, cx, window, &launcher));
+                // Showing is done here, between GPUI updates: the Win32 calls make Windows send
+                // GPUI's window messages synchronously, which must find GPUI's state free.
+                let shown = match event {
+                    ShellEvent::Toggle(_) if reveal::is_visible(hwnd) && reveal::is_foreground(hwnd) => {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
+                        continue;
+                    }
+                    ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
+                        let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
+                        let height = cx.update(|cx| launcher.read(cx).desired_height());
+                        let shown = reveal::begin_show(hwnd, height, heard, by);
+                        app.rescan_if_stale();
+                        shown
+                    }
+                    event => {
+                        cx.update(|cx| app.handle(event, cx));
+                        continue;
+                    }
+                };
+                cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.finish_show(shown, w, cx)));
             }
         })
         .detach();
@@ -75,20 +114,23 @@ pub fn run() {
 }
 
 struct AppState {
-    config: Config,
-    config_path: std::path::PathBuf,
     shell: Shell,
+    scanner: Scanner,
+    last_scan: Instant,
 }
 
 impl AppState {
-    fn handle(&mut self, event: ShellEvent, cx: &mut App, window: WindowHandle<Root>, launcher: &Entity<Launcher>) {
+    fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
-            ShellEvent::Toggle(heard) => with_launcher(cx, window, launcher, |l, w, cx| l.toggle(heard, w, cx)),
-            ShellEvent::Show(heard) => with_launcher(cx, window, launcher, |l, w, cx| l.show(heard, w, cx)),
-            ShellEvent::OpenSettings => self.open_settings(),
+            // Shown by the event loop.
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) => {}
+            ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::Rescan => {
+                self.last_scan = Instant::now();
+                self.scanner.rescan();
+            }
             ShellEvent::SetAutostart(on) => {
-                self.config.set_autostart(on);
-                self.save();
+                Store::update_config(cx, |config| config.set_autostart(on));
                 autostart::sync(on);
                 self.shell.set_autostart_checked(on);
             }
@@ -98,7 +140,7 @@ impl AppState {
                     "Another app uses this hotkey (PowerToys Run often holds Alt+Space). Set another one under \"hotkey\" in the settings.",
                     true,
                 );
-                self.open_settings();
+                open_settings(cx);
             }
             ShellEvent::Quit => {
                 log::info!("quitting");
@@ -108,19 +150,23 @@ impl AppState {
         }
     }
 
-    /// Until the settings window exists, settings means the config file in the default editor.
-    fn open_settings(&mut self) {
-        if !self.config_path.exists() {
-            self.save();
+    /// Store apps can come and go without touching the Start menu folders, so a show after a
+    /// while also rescans, in the background.
+    fn rescan_if_stale(&mut self) {
+        if self.last_scan.elapsed() > Duration::from_secs(600) {
+            self.last_scan = Instant::now();
+            self.scanner.rescan();
         }
-        open_path(&self.config_path);
     }
+}
 
-    fn save(&self) {
-        if let Err(err) = self.config.save(&self.config_path) {
-            log::warn!("config: couldn't save {}: {err}", self.config_path.display());
-        }
+/// Until the settings window exists, settings means the config file in the default editor.
+pub fn open_settings(cx: &mut App) {
+    let store = Store::get(cx);
+    if !store.config_path.exists() {
+        Store::update_config(cx, |_| {});
     }
+    open_path(&Store::get(cx).config_path);
 }
 
 fn with_launcher(
