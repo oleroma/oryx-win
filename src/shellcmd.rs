@@ -55,6 +55,40 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The command line for a visible session that runs `command` and stays open; an empty
+    /// command just opens the shell.
+    pub fn interactive_arguments(self, command: &str) -> String {
+        if command.trim().is_empty() {
+            return match self {
+                Shell::Pwsh | Shell::PowerShell => "-NoLogo".into(),
+                Shell::Cmd | Shell::Wsl => String::new(),
+            };
+        }
+        match self {
+            Shell::Pwsh | Shell::PowerShell => format!("-NoLogo -NoExit -Command \"{}\"", command.replace('"', "\\\"")),
+            Shell::Cmd => format!("/k {command}"),
+            Shell::Wsl => format!("-e bash -c {}", crate::deck::quote_arg(&format!("{command}; exec bash"))),
+        }
+    }
+}
+
+/// The command a Terminal item runs, as Android's `termuxCommand`: a saved command takes the
+/// typed text where `{q}` is, or at its end when it has none, so `git commit -m` with "fix typo"
+/// typed runs `git commit -m fix typo`.
+pub fn terminal_command(template: &str, text: &str) -> String {
+    let (template, text) = (template.trim(), text.trim());
+    if template.is_empty() {
+        text.to_string()
+    } else if template.contains("{q}") {
+        template.replace("{q}", text)
+    } else if text.is_empty() {
+        template.to_string()
+    } else {
+        format!("{template} {text}")
+    }
+}
+
 /// The command in typed text that starts with `!`: Some("") for `!` alone, which runs nothing.
 pub fn bang(text: &str) -> Option<&str> {
     text.trim_start().strip_prefix('!').map(str::trim)
@@ -95,6 +129,16 @@ mod tests {
         assert_eq!(title, "✗ x (exit code 1)");
         assert_eq!(text, "b\nc\nd");
         assert_eq!(summary("x", Some(0), "").1, "No output");
+    }
+
+    #[test]
+    fn terminal_commands_follow_termux_rules() {
+        assert_eq!(terminal_command("git commit -m", "fix typo"), "git commit -m fix typo");
+        assert_eq!(terminal_command("echo {q}!", "hi"), "echo hi!");
+        assert_eq!(terminal_command("", "ls"), "ls");
+        assert_eq!(terminal_command("htop", ""), "htop");
+        assert_eq!(Shell::Cmd.interactive_arguments("dir"), "/k dir");
+        assert_eq!(Shell::Pwsh.interactive_arguments(""), "-NoLogo");
     }
 
     #[test]

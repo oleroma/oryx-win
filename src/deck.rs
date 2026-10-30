@@ -256,6 +256,20 @@ pub fn link_target(template: &str, text: &str) -> Option<String> {
     (!url.is_empty()).then_some(url)
 }
 
+/// The website a Link item opens, for its icon: `www.google.com` for a Google search. None for
+/// links that aren't web pages. The site's icon shows instead of the item's glyph, which stays
+/// for when the site's icon can't be had.
+pub fn site_host(item: &DeckItem) -> Option<String> {
+    if item.kind() != Some(ItemKind::Link) {
+        return None;
+    }
+    let url = item.template.trim().replace("{amazon}", "amazon.com");
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
+    let valid = host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    valid.then_some(host)
+}
+
 /// Typed text as a link: kept when it names a scheme (`https:`, `mailto:`), else `https://` is
 /// added, so "example.com" opens in the browser rather than failing as a file name.
 pub fn as_url(text: &str) -> String {
@@ -565,6 +579,19 @@ fn link_item(name: &str, row: usize) -> DeckItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_site_of_a_link() {
+        let mut item = DeckItem::new(ItemKind::Link, "Google");
+        item.template = "https://www.Google.com/search?q={q}".into();
+        assert_eq!(site_host(&item).as_deref(), Some("www.google.com"));
+        item.template = "https://www.{amazon}/s?k={q}".into();
+        assert_eq!(site_host(&item).as_deref(), Some("www.amazon.com"));
+        item.template = "spotify:search:{q}".into();
+        assert_eq!(site_host(&item), None);
+        item.template = "https://user@maps.google.com:443".into();
+        assert_eq!(site_host(&item).as_deref(), Some("maps.google.com"));
+    }
 
     fn item(kind: ItemKind, row: usize) -> DeckItem {
         DeckItem { row, ..DeckItem::new(kind, kind.name()) }

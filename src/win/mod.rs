@@ -14,6 +14,7 @@ mod scan;
 mod shell;
 mod store;
 mod suggest;
+mod timers;
 
 use catalog::Scanner;
 use futures::StreamExt;

@@ -4,6 +4,8 @@
 use super::reveal;
 use super::shell::toast;
 use oryx_win::deck::{Handoff, Method};
+use oryx_win::shellcmd::Shell;
+use oryx_win::system::SystemAction;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
@@ -64,6 +66,12 @@ pub enum Job {
     /// `fresh` presses Ctrl+N before pasting, for a new tab or document: Notepad also reopens
     /// the last session's tabs when it starts.
     App { target: Target, text: String, handoffs: Vec<Handoff>, fresh: bool },
+    /// Runs a command in a visible terminal that stays open.
+    Terminal { command: String, shell: Shell },
+    /// Opens the Windows share dialog with the text.
+    Share(String),
+    /// Presses a Windows button: lock, sleep, media keys and the like.
+    System(SystemAction),
 }
 
 static WORKER: OnceLock<Sender<(Job, isize)>> = OnceLock::new();
@@ -131,6 +139,13 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                 _ => "Couldn't copy the text: another app holds the clipboard",
             });
         }
+        Job::Terminal { command, shell } => terminal(&command, shell),
+        Job::Share(text) => {
+            // The dialog belongs in front, so it waits until the launcher is gone.
+            wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+            super::shell::share(text);
+        }
+        Job::System(action) => system(action, launcher),
         Job::App { target, text, handoffs, fresh } => {
             for handoff in handoffs {
                 let started = Instant::now();
@@ -166,6 +181,54 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                 }
             }
         }
+    }
+}
+
+/// Opens the shell in Windows Terminal, in the home folder, running the command; in a plain
+/// console window when Windows Terminal isn't installed.
+fn terminal(command: &str, shell: Shell) {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let arguments = shell.interactive_arguments(command);
+    // Windows Terminal reads `;` as "open another tab" unless it's escaped.
+    let wt = format!("-d {} {} {}", oryx_win::deck::quote_arg(&home), shell.program(), arguments.replace(';', "\\;"));
+    if shell_open("wt.exe", Some(&wt)).is_ok() {
+        return;
+    }
+    if let Err(err) = shell_open(shell.program(), Some(&arguments)) {
+        toast(&format!("Couldn't open {}: {}", shell.label(), err.message()));
+    }
+}
+
+/// Runs a system action once the launcher is gone and the hotkey's keys are up, so the keys
+/// pressed here don't mix with the user's.
+fn system(action: SystemAction, launcher: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_A, VK_D, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_TAB, VK_VOLUME_DOWN,
+        VK_VOLUME_MUTE, VK_VOLUME_UP,
+    };
+    wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+    if !wait_until(Duration::from_secs(3), modifiers_up) {
+        toast("Let go of the keys and try again");
+        return;
+    }
+    let ok = match action {
+        SystemAction::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation().is_ok() },
+        // Sleep, not hibernate; wake events stay on.
+        SystemAction::Sleep => unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) },
+        SystemAction::ShowDesktop => press(&[VK_LWIN, VK_D]),
+        SystemAction::TaskView => press(&[VK_LWIN, VK_TAB]),
+        SystemAction::ActionCenter => press(&[VK_LWIN, VK_A]),
+        SystemAction::Notifications => press(&[VK_LWIN, VK_N]),
+        SystemAction::VolumeUp => press(&[VK_VOLUME_UP]),
+        SystemAction::VolumeDown => press(&[VK_VOLUME_DOWN]),
+        SystemAction::Mute => press(&[VK_VOLUME_MUTE]),
+        SystemAction::PlayPause => press(&[VK_MEDIA_PLAY_PAUSE]),
+        SystemAction::NextTrack => press(&[VK_MEDIA_NEXT_TRACK]),
+        SystemAction::PreviousTrack => press(&[VK_MEDIA_PREV_TRACK]),
+    };
+    log::info!("system: {} {}", action.name(), if ok { "done" } else { "failed" });
+    if !ok {
+        toast(&format!("Windows didn't take \"{}\"", action.name()));
     }
 }
 
@@ -265,6 +328,11 @@ fn modifiers_up() -> bool {
 
 /// Presses Ctrl plus `letter` and always lets go of both keys.
 fn press_ctrl(letter: VIRTUAL_KEY) {
+    press(&[VK_CONTROL, letter]);
+}
+
+/// Presses the keys in order, lets go in reverse, and always lets go of all of them.
+fn press(keys: &[VIRTUAL_KEY]) -> bool {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -275,12 +343,16 @@ fn press_ctrl(letter: VIRTUAL_KEY) {
             },
         },
     };
-    let inputs = [key(VK_CONTROL, false), key(letter, false), key(letter, true), key(VK_CONTROL, true)];
+    let inputs: Vec<INPUT> =
+        keys.iter().map(|&k| key(k, false)).chain(keys.iter().rev().map(|&k| key(k, true))).collect();
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        log::warn!("paste: only {sent} of 4 key events went through; releasing the keys");
-        unsafe { SendInput(&[key(letter, true), key(VK_CONTROL, true)], size_of::<INPUT>() as i32) };
+        log::warn!("keys: only {sent} of {} key events went through; releasing the keys", inputs.len());
+        let ups: Vec<INPUT> = keys.iter().rev().map(|&k| key(k, true)).collect();
+        unsafe { SendInput(&ups, size_of::<INPUT>() as i32) };
+        return false;
     }
+    true
 }
 
 /// Puts text on the clipboard. Retries a little, since other apps hold it briefly.

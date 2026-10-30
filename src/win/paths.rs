@@ -29,6 +29,11 @@ pub fn icons_cache() -> PathBuf {
     local_dir().join("cache").join("icons.bin")
 }
 
+/// Website icons for Link items, one PNG per host.
+pub fn site_icons_dir() -> PathBuf {
+    local_dir().join("cache").join("sites")
+}
+
 pub fn launches_file() -> PathBuf {
     local_dir().join("launches.json")
 }

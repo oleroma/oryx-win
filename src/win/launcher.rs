@@ -3,7 +3,7 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::Store;
-use super::{command, suggest};
+use super::{command, shell, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
 use gpui::{
@@ -17,7 +17,9 @@ use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Method};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
-use oryx_win::{calc, settings, shellcmd};
+use oryx_win::shellcmd::Shell;
+use oryx_win::system::SystemAction;
+use oryx_win::{calc, duration, settings, shellcmd};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -107,6 +109,9 @@ pub struct Launcher {
     scroll: ScrollHandle,
     deck: Deck,
     deck_scroll: ScrollHandle,
+    /// Website icons for Link items by host; a host is asked for once per run.
+    site_icons: HashMap<String, Arc<gpui::Image>>,
+    site_icons_asked: std::collections::HashSet<String>,
     /// The deck item the typed text goes to, by id, shown as a chip before the input.
     chip: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -217,6 +222,8 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scroll: ScrollHandle::new(),
+            site_icons: HashMap::new(),
+            site_icons_asked: Default::default(),
             chip: None,
             _subscriptions: subscriptions,
         };
@@ -314,6 +321,30 @@ impl Launcher {
         }
         if self.chip.as_ref().is_some_and(|id| !self.deck.items.iter().any(|item| &item.id == id)) {
             self.chip = None;
+        }
+        self.load_site_icons(cx);
+    }
+
+    /// Fetches the icons of the deck's websites that aren't loaded yet.
+    fn load_site_icons(&mut self, cx: &mut Context<Self>) {
+        let hosts: Vec<String> = self.deck.items.iter().filter_map(deck::site_host).collect();
+        for host in hosts {
+            if !self.site_icons_asked.insert(host.clone()) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let asked = host.clone();
+                let Some(bytes) = cx.background_executor().spawn(async move { suggest::site_icon(&asked) }).await
+                else {
+                    return;
+                };
+                let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+                _ = this.update(cx, |this, cx| {
+                    this.site_icons.insert(host, image);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -554,6 +585,10 @@ impl Launcher {
                             Job::App { target: Target::of(&app), text: value, handoffs, fresh }
                         }
                     }
+                    deck::THEN_SHARE if value.trim().is_empty() => {
+                        return self.show_status("Type something to share", window, cx);
+                    }
+                    deck::THEN_SHARE => Job::Share(value),
                     _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),
                     _ => Job::Copy(value),
                 }
@@ -563,9 +598,44 @@ impl Launcher {
                 Job::Open(if page.is_empty() { "ms-settings:".into() } else { page.to_string() })
             }
             Some(ItemKind::Screenshot) => Job::Open("ms-screenclip:".into()),
-            Some(kind @ (ItemKind::Terminal | ItemKind::Share | ItemKind::Timer | ItemKind::System)) => {
-                return self.show_status(format!("{} items come in a later build", kind.name()), window, cx);
+            Some(ItemKind::Terminal) => {
+                let picked = Shell::parse(&item.app).or_else(|| Store::get(cx).config.shell());
+                Job::Terminal {
+                    command: shellcmd::terminal_command(&item.template, &text),
+                    shell: command::shell_for(picked),
+                }
             }
+            Some(ItemKind::Share) => {
+                let value = deck::fill(&item.template, &text);
+                if value.trim().is_empty() {
+                    return self.show_status("Type something to share", window, cx);
+                }
+                Job::Share(value)
+            }
+            Some(ItemKind::Timer) => {
+                let raw = if text.trim().is_empty() { item.template.clone() } else { text.clone() };
+                let Some((seconds, words)) = duration::parse_duration(&raw, 60) else {
+                    return self.show_status("Say how long, like 10m or 1h30m", window, cx);
+                };
+                if !(1..=24 * 3600).contains(&seconds) {
+                    return self.show_status("A timer can run from 1 second to 24 hours", window, cx);
+                }
+                let label = if words.is_empty() { item.label.clone() } else { words };
+                timers::start(seconds, label.clone());
+                shell::toast(&format!("Timer for {}: {label}", duration::clock_text(u64::from(seconds))));
+                log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
+                return self.hide(window, cx);
+            }
+            Some(ItemKind::System) => match SystemAction::parse(&item.template) {
+                Some(action) => Job::System(action),
+                None => {
+                    return self.show_status(
+                        format!("{} names no system action (\"{}\")", item.label, item.template),
+                        window,
+                        cx,
+                    );
+                }
+            },
             None => {
                 return self.show_status(format!("{} has an unknown type \"{}\"", item.label, item.kind), window, cx);
             }
@@ -784,6 +854,17 @@ impl Launcher {
         };
         if let Some(image) = app.and_then(|id| self.icons.get(id)) {
             return img(image.clone()).size(px(size)).flex_none().into_any_element();
+        }
+        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
+            // Favicons are small, so they sit a little inside the cell rather than blown up.
+            return div()
+                .size(px(size))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image.clone()).size(px(size * 0.75)))
+                .into_any_element();
         }
         let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
             item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()

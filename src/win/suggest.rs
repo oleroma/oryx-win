@@ -32,6 +32,24 @@ fn language() -> String {
     String::from_utf16_lossy(&buf[..(len.max(1) - 1) as usize])
 }
 
+/// A website's icon as PNG, from Google's favicon service, kept in the cache folder so each
+/// site is asked once. Blocks, so call it off the UI thread.
+pub fn site_icon(host: &str) -> Option<Vec<u8>> {
+    let path = super::paths::site_icons_dir().join(format!("{host}.png"));
+    if let Ok(bytes) = std::fs::read(&path) {
+        return Some(bytes);
+    }
+    let bytes = get("www.google.com", &format!("/s2/favicons?domain={host}&sz=64"))?;
+    if !bytes.starts_with(b"\x89PNG") {
+        return None;
+    }
+    _ = std::fs::create_dir_all(super::paths::site_icons_dir());
+    if let Err(err) = std::fs::write(&path, &bytes) {
+        log::warn!("icons: couldn't keep {host}'s icon: {err}");
+    }
+    Some(bytes)
+}
+
 /// A GET over HTTPS through the system's proxy settings; the body when the answer is 200.
 fn get(host: &str, path: &str) -> Option<Vec<u8>> {
     struct Handle(*mut core::ffi::c_void);
