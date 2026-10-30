@@ -283,56 +283,23 @@ impl SettingsWindow {
     }
 
     fn deck_page(&self, view: &View, cx: &App) -> SettingPage {
-        let rows = SettingItem::new(
-            "Rows",
-            SettingField::dropdown(
-                options(
-                    (1..=deck::MAX_ROWS)
-                        .map(|n| (["1", "2", "3", "4", "5", "6"][n - 1], ["1", "2", "3", "4", "5", "6"][n - 1])),
-                ),
-                |cx: &App| current_deck(cx).rows.to_string().into(),
-                |value: SharedString, cx: &mut App| {
-                    let mut deck = current_deck(cx);
-                    deck.set_rows(value.parse().unwrap_or(deck::DEFAULT_ROWS));
-                    save_deck(cx, &deck);
-                },
-            ),
-        );
-        let list_view = view.clone();
-        let list = SettingItem::render(move |_, _, cx| deck_list(&list_view, cx));
-        let add_view = view.clone();
+        let deck_view = view.clone();
+        let board = SettingItem::render(move |_, _, cx| deck_board(&deck_view, cx));
         let reset_view = view.clone();
-        let footer = SettingItem::render(move |_, _, _| {
-            let add_view = add_view.clone();
+        let reset = SettingItem::render(move |_, _, _| {
             let reset_view = reset_view.clone();
-            h_flex()
-                .gap_2()
-                .child(Button::new("add-item").label("Add item").small().primary().on_click(move |_, _, cx| {
-                    let mut deck = current_deck(cx);
-                    let mut item = DeckItem::new(ItemKind::Link, "New link");
-                    item.template = "https://www.google.com/search?q={q}".into();
-                    item.row = deck.rows.max(1) - 1;
-                    let id = item.id.clone();
-                    deck.items.push(item);
-                    save_deck(cx, &deck);
-                    select(&add_view, Some(id), cx);
-                }))
-                .child(Button::new("reset-deck").label("Reset to the default deck").small().outline().on_click(
-                    move |_, _, cx| {
-                        let deck = default_deck(cx);
-                        save_deck(cx, &deck);
-                        select(&reset_view, None, cx);
-                    },
-                ))
+            Button::new("reset-deck").label("Reset to the default deck").small().ghost().on_click(move |_, _, cx| {
+                let deck = default_deck(cx);
+                save_deck(cx, &deck);
+                select(&reset_view, None, cx);
+            })
         });
-        let mut page = SettingPage::new("Deck").group(SettingGroup::new().items([rows]));
-        page = page.group(
+        let mut page = SettingPage::new("Deck").group(
             SettingGroup::new()
-                .title("Items")
                 .description(
-                    "Row by row, left to right. The first item that takes text gets it when nothing else matches.",
+                    "Click an item to change it, drag it to move it. The first item that takes text gets it when nothing else matches.",
                 )
-                .items([list, footer]),
+                .items([board, reset]),
         );
         if let Some(editor) = self.item_editor(view, cx) {
             page = page.group(editor);
@@ -445,10 +412,33 @@ impl SettingsWindow {
         }
         let v = view.clone();
         items.push(SettingItem::render(move |_, _, _| {
-            let v = v.clone();
-            h_flex().gap_2().child(
-                Button::new("done-item").label("Done").small().outline().on_click(move |_, _, cx| select(&v, None, cx)),
-            )
+            let (copy, remove, done) = (v.clone(), v.clone(), v.clone());
+            h_flex()
+                .gap_2()
+                .child(Button::new("duplicate-item").label("Duplicate").small().outline().on_click(move |_, _, cx| {
+                    let Some(id) = selected(&copy, cx) else { return };
+                    let mut deck = current_deck(cx);
+                    if let Some(index) = deck.items.iter().position(|item| item.id == id) {
+                        let at = deck.duplicate(index);
+                        let new_id = deck.items[at].id.clone();
+                        save_deck(cx, &deck);
+                        select(&copy, Some(new_id), cx);
+                    }
+                }))
+                .child(Button::new("remove-item").label("Remove").small().danger().on_click(move |_, _, cx| {
+                    let Some(id) = selected(&remove, cx) else { return };
+                    let mut deck = current_deck(cx);
+                    deck.items.retain(|item| item.id != id);
+                    save_deck(cx, &deck);
+                    select(&remove, None, cx);
+                }))
+                .child(
+                    Button::new("done-item")
+                        .label("Done")
+                        .small()
+                        .primary()
+                        .on_click(move |_, _, cx| select(&done, None, cx)),
+                )
         }));
         Some(SettingGroup::new().title(format!("Edit \"{}\"", item.label)).items(items))
     }
@@ -522,108 +512,180 @@ fn pick(
     if description.is_empty() { item } else { item.description(description) }
 }
 
-/// The deck's items row by row, each with buttons to move, edit, copy or remove it.
-fn deck_list(view: &View, cx: &App) -> gpui::AnyElement {
+const CELL_WIDTH: f32 = 76.0;
+const CELL_HEIGHT: f32 = 68.0;
+const CELL_ICON: f32 = 30.0;
+
+/// An item being dragged, by id.
+#[derive(Clone)]
+struct Dragged {
+    id: String,
+    icon: String,
+    label: String,
+}
+
+/// What follows the mouse while an item is dragged.
+struct DragPreview(Dragged);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cell_face(&self.0.icon, &self.0.label, cx.theme()).opacity(0.85).bg(cx.theme().secondary).rounded(px(8.0))
+    }
+}
+
+/// A deck cell's icon and name, as the launcher draws them.
+fn cell_face(icon: &str, label: &str, theme: &gpui_component::Theme) -> gpui::Div {
+    v_flex()
+        .w(px(CELL_WIDTH))
+        .h(px(CELL_HEIGHT))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .child(
+            div()
+                .size(px(CELL_ICON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(CELL_ICON / 4.0))
+                .bg(theme.border)
+                .text_size(px(CELL_ICON * 0.5))
+                .child(icon.to_string()),
+        )
+        .child(div().w_full().px_1().text_xs().text_center().truncate().child(label.to_string()))
+}
+
+fn glyph(item: &DeckItem) -> String {
+    if item.icon.is_empty() || item.icon.starts_with("app:") {
+        item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+    } else {
+        item.icon.clone()
+    }
+}
+
+/// Moves a dragged item in front of `target`, or to the end of `row` when there's no target.
+fn drop_item(dragged: &Dragged, target: Option<&str>, row: usize, cx: &mut App) {
+    let mut deck = current_deck(cx);
+    let Some(index) = deck.items.iter().position(|item| item.id == dragged.id) else { return };
+    match target.and_then(|t| deck.items.iter().position(|item| item.id == t)) {
+        Some(target) => {
+            deck.move_before(index, target);
+        }
+        None => {
+            deck.move_to_row(index, row);
+        }
+    }
+    save_deck(cx, &deck);
+}
+
+/// The deck as the launcher shows it: rows of items, a + at the end of each row for a new
+/// item, and a + under the last row for a new row. Items move by dragging.
+fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
     let deck = current_deck(cx);
     let chosen = selected(view, cx);
     let theme = cx.theme().clone();
     let rows = deck.rows();
-    let last_row = rows.len() - 1;
-    v_flex()
-        .w_full()
-        .gap_1()
-        .children(rows.into_iter().enumerate().flat_map(|(row, indexes)| {
-            let heading = div().pt_2().text_sm().text_color(theme.muted_foreground).child(format!("Row {}", row + 1));
-            let empty = indexes
-                .is_empty()
-                .then(|| div().text_sm().text_color(theme.muted_foreground).child("Empty").into_any_element());
-            let theme = theme.clone();
-            let deck = &deck;
-            let chosen = chosen.clone();
-            std::iter::once(heading.into_any_element()).chain(empty).chain(indexes.into_iter().map(move |index| {
-                let item = &deck.items[index];
+    let row_count = rows.len();
+    let plus = |id: SharedString, title: &'static str, theme: &gpui_component::Theme| {
+        div()
+            .id(id)
+            .w(px(CELL_WIDTH))
+            .h(px(CELL_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .text_color(theme.muted_foreground)
+            .text_xl()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.secondary))
+            .child("+")
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(title).build(window, cx))
+    };
+    let board = v_flex().gap_2().children(rows.into_iter().enumerate().map(|(row, indexes)| {
+        let cells = indexes.into_iter().map(|index| {
+            let item = &deck.items[index];
+            let dragged = Dragged { id: item.id.clone(), icon: glyph(item), label: item.label.clone() };
+            let on = chosen.as_deref() == Some(item.id.as_str());
+            let (click_view, click_id, target) = (view.clone(), item.id.clone(), item.id.clone());
+            let hover = theme.secondary;
+            let accent = theme.accent;
+            cell_face(&dragged.icon, &dragged.label, &theme)
+                .id(SharedString::from(format!("cell-{}", item.id)))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .when(on, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
+                .when(!on, |cell| cell.hover(move |style| style.bg(hover)))
+                .on_click(move |_, _, cx| select(&click_view, Some(click_id.clone()), cx))
+                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| DragPreview(dragged.clone())))
+                .drag_over::<Dragged>(move |style, _, _, _| style.border_l_2().border_color(accent))
+                .on_drop(move |dragged: &Dragged, _, cx| drop_item(dragged, Some(&target), row, cx))
+        });
+        let add_view = view.clone();
+        let add = plus(SharedString::from(format!("add-{row}")), "Add an item to this row", &theme).on_click(
+            move |_, _, cx| {
+                let mut deck = current_deck(cx);
+                let mut item = DeckItem::new(ItemKind::Link, "New link");
+                item.template = "https://www.google.com/search?q={q}".into();
+                item.row = row;
                 let id = item.id.clone();
-                let on = chosen.as_deref() == Some(id.as_str());
-                let kind = item.kind().map(kind_label).unwrap_or("Unknown type");
-                let icon = if item.icon.is_empty() {
-                    item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-                } else {
-                    item.icon.clone()
-                };
-                let act = |name: &'static str, label: &'static str, f: fn(&mut Deck, usize) -> Option<usize>| {
-                    let id = id.clone();
-                    Button::new(SharedString::from(format!("{name}-{id}"))).label(label).xsmall().ghost().on_click(
-                        move |_, _, cx| {
-                            let mut deck = current_deck(cx);
-                            if let Some(index) = deck.items.iter().position(|item| item.id == id) {
-                                f(&mut deck, index);
-                                save_deck(cx, &deck);
-                            }
-                        },
-                    )
-                };
-                let edit_view = view.clone();
-                let edit_id = id.clone();
-                let remove_view = view.clone();
-                let remove_id = id.clone();
-                h_flex()
-                    .id(SharedString::from(format!("deck-row-{id}")))
-                    .w_full()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .when(on, |row| row.bg(theme.accent))
-                    .child(
-                        div()
-                            .size(px(24.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.0))
-                            .bg(theme.border)
-                            .text_sm()
-                            .child(icon),
-                    )
-                    .child(div().w(px(180.0)).truncate().child(item.label.clone()))
-                    .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child(kind))
-                    .child(act("left", "←", |deck, i| deck.shift(i, -1)))
-                    .child(act("right", "→", |deck, i| deck.shift(i, 1)))
-                    .when(row > 0, |r| {
-                        r.child(act("up", "↑", |deck, i| {
-                            Some(deck.move_to_row(i, deck.items[i].row.saturating_sub(1)))
-                        }))
-                    })
-                    .when(row < last_row, |r| {
-                        r.child(act("down", "↓", |deck, i| Some(deck.move_to_row(i, deck.items[i].row + 1))))
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!("edit-{id}")))
-                            .label("Edit")
-                            .xsmall()
-                            .outline()
-                            .on_click(move |_, _, cx| select(&edit_view, Some(edit_id.clone()), cx)),
-                    )
-                    .child(act("copy", "Copy", |deck, i| Some(deck.duplicate(i))))
-                    .child(
-                        Button::new(SharedString::from(format!("remove-{id}")))
-                            .label("Remove")
-                            .xsmall()
-                            .ghost()
-                            .on_click(move |_, _, cx| {
-                                let mut deck = current_deck(cx);
-                                deck.items.retain(|item| item.id != remove_id);
-                                save_deck(cx, &deck);
-                                if selected(&remove_view, cx).as_deref() == Some(remove_id.as_str()) {
-                                    select(&remove_view, None, cx);
-                                }
-                            }),
-                    )
-                    .into_any_element()
-            }))
-        }))
-        .into_any_element()
+                deck.items.push(item);
+                save_deck(cx, &deck);
+                select(&add_view, Some(id), cx);
+            },
+        );
+        let empty = deck.items.iter().all(|item| deck.row_of(item) != row);
+        let remove_row = (empty && row_count > 1).then(|| {
+            Button::new(SharedString::from(format!("remove-row-{row}"))).label("Remove row").xsmall().ghost().on_click(
+                move |_, _, cx| {
+                    let mut deck = current_deck(cx);
+                    deck.remove_row(row);
+                    save_deck(cx, &deck);
+                },
+            )
+        });
+        let accent = theme.accent;
+        h_flex()
+            .id(SharedString::from(format!("row-{row}")))
+            .w_full()
+            .p_1()
+            .gap_1()
+            .flex_wrap()
+            .rounded(px(10.0))
+            .bg(theme.muted)
+            .drag_over::<Dragged>(move |style, _, _, _| style.border_1().border_color(accent))
+            .on_drop(move |dragged: &Dragged, _, cx| drop_item(dragged, None, row, cx))
+            .children(cells)
+            .child(add)
+            .children(remove_row)
+    }));
+    let add_row = (row_count < deck::MAX_ROWS).then(|| {
+        h_flex()
+            .id("add-row")
+            .w_full()
+            .h(px(36.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(10.0))
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.secondary))
+            .child("+ Add a row")
+            .on_click(|_, _, cx| {
+                let mut deck = current_deck(cx);
+                deck.set_rows(deck.rows + 1);
+                save_deck(cx, &deck);
+            })
+    });
+    v_flex().w_full().gap_2().child(board).children(add_row).into_any_element()
 }
 
 impl Render for SettingsWindow {

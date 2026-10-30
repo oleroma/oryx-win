@@ -176,6 +176,33 @@ impl Deck {
         self.items.len() - 1
     }
 
+    /// Moves the item in front of another one, into that one's row. Returns its new index.
+    pub fn move_before(&mut self, index: usize, target: usize) -> usize {
+        if index == target {
+            return index;
+        }
+        let row = self.row_of(&self.items[target]);
+        let mut item = self.items.remove(index);
+        item.row = row;
+        let at = if index < target { target - 1 } else { target };
+        self.items.insert(at, item);
+        at
+    }
+
+    /// Takes a row away; the rows below move up, and its items join the row above (or below,
+    /// for the first row).
+    pub fn remove_row(&mut self, row: usize) {
+        if self.rows <= 1 {
+            return;
+        }
+        for item in &mut self.items {
+            if item.row > row || (item.row == row && row > 0) {
+                item.row -= 1;
+            }
+        }
+        self.rows -= 1;
+    }
+
     /// A copy of the item with its own id, right after it. Returns the copy's index.
     pub fn duplicate(&mut self, index: usize) -> usize {
         let mut copy = self.items[index].clone();
@@ -615,6 +642,16 @@ mod tests {
         let moved = deck.move_to_row(0, 1);
         assert_eq!(deck.rows(), [vec![1], vec![0, 2]]);
         assert_eq!(deck.items[moved].kind(), Some(ItemKind::Copy));
+        let mut order =
+            Deck { rows: 2, items: vec![item(ItemKind::Link, 0), item(ItemKind::App, 0), item(ItemKind::Copy, 1)] };
+        let at = order.move_before(2, 0);
+        assert_eq!((at, order.items[0].kind(), order.items[0].row), (0, Some(ItemKind::Copy), 0));
+        let at = order.move_before(0, 2);
+        assert_eq!((at, order.items[at].kind()), (1, Some(ItemKind::Copy)));
+        assert_eq!(order.rows()[0], [0, 1, 2]);
+        order.items[0].row = 1;
+        order.remove_row(0);
+        assert_eq!((order.rows, order.items[0].row), (1, 0));
         let copy = deck.duplicate(0);
         assert_ne!(deck.items[copy].id, deck.items[0].id);
         deck.set_rows(1);
