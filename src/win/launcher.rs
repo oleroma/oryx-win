@@ -629,16 +629,6 @@ impl Launcher {
                 log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
                 return self.hide(window, cx);
             }
-            Some(ItemKind::System) => match SystemAction::parse(&item.template) {
-                Some(action) => Job::System(action),
-                None => {
-                    return self.show_status(
-                        format!("{} names no system action (\"{}\")", item.label, item.template),
-                        window,
-                        cx,
-                    );
-                }
-            },
             None => {
                 return self.show_status(format!("{} has an unknown type \"{}\"", item.label, item.kind), window, cx);
             }

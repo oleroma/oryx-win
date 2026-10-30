@@ -25,8 +25,6 @@ pub enum ItemKind {
     Text,
     /// Starts a timer; the template (or typed text) is its length.
     Timer,
-    /// Presses a system button: lock, sleep, show desktop and the like.
-    System,
     /// Opens an `ms-settings:` page.
     Settings,
     /// Starts a screen snip.
@@ -34,7 +32,7 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 10] = [
+    pub const ALL: [ItemKind; 9] = [
         ItemKind::App,
         ItemKind::Terminal,
         ItemKind::Link,
@@ -42,7 +40,6 @@ impl ItemKind {
         ItemKind::Share,
         ItemKind::Text,
         ItemKind::Timer,
-        ItemKind::System,
         ItemKind::Settings,
         ItemKind::Screenshot,
     ];
@@ -57,7 +54,6 @@ impl ItemKind {
             ItemKind::Share => "share",
             ItemKind::Text => "text",
             ItemKind::Timer => "timer",
-            ItemKind::System => "system",
             ItemKind::Settings => "settings",
             ItemKind::Screenshot => "screenshot",
         }
@@ -69,7 +65,7 @@ impl ItemKind {
 
     /// False for items that ignore typed text: clicking them with nothing typed runs them at once.
     pub fn takes_text(self) -> bool {
-        !matches!(self, ItemKind::System | ItemKind::Settings | ItemKind::Screenshot)
+        !matches!(self, ItemKind::Settings | ItemKind::Screenshot)
     }
 
     /// Kinds a sentence that matches no app can go to (Return rule 7).
@@ -603,8 +599,10 @@ mod tests {
 
     #[test]
     fn primary_is_the_first_receiver_in_deck_order() {
-        let deck =
-            Deck { rows: 2, items: vec![item(ItemKind::Link, 1), item(ItemKind::System, 0), item(ItemKind::App, 0)] };
+        let deck = Deck {
+            rows: 2,
+            items: vec![item(ItemKind::Link, 1), item(ItemKind::Screenshot, 0), item(ItemKind::App, 0)],
+        };
         assert_eq!(deck.ordered(), [1, 2, 0]);
         assert_eq!(deck.primary(), Some(2));
         let none = Deck { rows: 1, items: vec![item(ItemKind::Copy, 0), item(ItemKind::Timer, 0)] };
@@ -617,7 +615,7 @@ mod tests {
             rows: 2,
             items: vec![
                 item(ItemKind::Link, 0),
-                item(ItemKind::System, 0),
+                item(ItemKind::Screenshot, 0),
                 item(ItemKind::App, 0),
                 item(ItemKind::Copy, 1),
             ],
