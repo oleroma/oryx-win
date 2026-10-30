@@ -58,6 +58,8 @@ pub enum Job {
     Open(String),
     /// Copies the text and says so.
     Copy(String),
+    /// Opens Settings and types the text into its search box.
+    SettingsSearch(String),
     /// Hands the text to an app, trying each handoff in turn.
     /// `fresh` presses Ctrl+N before pasting, for a new tab or document: Notepad also reopens
     /// the last session's tabs when it starts.
@@ -112,10 +114,22 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
         }
         Job::Copy(text) => {
             if copy(owner, &text) {
-                toast("Copied");
+                let short: String = text.chars().take(60).collect();
+                toast(&format!("Copied {short}"));
             } else {
                 toast("Couldn't copy: another app holds the clipboard");
             }
+        }
+        // Settings doesn't put the cursor in its search box when it opens, so pasting there
+        // can't be done reliably: the text is copied for the user to paste.
+        Job::SettingsSearch(text) => {
+            let copied = copy(owner, &text);
+            let opened = shell_open("ms-settings:", None).is_ok();
+            toast(match (copied, opened) {
+                (true, true) => "Text copied, paste it into the Settings search box.",
+                (true, false) => "Text copied, but Settings didn't open.",
+                _ => "Couldn't copy the text: another app holds the clipboard",
+            });
         }
         Job::App { target, text, handoffs, fresh } => {
             for handoff in handoffs {

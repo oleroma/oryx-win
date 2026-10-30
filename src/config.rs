@@ -118,6 +118,27 @@ impl Config {
         self.root.insert("rows".into(), Value::from(deck.rows.clamp(1, MAX_ROWS)));
     }
 
+    /// The shell `!cmd` runs in, when one is picked; None tries PowerShell 7, then Windows PowerShell.
+    pub fn shell(&self) -> Option<crate::shellcmd::Shell> {
+        self.root.get("shell").and_then(Value::as_str).and_then(crate::shellcmd::Shell::parse)
+    }
+
+    /// Google's search suggestions under the matches. Off unless turned on, since it sends what is typed.
+    pub fn suggestions(&self) -> bool {
+        self.root.get("suggestions").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Suggestions show only when no app or Settings page matches.
+    pub fn suggestions_when_no_match(&self) -> bool {
+        self.root.get("suggestionsWhenNoMatch").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// The row that hands the text to the Settings app's own search. Off by default: the
+    /// Settings pages Oryx finds itself cover most needs.
+    pub fn settings_search_row(&self) -> bool {
+        self.root.get("settingsSearchRow").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
     pub fn amazon(&self) -> Option<String> {
         let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");
@@ -141,6 +162,8 @@ mod tests {
         let config = Config::parse("{}").unwrap();
         assert_eq!(config.hotkey_text(), "Alt+Space");
         assert!(config.autostart());
+        assert!(!config.suggestions() && !config.suggestions_when_no_match() && !config.settings_search_row());
+        assert_eq!(config.shell(), None);
     }
 
     #[test]

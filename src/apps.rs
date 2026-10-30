@@ -69,17 +69,41 @@ fn skipped(found: &Found) -> bool {
         || file == "oryx-win.exe"
 }
 
-/// The app list with its search keys, ready for ranking.
+/// The app list and Settings pages with their search keys, ready for ranking. Search indexes
+/// run over apps first, then pages.
 #[derive(Default)]
 pub struct Catalog {
     pub apps: Vec<AppEntry>,
+    pub settings: Vec<AppEntry>,
     pub searchable: Vec<Searchable>,
 }
 
 impl Catalog {
     pub fn new(apps: Vec<AppEntry>) -> Catalog {
-        let searchable = apps.iter().map(|a| Searchable::new(Kind::App, &a.name)).collect();
-        Catalog { apps, searchable }
+        Catalog::with_settings(apps, Vec::new())
+    }
+
+    pub fn with_settings(apps: Vec<AppEntry>, settings: Vec<AppEntry>) -> Catalog {
+        let searchable = apps
+            .iter()
+            .map(|a| Searchable::new(Kind::App, &a.name))
+            .chain(settings.iter().map(|s| Searchable::new(Kind::Setting, &s.name)))
+            .collect();
+        Catalog { apps, settings, searchable }
+    }
+
+    /// An app or Settings page by its search index.
+    pub fn entry(&self, index: usize) -> Option<&AppEntry> {
+        self.apps.get(index).or_else(|| self.settings.get(index.checked_sub(self.apps.len())?))
+    }
+
+    pub fn is_setting(&self, index: usize) -> bool {
+        index >= self.apps.len()
+    }
+
+    /// The search index of an app or page by id, for pins.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.apps.iter().chain(&self.settings).position(|e| e.id == id)
     }
 
     pub fn by_id(&self, id: &str) -> Option<&AppEntry> {
@@ -177,6 +201,17 @@ mod tests {
         ];
         let names: Vec<String> = clean(all).into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["Helper Studio", "Paint"]);
+    }
+
+    #[test]
+    fn indexes_run_over_apps_then_pages() {
+        let entry = |id: &str| AppEntry { id: id.into(), name: id.into(), open: id.into(), exe: None };
+        let catalog = Catalog::with_settings(vec![entry("a")], vec![entry("s1"), entry("s2")]);
+        assert_eq!(catalog.entry(2).unwrap().id, "s2");
+        assert!(catalog.entry(3).is_none());
+        assert!(catalog.is_setting(1) && !catalog.is_setting(0));
+        assert_eq!(catalog.index_of("s1"), Some(1));
+        assert_eq!(catalog.searchable[1].kind, Kind::Setting);
     }
 
     #[test]
