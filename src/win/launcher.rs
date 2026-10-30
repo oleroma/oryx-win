@@ -3,21 +3,24 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::Store;
-use super::{command, suggest};
+use super::{command, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, KeyBinding, MouseButton, RenderImage, ScrollHandle, SharedString, Subscription, Task,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, img, point, px, size,
+    App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, RenderImage, ScrollHandle, SharedString,
+    Subscription, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, anchored, deferred,
+    div, img, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Root, Sizable, Theme};
 use oryx_win::apps::{AppEntry, Catalog};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Method};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
-use oryx_win::{calc, settings, shellcmd};
+use oryx_win::shellcmd::Shell;
+use oryx_win::system::SystemAction;
+use oryx_win::{calc, duration, settings, shellcmd};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,6 +92,8 @@ pub struct Launcher {
     rows: Vec<Row>,
     /// The math answer shown after the text; it replaces the results.
     answer: Option<String>,
+    /// Where the answer was drawn last frame, to redraw once the text's end has moved.
+    answer_at: std::cell::Cell<Option<Pixels>>,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -107,6 +112,9 @@ pub struct Launcher {
     scroll: ScrollHandle,
     deck: Deck,
     deck_scroll: ScrollHandle,
+    /// Website icons for Link items by host; a host is asked for once per run.
+    site_icons: HashMap<String, Arc<gpui::Image>>,
+    site_icons_asked: std::collections::HashSet<String>,
     /// The deck item the typed text goes to, by id, shown as a chip before the input.
     chip: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -198,12 +206,16 @@ impl Launcher {
             input,
             cloaked: false,
             stats: LatencyStats::default(),
-            catalog: Catalog::with_settings(cached_apps.unwrap_or_default(), catalog::settings_entries()),
+            catalog: Catalog::with_settings(
+                cached_apps.unwrap_or_default(),
+                catalog::settings_entries(Store::get(cx).config.shortcuts()),
+            ),
             loaded,
             icons,
             pending: Vec::new(),
             rows: Vec::new(),
             answer: None,
+            answer_at: Default::default(),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -217,6 +229,8 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scroll: ScrollHandle::new(),
+            site_icons: HashMap::new(),
+            site_icons_asked: Default::default(),
             chip: None,
             _subscriptions: subscriptions,
         };
@@ -314,6 +328,30 @@ impl Launcher {
         }
         if self.chip.as_ref().is_some_and(|id| !self.deck.items.iter().any(|item| &item.id == id)) {
             self.chip = None;
+        }
+        self.load_site_icons(cx);
+    }
+
+    /// Fetches the icons of the deck's websites that aren't loaded yet.
+    fn load_site_icons(&mut self, cx: &mut Context<Self>) {
+        let hosts: Vec<String> = self.deck.items.iter().filter_map(deck::site_host).collect();
+        for host in hosts {
+            if !self.site_icons_asked.insert(host.clone()) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let asked = host.clone();
+                let Some(bytes) = cx.background_executor().spawn(async move { suggest::site_icon(&asked) }).await
+                else {
+                    return;
+                };
+                let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
+                _ = this.update(cx, |this, cx| {
+                    this.site_icons.insert(host, image);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -517,8 +555,7 @@ impl Launcher {
                     Job::Open(app.open.clone())
                 } else {
                     let handoffs = deck::app_handoffs(&item, &app.name, &amazon, &text);
-                    let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
-                    Job::App { target: Target::of(&app), text, handoffs, fresh }
+                    Job::App { target: Target::of(&app), text, handoffs }
                 }
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
@@ -539,21 +576,10 @@ impl Launcher {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.show_status(format!("Type something for {}", item.label), window, cx),
                     },
-                    deck::THEN_SEND => {
-                        let Some(app) = self.catalog.by_id(&item.app).cloned() else {
-                            return self.show_status(format!("Pick an app for {} in settings", item.label), window, cx);
-                        };
-                        if value.trim().is_empty() {
-                            Job::Open(app.open.clone())
-                        } else {
-                            let handoffs = vec![
-                                deck::Handoff { method: Method::Paste, value: String::new() },
-                                deck::Handoff { method: Method::Copy, value: String::new() },
-                            ];
-                            let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
-                            Job::App { target: Target::of(&app), text: value, handoffs, fresh }
-                        }
+                    deck::THEN_SHARE if value.trim().is_empty() => {
+                        return self.show_status("Type something to share", window, cx);
                     }
+                    deck::THEN_SHARE => Job::Share(value),
                     _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),
                     _ => Job::Copy(value),
                 }
@@ -563,8 +589,32 @@ impl Launcher {
                 Job::Open(if page.is_empty() { "ms-settings:".into() } else { page.to_string() })
             }
             Some(ItemKind::Screenshot) => Job::Open("ms-screenclip:".into()),
-            Some(kind @ (ItemKind::Terminal | ItemKind::Share | ItemKind::Timer | ItemKind::System)) => {
-                return self.show_status(format!("{} items come in a later build", kind.name()), window, cx);
+            Some(ItemKind::Terminal) => {
+                let picked = Shell::parse(&item.app).or_else(|| Store::get(cx).config.shell());
+                Job::Terminal {
+                    command: shellcmd::terminal_command(&item.template, &text),
+                    shell: command::shell_for(picked),
+                }
+            }
+            Some(ItemKind::Share) => {
+                let value = deck::fill(&item.template, &text);
+                if value.trim().is_empty() {
+                    return self.show_status("Type something to share", window, cx);
+                }
+                Job::Share(value)
+            }
+            Some(ItemKind::Timer) => {
+                let raw = if text.trim().is_empty() { item.template.clone() } else { text.clone() };
+                let Some((seconds, words)) = duration::parse_duration(&raw, 60) else {
+                    return self.show_status("Say how long, like 10m or 1h30m", window, cx);
+                };
+                if !(1..=24 * 3600).contains(&seconds) {
+                    return self.show_status("A timer can run from 1 second to 24 hours", window, cx);
+                }
+                let label = if words.is_empty() { item.label.clone() } else { words };
+                timers::start(seconds, label);
+                log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
+                return self.hide(window, cx);
             }
             None => {
                 return self.show_status(format!("{} has an unknown type \"{}\"", item.label, item.kind), window, cx);
@@ -623,6 +673,9 @@ impl Launcher {
                 if entry.open == settings::ORYX_SETTINGS {
                     self.hide(window, cx);
                     super::open_settings(cx);
+                } else if let Some(action) = SystemAction::from_open(&entry.open) {
+                    handoff::run(Job::System(action), self.hwnd());
+                    self.hide(window, cx);
                 } else {
                     // Passes the right to come to front on to the app while Oryx still has it, then hides.
                     launch::open(&entry.open);
@@ -703,6 +756,11 @@ impl Launcher {
         self.max_height = shown.max_height;
         match Store::reload_if_changed(cx) {
             Ok(true) => {
+                let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
+                if settings.len() != self.catalog.settings.len() {
+                    let apps = std::mem::take(&mut self.catalog.apps);
+                    self.catalog = Catalog::with_settings(apps, settings);
+                }
                 self.load_deck(cx);
                 self.refresh_results(window, cx);
             }
@@ -785,6 +843,17 @@ impl Launcher {
         if let Some(image) = app.and_then(|id| self.icons.get(id)) {
             return img(image.clone()).size(px(size)).flex_none().into_any_element();
         }
+        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
+            // Favicons are small, so they sit a little inside the cell rather than blown up.
+            return div()
+                .size(px(size))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(image.clone()).size(px(size * 0.75)))
+                .into_any_element();
+        }
         let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
             item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
         } else {
@@ -856,7 +925,7 @@ impl Launcher {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let chip = self.chip_item().map(|item| {
             div()
@@ -900,6 +969,7 @@ impl Render for Launcher {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
                     let icon = match self.icons.get(&entry.id) {
                         Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
+                        None if entry.id.starts_with("shortcut:") => glyph("⚡".into()),
                         None if self.catalog.is_setting(index) => glyph("⚙".into()),
                         None => {
                             glyph(entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
@@ -933,8 +1003,38 @@ impl Render for Launcher {
                 )
         });
         let mut input = Input::new(&self.input).appearance(false).large();
+        // The answer sits right after the typed text, where the last frame laid its end out; at
+        // the input's right edge when the text runs too long for it to fit.
+        let mut answer_after_text = None;
         if let Some(answer) = &self.answer {
-            input = input.suffix(div().text_color(theme.muted_foreground).child(format!(" = {answer}")));
+            let label = format!(" = {answer}");
+            let state = self.input.read(cx);
+            let end = state.value().len();
+            let room = px(label.chars().count() as f32 * 11.0 + 24.0);
+            match state.range_to_bounds(&(end..end)) {
+                Some(at) if at.right() + room < state.input_bounds().right() => {
+                    answer_after_text = Some(
+                        deferred(
+                            anchored().position(point(at.right(), at.top())).child(
+                                div()
+                                    .h(at.size.height)
+                                    .flex()
+                                    .items_center()
+                                    .text_color(theme.muted_foreground)
+                                    .child(label),
+                            ),
+                        )
+                        .into_any_element(),
+                    );
+                    if self.answer_at.replace(Some(at.right())) != Some(at.right()) {
+                        // The text's end moved since the last frame: draw again where it is now.
+                        window.refresh();
+                    }
+                }
+                _ => input = input.suffix(div().text_color(theme.muted_foreground).child(label)),
+            }
+        } else {
+            self.answer_at.set(None);
         }
         div()
             .key_context(CONTEXT)
@@ -956,6 +1056,7 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::open_settings))
+            .children(answer_after_text)
             .size_full()
             .flex()
             .flex_col()

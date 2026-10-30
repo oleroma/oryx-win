@@ -39,6 +39,9 @@ pub const WM_APP_SHOW: u32 = WM_APP + 1;
 /// Sent by `oryx-win --quit`, for example by the installer before it replaces the exe.
 pub const WM_APP_QUIT: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
+/// Opens the Windows share dialog for the text in `SHARE_TEXT`; sharing must run on a thread
+/// with a window and a message loop, which this one has.
+const WM_APP_SHARE: u32 = WM_APP + 4;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
@@ -48,6 +51,8 @@ const MENU_SETTINGS: usize = 2;
 const MENU_RESCAN: usize = 3;
 const MENU_AUTOSTART: usize = 4;
 const MENU_QUIT: usize = 5;
+/// Running timers take the ids from here up.
+const MENU_TIMERS: usize = 100;
 
 struct Shared {
     events: UnboundedSender<ShellEvent>,
@@ -56,6 +61,7 @@ struct Shared {
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 static WINDOW: OnceLock<isize> = OnceLock::new();
+static SHARE_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 fn send(event: ShellEvent) {
@@ -72,6 +78,86 @@ pub fn toast(text: &str) {
 pub fn notify_titled(title: &str, text: &str, warning: bool) {
     if let Some(&hwnd) = WINDOW.get() {
         Shell { hwnd }.notify(title, text, warning);
+    }
+}
+
+/// Offers `text` to the Windows share dialog. Falls back to copying when sharing isn't there.
+pub fn share(text: String) {
+    *SHARE_TEXT.lock().unwrap() = Some(text);
+    if let Some(&hwnd) = WINDOW.get() {
+        unsafe { _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_SHARE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// The window the share dialog belongs to. Windows only shows the dialog for a visible window
+/// that is in front, and the shell window never is, so each share gets a 1-pixel, see-through
+/// window in the middle of the screen; it closes on the next share or after two minutes.
+static SHARE_WINDOW: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
+const SHARE_TIMER: usize = 2;
+
+fn show_share(shell: HWND) {
+    use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+    use windows::Foundation::TypedEventHandler;
+    use windows::Win32::UI::Shell::IDataTransferManagerInterop;
+    use windows::core::HSTRING;
+    close_share_window();
+    let result = (|| -> windows::core::Result<()> {
+        let hwnd = unsafe {
+            let (x, y) = (GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("Oryx share"),
+                WS_POPUP,
+                x,
+                y,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            _ = SetLayeredWindowAttributes(hwnd, Default::default(), 1, LWA_ALPHA);
+            _ = ShowWindow(hwnd, SW_SHOW);
+            _ = SetForegroundWindow(hwnd);
+            hwnd
+        };
+        *SHARE_WINDOW.lock().unwrap() = hwnd.0 as isize;
+        unsafe { _ = SetTimer(Some(shell), SHARE_TIMER, 120_000, None) };
+        let interop = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+        let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+        manager.DataRequested(&TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(|_, args| {
+            let text = SHARE_TEXT.lock().unwrap().clone().unwrap_or_default();
+            if let Some(args) = args.as_ref() {
+                let data = args.Request()?.Data()?;
+                data.Properties()?.SetTitle(&HSTRING::from("Oryx"))?;
+                data.SetText(&HSTRING::from(text))?;
+            }
+            Ok(())
+        }))?;
+        unsafe { interop.ShowShareUIForWindow(hwnd) }?;
+        log::info!("share: the share dialog is open");
+        Ok(())
+    })();
+    if let Err(err) = result {
+        log::warn!("share: the share dialog failed: {err}");
+        close_share_window();
+        let text = SHARE_TEXT.lock().unwrap().clone().unwrap_or_default();
+        let copied = super::handoff::copy(shell, &text);
+        toast(if copied {
+            "Sharing isn't available, so the text was copied."
+        } else {
+            "Couldn't share or copy the text"
+        });
+    }
+}
+
+fn close_share_window() {
+    let mut window = SHARE_WINDOW.lock().unwrap();
+    if *window != 0 {
+        unsafe { _ = DestroyWindow(HWND(*window as _)) };
+        *window = 0;
     }
 }
 
@@ -122,6 +208,8 @@ impl Shell {
 }
 
 fn run(hotkey: Hotkey, ready: std::sync::mpsc::Sender<isize>) {
+    // The share dialog is a WinRT object, so this thread needs COM.
+    super::scan::init_com();
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW {
@@ -220,6 +308,13 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Rescan apps"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let timers = super::timers::running();
+        for (i, (_, text)) in timers.iter().enumerate() {
+            _ = AppendMenuW(menu, MF_STRING, MENU_TIMERS + i, &windows::core::HSTRING::from(text.as_str()));
+        }
+        if !timers.is_empty() {
+            _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         let check = if autostart { MF_CHECKED } else { MF_UNCHECKED };
         _ = AppendMenuW(menu, MF_STRING | check, MENU_AUTOSTART, w!("Start at login"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -237,6 +332,11 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             MENU_RESCAN => send(ShellEvent::Rescan),
             MENU_AUTOSTART => send(ShellEvent::SetAutostart(!autostart)),
             MENU_QUIT => send(ShellEvent::Quit),
+            n if n >= MENU_TIMERS => {
+                if let Some((id, _)) = timers.get(n - MENU_TIMERS) {
+                    super::timers::cancel(*id);
+                }
+            }
             _ => {}
         }
     }
@@ -247,6 +347,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => send(ShellEvent::Toggle(Instant::now())),
         WM_APP_SHOW => send(ShellEvent::Show(Instant::now())),
         WM_APP_QUIT => send(ShellEvent::Quit),
+        WM_APP_SHARE => show_share(hwnd),
+        WM_TIMER if wparam.0 == SHARE_TIMER => {
+            unsafe { _ = KillTimer(Some(hwnd), SHARE_TIMER) };
+            close_share_window();
+        }
         WM_APP_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in the low word, the anchor point in wparam.
             let event = (lparam.0 & 0xFFFF) as u32;

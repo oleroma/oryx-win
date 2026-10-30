@@ -1,37 +1,29 @@
-//! Running deck items: opening links, handing text to apps, the clipboard. Handoffs wait for
-//! windows and keys, so they run on their own thread, after the launcher has hidden.
+//! Running deck items: opening links, handing text to apps through their links or command
+//! lines, the clipboard. Oryx never types into other apps. Jobs wait for the launcher to hide and
+//! for keys to come up, so they run on their own thread.
 
 use super::reveal;
 use super::shell::toast;
 use oryx_win::deck::{Handoff, Method};
+use oryx_win::shellcmd::Shell;
+use oryx_win::system::SystemAction;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::Globalization::{GetUserDefaultGeoName, GetUserDefaultLocaleName};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_N, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_N, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId,
-    HWND_MESSAGE, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWNORMAL, ShowWindow, WINDOW_EX_STYLE, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, HWND_MESSAGE, SW_SHOWNORMAL, WINDOW_EX_STYLE,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// The app a handoff goes to.
 #[derive(Clone, Debug)]
@@ -40,16 +32,11 @@ pub struct Target {
     /// What the shell opens to start it.
     pub open: String,
     pub exe: Option<String>,
-    /// The id Windows groups its windows by, for Store apps and apps that set one.
-    pub aumid: Option<String>,
 }
 
 impl Target {
     pub fn of(app: &oryx_win::apps::AppEntry) -> Target {
-        let parsing = app.open.strip_prefix("shell:AppsFolder\\");
-        // Desktop apps listed by path (`{GUID}\app.exe`) have no id of their own.
-        let aumid = parsing.filter(|p| !p.contains('\\')).map(String::from);
-        Target { name: app.name.clone(), open: app.open.clone(), exe: app.exe.clone(), aumid }
+        Target { name: app.name.clone(), open: app.open.clone(), exe: app.exe.clone() }
     }
 }
 
@@ -60,10 +47,15 @@ pub enum Job {
     Copy(String),
     /// Opens Settings and types the text into its search box.
     SettingsSearch(String),
-    /// Hands the text to an app, trying each handoff in turn.
-    /// `fresh` presses Ctrl+N before pasting, for a new tab or document: Notepad also reopens
-    /// the last session's tabs when it starts.
-    App { target: Target, text: String, handoffs: Vec<Handoff>, fresh: bool },
+    /// Hands the text to an app, trying each handoff in turn: its link or command line, else
+    /// copying the text and opening the app. Oryx never types into other apps.
+    App { target: Target, text: String, handoffs: Vec<Handoff> },
+    /// Runs a command in a visible terminal that stays open.
+    Terminal { command: String, shell: Shell },
+    /// Opens the Windows share dialog with the text.
+    Share(String),
+    /// Presses a Windows button: lock, sleep, media keys and the like.
+    System(SystemAction),
 }
 
 static WORKER: OnceLock<Sender<(Job, isize)>> = OnceLock::new();
@@ -131,7 +123,14 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                 _ => "Couldn't copy the text: another app holds the clipboard",
             });
         }
-        Job::App { target, text, handoffs, fresh } => {
+        Job::Terminal { command, shell } => terminal(&command, shell),
+        Job::Share(text) => {
+            // The dialog belongs in front, so it waits until the launcher is gone.
+            wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+            super::shell::share(text);
+        }
+        Job::System(action) => system(action, launcher),
+        Job::App { target, text, handoffs } => {
             for handoff in handoffs {
                 let started = Instant::now();
                 let result = match handoff.method {
@@ -140,7 +139,6 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                         Some(exe) => shell_open(exe, Some(&handoff.value)).map_err(|e| e.message()),
                         None => Err("its program isn't known".into()),
                     },
-                    Method::Paste => paste(&target, &text, fresh, launcher, owner),
                     Method::Copy => {
                         let copied = copy(owner, &text);
                         let opened = shell_open(&target.open, None);
@@ -169,6 +167,54 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
     }
 }
 
+/// Opens the shell in Windows Terminal, in the home folder, running the command; in a plain
+/// console window when Windows Terminal isn't installed.
+fn terminal(command: &str, shell: Shell) {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let arguments = shell.interactive_arguments(command);
+    // Windows Terminal reads `;` as "open another tab" unless it's escaped.
+    let wt = format!("-d {} {} {}", oryx_win::deck::quote_arg(&home), shell.program(), arguments.replace(';', "\\;"));
+    if shell_open("wt.exe", Some(&wt)).is_ok() {
+        return;
+    }
+    if let Err(err) = shell_open(shell.program(), Some(&arguments)) {
+        toast(&format!("Couldn't open {}: {}", shell.label(), err.message()));
+    }
+}
+
+/// Runs a system action once the launcher is gone and the hotkey's keys are up, so the keys
+/// pressed here don't mix with the user's.
+fn system(action: SystemAction, launcher: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_A, VK_D, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_TAB, VK_VOLUME_DOWN,
+        VK_VOLUME_MUTE, VK_VOLUME_UP,
+    };
+    wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+    if !wait_until(Duration::from_secs(3), modifiers_up) {
+        toast("Let go of the keys and try again");
+        return;
+    }
+    let ok = match action {
+        SystemAction::Lock => unsafe { windows::Win32::System::Shutdown::LockWorkStation().is_ok() },
+        // Sleep, not hibernate; wake events stay on.
+        SystemAction::Sleep => unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) },
+        SystemAction::ShowDesktop => press(&[VK_LWIN, VK_D]),
+        SystemAction::TaskView => press(&[VK_LWIN, VK_TAB]),
+        SystemAction::ActionCenter => press(&[VK_LWIN, VK_A]),
+        SystemAction::Notifications => press(&[VK_LWIN, VK_N]),
+        SystemAction::VolumeUp => press(&[VK_VOLUME_UP]),
+        SystemAction::VolumeDown => press(&[VK_VOLUME_DOWN]),
+        SystemAction::Mute => press(&[VK_VOLUME_MUTE]),
+        SystemAction::PlayPause => press(&[VK_MEDIA_PLAY_PAUSE]),
+        SystemAction::NextTrack => press(&[VK_MEDIA_NEXT_TRACK]),
+        SystemAction::PreviousTrack => press(&[VK_MEDIA_PREV_TRACK]),
+    };
+    log::info!("system: {} {}", action.name(), if ok { "done" } else { "failed" });
+    if !ok {
+        toast(&format!("Windows didn't take \"{}\"", action.name()));
+    }
+}
+
 /// ShellExecute, as Explorer opens things. `params` go on the command line.
 fn shell_open(file: &str, params: Option<&str>) -> windows::core::Result<()> {
     let file_w = HSTRING::from(file);
@@ -188,59 +234,6 @@ fn shell_open(file: &str, params: Option<&str>) -> windows::core::Result<()> {
         Err(err) => log::warn!("open: {file} failed: {err}"),
     }
     result
-}
-
-/// Brings the app to front (starting it when none of its windows is open), waits until its
-/// window is really in front and the hotkey's keys are up, then pastes with Ctrl+V.
-fn paste(target: &Target, text: &str, fresh: bool, launcher: HWND, owner: HWND) -> Result<(), String> {
-    wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
-    let before = unsafe { GetForegroundWindow() };
-    let (window, started) = match find_window(target) {
-        Some(window) => {
-            unsafe {
-                if IsIconic(window).as_bool() {
-                    _ = ShowWindow(window, SW_RESTORE);
-                }
-            }
-            if !reveal::bring_to_front(window) {
-                return Err(format!("Windows kept {} in front", class_name(unsafe { GetForegroundWindow() })));
-            }
-            (window, false)
-        }
-        None => {
-            shell_open(&target.open, None).map_err(|e| e.message())?;
-            let mut found = None;
-            // A known app is matched by its windows; an unknown one by the first new window in front.
-            let known = target.exe.is_some() || target.aumid.is_some();
-            wait_until(Duration::from_secs(10), || {
-                let front = unsafe { GetForegroundWindow() };
-                let ok = if known { matches(front, target) } else { front != before && is_app_window(front) };
-                if ok {
-                    found = Some(front);
-                }
-                ok
-            });
-            (found.ok_or("its window didn't come to front within 10 s")?, true)
-        }
-    };
-    // A fresh window needs a moment before its text box takes input.
-    std::thread::sleep(Duration::from_millis(if started { 600 } else { 120 }));
-    if !wait_until(Duration::from_secs(3), modifiers_up) {
-        return Err("the hotkey's keys stayed down".into());
-    }
-    if unsafe { GetForegroundWindow() } != window && !matches(unsafe { GetForegroundWindow() }, target) {
-        return Err("another window came to front".into());
-    }
-    if fresh {
-        press_ctrl(VK_N);
-        // Give the new tab or document a moment to take focus.
-        std::thread::sleep(Duration::from_millis(400));
-    }
-    if !copy(owner, text) {
-        return Err("another app holds the clipboard".into());
-    }
-    press_ctrl(VK_V);
-    Ok(())
 }
 
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -263,8 +256,8 @@ fn modifiers_up() -> bool {
         .all(|&key| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 == 0)
 }
 
-/// Presses Ctrl plus `letter` and always lets go of both keys.
-fn press_ctrl(letter: VIRTUAL_KEY) {
+/// Presses the keys in order, lets go in reverse, and always lets go of all of them.
+fn press(keys: &[VIRTUAL_KEY]) -> bool {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -275,12 +268,16 @@ fn press_ctrl(letter: VIRTUAL_KEY) {
             },
         },
     };
-    let inputs = [key(VK_CONTROL, false), key(letter, false), key(letter, true), key(VK_CONTROL, true)];
+    let inputs: Vec<INPUT> =
+        keys.iter().map(|&k| key(k, false)).chain(keys.iter().rev().map(|&k| key(k, true))).collect();
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        log::warn!("paste: only {sent} of 4 key events went through; releasing the keys");
-        unsafe { SendInput(&[key(letter, true), key(VK_CONTROL, true)], size_of::<INPUT>() as i32) };
+        log::warn!("keys: only {sent} of {} key events went through; releasing the keys", inputs.len());
+        let ups: Vec<INPUT> = keys.iter().rev().map(|&k| key(k, true)).collect();
+        unsafe { SendInput(&ups, size_of::<INPUT>() as i32) };
+        return false;
     }
+    true
 }
 
 /// Puts text on the clipboard. Retries a little, since other apps hold it briefly.
@@ -317,137 +314,6 @@ unsafe fn set_text(wide: &[u16]) -> bool {
         }
         true
     }
-}
-
-/// The app's frontmost open window, if any.
-fn find_window(target: &Target) -> Option<HWND> {
-    struct Search<'a> {
-        target: &'a Target,
-        found: Option<HWND>,
-    }
-    unsafe extern "system" fn each(hwnd: HWND, param: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(param.0 as *mut Search) };
-        if is_app_window(hwnd) && matches(hwnd, search.target) {
-            search.found = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    if target.exe.is_none() && target.aumid.is_none() {
-        return None;
-    }
-    let mut search = Search { target, found: None };
-    unsafe { _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
-}
-
-/// A window the user would call an app window: visible, not cloaked, not a tool or owned window.
-fn is_app_window(hwnd: HWND) -> bool {
-    unsafe {
-        if hwnd.0.is_null()
-            || !IsWindowVisible(hwnd).as_bool()
-            || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null())
-        {
-            return false;
-        }
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 || GetWindowTextLengthW(hwnd) == 0 {
-            return false;
-        }
-        let mut cloaked = 0u32;
-        let cloaked =
-            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4).is_ok() && cloaked != 0;
-        !cloaked && !matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
-    }
-}
-
-/// Whether the window belongs to the app: by its window id, its package, or its program.
-fn matches(hwnd: HWND, target: &Target) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-    if let Some(aumid) = &target.aumid
-        && window_aumid(hwnd).is_some_and(|id| id.eq_ignore_ascii_case(aumid))
-    {
-        return true;
-    }
-    if process_matches(window_pid(hwnd), target) {
-        return true;
-    }
-    // Store apps draw inside a frame window owned by ApplicationFrameHost; the app is a child.
-    if class_name(hwnd) == "ApplicationFrameWindow" {
-        let mut found = (target as *const Target, false);
-        unsafe extern "system" fn child(hwnd: HWND, param: LPARAM) -> BOOL {
-            let found = unsafe { &mut *(param.0 as *mut (*const Target, bool)) };
-            if process_matches(window_pid(hwnd), unsafe { &*found.0 }) {
-                found.1 = true;
-                return BOOL(0);
-            }
-            BOOL(1)
-        }
-        unsafe { _ = EnumChildWindows(Some(hwnd), Some(child), LPARAM(&mut found as *mut _ as isize)) };
-        return found.1;
-    }
-    false
-}
-
-fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid
-}
-
-fn process_matches(pid: u32, target: &Target) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return false };
-    let mut ok = false;
-    if let Some(aumid) = &target.aumid {
-        ok = process_aumid(process).is_some_and(|id| id.eq_ignore_ascii_case(aumid));
-    }
-    if !ok && let Some(exe) = &target.exe {
-        ok = process_path(process).is_some_and(|path| same_program(&path, exe));
-    }
-    unsafe { _ = CloseHandle(process) };
-    ok
-}
-
-/// Same file name: a shortcut's path and the running path can differ in drive letter case,
-/// short names or Program Files redirection.
-fn same_program(running: &str, expected: &str) -> bool {
-    let name = |path: &str| path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase();
-    running.eq_ignore_ascii_case(expected) || name(running) == name(expected)
-}
-
-fn process_path(process: HANDLE) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
-}
-
-fn process_aumid(process: HANDLE) -> Option<String> {
-    let mut buf = [0u16; 256];
-    let mut len = buf.len() as u32;
-    let result = unsafe { GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr()))) };
-    (result.0 == 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
-}
-
-fn window_aumid(hwnd: HWND) -> Option<String> {
-    unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
-        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
-        let text = PropVariantToStringAlloc(&value).ok()?;
-        let id = text.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(text.0 as _));
-        (!id.is_empty()).then_some(id)
-    }
-}
-
-fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
 /// The Amazon store domain: the user's pick, else the Windows region's store, else `com`.

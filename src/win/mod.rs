@@ -14,6 +14,8 @@ mod scan;
 mod shell;
 mod store;
 mod suggest;
+mod timers;
+mod toasts;
 
 use catalog::Scanner;
 use futures::StreamExt;
@@ -44,6 +46,7 @@ pub fn run() {
     logger::init(&paths::log_dir());
     log::info!("oryx {} starting", env!("CARGO_PKG_VERSION"));
     reveal::opt_out_of_power_throttling();
+    toasts::register();
 
     let config_path = paths::config_file();
     let loaded = Config::load(&config_path);
