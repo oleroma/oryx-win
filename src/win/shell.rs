@@ -89,39 +89,75 @@ pub fn share(text: String) {
     }
 }
 
-fn show_share(hwnd: HWND) {
+/// The window the share dialog belongs to. Windows only shows the dialog for a visible window
+/// that is in front, and the shell window never is, so each share gets a 1-pixel, see-through
+/// window in the middle of the screen; it closes on the next share or after two minutes.
+static SHARE_WINDOW: std::sync::Mutex<isize> = std::sync::Mutex::new(0);
+const SHARE_TIMER: usize = 2;
+
+fn show_share(shell: HWND) {
     use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
     use windows::Foundation::TypedEventHandler;
     use windows::Win32::UI::Shell::IDataTransferManagerInterop;
     use windows::core::HSTRING;
-    static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    close_share_window();
     let result = (|| -> windows::core::Result<()> {
+        let hwnd = unsafe {
+            let (x, y) = (GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+                w!("STATIC"),
+                w!("Oryx share"),
+                WS_POPUP,
+                x,
+                y,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            _ = SetLayeredWindowAttributes(hwnd, Default::default(), 1, LWA_ALPHA);
+            _ = ShowWindow(hwnd, SW_SHOW);
+            _ = SetForegroundWindow(hwnd);
+            hwnd
+        };
+        *SHARE_WINDOW.lock().unwrap() = hwnd.0 as isize;
+        unsafe { _ = SetTimer(Some(shell), SHARE_TIMER, 120_000, None) };
         let interop = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()?;
-        if !HOOKED.swap(true, Ordering::Relaxed) {
-            let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
-            manager.DataRequested(&TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
-                |_, args| {
-                    let text = SHARE_TEXT.lock().unwrap().clone().unwrap_or_default();
-                    if let Some(args) = args.as_ref() {
-                        let data = args.Request()?.Data()?;
-                        data.Properties()?.SetTitle(&HSTRING::from("Oryx"))?;
-                        data.SetText(&HSTRING::from(text))?;
-                    }
-                    Ok(())
-                },
-            ))?;
-        }
-        unsafe { interop.ShowShareUIForWindow(hwnd) }
+        let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+        manager.DataRequested(&TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(|_, args| {
+            let text = SHARE_TEXT.lock().unwrap().clone().unwrap_or_default();
+            if let Some(args) = args.as_ref() {
+                let data = args.Request()?.Data()?;
+                data.Properties()?.SetTitle(&HSTRING::from("Oryx"))?;
+                data.SetText(&HSTRING::from(text))?;
+            }
+            Ok(())
+        }))?;
+        unsafe { interop.ShowShareUIForWindow(hwnd) }?;
+        log::info!("share: the share dialog is open");
+        Ok(())
     })();
     if let Err(err) = result {
         log::warn!("share: the share dialog failed: {err}");
+        close_share_window();
         let text = SHARE_TEXT.lock().unwrap().clone().unwrap_or_default();
-        let copied = super::handoff::copy(hwnd, &text);
+        let copied = super::handoff::copy(shell, &text);
         toast(if copied {
             "Sharing isn't available, so the text was copied."
         } else {
             "Couldn't share or copy the text"
         });
+    }
+}
+
+fn close_share_window() {
+    let mut window = SHARE_WINDOW.lock().unwrap();
+    if *window != 0 {
+        unsafe { _ = DestroyWindow(HWND(*window as _)) };
+        *window = 0;
     }
 }
 
@@ -312,6 +348,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_SHOW => send(ShellEvent::Show(Instant::now())),
         WM_APP_QUIT => send(ShellEvent::Quit),
         WM_APP_SHARE => show_share(hwnd),
+        WM_TIMER if wparam.0 == SHARE_TIMER => {
+            unsafe { _ = KillTimer(Some(hwnd), SHARE_TIMER) };
+            close_share_window();
+        }
         WM_APP_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in the low word, the anchor point in wparam.
             let event = (lparam.0 & 0xFFFF) as u32;

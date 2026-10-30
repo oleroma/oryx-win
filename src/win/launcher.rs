@@ -3,12 +3,13 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::Store;
-use super::{command, shell, suggest, timers};
+use super::{command, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, KeyBinding, MouseButton, RenderImage, ScrollHandle, SharedString, Subscription, Task,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, div, img, point, px, size,
+    App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, RenderImage, ScrollHandle, SharedString,
+    Subscription, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, anchored, deferred,
+    div, img, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Root, Sizable, Theme};
@@ -91,6 +92,8 @@ pub struct Launcher {
     rows: Vec<Row>,
     /// The math answer shown after the text; it replaces the results.
     answer: Option<String>,
+    /// Where the answer was drawn last frame, to redraw once the text's end has moved.
+    answer_at: std::cell::Cell<Option<Pixels>>,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -212,6 +215,7 @@ impl Launcher {
             pending: Vec::new(),
             rows: Vec::new(),
             answer: None,
+            answer_at: Default::default(),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -624,8 +628,7 @@ impl Launcher {
                     return self.show_status("A timer can run from 1 second to 24 hours", window, cx);
                 }
                 let label = if words.is_empty() { item.label.clone() } else { words };
-                timers::start(seconds, label.clone());
-                shell::toast(&format!("Timer for {}: {label}", duration::clock_text(u64::from(seconds))));
+                timers::start(seconds, label);
                 log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
                 return self.hide(window, cx);
             }
@@ -938,7 +941,7 @@ impl Launcher {
 }
 
 impl Render for Launcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let chip = self.chip_item().map(|item| {
             div()
@@ -1016,8 +1019,38 @@ impl Render for Launcher {
                 )
         });
         let mut input = Input::new(&self.input).appearance(false).large();
+        // The answer sits right after the typed text, where the last frame laid its end out; at
+        // the input's right edge when the text runs too long for it to fit.
+        let mut answer_after_text = None;
         if let Some(answer) = &self.answer {
-            input = input.suffix(div().text_color(theme.muted_foreground).child(format!(" = {answer}")));
+            let label = format!(" = {answer}");
+            let state = self.input.read(cx);
+            let end = state.value().len();
+            let room = px(label.chars().count() as f32 * 11.0 + 24.0);
+            match state.range_to_bounds(&(end..end)) {
+                Some(at) if at.right() + room < state.input_bounds().right() => {
+                    answer_after_text = Some(
+                        deferred(
+                            anchored().position(point(at.right(), at.top())).child(
+                                div()
+                                    .h(at.size.height)
+                                    .flex()
+                                    .items_center()
+                                    .text_color(theme.muted_foreground)
+                                    .child(label),
+                            ),
+                        )
+                        .into_any_element(),
+                    );
+                    if self.answer_at.replace(Some(at.right())) != Some(at.right()) {
+                        // The text's end moved since the last frame: draw again where it is now.
+                        window.refresh();
+                    }
+                }
+                _ => input = input.suffix(div().text_color(theme.muted_foreground).child(label)),
+            }
+        } else {
+            self.answer_at.set(None);
         }
         div()
             .key_context(CONTEXT)
@@ -1039,6 +1072,7 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::open_settings))
+            .children(answer_after_text)
             .size_full()
             .flex()
             .flex_col()

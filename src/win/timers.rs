@@ -1,7 +1,7 @@
 //! Timers from Timer items: each one waits on its own thread and ends with a notification and
 //! a sound. Running ones show in the tray menu, where a click cancels them.
 
-use super::shell;
+use super::{shell, toasts};
 use oryx_win::duration::clock_text;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,26 +24,68 @@ pub fn start(seconds: u32, label: String) {
     let ends = Instant::now() + Duration::from_secs(u64::from(seconds));
     TIMERS.lock().unwrap().push(Timer { id, label: label.clone(), ends });
     log::info!("timer {id}: {seconds} s {label}");
+    let total = clock_text(u64::from(seconds));
     std::thread::Builder::new()
         .name("oryx-timer".into())
         .spawn(move || {
+            super::scan::init_com();
+            let name = if label.is_empty() { format!("{total} timer") } else { format!("{label} ({total})") };
+            let shown = toasts::show_timer(id, &name, &local_time_after(seconds), &total, cancel);
+            if !shown {
+                shell::toast(&format!("Timer for {total}: {label}"));
+            }
+            let mut sequence = 1;
             loop {
                 let left = ends.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                std::thread::sleep(left.min(Duration::from_millis(500)));
-                // Cancelled from the tray menu.
+                std::thread::sleep(left.min(Duration::from_secs(1)));
+                // Cancelled from the tray menu or the notification.
                 if !TIMERS.lock().unwrap().iter().any(|t| t.id == id) {
+                    toasts::remove_timer(id);
                     return;
+                }
+                if shown {
+                    let left = ends.saturating_duration_since(Instant::now());
+                    let done = 1.0 - left.as_secs_f64() / f64::from(seconds.max(1));
+                    sequence += 1;
+                    toasts::update_timer(id, done, &clock_text(left.as_secs()), sequence);
                 }
             }
             TIMERS.lock().unwrap().retain(|t| t.id != id);
+            toasts::remove_timer(id);
             let title = if label.is_empty() { "Timer done".to_string() } else { format!("{label}: time's up") };
-            shell::notify_titled(&title, &format!("{} timer finished", clock_text(u64::from(seconds))), false);
+            let text = format!("{total} timer finished");
+            if !toasts::show(&title, &text) {
+                shell::notify_titled(&title, &text, false);
+            }
             ring();
         })
         .expect("couldn't start a timer thread");
+}
+
+/// The wall-clock time `seconds` from now, like "19:35".
+fn local_time_after(seconds: u32) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    unsafe {
+        let now = windows::Win32::System::SystemInformation::GetSystemTime();
+        let mut file = FILETIME::default();
+        if SystemTimeToFileTime(&now, &mut file).is_err() {
+            return String::new();
+        }
+        let ticks =
+            ((u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime)) + u64::from(seconds) * 10_000_000;
+        let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        if FileTimeToSystemTime(&file, &mut utc).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+        {
+            return String::new();
+        }
+        format!("{}:{:02}", local.wHour, local.wMinute)
+    }
 }
 
 /// Running timers as (id, menu text), soonest first.
