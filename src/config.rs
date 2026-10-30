@@ -1,5 +1,6 @@
 //! The user config: one hand-editable JSON file. Fields Oryx doesn't know are kept as they are.
 
+use crate::deck::{DEFAULT_ROWS, Deck, DeckItem, MAX_ROWS};
 use crate::hotkey::Hotkey;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -101,6 +102,27 @@ impl Config {
         self.root.insert("pins".into(), Value::Array(pins.into_iter().map(Value::String).collect()));
         pinned
     }
+
+    /// The deck, or None when the file has none yet (a new config gets the default deck).
+    /// Items that don't parse are left out here but stay in the file until the deck is saved.
+    pub fn deck(&self) -> Option<Deck> {
+        let items = self.root.get("deck")?.as_array()?;
+        let items = items.iter().filter_map(|item| serde_json::from_value::<DeckItem>(item.clone()).ok()).collect();
+        let rows = self.root.get("rows").and_then(Value::as_u64).map_or(DEFAULT_ROWS, |r| r as usize);
+        Some(Deck { rows: rows.clamp(1, MAX_ROWS), items })
+    }
+
+    pub fn set_deck(&mut self, deck: &Deck) {
+        let items = deck.items.iter().filter_map(|item| serde_json::to_value(item).ok()).collect();
+        self.root.insert("deck".into(), Value::Array(items));
+        self.root.insert("rows".into(), Value::from(deck.rows.clamp(1, MAX_ROWS)));
+    }
+
+    /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
+    pub fn amazon(&self) -> Option<String> {
+        let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");
+        (!domain.is_empty()).then(|| domain.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +151,21 @@ mod tests {
         assert_eq!(config.pins(), ["a", "b"]);
         assert!(!config.toggle_pin("a"));
         assert_eq!(config.pins(), ["b"]);
+    }
+
+    #[test]
+    fn deck_round_trips_and_clamps_rows() {
+        let mut config = Config::parse(r#"{"rows": 9, "amazon": "amazon.it"}"#).unwrap();
+        assert_eq!(config.deck(), None);
+        assert_eq!(config.amazon().as_deref(), Some("it"));
+        let deck = crate::deck::default_deck(|_| None);
+        config.set_deck(&deck);
+        let back = config.deck().unwrap();
+        assert_eq!(back.items, deck.items);
+        assert_eq!(back.rows, 2);
+        let wide = Config::parse(r#"{"rows": 9, "deck": [{"kind": "app", "label": "A"}, 5]}"#).unwrap();
+        let wide = wide.deck().unwrap();
+        assert_eq!((wide.rows, wide.items.len()), (6, 1));
     }
 
     #[test]

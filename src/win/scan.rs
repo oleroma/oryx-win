@@ -189,15 +189,15 @@ unsafe fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconPixels> {
 /// Undoes premultiplied alpha in place. An icon with color but no alpha at all is an old
 /// opaque icon and gets full alpha; one with neither is blank (None).
 fn straighten(bgra: &mut [u8]) -> Option<()> {
-    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     if !has_alpha {
-        if bgra.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]) {
+        if bgra.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]) {
             return None;
         }
-        bgra.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         return Some(());
     }
-    for p in bgra.chunks_exact_mut(4) {
+    for p in bgra.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a != 0 && a != 255 {
             for c in &mut p[..3] {
@@ -238,8 +238,12 @@ unsafe fn package_logo(item: &IShellItem2) -> Option<IconPixels> {
     let image = image::open(best).ok()?.into_rgba8();
     let image = image::imageops::resize(&image, ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Triangle);
     let mut bgra = image.into_raw();
-    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-    bgra.chunks_exact(4).any(|p| p[3] != 0).then_some(IconPixels { width: ICON_SIZE, height: ICON_SIZE, bgra })
+    bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0).then_some(IconPixels {
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+        bgra,
+    })
 }
 
 /// Lower is better: an unplated 48 px, then other target sizes near 48, then scales near 200%.

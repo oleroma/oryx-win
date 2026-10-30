@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod config;
+pub mod deck;
 pub mod hotkey;
 pub mod icons;
 pub mod latency;
