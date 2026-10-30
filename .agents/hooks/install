@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Installs the built oryx-win.exe for the user: stops the running Oryx, copies the exe to
+# %LOCALAPPDATA%\Programs\Oryx and starts it there. Autostart then points at that copy.
+# Usage: install <version>-<commit> <path to oryx-win.exe>
+set -euo pipefail
+build_id="$1"
+exe="$2"
+[ -n "${LOCALAPPDATA:-}" ] || { echo "note: Not installed: LOCALAPPDATA isn't set (not on Windows?)."; exit 0; }
+dest="$(cygpath -u "$LOCALAPPDATA")/Programs/Oryx"
+mkdir -p "$dest"
+
+# A running exe can't be replaced, so ask the installed Oryx to quit; it waits until it's gone.
+if [ -f "$dest/oryx-win.exe" ]; then
+  "$dest/oryx-win.exe" --quit || true
+fi
+cp -f "$exe" "$dest/oryx-win.exe"
+# Started hidden, like at login; the hotkey shows it.
+# Through "start", so it lives on after this script's shell ends.
+MSYS_NO_PATHCONV=1 cmd.exe /c start "" "$(cygpath -w "$dest/oryx-win.exe")" --hidden
+echo "note: Oryx $build_id installed to $LOCALAPPDATA\\Programs\\Oryx and started in the tray."
