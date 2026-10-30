@@ -44,6 +44,9 @@ pub fn run() {
     autostart::sync(config.autostart());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+    if start == Start::Show {
+        let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
+    }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
@@ -61,13 +64,25 @@ pub fn run() {
             }
         };
         log::info!("ready in {}", oryx_win::latency::ms(started.elapsed()));
-        if start == Start::Show {
-            with_launcher(cx, window, &launcher, |l, w, cx| l.show(Instant::now(), w, cx));
-        }
+        let hwnd = launcher.read(cx).hwnd();
         let mut app = AppState { config, config_path, shell };
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
-                cx.update(|cx| app.handle(event, cx, window, &launcher));
+                // Showing is done here, between GPUI updates: the Win32 calls make Windows send
+                // GPUI's window messages synchronously, which must find GPUI's state free.
+                let shown = match event {
+                    ShellEvent::Toggle(_) if reveal::is_visible(hwnd) && reveal::is_foreground(hwnd) => {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
+                        continue;
+                    }
+                    ShellEvent::Toggle(heard) => reveal::begin_show(hwnd, launcher::INPUT_HEIGHT, heard, "hotkey"),
+                    ShellEvent::Show(heard) => reveal::begin_show(hwnd, launcher::INPUT_HEIGHT, heard, "tray or start"),
+                    event => {
+                        cx.update(|cx| app.handle(event, cx));
+                        continue;
+                    }
+                };
+                cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.finish_show(shown, w, cx)));
             }
         })
         .detach();
@@ -81,10 +96,10 @@ struct AppState {
 }
 
 impl AppState {
-    fn handle(&mut self, event: ShellEvent, cx: &mut App, window: WindowHandle<Root>, launcher: &Entity<Launcher>) {
+    fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
-            ShellEvent::Toggle(heard) => with_launcher(cx, window, launcher, |l, w, cx| l.toggle(heard, w, cx)),
-            ShellEvent::Show(heard) => with_launcher(cx, window, launcher, |l, w, cx| l.show(heard, w, cx)),
+            // Shown by the event loop.
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) => {}
             ShellEvent::OpenSettings => self.open_settings(),
             ShellEvent::SetAutostart(on) => {
                 self.config.set_autostart(on);

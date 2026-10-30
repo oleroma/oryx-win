@@ -10,14 +10,14 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme, Root, Sizable, Theme};
 use oryx_win::latency::{LatencyStats, ms};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
 actions!(oryx, [Dismiss]);
 
 const CONTEXT: &str = "Launcher";
 /// The window's height in DIPs while it shows only the input.
-const INPUT_HEIGHT: f32 = 56.0;
+pub const INPUT_HEIGHT: f32 = 56.0;
 
 pub struct Launcher {
     hwnd: isize,
@@ -75,58 +75,50 @@ impl Launcher {
         Launcher { hwnd, input, cloaked: false, stats: LatencyStats::default(), _subscriptions: subscriptions }
     }
 
-    fn hwnd(&self) -> HWND {
+    pub fn hwnd(&self) -> HWND {
         HWND(self.hwnd as _)
     }
 
-    /// The hotkey: hide when in front, otherwise show.
-    pub fn toggle(&mut self, heard: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        if reveal::is_visible(self.hwnd()) && reveal::is_foreground(self.hwnd()) {
-            self.hide(window, cx);
-        } else {
-            self.show(heard, window, cx);
-        }
-    }
-
-    pub fn show(&mut self, heard: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let hwnd = self.hwnd();
-        let was_visible = reveal::is_visible(hwnd);
-        if !was_visible {
-            reveal::set_cloaked(hwnd, true);
-            self.cloaked = true;
-            reveal::place_and_show(hwnd, INPUT_HEIGHT);
-        }
-        let in_front = reveal::bring_to_front(hwnd);
+    /// Finishes a show that `reveal::begin_show` started outside any GPUI update: focuses the
+    /// input and, when the window was shown cloaked, uncloaks it with the first frame drawn for
+    /// this show, so the old frame never flashes.
+    pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
-        if was_visible {
+        if !shown.cloaked {
             return;
         }
-        // Uncloak with the first frame drawn for this show, so the old frame never flashes.
+        self.cloaked = true;
         let this = cx.entity().downgrade();
         window.refresh();
         window.on_next_frame(move |_, cx| {
-            _ = this.update(cx, |this, _| this.uncloak(heard, in_front, "first frame"));
+            _ = this.update(cx, |this, _| this.uncloak(shown, "first frame"));
         });
         // Never stay invisible if no frame comes.
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
-            _ = this.update(cx, |this, _| this.uncloak(heard, in_front, "fallback timer"));
+            _ = this.update(cx, |this, _| this.uncloak(shown, "fallback timer"));
         })
         .detach();
     }
 
-    fn uncloak(&mut self, heard: Instant, in_front: bool, by: &str) {
+    fn uncloak(&mut self, shown: reveal::Shown, by: &str) {
         if !self.cloaked {
             return;
         }
         self.cloaked = false;
         reveal::set_cloaked(self.hwnd(), false);
-        let latency = heard.elapsed();
+        let latency = shown.heard.elapsed();
         self.stats.record(latency);
-        log::info!("show: {} to visible ({by}), focused: {in_front}; last {}", ms(latency), self.stats.summary());
+        log::info!(
+            "show ({}): {} to visible ({by}), focused: {}; last {}",
+            shown.by,
+            ms(latency),
+            shown.in_front,
+            self.stats.summary()
+        );
     }
 
-    /// Hides at once, then resets the input for the next show.
+    /// Hides, then resets the input for the next show.
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !reveal::is_visible(self.hwnd()) {
             return;

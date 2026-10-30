@@ -1,5 +1,6 @@
 //! The Win32 side of showing and hiding the launcher window, done directly for speed.
 
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -15,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
     IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    ShowWindow,
+    ShowWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 
@@ -149,8 +150,33 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
     }
 }
 
+/// Hides the window. Posted rather than sent, because it's called from inside GPUI updates,
+/// where a synchronous WM_SHOWWINDOW/WM_ACTIVATE would find GPUI's state already borrowed.
+/// It still takes effect before the next frame.
 pub fn hide(hwnd: HWND) {
-    unsafe { _ = ShowWindow(hwnd, SW_HIDE) };
+    unsafe { _ = ShowWindowAsync(hwnd, SW_HIDE) };
+}
+
+/// How a show went, for the launcher to finish it and log its latency.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub heard: Instant,
+    pub by: &'static str,
+    /// Shown cloaked from hidden; the launcher uncloaks it with the first frame.
+    pub cloaked: bool,
+    pub in_front: bool,
+}
+
+/// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
+/// update, because Windows delivers the resulting messages to GPUI's window synchronously.
+pub fn begin_show(hwnd: HWND, height: f32, heard: Instant, by: &'static str) -> Shown {
+    let cloaked = !is_visible(hwnd);
+    if cloaked {
+        set_cloaked(hwnd, true);
+        place_and_show(hwnd, height);
+    }
+    let in_front = bring_to_front(hwnd);
+    Shown { heard, by, cloaked, in_front }
 }
 
 fn class_name(hwnd: HWND) -> String {
