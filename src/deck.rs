@@ -472,6 +472,7 @@ pub const PRESETS: &[Preset] = &[
         icon: "▷",
     },
     Preset { name: "ChatGPT", aliases: &[], method: Method::Url, template: "https://chatgpt.com/?q={q}", icon: "💬" },
+    Preset { name: "Claude", aliases: &[], method: Method::Url, template: "https://claude.ai/new?q={q}", icon: "✳" },
     Preset {
         name: "Perplexity",
         aliases: &[],
@@ -546,7 +547,7 @@ pub fn amazon_domain<'a>(countries: impl IntoIterator<Item = &'a str>) -> &'stat
 /// `find_app` looks an app up by name and gives its id.
 pub fn default_deck(find_app: impl Fn(&str) -> Option<String>) -> Deck {
     let mut items = Vec::new();
-    for name in ["Google", "ChatGPT", "YouTube", "Google Translate", "Google Maps"] {
+    for name in ["Google", "ChatGPT", "Claude", "YouTube", "Google Translate", "Google Maps"] {
         items.push(link_item(name, 0));
     }
     for name in ["Amazon", "Wikipedia", "Perplexity"] {
@@ -706,7 +707,7 @@ mod tests {
     fn default_deck_adds_installed_preset_apps() {
         let deck = default_deck(|name| (name == "Notepad").then(|| "np".to_string()));
         assert_eq!(deck.items[0].label, "Google");
-        assert_eq!(deck.items[3].label, "Translate");
+        assert_eq!(deck.items[4].label, "Translate");
         assert!(deck.items.iter().any(|i| i.app == "np" && i.kind() == Some(ItemKind::App)));
         assert_eq!(deck.primary(), Some(0));
     }

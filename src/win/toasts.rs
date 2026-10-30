@@ -18,7 +18,16 @@ const GROUP: &str = "timers";
 static LIVE: Mutex<Option<HashMap<u32, ToastNotification>>> = Mutex::new(None);
 
 /// Registers Oryx's app id so Windows shows its notifications under "Oryx". Call once at start.
+/// Windows only shows notifications from an unpackaged app whose Start menu shortcut carries
+/// that id, so the shortcut gets it too (and is made when it's missing), on its own thread.
 pub fn register() {
+    std::thread::spawn(|| {
+        super::scan::init_com();
+        match stamp_shortcut() {
+            Ok(path) => log::info!("notifications: app id set on {}", path.display()),
+            Err(err) => log::warn!("notifications: couldn't set the app id on the Start menu shortcut: {err}"),
+        }
+    });
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let key = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{AUMID}"));
@@ -39,6 +48,56 @@ pub fn register() {
             log::warn!("notifications: couldn't set the app id: {err}");
         }
     }
+}
+
+fn stamp_shortcut() -> windows::core::Result<std::path::PathBuf> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToStringAlloc};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, IPersistFile, STGM_READWRITE,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let appdata =
+        std::env::var_os("APPDATA").ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let path = std::path::PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Oryx.lnk");
+    let path_w = HSTRING::from(path.as_os_str());
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        if path.exists() {
+            file.Load(&path_w, STGM_READWRITE)?;
+        } else {
+            let exe =
+                std::env::current_exe().map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+            link.SetDescription(windows::core::w!("Oryx launcher"))?;
+        }
+        let store: IPropertyStore = link.cast()?;
+        if let Ok(value) = store.GetValue(&PKEY_AppUserModel_ID)
+            && let Ok(text) = PropVariantToStringAlloc(&value)
+        {
+            let same = text.to_string().ok().as_deref() == Some(AUMID);
+            CoTaskMemFree(Some(text.0 as _));
+            if same {
+                return Ok(path);
+            }
+        }
+        // A VT_LPWSTR value; PropVariantClear frees the copied string.
+        let wide: Vec<u16> = AUMID.encode_utf16().chain(Some(0)).collect();
+        let copy = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), copy, wide.len());
+        let mut value = PROPVARIANT::default();
+        (*value.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*value.Anonymous.Anonymous).Anonymous.pwszVal = windows::core::PWSTR(copy);
+        let set = store.SetValue(&PKEY_AppUserModel_ID, &value);
+        _ = PropVariantClear(&mut value);
+        set?;
+        store.Commit()?;
+        file.Save(&path_w, true)?;
+    }
+    Ok(path)
 }
 
 fn notifier() -> windows::core::Result<ToastNotifier> {
@@ -80,6 +139,7 @@ pub fn show_timer(id: u32, title: &str, ends_at: &str, left: &str, on_cancel: fn
             Ok(())
         }))?;
         notifier()?.Show(&toast)?;
+        log::info!("notifications: timer {id} shown");
         LIVE.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, toast);
         Ok(())
     })();
