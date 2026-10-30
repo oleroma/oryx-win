@@ -13,6 +13,10 @@ pub struct Store {
     pub launches: Launches,
     /// The file's time when it was last read or written, to notice edits made by hand.
     seen: Option<SystemTime>,
+    /// Counts config changes, so a window can tell it has something new to show.
+    pub version: u64,
+    /// The installed apps as (id, name), for picking one in settings; the launcher keeps it current.
+    pub apps: Vec<(String, String)>,
 }
 
 impl Global for Store {}
@@ -20,7 +24,14 @@ impl Global for Store {}
 impl Store {
     pub fn new(config: Config, config_path: PathBuf) -> Store {
         let seen = modified(&config_path);
-        Store { config, config_path, launches: Launches::load(&paths::launches_file()), seen }
+        Store {
+            config,
+            config_path,
+            launches: Launches::load(&paths::launches_file()),
+            seen,
+            version: 0,
+            apps: Vec::new(),
+        }
     }
 
     /// Reloads the config when the file changed since Oryx last read or wrote it. Returns an
@@ -36,6 +47,9 @@ impl Store {
         let config = Config::parse(&text)?;
         let changed = config != store.config;
         store.config = config;
+        if changed {
+            store.version += 1;
+        }
         if changed {
             log::info!("config: reloaded {}", store.config_path.display());
         }
@@ -55,6 +69,7 @@ impl Store {
             log::warn!("config: couldn't save {}: {err}", store.config_path.display());
         }
         store.seen = modified(&store.config_path);
+        store.version += 1;
         result
     }
 
@@ -69,6 +84,16 @@ impl Store {
                 }
             })
             .detach();
+    }
+}
+
+/// Light or dark as the config says, following Windows unless set; for every window.
+pub fn apply_theme(window: Option<&mut gpui::Window>, cx: &mut App) {
+    use gpui_component::{Theme, ThemeMode};
+    match Store::get(cx).config.theme() {
+        "light" => Theme::change(ThemeMode::Light, window, cx),
+        "dark" => Theme::change(ThemeMode::Dark, window, cx),
+        _ => Theme::sync_system_appearance(window, cx),
     }
 }
 

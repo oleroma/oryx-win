@@ -2,7 +2,7 @@
 
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
-use super::store::Store;
+use super::store::{self, Store};
 use super::{command, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
@@ -12,7 +12,7 @@ use gpui::{
     div, img, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, Root, Sizable, Theme};
+use gpui_component::{ActiveTheme, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
@@ -94,6 +94,8 @@ pub struct Launcher {
     answer: Option<String>,
     /// Where the answer was drawn last frame, to redraw once the text's end has moved.
     answer_at: std::cell::Cell<Option<Pixels>>,
+    /// The config version last shown, to pick up changes made elsewhere.
+    config_version: u64,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -183,7 +185,7 @@ impl Launcher {
     ) -> Self {
         let hwnd = hwnd_of(window);
         reveal::round_corners(HWND(hwnd as _));
-        Theme::sync_system_appearance(Some(window), cx);
+        store::apply_theme(Some(window), cx);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -197,7 +199,7 @@ impl Launcher {
                     this.hide(window, cx);
                 }
             }),
-            cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)),
+            cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
         ];
         let loaded = cached_apps.is_some();
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
@@ -216,6 +218,7 @@ impl Launcher {
             rows: Vec::new(),
             answer: None,
             answer_at: Default::default(),
+            config_version: 0,
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -235,6 +238,8 @@ impl Launcher {
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
+        this.publish_apps(cx);
+        this.config_version = Store::get(cx).version;
         this.refresh_results(window, cx);
         this
     }
@@ -294,6 +299,7 @@ impl Launcher {
                     self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
                     let settings = std::mem::take(&mut self.catalog.settings);
                     self.catalog = Catalog::with_settings(apps, settings);
+                    self.publish_apps(cx);
                     self.loaded = true;
                     self.load_deck(cx);
                 }
@@ -306,6 +312,14 @@ impl Launcher {
         if std::mem::take(&mut self.submit_when_loaded) {
             self.submit(window, cx);
         }
+    }
+
+    /// The app list for the settings window's app pickers.
+    fn publish_apps(&self, cx: &mut App) {
+        let mut apps: Vec<(String, String)> =
+            self.catalog.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+        apps.sort_by_key(|(_, name)| name.to_lowercase());
+        cx.global_mut::<Store>().apps = apps;
     }
 
     fn query(&self, cx: &App) -> String {
@@ -645,10 +659,11 @@ impl Launcher {
         self.show_status(message, window, cx);
     }
 
-    fn edit_item(&mut self, _index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // The item editor comes with the settings window; until then it's the config file.
+    /// Right-click on a deck item: its editor in the settings window.
+    fn edit_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.deck.items.get(index).map(|item| item.id.clone());
         self.hide(window, cx);
-        super::open_settings(cx);
+        super::settings_window::open(id, cx);
     }
 
     /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
@@ -754,21 +769,22 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
-        match Store::reload_if_changed(cx) {
-            Ok(true) => {
-                let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
-                if settings.len() != self.catalog.settings.len() {
-                    let apps = std::mem::take(&mut self.catalog.apps);
-                    self.catalog = Catalog::with_settings(apps, settings);
-                }
-                self.load_deck(cx);
-                self.refresh_results(window, cx);
+        if let Err(error) = Store::reload_if_changed(cx) {
+            log::warn!("config: the edited file doesn't parse: {error}");
+            self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
+        }
+        // Changed by hand or in the settings window since the last show.
+        let version = Store::get(cx).version;
+        if version != self.config_version {
+            self.config_version = version;
+            let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
+            if settings.len() != self.catalog.settings.len() {
+                let apps = std::mem::take(&mut self.catalog.apps);
+                self.catalog = Catalog::with_settings(apps, settings);
             }
-            Ok(false) => {}
-            Err(error) => {
-                log::warn!("config: the edited file doesn't parse: {error}");
-                self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
-            }
+            self.load_deck(cx);
+            store::apply_theme(Some(window), cx);
+            self.refresh_results(window, cx);
         }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));

@@ -21,6 +21,18 @@ impl Shell {
         }
     }
 
+    /// The name the config keeps.
+    pub fn key(self) -> &'static str {
+        match self {
+            Shell::Pwsh => "pwsh",
+            Shell::PowerShell => "powershell",
+            Shell::Cmd => "cmd",
+            Shell::Wsl => "wsl",
+        }
+    }
+
+    pub const ALL: [Shell; 4] = [Shell::Pwsh, Shell::PowerShell, Shell::Cmd, Shell::Wsl];
+
     /// The name the hint and notifications use.
     pub fn label(self) -> &'static str {
         match self {

@@ -11,6 +11,7 @@ mod logger;
 mod paths;
 mod reveal;
 mod scan;
+mod settings_window;
 mod shell;
 mod store;
 mod suggest;
@@ -77,6 +78,7 @@ pub fn run() {
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         gpui_component::init(cx);
         cx.set_global(Store::new(config, config_path));
+        cx.set_global(shell);
         let (window, launcher) = match Launcher::open(cached_apps, cached_icons, cx) {
             Ok(opened) => opened,
             Err(err) => {
@@ -171,13 +173,9 @@ impl AppState {
     }
 }
 
-/// Until the settings window exists, settings means the config file in the default editor.
+/// Opens the settings window, or brings it to front.
 pub fn open_settings(cx: &mut App) {
-    let store = Store::get(cx);
-    if !store.config_path.exists() {
-        Store::update_config(cx, |_| {});
-    }
-    open_path(&Store::get(cx).config_path);
+    settings_window::open(None, cx);
 }
 
 fn with_launcher(
@@ -193,7 +191,7 @@ fn with_launcher(
 }
 
 /// Opens a file with its default app, without blocking the UI thread.
-fn open_path(path: &std::path::Path) {
+pub fn open_path(path: &std::path::Path) {
     let path = path.to_owned();
     std::thread::spawn(move || {
         use windows::Win32::UI::Shell::ShellExecuteW;

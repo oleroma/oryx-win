@@ -1,0 +1,646 @@
+//! The settings window: Oryx's options and the deck editor. Every change is saved at once.
+
+use super::shell::{Shell, ShellEvent};
+use super::store::{self, Store};
+use super::{autostart, paths};
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Context, Global, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, px, size,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
+use oryx_win::config::Config;
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::hotkey::Hotkey;
+use oryx_win::shellcmd::Shell as CommandShell;
+
+/// The open settings window, so a second open brings it to front.
+struct OpenWindow(WindowHandle<Root>);
+
+impl Global for OpenWindow {}
+
+/// Opens the settings window, or brings it to front; `item` opens that deck item's editor.
+pub fn open(item: Option<String>, cx: &mut App) {
+    if let Some(OpenWindow(handle)) = cx.try_global::<OpenWindow>() {
+        let handle = *handle;
+        let shown = handle.update(cx, |root, window, cx| {
+            if let Some(view) = root.view().clone().downcast::<SettingsWindow>().ok()
+                && item.is_some()
+            {
+                view.update(cx, |view, cx| {
+                    view.selected = item.clone();
+                    cx.notify();
+                });
+            }
+            window.activate_window();
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(900.0), px(660.0)), cx))),
+        titlebar: Some(TitlebarOptions { title: Some("Oryx settings".into()), ..Default::default() }),
+        focus: true,
+        show: true,
+        kind: WindowKind::Normal,
+        app_id: Some("Oryx".into()),
+        ..Default::default()
+    };
+    match cx.open_window(options, |window, cx| {
+        store::apply_theme(Some(window), cx);
+        let view = cx.new(|cx| SettingsWindow::new(item, window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
+    }) {
+        Ok(handle) => cx.set_global(OpenWindow(handle)),
+        Err(err) => log::warn!("settings: couldn't open the window: {err:#}"),
+    }
+}
+
+pub struct SettingsWindow {
+    /// The deck item being edited, by id.
+    selected: Option<String>,
+    /// The hotkey as typed so far; saved once it reads as a hotkey.
+    hotkey_draft: String,
+}
+
+impl SettingsWindow {
+    fn new(selected: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)).detach();
+        SettingsWindow { selected, hotkey_draft: Store::get(cx).config.hotkey_text() }
+    }
+}
+
+/// Saves a config change and redraws the windows that show it.
+fn save(cx: &mut App, f: impl FnOnce(&mut Config)) {
+    Store::update_config(cx, f);
+    cx.refresh_windows();
+}
+
+/// The deck as saved, or the default one when the config has none yet.
+fn current_deck(cx: &App) -> Deck {
+    let store = Store::get(cx);
+    store.config.deck().unwrap_or_else(|| default_deck(cx))
+}
+
+fn default_deck(cx: &App) -> Deck {
+    let apps = &Store::get(cx).apps;
+    deck::default_deck(|name| apps.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(id, _)| id.clone()))
+}
+
+fn save_deck(cx: &mut App, deck: &Deck) {
+    save(cx, |config| config.set_deck(deck));
+}
+
+type View = WeakEntity<SettingsWindow>;
+
+fn selected(view: &View, cx: &App) -> Option<String> {
+    view.upgrade().and_then(|view| view.read(cx).selected.clone())
+}
+
+fn select(view: &View, id: Option<String>, cx: &mut App) {
+    if let Some(view) = view.upgrade() {
+        view.update(cx, |view, cx| {
+            view.selected = id;
+            cx.notify();
+        });
+    }
+}
+
+/// A field of the selected item, for showing in the editor.
+fn item_value(view: &View, cx: &App, get: impl Fn(&DeckItem) -> String) -> SharedString {
+    let Some(id) = selected(view, cx) else { return SharedString::default() };
+    current_deck(cx).items.iter().find(|item| item.id == id).map(|item| get(item).into()).unwrap_or_default()
+}
+
+/// Changes the selected item and saves the deck.
+fn edit_selected(view: &View, cx: &mut App, change: impl FnOnce(&mut DeckItem)) {
+    let Some(id) = selected(view, cx) else { return };
+    let mut deck = current_deck(cx);
+    if let Some(item) = deck.items.iter_mut().find(|item| item.id == id) {
+        change(item);
+        save_deck(cx, &deck);
+    }
+}
+
+fn options<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(SharedString, SharedString)> {
+    pairs
+        .into_iter()
+        .map(|(value, label)| (SharedString::from(value.to_string()), SharedString::from(label.to_string())))
+        .collect()
+}
+
+fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'static str) -> SettingItem {
+    SettingItem::new(
+        title.to_string(),
+        SettingField::switch(
+            move |cx: &App| get(&Store::get(cx).config),
+            move |on, cx: &mut App| save(cx, |config| config.set_flag(key, on)),
+        ),
+    )
+    .description(description.to_string())
+}
+
+fn button_item(id: &'static str, label: &'static str, on_click: fn(&mut App)) -> Button {
+    Button::new(id).label(label).small().outline().on_click(move |_, _, cx| on_click(cx))
+}
+
+impl SettingsWindow {
+    fn general_page(&self, view: &View) -> SettingPage {
+        let draft = view.clone();
+        let typed = view.clone();
+        let hotkey = SettingItem::new(
+            "Hotkey",
+            SettingField::input(
+                move |cx: &App| draft.upgrade().map(|v| v.read(cx).hotkey_draft.clone().into()).unwrap_or_default(),
+                move |text: SharedString, cx: &mut App| {
+                    if let Some(view) = typed.upgrade() {
+                        view.update(cx, |view, _| view.hotkey_draft = text.to_string());
+                    }
+                    if let Some(hotkey) = Hotkey::parse(&text)
+                        && hotkey != Store::get(cx).config.hotkey()
+                    {
+                        save(cx, |config| config.set_hotkey_text(&text));
+                        cx.global::<Shell>().set_hotkey(hotkey);
+                        log::info!("settings: hotkey is now {hotkey}");
+                    }
+                },
+            ),
+        )
+        .description(
+            "Shows the launcher. Type it like Alt+Space or Ctrl+Shift+K; it applies as soon as it reads as one.",
+        );
+        let login = SettingItem::new(
+            "Start at login",
+            SettingField::switch(
+                |cx: &App| Store::get(cx).config.autostart(),
+                |on, cx: &mut App| {
+                    save(cx, |config| config.set_autostart(on));
+                    autostart::sync(on);
+                    cx.global::<Shell>().set_autostart_checked(on);
+                },
+            ),
+        )
+        .description("Starts Oryx hidden in the tray when you sign in.");
+        let mut shells = vec![("", "Automatic: PowerShell 7, else Windows PowerShell")];
+        shells.extend(CommandShell::ALL.iter().map(|s| (s.key(), s.label())));
+        let shell = SettingItem::new(
+            "Shell",
+            SettingField::dropdown(
+                options(shells),
+                |cx: &App| Store::get(cx).config.shell().map(|s| s.key()).unwrap_or_default().into(),
+                |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("shell", &value)),
+            ),
+        )
+        .description("Runs !commands and Terminal items.");
+        let stores: Vec<(String, String)> = std::iter::once((String::new(), "From your Windows region".to_string()))
+            .chain(deck::amazon_stores().into_iter().map(|d| (d.to_string(), format!("amazon.{d}"))))
+            .collect();
+        let amazon = SettingItem::new(
+            "Amazon store",
+            SettingField::scrollable_dropdown(
+                stores.iter().map(|(v, l)| (v.clone().into(), l.clone().into())).collect(),
+                |cx: &App| Store::get(cx).config.amazon().unwrap_or_default().into(),
+                |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("amazon", &value)),
+            ),
+        )
+        .description("Where Amazon searches go.");
+        SettingPage::new("General").group(SettingGroup::new().items([hotkey, login, shell, amazon]))
+    }
+
+    fn search_page(&self) -> SettingPage {
+        let rescan = SettingItem::new(
+            "Apps",
+            SettingField::render(|_, _, _| {
+                button_item("rescan", "Rescan apps", |_| super::shell::send(ShellEvent::Rescan))
+            }),
+        )
+        .description("Oryx looks for new apps by itself; this looks now.");
+        SettingPage::new("Search").group(SettingGroup::new().items([
+            switch(
+                "Shortcuts",
+                "Lock, Sleep, Play/Pause, volume and other Windows buttons as matches.",
+                Config::shortcuts,
+                "shortcuts",
+            ),
+            switch(
+                "Search suggestions",
+                "Google's suggestions under the matches. This sends what you type to Google.",
+                Config::suggestions,
+                "suggestions",
+            ),
+            switch(
+                "Suggestions only when nothing matches",
+                "Keeps suggestions out of the way while apps match.",
+                Config::suggestions_when_no_match,
+                "suggestionsWhenNoMatch",
+            ),
+            switch(
+                "\"Search Settings for\" row",
+                "A row that copies the text and opens Settings, to paste into its search box.",
+                Config::settings_search_row,
+                "settingsSearchRow",
+            ),
+            rescan,
+        ]))
+    }
+
+    fn look_page(&self) -> SettingPage {
+        let theme = SettingItem::new(
+            "Theme",
+            SettingField::dropdown(
+                options([("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")]),
+                |cx: &App| Store::get(cx).config.theme().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("theme", if value == "system" { "" } else { &value }));
+                    store::apply_theme(None, cx);
+                    cx.refresh_windows();
+                },
+            ),
+        );
+        SettingPage::new("Look").group(SettingGroup::new().items([theme]))
+    }
+
+    fn files_page(&self) -> SettingPage {
+        let buttons = SettingItem::render(|_, _, _| {
+            h_flex()
+                .gap_2()
+                .child(button_item("config-file", "Open the settings file", |cx| {
+                    super::open_path(&Store::get(cx).config_path.clone())
+                }))
+                .child(button_item("config-folder", "Open the settings folder", |_| {
+                    super::open_path(&paths::config_dir())
+                }))
+                .child(button_item("logs-folder", "Open the logs folder", |_| super::open_path(&paths::log_dir())))
+        });
+        SettingPage::new("Files").group(
+            SettingGroup::new()
+                .description("Settings live in one JSON file; changes made there by hand show up the next time the launcher opens.")
+                .item(buttons),
+        )
+    }
+
+    fn deck_page(&self, view: &View, cx: &App) -> SettingPage {
+        let rows = SettingItem::new(
+            "Rows",
+            SettingField::dropdown(
+                options(
+                    (1..=deck::MAX_ROWS)
+                        .map(|n| (["1", "2", "3", "4", "5", "6"][n - 1], ["1", "2", "3", "4", "5", "6"][n - 1])),
+                ),
+                |cx: &App| current_deck(cx).rows.to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    let mut deck = current_deck(cx);
+                    deck.set_rows(value.parse().unwrap_or(deck::DEFAULT_ROWS));
+                    save_deck(cx, &deck);
+                },
+            ),
+        );
+        let list_view = view.clone();
+        let list = SettingItem::render(move |_, _, cx| deck_list(&list_view, cx));
+        let add_view = view.clone();
+        let reset_view = view.clone();
+        let footer = SettingItem::render(move |_, _, _| {
+            let add_view = add_view.clone();
+            let reset_view = reset_view.clone();
+            h_flex()
+                .gap_2()
+                .child(Button::new("add-item").label("Add item").small().primary().on_click(move |_, _, cx| {
+                    let mut deck = current_deck(cx);
+                    let mut item = DeckItem::new(ItemKind::Link, "New link");
+                    item.template = "https://www.google.com/search?q={q}".into();
+                    item.row = deck.rows.max(1) - 1;
+                    let id = item.id.clone();
+                    deck.items.push(item);
+                    save_deck(cx, &deck);
+                    select(&add_view, Some(id), cx);
+                }))
+                .child(Button::new("reset-deck").label("Reset to the default deck").small().outline().on_click(
+                    move |_, _, cx| {
+                        let deck = default_deck(cx);
+                        save_deck(cx, &deck);
+                        select(&reset_view, None, cx);
+                    },
+                ))
+        });
+        let mut page = SettingPage::new("Deck").group(SettingGroup::new().items([rows]));
+        page = page.group(
+            SettingGroup::new()
+                .title("Items")
+                .description(
+                    "Row by row, left to right. The first item that takes text gets it when nothing else matches.",
+                )
+                .items([list, footer]),
+        );
+        if let Some(editor) = self.item_editor(view, cx) {
+            page = page.group(editor);
+        }
+        page
+    }
+
+    fn item_editor(&self, view: &View, cx: &App) -> Option<SettingGroup> {
+        let id = self.selected.clone()?;
+        let item = current_deck(cx).items.into_iter().find(|item| item.id == id)?;
+        let kind = item.kind();
+        let mut items = Vec::new();
+        let kinds: Vec<(&str, &str)> = ItemKind::ALL.iter().map(|k| (k.name(), kind_label(*k))).collect();
+        let v = view.clone();
+        items.push(SettingItem::new(
+            "Type",
+            SettingField::dropdown(options(kinds), move |cx: &App| item_value(&v, cx, |item| item.kind.clone()), {
+                let v = view.clone();
+                move |value: SharedString, cx: &mut App| edit_selected(&v, cx, |item| item.kind = value.to_string())
+            }),
+        ));
+        // Inputs keep their place whatever the type, so each one always edits the same field.
+        items.push(text_field(
+            view,
+            "Name",
+            "Shown under the icon.",
+            |item| item.label.clone(),
+            |item, text| item.label = text,
+        ));
+        items.push(text_field(
+            view,
+            "Icon",
+            "A letter or emoji. Empty uses the app's or the website's icon.",
+            |item| item.icon.clone(),
+            |item, text| item.icon = text,
+        ));
+        if let Some((title, description)) = kind.and_then(template_help) {
+            items.push(text_field(
+                view,
+                title,
+                description,
+                |item| item.template.clone(),
+                |item, text| item.template = text,
+            ));
+        }
+        match kind {
+            Some(ItemKind::App) => {
+                let apps: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "Pick an app".into()))
+                        .chain(Store::get(cx).apps.iter().map(|(id, name)| (id.clone().into(), name.clone().into())))
+                        .collect();
+                items.push(pick(view, "App", "Text goes in through the link or command line above when there is one; otherwise it's copied and the app opens.", apps, |item| item.app.clone(), |item, value| {
+                    item.app = value
+                }));
+            }
+            Some(ItemKind::Text) => {
+                items.push(pick(
+                    view,
+                    "Then",
+                    "What happens to the text.",
+                    options([
+                        (deck::THEN_COPY, "Copy it"),
+                        (deck::THEN_SHARE, "Share it"),
+                        (deck::THEN_OPEN, "Open it as a link"),
+                    ]),
+                    |item| item.then.clone(),
+                    |item, value| item.then = value,
+                ));
+                items.push(pick(
+                    view,
+                    "Typed text joins with",
+                    "How what you type is added to the saved text.",
+                    options([("", "A space"), (deck::SEP_NEWLINE, "A new line"), (deck::SEP_NONE, "Nothing")]),
+                    |item| item.sep.clone(),
+                    |item, value| item.sep = value,
+                ));
+            }
+            Some(ItemKind::Terminal) => {
+                let mut shells = vec![("", "The shell from General")];
+                shells.extend(CommandShell::ALL.iter().map(|s| (s.key(), s.label())));
+                items.push(pick(
+                    view,
+                    "Shell",
+                    "",
+                    options(shells),
+                    |item| item.app.clone(),
+                    |item, value| item.app = value,
+                ));
+            }
+            Some(ItemKind::Settings) => {
+                let pages: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "Settings home".into()))
+                        .chain(
+                            oryx_win::settings::PAGES
+                                .iter()
+                                .filter(|p| p.open.starts_with("ms-settings:"))
+                                .map(|p| (p.open.into(), p.name.into())),
+                        )
+                        .collect();
+                items.push(pick(
+                    view,
+                    "Page",
+                    "",
+                    pages,
+                    |item| item.template.clone(),
+                    |item, value| item.template = value,
+                ));
+            }
+            _ => {}
+        }
+        let v = view.clone();
+        items.push(SettingItem::render(move |_, _, _| {
+            let v = v.clone();
+            h_flex().gap_2().child(
+                Button::new("done-item").label("Done").small().outline().on_click(move |_, _, cx| select(&v, None, cx)),
+            )
+        }));
+        Some(SettingGroup::new().title(format!("Edit \"{}\"", item.label)).items(items))
+    }
+}
+
+fn kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::App => "App",
+        ItemKind::Terminal => "Terminal command",
+        ItemKind::Link => "Link",
+        ItemKind::Copy => "Copy",
+        ItemKind::Share => "Share",
+        ItemKind::Text => "Saved text",
+        ItemKind::Timer => "Timer",
+        ItemKind::Settings => "Settings page",
+        ItemKind::Screenshot => "Screenshot",
+    }
+}
+
+/// The template's name and help for each type that has one.
+fn template_help(kind: ItemKind) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        ItemKind::Link => ("Link", "{q} is where the typed text goes; {amazon} is your Amazon store's domain."),
+        ItemKind::App => {
+            ("Link or command line", "Optional: a link like spotify:search:{q}, or arguments like -search \"{q}\".")
+        }
+        ItemKind::Copy => ("Text", "What's copied; {q} is the typed text. Empty copies just the typed text."),
+        ItemKind::Share => ("Text", "What's shared; {q} is the typed text. Empty shares just the typed text."),
+        ItemKind::Text => ("Saved text", "Typed text is added to it, or goes where {q} is."),
+        ItemKind::Timer => ("Length", "Used when nothing is typed, like 5m or 1h30m."),
+        ItemKind::Terminal => ("Command", "Runs with the typed text added, or where {q} is. Empty runs what's typed."),
+        ItemKind::Settings | ItemKind::Screenshot => return None,
+    })
+}
+
+fn text_field(
+    view: &View,
+    title: &'static str,
+    description: &'static str,
+    get: fn(&DeckItem) -> String,
+    set: fn(&mut DeckItem, String),
+) -> SettingItem {
+    let (read, write) = (view.clone(), view.clone());
+    SettingItem::new(
+        title,
+        SettingField::input(
+            move |cx: &App| item_value(&read, cx, get),
+            move |text: SharedString, cx: &mut App| edit_selected(&write, cx, |item| set(item, text.to_string())),
+        ),
+    )
+    .description(description)
+}
+
+fn pick(
+    view: &View,
+    title: &'static str,
+    description: &'static str,
+    choices: Vec<(SharedString, SharedString)>,
+    get: fn(&DeckItem) -> String,
+    set: fn(&mut DeckItem, String),
+) -> SettingItem {
+    let (read, write) = (view.clone(), view.clone());
+    let item = SettingItem::new(
+        title,
+        SettingField::scrollable_dropdown(
+            choices,
+            move |cx: &App| item_value(&read, cx, get),
+            move |value: SharedString, cx: &mut App| edit_selected(&write, cx, |item| set(item, value.to_string())),
+        ),
+    );
+    if description.is_empty() { item } else { item.description(description) }
+}
+
+/// The deck's items row by row, each with buttons to move, edit, copy or remove it.
+fn deck_list(view: &View, cx: &App) -> gpui::AnyElement {
+    let deck = current_deck(cx);
+    let chosen = selected(view, cx);
+    let theme = cx.theme().clone();
+    let rows = deck.rows();
+    let last_row = rows.len() - 1;
+    v_flex()
+        .w_full()
+        .gap_1()
+        .children(rows.into_iter().enumerate().flat_map(|(row, indexes)| {
+            let heading = div().pt_2().text_sm().text_color(theme.muted_foreground).child(format!("Row {}", row + 1));
+            let empty = indexes
+                .is_empty()
+                .then(|| div().text_sm().text_color(theme.muted_foreground).child("Empty").into_any_element());
+            let theme = theme.clone();
+            let deck = &deck;
+            let chosen = chosen.clone();
+            std::iter::once(heading.into_any_element()).chain(empty).chain(indexes.into_iter().map(move |index| {
+                let item = &deck.items[index];
+                let id = item.id.clone();
+                let on = chosen.as_deref() == Some(id.as_str());
+                let kind = item.kind().map(kind_label).unwrap_or("Unknown type");
+                let icon = if item.icon.is_empty() {
+                    item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+                } else {
+                    item.icon.clone()
+                };
+                let act = |name: &'static str, label: &'static str, f: fn(&mut Deck, usize) -> Option<usize>| {
+                    let id = id.clone();
+                    Button::new(SharedString::from(format!("{name}-{id}"))).label(label).xsmall().ghost().on_click(
+                        move |_, _, cx| {
+                            let mut deck = current_deck(cx);
+                            if let Some(index) = deck.items.iter().position(|item| item.id == id) {
+                                f(&mut deck, index);
+                                save_deck(cx, &deck);
+                            }
+                        },
+                    )
+                };
+                let edit_view = view.clone();
+                let edit_id = id.clone();
+                let remove_view = view.clone();
+                let remove_id = id.clone();
+                h_flex()
+                    .id(SharedString::from(format!("deck-row-{id}")))
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .when(on, |row| row.bg(theme.accent))
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .bg(theme.border)
+                            .text_sm()
+                            .child(icon),
+                    )
+                    .child(div().w(px(180.0)).truncate().child(item.label.clone()))
+                    .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child(kind))
+                    .child(act("left", "←", |deck, i| deck.shift(i, -1)))
+                    .child(act("right", "→", |deck, i| deck.shift(i, 1)))
+                    .when(row > 0, |r| {
+                        r.child(act("up", "↑", |deck, i| {
+                            Some(deck.move_to_row(i, deck.items[i].row.saturating_sub(1)))
+                        }))
+                    })
+                    .when(row < last_row, |r| {
+                        r.child(act("down", "↓", |deck, i| Some(deck.move_to_row(i, deck.items[i].row + 1))))
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("edit-{id}")))
+                            .label("Edit")
+                            .xsmall()
+                            .outline()
+                            .on_click(move |_, _, cx| select(&edit_view, Some(edit_id.clone()), cx)),
+                    )
+                    .child(act("copy", "Copy", |deck, i| Some(deck.duplicate(i))))
+                    .child(
+                        Button::new(SharedString::from(format!("remove-{id}")))
+                            .label("Remove")
+                            .xsmall()
+                            .ghost()
+                            .on_click(move |_, _, cx| {
+                                let mut deck = current_deck(cx);
+                                deck.items.retain(|item| item.id != remove_id);
+                                save_deck(cx, &deck);
+                                if selected(&remove_view, cx).as_deref() == Some(remove_id.as_str()) {
+                                    select(&remove_view, None, cx);
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            }))
+        }))
+        .into_any_element()
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        // The deck first: it's what settings are opened for most, and right-click on an item lands there.
+        let pages = [
+            self.deck_page(&view, cx),
+            self.general_page(&view),
+            self.search_page(),
+            self.look_page(),
+            self.files_page(),
+        ];
+        div()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(Settings::new("oryx-settings").sidebar_width(px(200.0)).pages(pages))
+    }
+}

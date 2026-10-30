@@ -74,6 +74,33 @@ impl Config {
         Hotkey::parse(&self.hotkey_text()).unwrap_or_else(|| Hotkey::parse(Hotkey::DEFAULT).unwrap())
     }
 
+    pub fn set_hotkey_text(&mut self, text: &str) {
+        self.root.insert("hotkey".into(), Value::from(text.trim()));
+    }
+
+    /// Sets a true/false setting such as "suggestions" or "shortcuts".
+    pub fn set_flag(&mut self, key: &str, on: bool) {
+        self.root.insert(key.into(), Value::Bool(on));
+    }
+
+    /// Sets a text setting such as "shell" or "amazon"; empty removes it, so the default applies.
+    pub fn set_text(&mut self, key: &str, value: &str) {
+        if value.trim().is_empty() {
+            self.root.remove(key);
+        } else {
+            self.root.insert(key.into(), Value::from(value.trim()));
+        }
+    }
+
+    /// Light or dark: "light", "dark", or "system" (the default) to follow Windows.
+    pub fn theme(&self) -> &str {
+        match self.root.get("theme").and_then(Value::as_str) {
+            Some("light") => "light",
+            Some("dark") => "dark",
+            _ => "system",
+        }
+    }
+
     /// Whether Oryx starts hidden at login. On by default.
     pub fn autostart(&self) -> bool {
         self.root.get("autostart").and_then(Value::as_bool).unwrap_or(true)
