@@ -107,6 +107,10 @@ pub struct DeckItem {
     /// Text items: how typed text joins the saved text: empty adds a space, `newline`, `none`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sep: String,
+    /// App and Text items that paste: press Ctrl+N first, so the
+    /// text lands in a new tab or document. Unset follows the app's default ([fresh_by_default]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -455,6 +459,12 @@ pub const PRESETS: &[Preset] = &[
     Preset { name: "Visual Studio Code", aliases: &["vs code", "code"], method: Method::Paste, template: "", icon: "" },
 ];
 
+/// Apps that paste into a new tab unless the item says otherwise: editors whose open window
+/// holds the user's other text.
+pub fn fresh_by_default(app_name: &str) -> bool {
+    fold(app_name.trim()) == "notepad"
+}
+
 /// Presets that are web searches, offered as Link items.
 pub fn web_presets() -> impl Iterator<Item = &'static Preset> {
     PRESETS.iter().filter(|p| p.method == Method::Url)
@@ -609,6 +619,7 @@ mod tests {
         let amazon = app_handoffs(&app, "Amazon", "it", "usb c")[0].value.clone();
         assert_eq!(amazon, "https://www.amazon.it/s?k=usb%20c");
         assert_eq!(app_handoffs(&app, "Notepad", "it", "hi")[0].method, Method::Paste);
+        assert!(fresh_by_default("Notepad") && !fresh_by_default("Notepad++"));
         let everything = app_handoffs(&app, "Everything", "it", "my \"file\"")[0].clone();
         assert_eq!(everything, Handoff { method: Method::Args, value: "-search \"my \\\"file\\\"\"".into() });
         let custom = DeckItem { template: "--new {q}".into(), ..app.clone() };

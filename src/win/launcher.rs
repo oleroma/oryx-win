@@ -413,7 +413,8 @@ impl Launcher {
                     Job::Open(app.open.clone())
                 } else {
                     let handoffs = deck::app_handoffs(&item, &app.name, &amazon, &text);
-                    Job::App { target: Target::of(&app), text, handoffs }
+                    let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
+                    Job::App { target: Target::of(&app), text, handoffs, fresh }
                 }
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
@@ -445,7 +446,8 @@ impl Launcher {
                                 deck::Handoff { method: Method::Paste, value: String::new() },
                                 deck::Handoff { method: Method::Copy, value: String::new() },
                             ];
-                            Job::App { target: Target::of(&app), text: value, handoffs }
+                            let fresh = item.fresh.unwrap_or_else(|| deck::fresh_by_default(&app.name));
+                            Job::App { target: Target::of(&app), text: value, handoffs, fresh }
                         }
                     }
                     _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),

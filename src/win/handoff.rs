@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_N, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
@@ -59,7 +59,9 @@ pub enum Job {
     /// Copies the text and says so.
     Copy(String),
     /// Hands the text to an app, trying each handoff in turn.
-    App { target: Target, text: String, handoffs: Vec<Handoff> },
+    /// `fresh` presses Ctrl+N before pasting, for a new tab or document: Notepad also reopens
+    /// the last session's tabs when it starts.
+    App { target: Target, text: String, handoffs: Vec<Handoff>, fresh: bool },
 }
 
 static WORKER: OnceLock<Sender<(Job, isize)>> = OnceLock::new();
@@ -115,7 +117,7 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                 toast("Couldn't copy: another app holds the clipboard");
             }
         }
-        Job::App { target, text, handoffs } => {
+        Job::App { target, text, handoffs, fresh } => {
             for handoff in handoffs {
                 let started = Instant::now();
                 let result = match handoff.method {
@@ -124,7 +126,7 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                         Some(exe) => shell_open(exe, Some(&handoff.value)).map_err(|e| e.message()),
                         None => Err("its program isn't known".into()),
                     },
-                    Method::Paste => paste(&target, &text, launcher, owner),
+                    Method::Paste => paste(&target, &text, fresh, launcher, owner),
                     Method::Copy => {
                         let copied = copy(owner, &text);
                         let opened = shell_open(&target.open, None);
@@ -176,7 +178,7 @@ fn shell_open(file: &str, params: Option<&str>) -> windows::core::Result<()> {
 
 /// Brings the app to front (starting it when none of its windows is open), waits until its
 /// window is really in front and the hotkey's keys are up, then pastes with Ctrl+V.
-fn paste(target: &Target, text: &str, launcher: HWND, owner: HWND) -> Result<(), String> {
+fn paste(target: &Target, text: &str, fresh: bool, launcher: HWND, owner: HWND) -> Result<(), String> {
     wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
     let before = unsafe { GetForegroundWindow() };
     let (window, started) = match find_window(target) {
@@ -215,10 +217,15 @@ fn paste(target: &Target, text: &str, launcher: HWND, owner: HWND) -> Result<(),
     if unsafe { GetForegroundWindow() } != window && !matches(unsafe { GetForegroundWindow() }, target) {
         return Err("another window came to front".into());
     }
+    if fresh {
+        press_ctrl(VK_N);
+        // Give the new tab or document a moment to take focus.
+        std::thread::sleep(Duration::from_millis(400));
+    }
     if !copy(owner, text) {
         return Err("another app holds the clipboard".into());
     }
-    press_ctrl_v();
+    press_ctrl(VK_V);
     Ok(())
 }
 
@@ -242,8 +249,8 @@ fn modifiers_up() -> bool {
         .all(|&key| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 == 0)
 }
 
-/// Presses Ctrl+V and always lets go of both keys.
-fn press_ctrl_v() {
+/// Presses Ctrl plus `letter` and always lets go of both keys.
+fn press_ctrl(letter: VIRTUAL_KEY) {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -254,11 +261,11 @@ fn press_ctrl_v() {
             },
         },
     };
-    let inputs = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+    let inputs = [key(VK_CONTROL, false), key(letter, false), key(letter, true), key(VK_CONTROL, true)];
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         log::warn!("paste: only {sent} of 4 key events went through; releasing the keys");
-        unsafe { SendInput(&[key(VK_V, true), key(VK_CONTROL, true)], size_of::<INPUT>() as i32) };
+        unsafe { SendInput(&[key(letter, true), key(VK_CONTROL, true)], size_of::<INPUT>() as i32) };
     }
 }
 
