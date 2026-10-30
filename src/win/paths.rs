@@ -13,7 +13,24 @@ pub fn config_file() -> PathBuf {
 
 /// `%LOCALAPPDATA%\Oryx\logs`: logs stay on this PC.
 pub fn log_dir() -> PathBuf {
-    known_dir("LOCALAPPDATA").join("Oryx").join("logs")
+    local_dir().join("logs")
+}
+
+/// `%LOCALAPPDATA%\Oryx`: caches and usage, which stay on this PC.
+fn local_dir() -> PathBuf {
+    known_dir("LOCALAPPDATA").join("Oryx")
+}
+
+pub fn apps_cache() -> PathBuf {
+    local_dir().join("cache").join("apps.json")
+}
+
+pub fn icons_cache() -> PathBuf {
+    local_dir().join("cache").join("icons.bin")
+}
+
+pub fn launches_file() -> PathBuf {
+    local_dir().join("launches.json")
 }
 
 fn known_dir(var: &str) -> PathBuf {

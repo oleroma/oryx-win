@@ -81,6 +81,26 @@ impl Config {
     pub fn set_autostart(&mut self, on: bool) {
         self.root.insert("autostart".into(), Value::Bool(on));
     }
+
+    /// Pinned app and Settings page ids, in the order they show with nothing typed.
+    pub fn pins(&self) -> Vec<String> {
+        let pins = self.root.get("pins").and_then(Value::as_array);
+        pins.map(|p| p.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    }
+
+    /// Pins `id`, or unpins it when pinned. Returns whether it's pinned now.
+    pub fn toggle_pin(&mut self, id: &str) -> bool {
+        let mut pins = self.pins();
+        let pinned = if let Some(at) = pins.iter().position(|p| p == id) {
+            pins.remove(at);
+            false
+        } else {
+            pins.push(id.to_string());
+            true
+        };
+        self.root.insert("pins".into(), Value::Array(pins.into_iter().map(Value::String).collect()));
+        pinned
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +119,16 @@ mod tests {
         let config = Config::parse("{}").unwrap();
         assert_eq!(config.hotkey_text(), "Alt+Space");
         assert!(config.autostart());
+    }
+
+    #[test]
+    fn toggles_pins_in_order() {
+        let mut config = Config::default();
+        assert!(config.toggle_pin("a"));
+        assert!(config.toggle_pin("b"));
+        assert_eq!(config.pins(), ["a", "b"]);
+        assert!(!config.toggle_pin("a"));
+        assert_eq!(config.pins(), ["b"]);
     }
 
     #[test]

@@ -1,0 +1,140 @@
+//! Keeping the app list current: the scan thread, the Start menu watcher, and the caches that
+//! let a fresh start search at once.
+
+use super::{paths, scan};
+use futures::channel::mpsc::UnboundedSender;
+use oryx_win::apps::{AppEntry, Catalog, clean};
+use oryx_win::icons::{self, IconPixels};
+use oryx_win::latency::ms;
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+use windows::core::HSTRING;
+
+/// What a scan found, for the launcher.
+pub enum ScanResult {
+    Apps(Vec<AppEntry>),
+    /// Icons for apps the cache didn't have yet.
+    Icons(Vec<(String, IconPixels)>),
+}
+
+/// The last scan's apps and icons, read at start so search and icons work before any scan.
+pub fn load_cached() -> (Option<Vec<AppEntry>>, HashMap<String, IconPixels>) {
+    (Catalog::load(&paths::apps_cache()), icons::read(&paths::icons_cache()))
+}
+
+/// Asks the scan thread for a fresh scan.
+#[derive(Clone)]
+pub struct Scanner {
+    requests: Sender<()>,
+}
+
+impl Scanner {
+    /// Starts the scan thread and the Start menu watcher. The first scan runs a little after
+    /// start, so it doesn't compete with the first show.
+    pub fn start(results: UnboundedSender<ScanResult>) -> Scanner {
+        let (requests, receiver) = channel();
+        std::thread::Builder::new()
+            .name("oryx-scan".into())
+            .spawn(move || run(receiver, results))
+            .expect("couldn't start the scan thread");
+        let scanner = Scanner { requests };
+        let watcher = scanner.clone();
+        std::thread::Builder::new()
+            .name("oryx-watch".into())
+            .spawn(move || watch(watcher))
+            .expect("couldn't start the Start menu watcher");
+        scanner
+    }
+
+    pub fn rescan(&self) {
+        let _ = self.requests.send(());
+    }
+}
+
+fn run(requests: Receiver<()>, results: UnboundedSender<ScanResult>) {
+    scan::init_com();
+    std::thread::sleep(Duration::from_secs(3));
+    loop {
+        let started = Instant::now();
+        let apps = clean(scan::scan());
+        log::info!("scan: {} apps in {}", apps.len(), ms(started.elapsed()));
+        if let Err(err) = Catalog::save(&apps, &paths::apps_cache()) {
+            log::warn!("scan: couldn't save the app cache: {err}");
+        }
+        let _ = results.unbounded_send(ScanResult::Apps(apps.clone()));
+        update_icons(&apps, &results);
+
+        // Wait for the next request; several queued up make one scan.
+        if requests.recv().is_err() {
+            return;
+        }
+        while requests.try_recv().is_ok() {}
+    }
+}
+
+/// Extracts icons for apps the cache lacks, then rewrites the cache with just the current apps.
+fn update_icons(apps: &[AppEntry], results: &UnboundedSender<ScanResult>) {
+    let started = Instant::now();
+    let mut cached = icons::read(&paths::icons_cache());
+    let before = cached.len();
+    cached.retain(|id, _| apps.iter().any(|a| &a.id == id));
+    let mut new = Vec::new();
+    for app in apps.iter().filter(|a| !cached.contains_key(&a.id)) {
+        match scan::icon(&app.open) {
+            Some(icon) => new.push((app.id.clone(), icon)),
+            None => log::info!("scan: no icon for {}", app.name),
+        }
+    }
+    if new.is_empty() && cached.len() == before {
+        return;
+    }
+    log::info!("scan: {} new icons in {}", new.len(), ms(started.elapsed()));
+    cached.extend(new.iter().map(|(id, icon)| (id.clone(), icon.clone())));
+    if let Err(err) = icons::write(&paths::icons_cache(), &cached) {
+        log::warn!("scan: couldn't save the icon cache: {err}");
+    }
+    let _ = results.unbounded_send(ScanResult::Icons(new));
+}
+
+/// Waits for files to come and go in the Start menu folders, then asks for a scan once they've
+/// been quiet for a moment. Blocked in the kernel otherwise, so it costs nothing while idle.
+fn watch(scanner: Scanner) {
+    let handles: Vec<HANDLE> = scan::watched_dirs()
+        .iter()
+        .filter_map(|dir| unsafe {
+            FindFirstChangeNotificationW(
+                &HSTRING::from(dir.as_os_str()),
+                true,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
+            )
+            .ok()
+        })
+        .collect();
+    if handles.is_empty() {
+        log::warn!("watch: can't watch the Start menu folders");
+        return;
+    }
+    loop {
+        let signalled = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        let index = signalled.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        let Some(&handle) = handles.get(index) else { return };
+        unsafe { _ = FindNextChangeNotification(handle) };
+        // Installers write several files; wait until they're done.
+        loop {
+            let more = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
+            let index = more.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            match handles.get(index) {
+                Some(&handle) => unsafe { _ = FindNextChangeNotification(handle) },
+                None => break,
+            }
+        }
+        log::info!("watch: the Start menu changed");
+        scanner.rescan();
+    }
+}
