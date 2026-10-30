@@ -239,7 +239,11 @@ unsafe fn package_logo(item: &IShellItem2) -> Option<IconPixels> {
     let image = image::imageops::resize(&image, ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Triangle);
     let mut bgra = image.into_raw();
     bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
-    bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0).then_some(IconPixels { width: ICON_SIZE, height: ICON_SIZE, bgra })
+    bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0).then_some(IconPixels {
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+        bgra,
+    })
 }
 
 /// Lower is better: an unplated 48 px, then other target sizes near 48, then scales near 200%.

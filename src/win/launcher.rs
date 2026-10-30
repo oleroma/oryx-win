@@ -1,4 +1,4 @@
-//! The launcher window: the input, the results under it, and showing and hiding.
+//! The launcher window: the input, the deck and results under it, and showing and hiding.
 
 use super::catalog::ScanResult;
 use super::handoff::{self, Job, Target};
@@ -807,10 +807,14 @@ impl Render for Launcher {
                     .children(chip)
                     .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).large())),
             )
+            // The deck stays right under the input; results come after it.
+            .children(deck)
             .when(!self.rows.is_empty(), |this| {
                 this.child(
                     div()
                         .id("results")
+                        .border_t_1()
+                        .border_color(theme.border)
                         .flex_1()
                         .min_h_0()
                         .flex()
@@ -822,7 +826,6 @@ impl Render for Launcher {
                         .children(rows),
                 )
             })
-            .children(deck)
             .when_some(self.status.clone(), |this, status| {
                 this.child(
                     div()
