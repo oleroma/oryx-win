@@ -15,6 +15,7 @@ if [ -f "$dest/oryx-win.exe" ]; then
 fi
 cp -f "$exe" "$dest/oryx-win.exe"
 # Started hidden, like at login; the hotkey shows it.
-# Through "start", so it lives on after this script's shell ends.
-MSYS_NO_PATHCONV=1 cmd.exe /c start "" "$(cygpath -w "$dest/oryx-win.exe")" --hidden
+# Through "start", so it lives on after this script's shell ends. Its output goes nowhere:
+# agent-build reads this script's output until every writer closes it, and Oryx keeps running.
+MSYS_NO_PATHCONV=1 cmd.exe /c start "" "$(cygpath -w "$dest/oryx-win.exe")" --hidden </dev/null >/dev/null 2>&1
 echo "note: Oryx $build_id installed to $LOCALAPPDATA\\Programs\\Oryx and started in the tray."
