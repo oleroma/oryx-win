@@ -58,6 +58,8 @@ pub enum Job {
     Open(String),
     /// Copies the text and says so.
     Copy(String),
+    /// Opens Settings and types the text into its search box.
+    SettingsSearch(String),
     /// Hands the text to an app, trying each handoff in turn.
     /// `fresh` presses Ctrl+N before pasting, for a new tab or document: Notepad also reopens
     /// the last session's tabs when it starts.
@@ -112,9 +114,17 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
         }
         Job::Copy(text) => {
             if copy(owner, &text) {
-                toast("Copied");
+                let short: String = text.chars().take(60).collect();
+                toast(&format!("Copied {short}"));
             } else {
                 toast("Couldn't copy: another app holds the clipboard");
+            }
+        }
+        Job::SettingsSearch(text) => {
+            if let Err(err) = settings_search(&text, launcher, owner) {
+                log::warn!("handoff: Settings search failed: {err}");
+                copy(owner, &text);
+                toast("Text copied, paste it into the Settings search box.");
             }
         }
         Job::App { target, text, handoffs, fresh } => {
@@ -221,6 +231,34 @@ fn paste(target: &Target, text: &str, fresh: bool, launcher: HWND, owner: HWND) 
         press_ctrl(VK_N);
         // Give the new tab or document a moment to take focus.
         std::thread::sleep(Duration::from_millis(400));
+    }
+    if !copy(owner, text) {
+        return Err("another app holds the clipboard".into());
+    }
+    press_ctrl(VK_V);
+    Ok(())
+}
+
+/// Opens Settings at its home page, where the search box has focus, and pastes the text there
+/// once the Settings window is verified in front.
+fn settings_search(text: &str, launcher: HWND, owner: HWND) -> Result<(), String> {
+    let settings = Target {
+        name: "Settings".into(),
+        open: "ms-settings:".into(),
+        exe: Some("SystemSettings.exe".into()),
+        aumid: Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into()),
+    };
+    wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+    shell_open(&settings.open, None).map_err(|e| e.message())?;
+    if !wait_until(Duration::from_secs(10), || matches(unsafe { GetForegroundWindow() }, &settings)) {
+        return Err("the Settings window didn't come to front within 10 s".into());
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    if !wait_until(Duration::from_secs(3), modifiers_up) {
+        return Err("the hotkey's keys stayed down".into());
+    }
+    if !matches(unsafe { GetForegroundWindow() }, &settings) {
+        return Err("another window came to front".into());
     }
     if !copy(owner, text) {
         return Err("another app holds the clipboard".into());

@@ -28,6 +28,43 @@ pub fn load_cached() -> (Option<Vec<AppEntry>>, HashMap<String, IconPixels>) {
     (Catalog::load(&paths::apps_cache()), icons::read(&paths::icons_cache()))
 }
 
+/// The Settings pages and tools that exist on this Windows build, as search entries.
+pub fn settings_entries() -> Vec<AppEntry> {
+    let build = windows_build();
+    oryx_win::settings::pages_for(build)
+        .map(|page| AppEntry {
+            id: format!("setting:{}", page.name),
+            name: page.name.to_string(),
+            open: page.open.to_string(),
+            exe: None,
+        })
+        .collect()
+}
+
+/// The Windows build number, like 26100; 0 when unknown, which lists only pages every build has.
+fn windows_build() -> u32 {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::w;
+    let mut buf = [0u16; 32];
+    let mut size = (buf.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut size),
+        )
+    };
+    if result.is_err() {
+        return 0;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().parse().unwrap_or(0)
+}
+
 /// Asks the scan thread for a fresh scan.
 #[derive(Clone)]
 pub struct Scanner {

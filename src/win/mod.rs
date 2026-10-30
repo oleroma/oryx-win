@@ -2,6 +2,7 @@
 
 mod autostart;
 mod catalog;
+mod command;
 mod handoff;
 mod instance;
 mod launch;
@@ -12,6 +13,7 @@ mod reveal;
 mod scan;
 mod shell;
 mod store;
+mod suggest;
 
 use catalog::Scanner;
 use futures::StreamExt;

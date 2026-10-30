@@ -1,8 +1,9 @@
 //! The launcher window: the input, the deck and results under it, and showing and hiding.
 
-use super::catalog::ScanResult;
+use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::Store;
+use super::{command, suggest};
 use super::{launch, reveal};
 use gpui::prelude::*;
 use gpui::{
@@ -16,6 +17,7 @@ use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Method};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
+use oryx_win::{calc, settings, shellcmd};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,6 +60,17 @@ const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 
+/// One line in the results.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    /// An app or Settings page, by its catalog index.
+    Entry(usize),
+    /// Hands the text to the Settings app's own search.
+    SearchSettings,
+    /// One of Google's suggestions, by index.
+    Suggestion(usize),
+}
+
 pub struct Launcher {
     hwnd: isize,
     input: Entity<InputState>,
@@ -71,8 +84,17 @@ pub struct Launcher {
     /// Scan results that arrived while the window was up. Applied on hide, so nothing changes
     /// (no icon pops in) while the user looks.
     pending: Vec<ScanResult>,
-    /// Results as indexes into the catalog.
-    rows: Vec<usize>,
+    rows: Vec<Row>,
+    /// The math answer shown after the text; it replaces the results.
+    answer: Option<String>,
+    /// Shown instead of results while a `!cmd` is typed.
+    hint: Option<String>,
+    suggestions: Vec<String>,
+    /// The text `suggestions` are for, so stale ones never show.
+    suggested_for: String,
+    /// The text a request is out for.
+    suggesting: String,
+    suggest_task: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
     submit_when_loaded: bool,
@@ -172,11 +194,17 @@ impl Launcher {
             input,
             cloaked: false,
             stats: LatencyStats::default(),
-            catalog: Catalog::new(cached_apps.unwrap_or_default()),
+            catalog: Catalog::with_settings(cached_apps.unwrap_or_default(), catalog::settings_entries()),
             loaded,
             icons,
             pending: Vec::new(),
             rows: Vec::new(),
+            answer: None,
+            hint: None,
+            suggestions: Vec::new(),
+            suggested_for: String::new(),
+            suggesting: String::new(),
+            suggest_task: None,
             selected: None,
             submit_when_loaded: false,
             status: None,
@@ -204,8 +232,9 @@ impl Launcher {
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
         let mut height = INPUT_HEIGHT;
-        if !self.rows.is_empty() {
-            height += self.rows.len() as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
+        let lines = if self.hint.is_some() { 1 } else { self.rows.len() };
+        if lines > 0 {
+            height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
         if deck_rows > 0 {
@@ -245,7 +274,8 @@ impl Launcher {
             match result {
                 ScanResult::Apps(apps) => {
                     self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
-                    self.catalog = Catalog::new(apps);
+                    let settings = std::mem::take(&mut self.catalog.settings);
+                    self.catalog = Catalog::with_settings(apps, settings);
                     self.loaded = true;
                     self.load_deck(cx);
                 }
@@ -304,24 +334,71 @@ impl Launcher {
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
         let store = Store::get(cx);
-        self.rows = if self.chip.is_some() {
-            Vec::new()
+        let config = &store.config;
+        self.answer = None;
+        self.hint = None;
+        let mut rows = Vec::new();
+        let mut wants_suggestions = false;
+        if self.chip.is_some() {
+            // The text belongs to the chip's item.
+        } else if shellcmd::bang(&query).is_some() {
+            self.hint = Some(format!("Return runs this in {}", command::shell_for(config.shell()).label()));
+        } else if let Some(answer) = calc::answer(&query) {
+            self.answer = Some(answer);
         } else if query.is_empty() {
-            let pins = store.config.pins();
-            pins.iter().filter_map(|id| self.catalog.apps.iter().position(|a| &a.id == id)).collect()
+            rows = config.pins().iter().filter_map(|id| self.catalog.index_of(id)).map(Row::Entry).collect();
         } else {
-            let apps = &self.catalog.apps;
-            rank(&query, &self.catalog.searchable, |i| store.launches.get(&apps[i].id))
-        };
+            let catalog = &self.catalog;
+            let launches = |i| catalog.entry(i).map_or(0, |e| store.launches.get(&e.id));
+            rows = rank(&query, &catalog.searchable, launches).into_iter().map(Row::Entry).collect();
+            if query.chars().count() >= 2 {
+                wants_suggestions = config.suggestions() && (!config.suggestions_when_no_match() || rows.is_empty());
+                if config.settings_search_row() {
+                    rows.push(Row::SearchSettings);
+                }
+                if wants_suggestions && self.suggested_for == query {
+                    rows.extend((0..self.suggestions.len()).map(Row::Suggestion));
+                }
+            }
+        }
+        self.rows = rows;
+        if !wants_suggestions {
+            self.suggest_task = None;
+            self.suggesting.clear();
+        } else if self.suggested_for != query && self.suggesting != query {
+            self.request_suggestions(query, window, cx);
+        }
         self.selected = None;
         self.scroll.scroll_to_item(0);
         self.fit(window);
         cx.notify();
     }
 
-    /// The row Return opens: the one picked with the arrows, or else the top match.
+    /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
+    fn request_suggestions(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.suggesting = query.clone();
+        self.suggest_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let text = query.clone();
+            let list = cx.background_executor().spawn(async move { suggest::fetch(&text) }).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.suggesting.clear();
+                if this.query(cx) == query {
+                    this.suggestions = list;
+                    this.suggested_for = query;
+                    let selected = this.selected;
+                    this.refresh_results(window, cx);
+                    this.selected = selected;
+                }
+            });
+        }));
+    }
+
+    /// The row Return opens: the one picked with the arrows, or else the top match. The
+    /// Settings search row and suggestions only when picked.
     fn highlighted(&self, cx: &App) -> Option<usize> {
-        self.selected.or_else(|| (!self.rows.is_empty() && !self.query(cx).is_empty()).then_some(0))
+        self.selected
+            .or_else(|| (matches!(self.rows.first(), Some(Row::Entry(_))) && !self.query(cx).is_empty()).then_some(0))
     }
 
     fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -349,23 +426,46 @@ impl Launcher {
     /// Return: the first rule that applies, and exactly one thing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if self.chip.is_none() && query.is_empty() {
+        if let Some(item) = self.chip_item().cloned() {
+            if !self.loaded {
+                self.submit_when_loaded = true;
+                return;
+            }
+            return self.run_item(item, query, window, cx);
+        }
+        if let Some(command) = shellcmd::bang(&query) {
+            if !command.is_empty() {
+                command::run(command.to_string(), Store::get(cx).config.shell());
+                self.hide(window, cx);
+            }
             return;
+        }
+        if query.is_empty() {
+            return;
+        }
+        if let Some(answer) = calc::answer(&query) {
+            handoff::run(Job::Copy(answer), self.hwnd());
+            return self.hide(window, cx);
         }
         // Never treat an app name as a sentence because the list was still loading.
         if !self.loaded {
             self.submit_when_loaded = true;
             return;
         }
-        if let Some(item) = self.chip_item().cloned() {
-            self.run_item(item, query, window, cx);
-        } else if let Some(row) = self.highlighted(cx) {
-            self.open_row(row, window, cx);
-        } else if let Some(primary) = self.deck.primary() {
-            let item = self.deck.items[primary].clone();
-            self.run_item(item, query, window, cx);
-        } else {
-            self.show_status("Add an app to the deck in settings first", window, cx);
+        match self.highlighted(cx) {
+            Some(row) => self.open_row(row, window, cx),
+            None => self.send_to_primary(query, window, cx),
+        }
+    }
+
+    /// Return rule 7: the text goes to the first App, Link or Saved text item on the deck.
+    fn send_to_primary(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.deck.primary() {
+            Some(primary) => {
+                let item = self.deck.items[primary].clone();
+                self.run_item(item, text, window, cx);
+            }
+            None => self.show_status("Add an app to the deck in settings first", window, cx),
         }
     }
 
@@ -474,7 +574,8 @@ impl Launcher {
     /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
     fn toggle_deck(&mut self, _: &ToggleDeck, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.highlighted(cx) else { return };
-        let Some(app) = self.rows.get(row).and_then(|&i| self.catalog.apps.get(i)).cloned() else { return };
+        let Some(Row::Entry(index)) = self.rows.get(row).copied() else { return };
+        let Some(app) = self.catalog.apps.get(index).cloned() else { return };
         let on_deck = |item: &DeckItem| item.kind() == Some(ItemKind::App) && item.app == app.id;
         let message = if let Some(at) = self.deck.items.iter().position(on_deck) {
             self.deck.items.remove(at);
@@ -505,11 +606,29 @@ impl Launcher {
     }
 
     fn open_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(app) = self.rows.get(row).and_then(|&i| self.catalog.apps.get(i)).cloned() else { return };
-        // Passes the right to come to front on to the app while Oryx still has it, then hides.
-        launch::open(&app.open);
-        self.hide(window, cx);
-        Store::record_launch(cx, &app.id);
+        match self.rows.get(row).copied() {
+            Some(Row::Entry(index)) => {
+                let Some(entry) = self.catalog.entry(index).cloned() else { return };
+                if entry.open == settings::ORYX_SETTINGS {
+                    self.hide(window, cx);
+                    super::open_settings(cx);
+                } else {
+                    // Passes the right to come to front on to the app while Oryx still has it, then hides.
+                    launch::open(&entry.open);
+                    self.hide(window, cx);
+                }
+                Store::record_launch(cx, &entry.id);
+            }
+            Some(Row::SearchSettings) => {
+                handoff::run(Job::SettingsSearch(self.query(cx)), self.hwnd());
+                self.hide(window, cx);
+            }
+            Some(Row::Suggestion(i)) => {
+                let Some(text) = self.suggestions.get(i).cloned() else { return };
+                self.send_to_primary(text, window, cx);
+            }
+            None => {}
+        }
     }
 
     fn toggle_pin(&mut self, _: &TogglePin, window: &mut Window, cx: &mut Context<Self>) {
@@ -519,7 +638,20 @@ impl Launcher {
     }
 
     fn toggle_pin_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(app) = self.rows.get(row).and_then(|&i| self.catalog.apps.get(i)).cloned() else { return };
+        let index = match self.rows.get(row).copied() {
+            Some(Row::Entry(index)) => index,
+            // On a suggestion it puts the text in the input instead, to edit it.
+            Some(Row::Suggestion(i)) => {
+                let Some(text) = self.suggestions.get(i).cloned() else { return };
+                self.input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                    input.focus(window, cx);
+                });
+                return self.refresh_results(window, cx);
+            }
+            _ => return,
+        };
+        let Some(app) = self.catalog.entry(index).cloned() else { return };
         let pinned = Store::update_config(cx, |config| config.toggle_pin(&app.id));
         let message = if pinned { format!("Pinned {}", app.name) } else { format!("Unpinned {}", app.name) };
         let selected = self.selected;
@@ -737,20 +869,35 @@ impl Render for Launcher {
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
-        let rows = self.rows.iter().enumerate().map(|(row, &index)| {
-            let app = &self.catalog.apps[index];
+        let query = self.query(cx);
+        let glyph = |text: String| {
+            div()
+                .size(px(ICON))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .bg(theme.border)
+                .child(text)
+                .into_any_element()
+        };
+        let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
-            let icon = match self.icons.get(&app.id) {
-                Some(image) => img(image.clone()).size(px(ICON)).into_any_element(),
-                None => div()
-                    .size(px(ICON))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .bg(theme.border)
-                    .child(app.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
-                    .into_any_element(),
+            let (icon, label, pinned) = match kind {
+                Row::Entry(index) => {
+                    let entry = self.catalog.entry(index).expect("rows point into the catalog");
+                    let icon = match self.icons.get(&entry.id) {
+                        Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
+                        None if self.catalog.is_setting(index) => glyph("⚙".into()),
+                        None => {
+                            glyph(entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+                        }
+                    };
+                    (icon, entry.name.clone(), pins.contains(&entry.id))
+                }
+                Row::SearchSettings => (glyph("⚙".into()), format!("Search Settings for \"{query}\""), false),
+                Row::Suggestion(i) => (glyph("🔍".into()), self.suggestions[i].clone(), false),
             };
             div()
                 .id(row)
@@ -763,8 +910,8 @@ impl Render for Launcher {
                 .rounded(px(8.0))
                 .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
                 .child(icon)
-                .child(div().flex_1().truncate().child(app.name.clone()))
-                .when(pins.contains(&app.id), |row| row.child(div().text_xs().opacity(0.7).child("📌")))
+                .child(div().flex_1().truncate().child(label))
+                .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| this.open_row(row, window, cx)),
@@ -774,6 +921,10 @@ impl Render for Launcher {
                     cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
                 )
         });
+        let mut input = Input::new(&self.input).appearance(false).large();
+        if let Some(answer) = &self.answer {
+            input = input.suffix(div().text_color(theme.muted_foreground).child(format!(" = {answer}")));
+        }
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::dismiss))
@@ -807,7 +958,7 @@ impl Render for Launcher {
                     .gap_2()
                     .px_3()
                     .children(chip)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).large())),
+                    .child(div().flex_1().min_w_0().child(input)),
             )
             // The deck stays right under the input; results come after it.
             .children(deck)
@@ -826,6 +977,20 @@ impl Render for Launcher {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
                         .children(rows),
+                )
+            })
+            .when_some(self.hint.clone(), |this, hint| {
+                this.child(
+                    div()
+                        .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
                 )
             })
             .when_some(self.status.clone(), |this, status| {

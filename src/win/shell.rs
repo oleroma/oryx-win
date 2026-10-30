@@ -66,8 +66,12 @@ fn send(event: ShellEvent) {
 
 /// A Windows notification from any thread, for results that arrive after the launcher hid.
 pub fn toast(text: &str) {
+    notify_titled("Oryx", text, false);
+}
+
+pub fn notify_titled(title: &str, text: &str, warning: bool) {
     if let Some(&hwnd) = WINDOW.get() {
-        Shell { hwnd }.notify("Oryx", text, false);
+        Shell { hwnd }.notify(title, text, warning);
     }
 }
 
