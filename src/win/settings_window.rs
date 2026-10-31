@@ -565,8 +565,16 @@ fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
 }
 
 /// The rounded square every deck icon sits on.
-fn tile(theme: &gpui_component::Theme) -> gpui::Div {
-    div().size(px(CELL_ICON)).flex().items_center().justify_center().rounded(px(CELL_ICON / 4.0)).bg(theme.border)
+/// Black, so the tiles stand out from the row behind them.
+fn tile(_theme: &gpui_component::Theme) -> gpui::Div {
+    div()
+        .size(px(CELL_ICON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(CELL_ICON / 4.0))
+        .bg(gpui::black())
+        .text_color(gpui::white())
 }
 
 fn glyph_icon(text: &str, theme: &gpui_component::Theme) -> gpui::AnyElement {
