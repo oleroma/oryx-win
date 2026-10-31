@@ -2,7 +2,7 @@
 
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
-use super::store::Store;
+use super::store::{self, Store};
 use super::{command, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
@@ -12,7 +12,7 @@ use gpui::{
     div, img, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme, Root, Sizable, Theme};
+use gpui_component::{ActiveTheme, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
@@ -61,6 +61,12 @@ const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
 const DECK_CELL_WIDTH: f32 = 68.0;
 const DECK_CELL_HEIGHT: f32 = 60.0;
+/// A cell without its label under the icon.
+const DECK_CELL_HEIGHT_BARE: f32 = 44.0;
+
+fn deck_cell_height(labels: bool) -> f32 {
+    if labels { DECK_CELL_HEIGHT } else { DECK_CELL_HEIGHT_BARE }
+}
 const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
@@ -94,6 +100,10 @@ pub struct Launcher {
     answer: Option<String>,
     /// Where the answer was drawn last frame, to redraw once the text's end has moved.
     answer_at: std::cell::Cell<Option<Pixels>>,
+    /// The config version last shown, to pick up changes made elsewhere.
+    config_version: u64,
+    /// Whether deck cells show their names, from the config.
+    deck_labels: bool,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -183,7 +193,7 @@ impl Launcher {
     ) -> Self {
         let hwnd = hwnd_of(window);
         reveal::round_corners(HWND(hwnd as _));
-        Theme::sync_system_appearance(Some(window), cx);
+        store::apply_theme(Some(window), cx);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -197,7 +207,7 @@ impl Launcher {
                     this.hide(window, cx);
                 }
             }),
-            cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)),
+            cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
         ];
         let loaded = cached_apps.is_some();
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
@@ -216,6 +226,8 @@ impl Launcher {
             rows: Vec::new(),
             answer: None,
             answer_at: Default::default(),
+            config_version: 0,
+            deck_labels: true,
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -235,6 +247,9 @@ impl Launcher {
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
+        this.publish_apps(cx);
+        cx.global_mut::<Store>().app_icons = this.icons.clone();
+        this.config_version = Store::get(cx).version;
         this.refresh_results(window, cx);
         this
     }
@@ -256,7 +271,7 @@ impl Launcher {
         }
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
         if deck_rows > 0 {
-            height += deck_rows as f32 * DECK_CELL_HEIGHT + DECK_PADDING * 2.0;
+            height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
         }
         if self.status.is_some() {
             height += STATUS_HEIGHT;
@@ -294,11 +309,13 @@ impl Launcher {
                     self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
                     let settings = std::mem::take(&mut self.catalog.settings);
                     self.catalog = Catalog::with_settings(apps, settings);
+                    self.publish_apps(cx);
                     self.loaded = true;
                     self.load_deck(cx);
                 }
                 ScanResult::Icons(icons) => {
                     self.icons.extend(icons.into_iter().map(|(id, icon)| (id, render_image(icon))));
+                    cx.global_mut::<Store>().app_icons = self.icons.clone();
                 }
             }
         }
@@ -308,6 +325,14 @@ impl Launcher {
         }
     }
 
+    /// The app list for the settings window's app pickers.
+    fn publish_apps(&self, cx: &mut App) {
+        let mut apps: Vec<(String, String)> =
+            self.catalog.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+        apps.sort_by_key(|(_, name)| name.to_lowercase());
+        cx.global_mut::<Store>().apps = apps;
+    }
+
     fn query(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_string()
     }
@@ -315,6 +340,7 @@ impl Launcher {
     /// The deck from the config. A config without one gets the default deck, saved once the app
     /// list is known, so it can include the installed apps that have a preset.
     fn load_deck(&mut self, cx: &mut Context<Self>) {
+        self.deck_labels = Store::get(cx).config.deck_labels();
         match Store::get(cx).config.deck() {
             Some(deck) => self.deck = deck,
             None => {
@@ -347,7 +373,8 @@ impl Launcher {
                 };
                 let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes));
                 _ = this.update(cx, |this, cx| {
-                    this.site_icons.insert(host, image);
+                    this.site_icons.insert(host.clone(), image.clone());
+                    cx.global_mut::<Store>().site_icons.insert(host, image);
                     cx.notify();
                 });
             })
@@ -645,10 +672,11 @@ impl Launcher {
         self.show_status(message, window, cx);
     }
 
-    fn edit_item(&mut self, _index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // The item editor comes with the settings window; until then it's the config file.
+    /// Right-click on a deck item: its editor in the settings window.
+    fn edit_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.deck.items.get(index).map(|item| item.id.clone());
         self.hide(window, cx);
-        super::open_settings(cx);
+        super::settings_window::open(id, cx);
     }
 
     /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
@@ -754,21 +782,22 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
-        match Store::reload_if_changed(cx) {
-            Ok(true) => {
-                let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
-                if settings.len() != self.catalog.settings.len() {
-                    let apps = std::mem::take(&mut self.catalog.apps);
-                    self.catalog = Catalog::with_settings(apps, settings);
-                }
-                self.load_deck(cx);
-                self.refresh_results(window, cx);
+        if let Err(error) = Store::reload_if_changed(cx) {
+            log::warn!("config: the edited file doesn't parse: {error}");
+            self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
+        }
+        // Changed by hand or in the settings window since the last show.
+        let version = Store::get(cx).version;
+        if version != self.config_version {
+            self.config_version = version;
+            let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
+            if settings.len() != self.catalog.settings.len() {
+                let apps = std::mem::take(&mut self.catalog.apps);
+                self.catalog = Catalog::with_settings(apps, settings);
             }
-            Ok(false) => {}
-            Err(error) => {
-                log::warn!("config: the edited file doesn't parse: {error}");
-                self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
-            }
+            self.load_deck(cx);
+            store::apply_theme(Some(window), cx);
+            self.refresh_results(window, cx);
         }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -834,43 +863,35 @@ impl Launcher {
     }
 
     /// An item's icon: its app's icon when it has one, else its glyph or first letter.
+    /// The item's icon on a rounded tile: the app's, the website's, or its glyph. Images sit
+    /// inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
         let app = match item.icon.strip_prefix("app:") {
             Some(id) => Some(id),
             None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
             None => None,
         };
-        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
-            return img(image.clone()).size(px(size)).flex_none().into_any_element();
-        }
-        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
-            // Favicons are small, so they sit a little inside the cell rather than blown up.
-            return div()
-                .size(px(size))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(img(image.clone()).size(px(size * 0.75)))
-                .into_any_element();
-        }
-        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
-            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-        } else {
-            item.icon.clone()
-        };
-        let theme = cx.theme();
-        div()
+        let tile = div()
             .size(px(size))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(size / 4.0))
-            .bg(theme.border)
-            .text_size(px(size * 0.5))
-            .child(glyph)
-            .into_any_element()
+            .bg(cx.theme().border);
+        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
+            return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
+        }
+        if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
+            // Favicons are small, so they stay a little smaller than app icons.
+            return tile.child(img(image.clone()).size(px(size * 0.6))).into_any_element();
+        }
+        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
+            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+        } else {
+            item.icon.clone()
+        };
+        tile.text_size(px(size * 0.5)).child(glyph).into_any_element()
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -879,6 +900,7 @@ impl Launcher {
             return None;
         }
         let theme = cx.theme().clone();
+        let labels = Store::get(cx).config.deck_labels();
         let rows = rows.into_iter().map(|row| {
             div().flex().flex_row().children(row.into_iter().map(|index| {
                 let item = &self.deck.items[index];
@@ -886,7 +908,7 @@ impl Launcher {
                 div()
                     .id(("deck", index))
                     .w(px(DECK_CELL_WIDTH))
-                    .h(px(DECK_CELL_HEIGHT))
+                    .h(px(deck_cell_height(labels)))
                     .flex_none()
                     .flex()
                     .flex_col()
@@ -896,7 +918,15 @@ impl Launcher {
                     .rounded(px(8.0))
                     .when(chosen, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
                     .child(self.item_icon(item, DECK_ICON, cx))
-                    .child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                    .when(labels, |cell| {
+                        cell.child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                    })
+                    .when(!labels, |cell| {
+                        let label = SharedString::from(item.label.clone());
+                        cell.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                        })
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),

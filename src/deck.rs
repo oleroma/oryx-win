@@ -158,6 +158,67 @@ impl Deck {
         rows
     }
 
+    /// Swaps the item with its neighbour in the same row, left (`-1`) or right (`1`). Returns its
+    /// new index, or None when it's already at that end of its row.
+    pub fn shift(&mut self, index: usize, step: isize) -> Option<usize> {
+        let row = self.rows().into_iter().find(|r| r.contains(&index))?;
+        let at = row.iter().position(|&i| i == index)?;
+        let other = *row.get(at.checked_add_signed(step)?)?;
+        self.items.swap(index, other);
+        Some(other)
+    }
+
+    /// Moves the item to the end of another row. Returns its new index.
+    pub fn move_to_row(&mut self, index: usize, row: usize) -> usize {
+        let mut item = self.items.remove(index);
+        item.row = row.min(self.rows.max(1) - 1);
+        self.items.push(item);
+        self.items.len() - 1
+    }
+
+    /// Moves the item in front of another one, into that one's row. Returns its new index.
+    pub fn move_before(&mut self, index: usize, target: usize) -> usize {
+        if index == target {
+            return index;
+        }
+        let row = self.row_of(&self.items[target]);
+        let mut item = self.items.remove(index);
+        item.row = row;
+        let at = if index < target { target - 1 } else { target };
+        self.items.insert(at, item);
+        at
+    }
+
+    /// Takes a row away; the rows below move up, and its items join the row above (or below,
+    /// for the first row).
+    pub fn remove_row(&mut self, row: usize) {
+        if self.rows <= 1 {
+            return;
+        }
+        for item in &mut self.items {
+            if item.row > row || (item.row == row && row > 0) {
+                item.row -= 1;
+            }
+        }
+        self.rows -= 1;
+    }
+
+    /// A copy of the item with its own id, right after it. Returns the copy's index.
+    pub fn duplicate(&mut self, index: usize) -> usize {
+        let mut copy = self.items[index].clone();
+        copy.id = new_id(&copy.label);
+        self.items.insert(index + 1, copy);
+        index + 1
+    }
+
+    /// Sets how many rows the deck has; items on rows that go away move to the last one.
+    pub fn set_rows(&mut self, rows: usize) {
+        self.rows = rows.clamp(1, MAX_ROWS);
+        for item in &mut self.items {
+            item.row = item.row.min(self.rows - 1);
+        }
+    }
+
     /// Item indexes in display order, which Ctrl+1…9 follow.
     pub fn ordered(&self) -> Vec<usize> {
         self.rows().concat()
@@ -518,6 +579,13 @@ const AMAZON_DOMAINS: &[(&str, &str)] = &[
     ("eg", "eg"),
 ];
 
+/// The Amazon stores, by domain, for picking one in settings.
+pub fn amazon_stores() -> Vec<&'static str> {
+    let mut stores: Vec<&str> = AMAZON_DOMAINS.iter().map(|(_, domain)| *domain).collect();
+    stores.dedup();
+    stores
+}
+
 /// The Amazon domain for the first country in `countries` that has a store, else `com`.
 pub fn amazon_domain<'a>(countries: impl IntoIterator<Item = &'a str>) -> &'static str {
     countries
@@ -562,6 +630,33 @@ fn link_item(name: &str, row: usize) -> DeckItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_move_items_within_and_between_rows() {
+        let mut deck =
+            Deck { rows: 2, items: vec![item(ItemKind::Link, 0), item(ItemKind::App, 1), item(ItemKind::Copy, 0)] };
+        assert_eq!(deck.shift(0, 1), Some(2));
+        assert_eq!(deck.items[2].kind(), Some(ItemKind::Link));
+        assert_eq!(deck.shift(2, 1), None);
+        assert_eq!(deck.shift(1, -1), None);
+        let moved = deck.move_to_row(0, 1);
+        assert_eq!(deck.rows(), [vec![1], vec![0, 2]]);
+        assert_eq!(deck.items[moved].kind(), Some(ItemKind::Copy));
+        let mut order =
+            Deck { rows: 2, items: vec![item(ItemKind::Link, 0), item(ItemKind::App, 0), item(ItemKind::Copy, 1)] };
+        let at = order.move_before(2, 0);
+        assert_eq!((at, order.items[0].kind(), order.items[0].row), (0, Some(ItemKind::Copy), 0));
+        let at = order.move_before(0, 2);
+        assert_eq!((at, order.items[at].kind()), (1, Some(ItemKind::Copy)));
+        assert_eq!(order.rows()[0], [0, 1, 2]);
+        order.items[0].row = 1;
+        order.remove_row(0);
+        assert_eq!((order.rows, order.items[0].row), (1, 0));
+        let copy = deck.duplicate(0);
+        assert_ne!(deck.items[copy].id, deck.items[0].id);
+        deck.set_rows(1);
+        assert!(deck.items.iter().all(|i| i.row == 0));
+    }
 
     #[test]
     fn finds_the_site_of_a_link() {

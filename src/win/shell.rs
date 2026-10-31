@@ -9,7 +9,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -42,6 +42,9 @@ const WM_APP_TRAY: u32 = WM_APP + 3;
 /// Opens the Windows share dialog for the text in `SHARE_TEXT`; sharing must run on a thread
 /// with a window and a message loop, which this one has.
 const WM_APP_SHARE: u32 = WM_APP + 4;
+/// Registers the hotkey in `NEW_HOTKEY` in place of the current one.
+const WM_APP_HOTKEY: u32 = WM_APP + 5;
+static NEW_HOTKEY: std::sync::Mutex<Option<Hotkey>> = std::sync::Mutex::new(None);
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
@@ -64,7 +67,8 @@ static WINDOW: OnceLock<isize> = OnceLock::new();
 static SHARE_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
-fn send(event: ShellEvent) {
+/// Sends an event to the app as if the tray had, from any thread.
+pub fn send(event: ShellEvent) {
     if let Some(shared) = SHARED.get() {
         let _ = shared.events.unbounded_send(event);
     }
@@ -167,6 +171,8 @@ pub struct Shell {
     hwnd: isize,
 }
 
+impl gpui::Global for Shell {}
+
 impl Shell {
     /// Starts the thread and waits until its window and tray icon exist.
     pub fn start(events: UnboundedSender<ShellEvent>, hotkey: Hotkey, autostart: bool) -> Shell {
@@ -193,6 +199,12 @@ impl Shell {
         copy_wide(&mut data.szInfoTitle, title);
         copy_wide(&mut data.szInfo, text);
         unsafe { _ = Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
+    /// Swaps the launcher hotkey; a taken one is reported as at start.
+    pub fn set_hotkey(self, hotkey: Hotkey) {
+        *NEW_HOTKEY.lock().unwrap() = Some(hotkey);
+        unsafe { _ = PostMessageW(Some(self.hwnd()), WM_APP_HOTKEY, WPARAM(0), LPARAM(0)) };
     }
 
     pub fn set_autostart_checked(self, on: bool) {
@@ -348,6 +360,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_SHOW => send(ShellEvent::Show(Instant::now())),
         WM_APP_QUIT => send(ShellEvent::Quit),
         WM_APP_SHARE => show_share(hwnd),
+        WM_APP_HOTKEY => {
+            if let Some(hotkey) = NEW_HOTKEY.lock().unwrap().take() {
+                unsafe { _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID) };
+                register_hotkey(hwnd, hotkey);
+            }
+        }
         WM_TIMER if wparam.0 == SHARE_TIMER => {
             unsafe { _ = KillTimer(Some(hwnd), SHARE_TIMER) };
             close_share_window();
