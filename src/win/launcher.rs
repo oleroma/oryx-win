@@ -123,6 +123,8 @@ pub struct Launcher {
     deck: Deck,
     /// One per deck row that has items, so each row scrolls sideways on its own.
     deck_scrolls: Vec<ScrollHandle>,
+    /// Whether this round of Tab includes the first deck item, because Return opens a program.
+    tab_with_primary: bool,
     /// Website icons for Link items by host; a host is asked for once per run.
     site_icons: HashMap<String, Arc<gpui::Image>>,
     site_icons_asked: std::collections::HashSet<String>,
@@ -242,6 +244,7 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scrolls: Vec::new(),
+            tab_with_primary: false,
             site_icons: HashMap::new(),
             site_icons_asked: Default::default(),
             chip: None,
@@ -705,7 +708,12 @@ impl Launcher {
     /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
     fn cycle_target(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
-        let next = self.deck.cycle(current, forward).map(|i| self.deck.items[i].id.clone());
+        // Decided when Tab starts from no chip: if Return would open a matching program, the
+        // first item isn't Return's target, so Tab goes there too.
+        if current.is_none() {
+            self.tab_with_primary = self.highlighted(cx).is_some();
+        }
+        let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
     }
 
