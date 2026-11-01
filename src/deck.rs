@@ -459,88 +459,177 @@ pub fn quote_arg(text: &str) -> String {
 /// A well-known target: a web search (Link items) or an app's own way to take text.
 #[derive(Clone, Copy, Debug)]
 pub struct Preset {
+    /// What it's for, to group presets when picking one.
+    pub category: &'static str,
     pub name: &'static str,
     /// Other app names it matches, folded.
     pub aliases: &'static [&'static str],
     pub method: Method,
     /// `{amazon}` stands for the Amazon store's domain.
     pub template: &'static str,
+    /// Empty uses the website's own icon.
     pub icon: &'static str,
 }
 
+/// A website search, shown with the site's own icon.
+const fn web(category: &'static str, name: &'static str, template: &'static str) -> Preset {
+    Preset { category, name, aliases: &[], method: Method::Url, template, icon: "" }
+}
+
+/// A website search with a glyph and the app names it also stands for.
+const fn site(
+    category: &'static str,
+    name: &'static str,
+    aliases: &'static [&'static str],
+    template: &'static str,
+    icon: &'static str,
+) -> Preset {
+    Preset { category, name, aliases, method: Method::Url, template, icon }
+}
+
 pub const PRESETS: &[Preset] = &[
+    // Search
+    site("Search", "Google", &["google search"], "https://www.google.com/search?q={q}", "G"),
+    web("Search", "Bing", "https://www.bing.com/search?q={q}"),
+    web("Search", "DuckDuckGo", "https://duckduckgo.com/?q={q}"),
+    web("Search", "Brave Search", "https://search.brave.com/search?q={q}"),
+    web("Search", "Startpage", "https://www.startpage.com/do/search?q={q}"),
+    web("Search", "Ecosia", "https://www.ecosia.org/search?q={q}"),
+    web("Search", "Yandex", "https://yandex.com/search/?text={q}"),
+    web("Search", "Google Images", "https://www.google.com/search?udm=2&q={q}"),
+    web("Search", "Google News", "https://news.google.com/search?q={q}"),
+    web("Search", "Google Scholar", "https://scholar.google.com/scholar?q={q}"),
+    web("Search", "Google Drive", "https://drive.google.com/drive/search?q={q}"),
+    web("Search", "Gmail", "https://mail.google.com/mail/u/0/#search/{q}"),
+    // AI
+    site("AI", "ChatGPT", &[], "https://chatgpt.com/?q={q}", "💬"),
+    site("AI", "Claude", &[], "https://claude.ai/new?q={q}", "✳"),
+    site("AI", "Perplexity", &[], "https://www.perplexity.ai/search?q={q}", "🔎"),
+    web("AI", "Copilot", "https://copilot.microsoft.com/?q={q}"),
+    web("AI", "Grok", "https://grok.com/?q={q}"),
+    web("AI", "Le Chat", "https://chat.mistral.ai/chat?q={q}"),
+    // Translate and words
+    site(
+        "Words",
+        "Google Translate",
+        &["translate"],
+        "https://translate.google.com/?sl=auto&text={q}&op=translate",
+        "🌐",
+    ),
+    web("Words", "DeepL", "https://www.deepl.com/translator#auto/en/{q}"),
+    web("Words", "Bing Translator", "https://www.bing.com/translator?text={q}"),
+    web("Words", "Merriam-Webster", "https://www.merriam-webster.com/dictionary/{q}"),
+    web("Words", "Cambridge Dictionary", "https://dictionary.cambridge.org/search/english/direct/?q={q}"),
+    web("Words", "Wiktionary", "https://en.wiktionary.org/w/index.php?search={q}"),
+    web("Words", "Thesaurus", "https://www.thesaurus.com/browse/{q}"),
+    web("Words", "Urban Dictionary", "https://www.urbandictionary.com/define.php?term={q}"),
+    // Knowledge
+    site("Knowledge", "Wikipedia", &[], "https://en.wikipedia.org/w/index.php?search={q}", "W"),
+    web("Knowledge", "Wolfram Alpha", "https://www.wolframalpha.com/input?i={q}"),
+    web("Knowledge", "Internet Archive", "https://archive.org/search?query={q}"),
+    web("Knowledge", "Goodreads", "https://www.goodreads.com/search?q={q}"),
+    web("Knowledge", "IMDb", "https://www.imdb.com/find/?q={q}"),
+    web("Knowledge", "Genius", "https://genius.com/search?q={q}"),
+    web("Knowledge", "Yahoo Finance", "https://finance.yahoo.com/lookup?s={q}"),
+    // Video and music
+    site("Video and music", "YouTube", &[], "https://www.youtube.com/results?search_query={q}", "▶"),
+    site("Video and music", "YouTube Music", &[], "https://music.youtube.com/search?q={q}", "🎵"),
+    web("Video and music", "Netflix", "https://www.netflix.com/search?q={q}"),
+    web("Video and music", "Twitch", "https://www.twitch.tv/search?term={q}"),
+    web("Video and music", "Vimeo", "https://vimeo.com/search?q={q}"),
+    web("Video and music", "Spotify Web", "https://open.spotify.com/search/{q}"),
+    web("Video and music", "SoundCloud", "https://soundcloud.com/search?q={q}"),
+    web("Video and music", "Apple Music", "https://music.apple.com/search?term={q}"),
+    web("Video and music", "Letterboxd", "https://letterboxd.com/search/{q}/"),
+    // Shopping and apps
+    site("Shopping", "Amazon", &["amazon shopping"], "https://www.amazon.{amazon}/s?k={q}", "🛒"),
+    web("Shopping", "eBay", "https://www.ebay.com/sch/i.html?_nkw={q}"),
+    web("Shopping", "AliExpress", "https://www.aliexpress.com/wholesale?SearchText={q}"),
+    web("Shopping", "Etsy", "https://www.etsy.com/search?q={q}"),
+    web("Shopping", "Walmart", "https://www.walmart.com/search?q={q}"),
+    web("Shopping", "Google Shopping", "https://www.google.com/search?udm=28&q={q}"),
+    web("Shopping", "Steam", "https://store.steampowered.com/search/?term={q}"),
+    web("Shopping", "Microsoft Store", "https://apps.microsoft.com/search?query={q}"),
+    site(
+        "Shopping",
+        "Play Store",
+        &["google play", "google play store"],
+        "https://play.google.com/store/search?q={q}&c=apps",
+        "▷",
+    ),
+    // Places and travel
+    site("Places", "Google Maps", &["maps"], "https://www.google.com/maps/search/?api=1&query={q}", "🗺"),
+    web("Places", "OpenStreetMap", "https://www.openstreetmap.org/search?query={q}"),
+    web("Places", "Bing Maps", "https://www.bing.com/maps?q={q}"),
+    web("Places", "Google Flights", "https://www.google.com/travel/flights?q={q}"),
+    web("Places", "Booking.com", "https://www.booking.com/searchresults.html?ss={q}"),
+    web("Places", "Airbnb", "https://www.airbnb.com/s/{q}/homes"),
+    web("Places", "Tripadvisor", "https://www.tripadvisor.com/Search?q={q}"),
+    web("Places", "Yelp", "https://www.yelp.com/search?find_desc={q}"),
+    // Social
+    web("Social", "Reddit", "https://www.reddit.com/search/?q={q}"),
+    web("Social", "X", "https://x.com/search?q={q}"),
+    web("Social", "Facebook", "https://www.facebook.com/search/top?q={q}"),
+    web("Social", "LinkedIn", "https://www.linkedin.com/search/results/all/?keywords={q}"),
+    web("Social", "Pinterest", "https://www.pinterest.com/search/pins/?q={q}"),
+    web("Social", "TikTok", "https://www.tiktok.com/search?q={q}"),
+    web("Social", "Threads", "https://www.threads.com/search?q={q}"),
+    web("Social", "Bluesky", "https://bsky.app/search?q={q}"),
+    web("Social", "Quora", "https://www.quora.com/search?q={q}"),
+    web("Social", "Unsplash", "https://unsplash.com/s/photos/{q}"),
+    // Code
+    web("Code", "GitHub", "https://github.com/search?q={q}"),
+    web("Code", "Stack Overflow", "https://stackoverflow.com/search?q={q}"),
+    web("Code", "MDN", "https://developer.mozilla.org/en-US/search?q={q}"),
+    web("Code", "Microsoft Learn", "https://learn.microsoft.com/en-us/search/?terms={q}"),
+    web("Code", "npm", "https://www.npmjs.com/search?q={q}"),
+    web("Code", "PyPI", "https://pypi.org/search/?q={q}"),
+    web("Code", "crates.io", "https://crates.io/search?q={q}"),
+    web("Code", "Docker Hub", "https://hub.docker.com/search?q={q}"),
+    web("Code", "Can I use", "https://caniuse.com/?search={q}"),
+    web("Code", "Hacker News", "https://hn.algolia.com/?q={q}"),
+    // Apps that take text their own way
     Preset {
-        name: "Google",
-        aliases: &["google search"],
-        method: Method::Url,
-        template: "https://www.google.com/search?q={q}",
-        icon: "G",
-    },
-    Preset {
-        name: "YouTube",
+        category: "Apps",
+        name: "Spotify",
         aliases: &[],
-        method: Method::Url,
-        template: "https://www.youtube.com/results?search_query={q}",
-        icon: "▶",
+        method: Method::Protocol,
+        template: "spotify:search:{q}",
+        icon: "",
     },
     Preset {
-        name: "YouTube Music",
+        category: "Apps",
+        name: "Everything",
         aliases: &[],
-        method: Method::Url,
-        template: "https://music.youtube.com/search?q={q}",
-        icon: "🎵",
+        method: Method::Args,
+        template: "-search \"{q}\"",
+        icon: "",
     },
-    Preset {
-        name: "Google Translate",
-        aliases: &["translate"],
-        method: Method::Url,
-        template: "https://translate.google.com/?sl=auto&text={q}&op=translate",
-        icon: "🌐",
-    },
-    Preset {
-        name: "Google Maps",
-        aliases: &["maps"],
-        method: Method::Url,
-        template: "https://www.google.com/maps/search/?api=1&query={q}",
-        icon: "🗺",
-    },
-    Preset {
-        name: "Amazon",
-        aliases: &["amazon shopping"],
-        method: Method::Url,
-        template: "https://www.amazon.{amazon}/s?k={q}",
-        icon: "🛒",
-    },
-    Preset {
-        name: "Wikipedia",
-        aliases: &[],
-        method: Method::Url,
-        template: "https://en.wikipedia.org/w/index.php?search={q}",
-        icon: "W",
-    },
-    Preset {
-        name: "Play Store",
-        aliases: &["google play", "google play store"],
-        method: Method::Url,
-        template: "https://play.google.com/store/search?q={q}&c=apps",
-        icon: "▷",
-    },
-    Preset { name: "ChatGPT", aliases: &[], method: Method::Url, template: "https://chatgpt.com/?q={q}", icon: "💬" },
-    Preset { name: "Claude", aliases: &[], method: Method::Url, template: "https://claude.ai/new?q={q}", icon: "✳" },
-    Preset {
-        name: "Perplexity",
-        aliases: &[],
-        method: Method::Url,
-        template: "https://www.perplexity.ai/search?q={q}",
-        icon: "🔎",
-    },
-    Preset { name: "Spotify", aliases: &[], method: Method::Protocol, template: "spotify:search:{q}", icon: "" },
-    Preset { name: "Everything", aliases: &[], method: Method::Args, template: "-search \"{q}\"", icon: "" },
 ];
 
 /// Presets that are web searches, offered as Link items.
 pub fn web_presets() -> impl Iterator<Item = &'static Preset> {
     PRESETS.iter().filter(|p| p.method == Method::Url)
+}
+
+/// The web preset a Link item was made from, by its link.
+pub fn web_preset_of(item: &DeckItem) -> Option<&'static Preset> {
+    web_presets().find(|p| p.template == item.template.trim())
+}
+
+/// Makes a Link item search the named web preset: its link, icon and short name.
+pub fn apply_web_preset(item: &mut DeckItem, name: &str) -> bool {
+    let Some(preset) = web_presets().find(|p| p.name == name) else { return false };
+    item.kind = ItemKind::Link.name().into();
+    item.template = preset.template.into();
+    item.icon = preset.icon.into();
+    item.label = short_name(preset.name).into();
+    true
+}
+
+/// "Google Maps" shows as "Maps" under its icon.
+fn short_name(name: &str) -> &str {
+    name.strip_prefix("Google ").unwrap_or(name)
 }
 
 /// The preset for an app by its name, as a method and a ready template.
@@ -619,10 +708,8 @@ pub fn default_deck(find_app: impl Fn(&str) -> Option<String>) -> Deck {
 }
 
 fn link_item(name: &str, row: usize) -> DeckItem {
-    let preset = PRESETS.iter().find(|p| p.name == name).expect("a known preset");
-    let mut item = DeckItem::new(ItemKind::Link, name.strip_prefix("Google ").unwrap_or(name));
-    item.template = preset.template.into();
-    item.icon = preset.icon.into();
+    let mut item = DeckItem::new(ItemKind::Link, name);
+    assert!(apply_web_preset(&mut item, name), "a known preset");
     item.row = row;
     item
 }
@@ -781,6 +868,23 @@ mod tests {
         assert_eq!(amazon_domain(["xx", "IT"]), "it");
         assert_eq!(amazon_domain(["gb"]), "co.uk");
         assert_eq!(amazon_domain([]), "com");
+    }
+
+    #[test]
+    fn web_presets_are_unique_searches_with_an_icon() {
+        let mut names = std::collections::HashSet::new();
+        for preset in web_presets() {
+            assert!(names.insert(preset.name), "{} twice", preset.name);
+            assert!(preset.template.starts_with("https://") && preset.template.contains("{q}"), "{}", preset.name);
+            let mut item = DeckItem::new(ItemKind::Link, "x");
+            assert!(apply_web_preset(&mut item, preset.name));
+            assert!(site_host(&item).is_some(), "{}", preset.name);
+            assert_eq!(web_preset_of(&item).map(|p| p.name), Some(preset.name));
+        }
+        assert!(web_presets().count() > 70);
+        let mut item = DeckItem::new(ItemKind::Link, "x");
+        apply_web_preset(&mut item, "Google Maps");
+        assert_eq!(item.label, "Maps");
     }
 
     #[test]

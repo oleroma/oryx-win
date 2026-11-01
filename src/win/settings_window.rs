@@ -364,6 +364,25 @@ impl SettingsWindow {
                     item.app = value
                 }));
             }
+            Some(ItemKind::Link) => {
+                let presets: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "Your own link".into()))
+                        .chain(
+                            deck::web_presets()
+                                .map(|p| (p.name.into(), format!("{}  ·  {}", p.name, p.category).into())),
+                        )
+                        .collect();
+                items.push(pick(
+                    view,
+                    "Website",
+                    "Pick a well-known site to search it; this fills in the name, icon and link.",
+                    presets,
+                    |item| deck::web_preset_of(item).map(|p| p.name.to_string()).unwrap_or_default(),
+                    |item, value| {
+                        deck::apply_web_preset(item, &value);
+                    },
+                ));
+            }
             Some(ItemKind::Text) => {
                 items.push(pick(
                     view,
