@@ -30,13 +30,15 @@ pub enum ShellEvent {
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
     HotkeyTaken(Hotkey),
+    /// A new build waits next to the exe (from the update thread).
+    Update,
     Quit,
 }
 
 pub const CLASS_NAME: PCWSTR = w!("OryxWin.Shell");
 /// Sent by a second instance: show the launcher.
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
-/// Sent by `oryx-win --quit`, for example by the installer before it replaces the exe.
+/// Sent by `oryx-win --quit`.
 pub const WM_APP_QUIT: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 /// Opens the Windows share dialog for the text in `SHARE_TEXT`; sharing must run on a thread

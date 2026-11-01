@@ -17,6 +17,7 @@ mod store;
 mod suggest;
 mod timers;
 mod toasts;
+mod update;
 
 use catalog::Scanner;
 use futures::StreamExt;
@@ -43,9 +44,11 @@ pub fn run() {
     } else {
         Start::Show
     };
+    // A build started by an update waits for the Oryx it replaces to quit.
+    update::wait_for_previous();
     let Some(_instance) = instance::acquire(start) else { return };
     logger::init(&paths::log_dir());
-    log::info!("oryx {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!("oryx {} starting", env!("ORYX_VERSION"));
     reveal::opt_out_of_power_throttling();
     toasts::register();
 
@@ -98,6 +101,7 @@ pub fn run() {
         })
         .detach();
         let mut app = AppState { shell, scanner, last_scan: Instant::now() };
+        update::start();
         cx.spawn(async move |cx| {
             while let Some(event) = events.next().await {
                 // Showing is done here, between GPUI updates: the Win32 calls make Windows send
@@ -113,6 +117,13 @@ pub fn run() {
                         let shown = reveal::begin_show(hwnd, height, heard, by);
                         app.rescan_if_stale();
                         shown
+                    }
+                    // Not while the launcher or the settings window is open; asked again in a few seconds.
+                    ShellEvent::Update => {
+                        if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
+                            cx.update(|cx| app.handle(ShellEvent::Quit, cx));
+                        }
+                        continue;
                     }
                     event => {
                         cx.update(|cx| app.handle(event, cx));
@@ -135,8 +146,8 @@ struct AppState {
 impl AppState {
     fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
-            // Shown by the event loop.
-            ShellEvent::Toggle(_) | ShellEvent::Show(_) => {}
+            // Handled by the event loop.
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();

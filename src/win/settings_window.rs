@@ -21,6 +21,13 @@ struct OpenWindow(WindowHandle<Root>);
 
 impl Global for OpenWindow {}
 
+/// Whether the settings window is open.
+pub fn is_open(cx: &mut App) -> bool {
+    let Some(OpenWindow(handle)) = cx.try_global::<OpenWindow>() else { return false };
+    let handle = *handle;
+    handle.update(cx, |_, _, _| ()).is_ok()
+}
+
 /// Opens the settings window, or brings it to front; `item` opens that deck item's editor.
 pub fn open(item: Option<String>, cx: &mut App) {
     if let Some(OpenWindow(handle)) = cx.try_global::<OpenWindow>() {
