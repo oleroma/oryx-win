@@ -315,7 +315,7 @@ pub fn site_host(item: &DeckItem) -> Option<String> {
     if item.kind() != Some(ItemKind::Link) {
         return None;
     }
-    let url = item.template.trim().replace("{amazon}", "amazon.com");
+    let url = item.template.trim().replace("{amazon}", "com");
     // Services that live under another site's address have their own icon elsewhere.
     if let Some((_, host)) = ICON_HOSTS.iter().find(|(prefix, _)| url.starts_with(prefix)) {
         return Some(host.to_string());
@@ -897,6 +897,8 @@ mod tests {
         assert_eq!(site_host(&maps).as_deref(), Some("images.google.com"));
         apply_web_preset(&mut maps, "Google");
         assert_eq!(site_host(&maps).as_deref(), Some("www.google.com"));
+        apply_web_preset(&mut maps, "Amazon");
+        assert_eq!(site_host(&maps).as_deref(), Some("www.amazon.com"));
         let mut item = DeckItem::new(ItemKind::Link, "x");
         apply_web_preset(&mut item, "Google Maps");
         assert_eq!(item.label, "Maps");
