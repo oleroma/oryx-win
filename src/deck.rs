@@ -315,7 +315,7 @@ pub fn site_host(item: &DeckItem) -> Option<String> {
     if item.kind() != Some(ItemKind::Link) {
         return None;
     }
-    let url = item.template.trim().replace("{amazon}", "com");
+    let url = item.template.trim().replace("amazon.{amazon}", "{amazon}").replace("{amazon}", "amazon.com");
     // Services that live under another site's address have their own icon elsewhere.
     if let Some((_, host)) = ICON_HOSTS.iter().find(|(prefix, _)| url.starts_with(prefix)) {
         return Some(host.to_string());
