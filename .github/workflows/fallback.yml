@@ -3,15 +3,16 @@ name: Fallback build
 # The fallback for a PC build (AGENTS.md step 3), started by agent-build ci on a feature branch:
 #   gh workflow run fallback.yml --ref <branch>
 # It does what a PC build does, with the same hooks in .agents/hooks/: quick tests, build,
-# full checks. When the full checks pass it marks the commit checked, as PC builds do.
+# full checks. When they all pass it marks the commit checked, as PC builds do.
 # Each build file is saved on the run unzipped. It never runs on a push.
-# oryx-win.exe builds only on Windows, so the quick tests and the build run there; the full
-# checks run on Linux at the same time.
+# oryx-win.exe builds only on Windows, so everything runs there (clippy on Linux would skip
+# the cfg(windows) code).
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write # the build number step pushes a build/<n> tag
+  statuses: write # marks the commit checked
 
 concurrency:
   group: fallback-${{ github.ref }}
@@ -20,14 +21,15 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write # the build number step pushes a build/<n> tag
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> build/target"
@@ -52,20 +54,6 @@ jobs:
         with:
           path: ${{ steps.build.outputs.file }}
           archive: false
-
-  linux:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      statuses: write # marks the commit checked
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> build/target"
 
       - name: Full checks
         run: bash .agents/hooks/full-check
