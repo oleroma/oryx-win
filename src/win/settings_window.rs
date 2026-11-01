@@ -364,6 +364,22 @@ impl SettingsWindow {
                     item.app = value
                 }));
             }
+            Some(ItemKind::Link) => {
+                let presets: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "Your own link".into()))
+                        .chain(deck::web_presets().map(|p| (p.name.into(), preset_label(p).into())))
+                        .collect();
+                items.push(pick(
+                    view,
+                    "Website",
+                    "Sites are grouped by company. Picking one fills in the name, icon and link.",
+                    presets,
+                    |item| deck::web_preset_of(item).map(|p| p.name.to_string()).unwrap_or_default(),
+                    |item, value| {
+                        deck::apply_web_preset(item, &value);
+                    },
+                ));
+            }
             Some(ItemKind::Text) => {
                 items.push(pick(
                     view,
@@ -450,6 +466,15 @@ impl SettingsWindow {
                 )
         }));
         Some(SettingGroup::new().title(format!("Edit \"{}\"", item.label)).items(items))
+    }
+}
+
+/// "Google Maps", but "YouTube · Google", so each company's sites read as one group.
+fn preset_label(preset: &deck::Preset) -> String {
+    if preset.name.starts_with(preset.provider) {
+        preset.name.to_string()
+    } else {
+        format!("{}  ·  {}", preset.name, preset.provider)
     }
 }
 
