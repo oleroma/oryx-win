@@ -495,7 +495,6 @@ pub const PRESETS: &[Preset] = &[
     web("Search", "Brave Search", "https://search.brave.com/search?q={q}"),
     web("Search", "Startpage", "https://www.startpage.com/do/search?q={q}"),
     web("Search", "Ecosia", "https://www.ecosia.org/search?q={q}"),
-    web("Search", "Yandex", "https://yandex.com/search/?text={q}"),
     web("Search", "Google Images", "https://www.google.com/search?udm=2&q={q}"),
     web("Search", "Google News", "https://news.google.com/search?q={q}"),
     web("Search", "Google Scholar", "https://scholar.google.com/scholar?q={q}"),
