@@ -5,4 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_DIR=build/target
 
-cargo clippy --locked --all-targets -- -D warnings
+# --release so clippy reuses the build scripts and proc macros the release build just compiled.
+# In the dev profile they'd be compiled again, optimised (Cargo.toml optimises all dependencies
+# in dev builds), which took over 11 minutes on a fresh GitHub runner.
+cargo clippy --release --locked --all-targets -- -D warnings
