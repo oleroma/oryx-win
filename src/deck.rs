@@ -225,9 +225,10 @@ impl Deck {
     }
 
     /// Tab and Shift+Tab: the next item to aim the text at, in deck order. The primary item is
-    /// skipped, since Return already sends there; past either end it comes back to None.
-    pub fn cycle(&self, current: Option<usize>, forward: bool) -> Option<usize> {
-        let primary = self.primary();
+    /// skipped, since Return already sends there, unless `with_primary` (Return opens a matching
+    /// program instead); past either end it comes back to None.
+    pub fn cycle(&self, current: Option<usize>, forward: bool, with_primary: bool) -> Option<usize> {
+        let primary = if with_primary { None } else { self.primary() };
         let mut targets: Vec<usize> =
             self.ordered().into_iter().filter(|&i| Some(i) != primary && self.items[i].takes_text()).collect();
         if !forward {
@@ -799,11 +800,15 @@ mod tests {
                 item(ItemKind::Copy, 1),
             ],
         };
-        assert_eq!(deck.cycle(None, true), Some(2));
-        assert_eq!(deck.cycle(Some(2), true), Some(3));
-        assert_eq!(deck.cycle(Some(3), true), None);
-        assert_eq!(deck.cycle(None, false), Some(3));
-        assert_eq!(deck.cycle(Some(2), false), None);
+        assert_eq!(deck.cycle(None, true, false), Some(2));
+        assert_eq!(deck.cycle(Some(2), true, false), Some(3));
+        assert_eq!(deck.cycle(Some(3), true, false), None);
+        assert_eq!(deck.cycle(None, false, false), Some(3));
+        assert_eq!(deck.cycle(Some(2), false, false), None);
+        // When Return would open a matching program, Tab starts at the first item.
+        assert_eq!(deck.cycle(None, true, true), Some(0));
+        assert_eq!(deck.cycle(Some(0), true, true), Some(2));
+        assert_eq!(deck.cycle(Some(2), false, true), Some(0));
     }
 
     #[test]
