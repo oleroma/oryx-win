@@ -121,7 +121,8 @@ pub struct Launcher {
     max_height: f32,
     scroll: ScrollHandle,
     deck: Deck,
-    deck_scroll: ScrollHandle,
+    /// One per deck row that has items, so each row scrolls sideways on its own.
+    deck_scrolls: Vec<ScrollHandle>,
     /// Website icons for Link items by host; a host is asked for once per run.
     site_icons: HashMap<String, Arc<gpui::Image>>,
     site_icons_asked: std::collections::HashSet<String>,
@@ -240,7 +241,7 @@ impl Launcher {
             max_height: 600.0,
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
-            deck_scroll: ScrollHandle::new(),
+            deck_scrolls: Vec::new(),
             site_icons: HashMap::new(),
             site_icons_asked: Default::default(),
             chip: None,
@@ -389,6 +390,7 @@ impl Launcher {
 
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.chip = chip;
+        self.scroll_to_chip();
         let placeholder = match self.chip_item() {
             Some(item) => format!("Text for {}", item.label),
             None => PLACEHOLDER.to_string(),
@@ -398,6 +400,27 @@ impl Launcher {
             input.focus(window, cx);
         });
         self.refresh_results(window, cx);
+    }
+
+    /// The deck's rows that have items, as item indexes.
+    fn deck_rows(&self) -> Vec<Vec<usize>> {
+        self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect()
+    }
+
+    /// Scrolls the chip's row so the chip is in view, as Tab moves along a long row.
+    fn scroll_to_chip(&mut self) {
+        let rows = self.deck_rows();
+        self.deck_scrolls.resize_with(rows.len(), ScrollHandle::new);
+        let Some(id) = self.chip.clone() else {
+            // No chip, as when the launcher opens: rows start at their beginning.
+            self.deck_scrolls.iter().for_each(|scroll| scroll.scroll_to_item(0));
+            return;
+        };
+        for (row, items) in rows.iter().enumerate() {
+            if let Some(place) = items.iter().position(|&index| self.deck.items[index].id == id) {
+                self.deck_scrolls[row].scroll_to_item(place);
+            }
+        }
     }
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -895,14 +918,18 @@ impl Launcher {
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let rows: Vec<Vec<usize>> = self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect();
+        let rows = self.deck_rows();
         if rows.is_empty() {
             return None;
         }
         let theme = cx.theme().clone();
         let labels = Store::get(cx).config.deck_labels();
-        let rows = rows.into_iter().map(|row| {
-            div().flex().flex_row().children(row.into_iter().map(|index| {
+        let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
+            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll();
+            if let Some(scroll) = self.deck_scrolls.get(row_index) {
+                line = line.track_scroll(scroll);
+            }
+            line.children(row.into_iter().map(|index| {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
                 div()
@@ -946,9 +973,7 @@ impl Launcher {
                 .py(px(DECK_PADDING))
                 .border_t_1()
                 .border_color(theme.border)
-                .overflow_x_scroll()
-                .track_scroll(&self.deck_scroll)
-                .child(div().flex().flex_col().children(rows))
+                .child(div().w_full().flex().flex_col().children(rows))
                 .into_any_element(),
         )
     }
@@ -975,6 +1000,8 @@ impl Render for Launcher {
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
                 .into_any_element()
         });
+        let rows = self.deck_rows().len();
+        self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
