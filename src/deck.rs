@@ -316,11 +316,24 @@ pub fn site_host(item: &DeckItem) -> Option<String> {
         return None;
     }
     let url = item.template.trim().replace("{amazon}", "amazon.com");
+    // Services that live under another site's address have their own icon elsewhere.
+    if let Some((_, host)) = ICON_HOSTS.iter().find(|(prefix, _)| url.starts_with(prefix)) {
+        return Some(host.to_string());
+    }
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
     let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
     let valid = host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
     valid.then_some(host)
 }
+
+/// Links whose icon is a service's own rather than its address's: Google Maps is on
+/// www.google.com but has its own icon at maps.google.com.
+const ICON_HOSTS: &[(&str, &str)] = &[
+    ("https://www.google.com/maps", "maps.google.com"),
+    ("https://www.google.com/travel/flights", "flights.google.com"),
+    ("https://www.google.com/search?udm=28&", "shopping.google.com"),
+    ("https://www.google.com/search?udm=2&", "images.google.com"),
+];
 
 /// Typed text as a link: kept when it names a scheme (`https:`, `mailto:`), else `https://` is
 /// added, so "example.com" opens in the browser rather than failing as a file name.
@@ -877,6 +890,13 @@ mod tests {
             assert_eq!(web_preset_of(&item).map(|p| p.name), Some(preset.name));
         }
         assert!(web_presets().count() > 70);
+        let mut maps = DeckItem::new(ItemKind::Link, "x");
+        apply_web_preset(&mut maps, "Google Maps");
+        assert_eq!(site_host(&maps).as_deref(), Some("maps.google.com"));
+        apply_web_preset(&mut maps, "Google Images");
+        assert_eq!(site_host(&maps).as_deref(), Some("images.google.com"));
+        apply_web_preset(&mut maps, "Google");
+        assert_eq!(site_host(&maps).as_deref(), Some("www.google.com"));
         let mut item = DeckItem::new(ItemKind::Link, "x");
         apply_web_preset(&mut item, "Google Maps");
         assert_eq!(item.label, "Maps");
