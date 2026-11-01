@@ -333,6 +333,7 @@ const ICON_HOSTS: &[(&str, &str)] = &[
     ("https://www.google.com/travel/flights", "flights.google.com"),
     ("https://www.google.com/search?udm=28&", "shopping.google.com"),
     ("https://www.google.com/search?udm=2&", "images.google.com"),
+    ("https://www.google.com/search?udm=50&", "gemini.google.com"),
 ];
 
 /// Typed text as a link: kept when it names a scheme (`https:`, `mailto:`), else `https://` is
@@ -504,6 +505,7 @@ const fn site(
 pub const PRESETS: &[Preset] = &[
     site("Google", "Google", &["google search"], "https://www.google.com/search?q={q}", "G"),
     web("Google", "Gmail", "https://mail.google.com/mail/u/0/#search/{q}"),
+    web("Google", "Google AI Mode", "https://www.google.com/search?udm=50&q={q}"),
     web("Google", "Google Drive", "https://drive.google.com/drive/search?q={q}"),
     web("Google", "Google Flights", "https://www.google.com/travel/flights?q={q}"),
     web("Google", "Google Images", "https://www.google.com/search?udm=2&q={q}"),
