@@ -230,10 +230,35 @@ fn shell_open(file: &str, params: Option<&str>) -> windows::core::Result<()> {
     };
     let result = unsafe { ShellExecuteExW(&mut info) };
     match &result {
-        Ok(()) => log::info!("open: {file}{}", params.map(|p| format!(" {p}")).unwrap_or_default()),
-        Err(err) => log::warn!("open: {file} failed: {err}"),
+        Ok(()) => log::info!("open: {}{}", loggable(file), arguments_note(params)),
+        Err(err) => log::warn!("open: {}{} failed: {err}", loggable(file), arguments_note(params)),
     }
     result
+}
+
+/// What the log may say about a file `shell_open` opens: a URL holds the typed text, so only
+/// its scheme and host are kept; a program or file path is kept whole.
+fn loggable(file: &str) -> String {
+    match file.split_once(':') {
+        // One letter before the colon is a drive, as in C:\.
+        Some((scheme, rest)) if scheme.len() > 1 => {
+            // A host may carry a user and password before `@`; only what follows is kept.
+            let host = rest.strip_prefix("//").map(|r| {
+                let authority = r.split(['/', '?', '#']).next().unwrap_or("");
+                authority.rsplit('@').next().unwrap_or("")
+            });
+            match host {
+                Some(host) => format!("{scheme}://{host}/… ({} characters)", file.chars().count()),
+                None => format!("{scheme}:… ({} characters)", file.chars().count()),
+            }
+        }
+        _ => file.to_string(),
+    }
+}
+
+/// The arguments' length, never their text: they can hold typed text or a command.
+fn arguments_note(params: Option<&str>) -> String {
+    params.map(|p| format!(" with {} characters of arguments", p.chars().count())).unwrap_or_default()
 }
 
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {

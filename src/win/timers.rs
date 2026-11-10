@@ -23,7 +23,7 @@ pub fn start(seconds: u32, label: String) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let ends = Instant::now() + Duration::from_secs(u64::from(seconds));
     TIMERS.lock().unwrap().push(Timer { id, label: label.clone(), ends });
-    log::info!("timer {id}: {seconds} s {label}");
+    log::info!("timer {id}: {seconds} s, label of {} characters", label.chars().count());
     let total = clock_text(u64::from(seconds));
     std::thread::Builder::new()
         .name("oryx-timer".into())

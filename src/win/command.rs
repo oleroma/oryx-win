@@ -30,7 +30,7 @@ pub fn run(command: String, picked: Option<Shell>) {
         .name("oryx-command".into())
         .spawn(move || {
             let home = std::env::var_os("USERPROFILE").unwrap_or_else(|| "C:\\".into());
-            log::info!("command: {} in {}", command, shell.label());
+            log::info!("command: {} characters in {}", command.chars().count(), shell.label());
             let result = Command::new(shell.program())
                 .raw_arg(shell.arguments(&command))
                 .current_dir(home)
