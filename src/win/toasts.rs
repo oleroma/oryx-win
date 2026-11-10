@@ -197,7 +197,7 @@ pub fn show(title: &str, text: &str) -> bool {
         notifier()?.Show(&ToastNotification::CreateToastNotification(&document(&xml)?)?)
     })();
     if let Err(err) = &result {
-        log::warn!("notifications: couldn't show \"{title}\": {err}");
+        log::warn!("notifications: couldn't show one: {err}");
     }
     result.is_ok()
 }
