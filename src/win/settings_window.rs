@@ -5,8 +5,8 @@ use super::store::{self, Store};
 use super::{autostart, paths};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Global, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, px, size,
+    App, Bounds, Context, Global, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
@@ -290,6 +290,7 @@ impl SettingsWindow {
                     super::open_path(&paths::config_dir())
                 }))
                 .child(button_item("logs-folder", "Open the logs folder", |_| super::open_path(&paths::log_dir())))
+                .child(button_item("export-settings", "Export settings", export_settings))
         });
         SettingPage::new("Files").group(
             SettingGroup::new()
@@ -345,13 +346,7 @@ impl SettingsWindow {
             |item| item.label.clone(),
             |item, text| item.label = text,
         ));
-        items.push(text_field(
-            view,
-            "Icon",
-            "A letter or emoji. Empty uses the app's or the website's icon.",
-            |item| item.icon.clone(),
-            |item, text| item.icon = text,
-        ));
+        items.extend(icon_fields(view, &item, cx));
         if let Some((title, description)) = kind.and_then(template_help) {
             items.push(text_field(
                 view,
@@ -476,6 +471,130 @@ impl SettingsWindow {
     }
 }
 
+/// The icon's source: automatic, a letter or emoji, a file, or any app's icon; then the field
+/// for the letter or the file.
+fn icon_fields(view: &View, item: &DeckItem, cx: &App) -> Vec<SettingItem> {
+    let store = Store::get(cx);
+    let choices: Vec<(SharedString, SharedString)> = [
+        ("", "Automatic: the app's or the website's"),
+        (ICON_GLYPH, "A letter or emoji"),
+        (ICON_FILE, "A picture or icon file"),
+    ]
+    .into_iter()
+    .map(|(value, label)| (value.into(), label.into()))
+    .chain(store.apps.iter().map(|(id, name)| (format!("app:{id}").into(), format!("{name}'s icon").into())))
+    .collect();
+    let (read, write) = (view.clone(), view.clone());
+    let source = SettingItem::new(
+        "Icon",
+        SettingField::scrollable_dropdown(
+            choices,
+            move |cx: &App| item_value(&read, cx, |item| icon_source(item).to_string()),
+            move |value: SharedString, cx: &mut App| match value.as_ref() {
+                ICON_FILE => choose_icon_file(&write, cx),
+                ICON_GLYPH => edit_selected(&write, cx, |item| {
+                    if icon_source(item) != ICON_GLYPH {
+                        item.icon = deck::glyph(&DeckItem { icon: String::new(), ..item.clone() });
+                    }
+                }),
+                other => edit_selected(&write, cx, |item| item.icon = other.to_string()),
+            },
+        ),
+    )
+    .description("Pick an app to use its icon.");
+    let mut fields = vec![source];
+    match icon_source(item) {
+        ICON_GLYPH => fields.push(text_field(
+            view,
+            "Letter or emoji",
+            "Up to three letters, or an emoji.",
+            |item| item.icon.clone(),
+            |item, text| item.icon = text,
+        )),
+        ICON_FILE => {
+            let path = deck::icon_file(item).unwrap_or_default().to_string();
+            let failed = store.file_icons_failed.contains(&path);
+            let chooser = view.clone();
+            let description = if failed {
+                format!("{path}\nOryx couldn't read an icon from this file, so it shows the first letter.")
+            } else {
+                path
+            };
+            fields.push(
+                SettingItem::new(
+                    "Icon file",
+                    SettingField::render(move |_, _, _| {
+                        let chooser = chooser.clone();
+                        Button::new("icon-file")
+                            .label("Choose another")
+                            .small()
+                            .outline()
+                            .on_click(move |_, _, cx| choose_icon_file(&chooser, cx))
+                    }),
+                )
+                .description(SharedString::from(description)),
+            );
+        }
+        _ => {}
+    }
+    fields
+}
+
+const ICON_GLYPH: &str = "glyph";
+const ICON_FILE: &str = "file";
+
+/// Which choice of the Icon dropdown the item's icon is.
+fn icon_source(item: &DeckItem) -> &str {
+    if item.icon.is_empty() || item.icon.starts_with("app:") {
+        &item.icon
+    } else if item.icon.starts_with("file:") {
+        ICON_FILE
+    } else {
+        ICON_GLYPH
+    }
+}
+
+/// Asks for a picture or icon file (.png, .svg, .ico, .exe, .dll) and makes it the selected
+/// item's icon. Cancelling keeps the icon as it was.
+fn choose_icon_file(view: &View, cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Use as icon".into()),
+    });
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = picked.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        let path = path.to_string_lossy().to_string();
+        cx.update(|cx| {
+            super::file_icon::reload(&path, cx);
+            edit_selected(&view, cx, |item| item.icon = format!("file:{path}"));
+        });
+    })
+    .detach();
+}
+
+/// Saves a copy of the settings file where the user picks, then shows it in Explorer.
+fn export_settings(cx: &mut App) {
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(paths::config_dir);
+    let documents = home.join("Documents");
+    let folder = if documents.is_dir() { documents } else { home };
+    let picked = cx.prompt_for_new_path(&folder, Some("oryx-settings.json"));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(path))) = picked.await else { return };
+        cx.update(|cx| match Store::get(cx).config.save(&path) {
+            Ok(()) => {
+                log::info!("config: exported");
+                cx.reveal_path(&path);
+            }
+            Err(err) => log::warn!("config: couldn't export it: {err}"),
+        });
+    })
+    .detach();
+}
+
 /// "Google Maps", but "YouTube · Google", so each company's sites read as one group.
 fn preset_label(preset: &deck::Preset) -> String {
     if preset.name.starts_with(preset.provider) {
@@ -581,19 +700,17 @@ fn cell_face(icon: gpui::AnyElement) -> gpui::Div {
 /// The item's icon as the launcher shows it: the app's, the website's, or its glyph.
 fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
     let store = Store::get(cx);
-    let app = match item.icon.strip_prefix("app:") {
-        Some(id) => Some(id),
-        None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
-        None => None,
-    };
     let tile = tile(cx.theme());
-    if let Some(image) = app.and_then(|id| store.app_icons.get(id)) {
+    if let Some(image) = deck::icon_file(item).and_then(|path| store.file_icons.get(path)) {
+        return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.7))).into_any_element();
+    }
+    if let Some(image) = deck::icon_app(item).and_then(|id| store.app_icons.get(id)) {
         return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.7))).into_any_element();
     }
     if let Some(image) = deck::site_host(item).and_then(|host| store.site_icons.get(&host)) {
         return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element();
     }
-    glyph_icon(&glyph(item), cx.theme())
+    glyph_icon(&deck::glyph(item), cx.theme())
 }
 
 /// The rounded square every deck icon sits on.
@@ -611,14 +728,6 @@ fn tile(_theme: &gpui_component::Theme) -> gpui::Div {
 
 fn glyph_icon(text: &str, theme: &gpui_component::Theme) -> gpui::AnyElement {
     tile(theme).text_size(px(CELL_ICON * 0.5)).child(text.to_string()).into_any_element()
-}
-
-fn glyph(item: &DeckItem) -> String {
-    if item.icon.is_empty() || item.icon.starts_with("app:") {
-        item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-    } else {
-        item.icon.clone()
-    }
 }
 
 /// Moves the dragged item into the gap shown at (row, place), counting the row's other items.
@@ -716,7 +825,7 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .enumerate()
             .map(|(place, index)| {
                 let item = &deck.items[index];
-                let dragged = Dragged { id: item.id.clone(), icon: glyph(item) };
+                let dragged = Dragged { id: item.id.clone(), icon: deck::glyph(item) };
                 let on = chosen.as_deref() == Some(item.id.as_str());
                 let (click_view, click_id) = (view.clone(), item.id.clone());
                 let (start_view, move_view) = (view.clone(), view.clone());

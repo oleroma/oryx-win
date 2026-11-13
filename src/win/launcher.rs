@@ -360,6 +360,8 @@ impl Launcher {
             self.chip = None;
         }
         self.load_site_icons(cx);
+        let files: Vec<String> = self.deck.items.iter().filter_map(deck::icon_file).map(String::from).collect();
+        super::file_icon::ensure(files.iter().map(String::as_str), cx);
     }
 
     /// Fetches the icons of the deck's websites that aren't loaded yet.
@@ -893,15 +895,9 @@ impl Launcher {
         }
     }
 
-    /// An item's icon: its app's icon when it has one, else its glyph or first letter.
-    /// The item's icon on a rounded tile: the app's, the website's, or its glyph. Images sit
-    /// inside the tile whole.
+    /// The item's icon on a rounded tile: its file's, the app's, the website's, or its glyph.
+    /// Images sit inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
-        let app = match item.icon.strip_prefix("app:") {
-            Some(id) => Some(id),
-            None if item.icon.is_empty() && !item.app.is_empty() => Some(item.app.as_str()),
-            None => None,
-        };
         let tile = div()
             .size(px(size))
             .flex_none()
@@ -910,19 +906,17 @@ impl Launcher {
             .justify_center()
             .rounded(px(size / 4.0))
             .bg(cx.theme().border);
-        if let Some(image) = app.and_then(|id| self.icons.get(id)) {
+        if let Some(image) = deck::icon_file(item).and_then(|path| Store::get(cx).file_icons.get(path)) {
+            return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
+        }
+        if let Some(image) = deck::icon_app(item).and_then(|id| self.icons.get(id)) {
             return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
         }
         if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
             // Favicons are small, so they stay a little smaller than app icons.
             return tile.child(img(image.clone()).size(px(size * 0.6))).into_any_element();
         }
-        let glyph = if item.icon.is_empty() || item.icon.starts_with("app:") {
-            item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-        } else {
-            item.icon.clone()
-        };
-        tile.text_size(px(size * 0.5)).child(glyph).into_any_element()
+        tile.text_size(px(size * 0.5)).child(deck::glyph(item)).into_any_element()
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {

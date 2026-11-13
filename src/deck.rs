@@ -93,8 +93,9 @@ pub struct DeckItem {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub method: String,
     pub row: usize,
-    /// Empty for the app's own icon or the kind's glyph; `app:<id>` for an app's icon; anything
-    /// else is drawn as an emoji or up to three letters.
+    /// Empty for the app's own icon or the kind's glyph; `app:<id>` for an app's icon;
+    /// `file:<path>` for a picture or the first icon in an .ico, .exe or .dll; anything else is
+    /// drawn as an emoji or up to three letters.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
     /// Text items: what happens to the text: empty copies it, `share`, `open` as a link.
@@ -307,6 +308,32 @@ pub fn link_target(template: &str, text: &str) -> Option<String> {
         template.to_string()
     };
     (!url.is_empty()).then_some(url)
+}
+
+/// The file an item's icon comes from, when it has one.
+pub fn icon_file(item: &DeckItem) -> Option<&str> {
+    item.icon.strip_prefix("file:").filter(|path| !path.is_empty())
+}
+
+/// The app whose icon the item shows: the one picked as its icon, else its own app's, unless
+/// the icon is a glyph.
+pub fn icon_app(item: &DeckItem) -> Option<&str> {
+    match item.icon.strip_prefix("app:") {
+        Some(id) => Some(id),
+        None if (item.icon.is_empty() || item.icon.starts_with("file:")) && !item.app.is_empty() => {
+            Some(item.app.as_str())
+        }
+        None => None,
+    }
+}
+
+/// The text drawn when no picture shows: the item's glyph, or its name's first letter.
+pub fn glyph(item: &DeckItem) -> String {
+    if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
+        item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+    } else {
+        item.icon.clone()
+    }
 }
 
 /// The website a Link item opens, for its icon: `www.google.com` for a Google search. None for
@@ -771,6 +798,21 @@ mod tests {
 
     fn item(kind: ItemKind, row: usize) -> DeckItem {
         DeckItem { row, ..DeckItem::new(kind, kind.name()) }
+    }
+
+    #[test]
+    fn icon_sources() {
+        let mut app = DeckItem { app: "code".into(), ..DeckItem::new(ItemKind::App, "vs code") };
+        assert_eq!((icon_app(&app), icon_file(&app), glyph(&app)), (Some("code"), None, "V".to_string()));
+        app.icon = "file:C:\\icons\\code.ico".into();
+        assert_eq!(
+            (icon_app(&app), icon_file(&app), glyph(&app)),
+            (Some("code"), Some("C:\\icons\\code.ico"), "V".into())
+        );
+        app.icon = "app:other".into();
+        assert_eq!((icon_app(&app), icon_file(&app)), (Some("other"), None));
+        app.icon = "★".into();
+        assert_eq!((icon_app(&app), icon_file(&app), glyph(&app)), (None, None, "★".to_string()));
     }
 
     fn text_item(saved: &str, then: &str, sep: &str) -> DeckItem {
