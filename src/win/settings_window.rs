@@ -9,8 +9,9 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
-use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, IndexPath, Root, Sizable, h_flex, v_flex};
 use oryx_win::config::Config;
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::hotkey::Hotkey;
@@ -79,7 +80,32 @@ pub struct SettingsWindow {
     recording: Option<(usize, bool)>,
     /// Says why the last recorded shortcut wasn't taken.
     remap_note: Option<&'static str>,
+    /// Each remap's searchable app picker, rebuilt when the remaps or the app list change.
+    app_selects: Vec<AppSelect>,
+    app_selects_for: Option<(u64, usize)>,
+    _app_select_events: Vec<gpui::Subscription>,
 }
+
+/// A choice in a remap's app picker: what it opens (an app id or a program's path) and its name.
+#[derive(Clone)]
+struct AppChoice {
+    id: SharedString,
+    name: SharedString,
+}
+
+impl SelectItem for AppChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.id
+    }
+}
+
+type AppSelect = gpui::Entity<SelectState<SearchableVec<AppChoice>>>;
 
 impl SettingsWindow {
     fn new(selected: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -91,6 +117,9 @@ impl SettingsWindow {
             slot: None,
             recording: None,
             remap_note: None,
+            app_selects: Vec::new(),
+            app_selects_for: None,
+            _app_select_events: Vec::new(),
         }
     }
 }
@@ -302,9 +331,50 @@ impl SettingsWindow {
         }
         let mut page = SettingPage::new("Keyboard").group(intro);
         for (i, entry) in Store::get(cx).config.remaps().iter().enumerate() {
-            page = page.group(remap_group(view, i, entry, self.recording, cx));
+            page = page.group(remap_group(view, i, entry, self.recording, self.app_selects.get(i).cloned()));
         }
         page
+    }
+
+    /// Makes one searchable app picker per remap, for the remaps and apps as they are now.
+    fn sync_app_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = Store::get(cx);
+        let key = (store.version, store.apps.len());
+        if self.app_selects_for == Some(key) {
+            return;
+        }
+        self.app_selects_for = Some(key);
+        let entries = store.config.remaps();
+        let apps: Vec<AppChoice> = store
+            .apps
+            .iter()
+            .map(|(id, name)| AppChoice { id: id.clone().into(), name: format!("Open {name}").into() })
+            .collect();
+        self.app_selects.clear();
+        self._app_select_events.clear();
+        for (i, entry) in entries.iter().enumerate() {
+            let mut choices = vec![AppChoice { id: SharedString::default(), name: "Send keys".into() }];
+            if is_program_path(&entry.app) {
+                let name = std::path::Path::new(&entry.app).file_name().map(|n| n.to_string_lossy().to_string());
+                let name = name.unwrap_or_else(|| entry.app.clone());
+                choices.push(AppChoice { id: entry.app.clone().into(), name: format!("Open {name}").into() });
+            }
+            choices.extend(apps.iter().cloned());
+            if !entry.app.is_empty() && !choices.iter().any(|c| c.id.as_ref() == entry.app) {
+                choices.push(AppChoice { id: entry.app.clone().into(), name: "Open an app that's gone".into() });
+            }
+            let selected = choices.iter().position(|c| c.id.as_ref() == entry.app).map(IndexPath::new);
+            let state =
+                cx.new(|cx| SelectState::new(SearchableVec::new(choices), selected, window, cx).searchable(true));
+            self._app_select_events.push(cx.subscribe(
+                &state,
+                move |_, _, event: &SelectEvent<SearchableVec<AppChoice>>, cx| {
+                    let SelectEvent::Confirm(Some(value)) = event else { return };
+                    set_remap_app(cx, i, value.to_string());
+                },
+            ));
+            self.app_selects.push(state);
+        }
     }
 
     fn look_page(&self) -> SettingPage {
@@ -806,33 +876,70 @@ fn edit_remap(cx: &mut App, index: usize, change: impl FnOnce(&mut RemapEntry)) 
     }
 }
 
-fn remap_group(view: &View, i: usize, entry: &RemapEntry, recording: Option<(usize, bool)>, cx: &App) -> SettingGroup {
+/// Whether a remap's app is a program picked by its file rather than an app from the list.
+fn is_program_path(app: &str) -> bool {
+    app.contains('\\') || app.contains('/')
+}
+
+fn set_remap_app(cx: &mut App, index: usize, app: String) {
+    edit_remap(cx, index, |entry| {
+        entry.app = app;
+        if entry.opens_app() {
+            entry.to.clear();
+        }
+    });
+    cx.refresh_windows();
+}
+
+/// Lets the user pick a program file for the remap at `index` to open.
+fn choose_program(index: usize, cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Open with this shortcut".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = picked.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        let path = path.to_string_lossy().to_string();
+        cx.update(|cx| set_remap_app(cx, index, path));
+    })
+    .detach();
+}
+
+fn remap_group(
+    view: &View,
+    i: usize,
+    entry: &RemapEntry,
+    recording: Option<(usize, bool)>,
+    select: Option<AppSelect>,
+) -> SettingGroup {
     let (from_view, to_view, remove_view) = (view.clone(), view.clone(), view.clone());
     let from = entry.from.clone();
     let shortcut = SettingItem::new(
         "Shortcut",
         SettingField::render(move |_, _, _| key_box(&from_view, (i, false), &from, recording == Some((i, false)))),
     );
-    let apps = &Store::get(cx).apps;
-    let mut choices: Vec<(SharedString, SharedString)> = vec![(SharedString::default(), "Send keys".into())];
-    choices.extend(apps.iter().map(|(id, name)| (id.clone().into(), format!("Open {name}").into())));
-    if !entry.app.is_empty() && !apps.iter().any(|(id, _)| *id == entry.app) {
-        choices.push((entry.app.clone().into(), "Open an app that's gone".into()));
-    }
+    let pick_view = view.clone();
     let does = SettingItem::new(
         "Does",
-        SettingField::scrollable_dropdown(
-            choices,
-            move |cx: &App| Store::get(cx).config.remaps().get(i).map(|e| e.app.clone()).unwrap_or_default().into(),
-            move |value: SharedString, cx: &mut App| {
-                edit_remap(cx, i, |entry| {
-                    entry.app = value.to_string();
-                    if entry.opens_app() {
-                        entry.to.clear();
-                    }
-                })
-            },
-        ),
+        SettingField::render(move |_, _, _| {
+            let pick_view = pick_view.clone();
+            h_flex()
+                .gap_2()
+                .children(select.clone().map(|state| {
+                    div()
+                        .w(px(280.0))
+                        .child(Select::new(&state).search_placeholder("Search apps").menu_width(px(320.0)))
+                }))
+                .child(Button::new(("remap-program", i)).label("Choose a program…").small().outline().on_click(
+                    move |_, _, cx| {
+                        set_recording(&pick_view, None, cx);
+                        choose_program(i, cx);
+                    },
+                ))
+        }),
     );
     let mut items = vec![shortcut, does];
     if !entry.opens_app() {
@@ -1114,7 +1221,8 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_app_selects(window, cx);
         let view = cx.entity().downgrade();
         // The deck first: it's what settings are opened for most, and right-click on an item lands there.
         let pages = [

@@ -155,6 +155,8 @@ impl AppState {
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(id) => match Store::get(cx).app_targets.get(&id) {
                 Some(target) => launch::open(target),
+                // A program picked by its file.
+                None if std::path::Path::new(&id).exists() => launch::open(&id),
                 None => log::warn!("remapper: no app {id} to open"),
             },
             ShellEvent::Rescan => {
