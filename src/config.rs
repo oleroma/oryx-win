@@ -194,9 +194,13 @@ impl Config {
         self.root.get("remapsOn").and_then(Value::as_bool).unwrap_or(true)
     }
 
-    /// The remaps the keyboard hook should run now: none when switched off.
+    /// The remaps to run now: none when switched off.
+    pub fn active_remaps(&self) -> Vec<crate::remap::RemapEntry> {
+        if self.remaps_on() { self.remaps() } else { Vec::new() }
+    }
+
     pub fn remap_table(&self) -> Vec<crate::remap::Remap> {
-        if self.remaps_on() { crate::remap::table(&self.remaps()) } else { Vec::new() }
+        crate::remap::table(&self.active_remaps())
     }
 
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
@@ -257,8 +261,8 @@ mod tests {
         let mut config = Config::default();
         assert!(config.remaps().is_empty() && config.remap_table().is_empty());
         let entries = vec![
-            RemapEntry { from: "Alt+J".into(), to: "Down".into() },
-            RemapEntry { from: "Alt+K".into(), to: String::new() },
+            RemapEntry { from: "Alt+J".into(), to: "Down".into(), ..Default::default() },
+            RemapEntry { from: "Alt+K".into(), ..Default::default() },
         ];
         config.set_remaps(&entries);
         assert_eq!(config.remaps(), entries);

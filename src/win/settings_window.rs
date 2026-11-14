@@ -269,7 +269,7 @@ impl SettingsWindow {
         ]))
     }
 
-    fn keyboard_page(&self, view: &View) -> SettingPage {
+    fn keyboard_page(&self, view: &View, cx: &App) -> SettingPage {
         let on = SettingItem::new(
             "Shortcut remaps",
             SettingField::switch(
@@ -280,18 +280,31 @@ impl SettingsWindow {
                 },
             ),
         )
-        .description("Off stops the keyboard watcher entirely, such as for a game whose anti-cheat dislikes it.");
-        let list_view = view.clone();
-        let list = SettingItem::render(move |_, _, cx| remap_list(&list_view, cx));
-        let mut group = SettingGroup::new()
+        .description("Off turns them all off, such as for a game whose anti-cheat dislikes sent keys.");
+        let add_view = view.clone();
+        let add = SettingItem::render(move |_, _, _| {
+            let add_view = add_view.clone();
+            Button::new("remap-add").label("+ Add a remap").small().outline().on_click(move |_, _, cx| {
+                let mut entries = Store::get(cx).config.remaps();
+                entries.push(RemapEntry::default());
+                let index = entries.len() - 1;
+                save(cx, |config| config.set_remaps(&entries));
+                set_recording(&add_view, Some((index, false)), cx);
+            })
+        });
+        let mut intro = SettingGroup::new()
             .description(
-                "Press a shortcut and Oryx sends another in its place, such as Alt+J → Down. Click a box, then press the keys; Esc cancels. Oryx only watches the keyboard while you have remaps.",
+                "A shortcut can open an app or send other keys, such as Alt+J → Down. Click a box, then press the keys; Esc cancels. Shortcuts that open apps cost typing nothing; Oryx only watches the keyboard while some send keys.",
             )
-            .items([on, list]);
+            .items([on, add]);
         if let Some(note) = self.remap_note {
-            group = group.title(note);
+            intro = intro.title(note);
         }
-        SettingPage::new("Keyboard").group(group)
+        let mut page = SettingPage::new("Keyboard").group(intro);
+        for (i, entry) in Store::get(cx).config.remaps().iter().enumerate() {
+            page = page.group(remap_group(view, i, entry, self.recording, cx));
+        }
+        page
     }
 
     fn look_page(&self) -> SettingPage {
@@ -711,7 +724,7 @@ fn pick(
 
 /// Hands the saved remaps to the keyboard hook.
 fn apply_remaps(cx: &App) {
-    super::remapper::set(Store::get(cx).config.remap_table());
+    super::remapper::set(Store::get(cx).config.active_remaps());
 }
 
 fn save_remaps(cx: &mut App, entries: &[RemapEntry]) {
@@ -763,62 +776,86 @@ pub fn recorded(keys: Option<Hotkey>, cx: &mut App) {
         view.remap_note = note;
         cx.notify();
     });
-    // A new remap goes on to its "to" side.
-    if keys.is_some() && note.is_none() && !to {
-        let entries = Store::get(cx).config.remaps();
-        if entries.get(index).is_some_and(|e| e.to.is_empty()) {
-            set_recording(&view.downgrade(), Some((index, true)), cx);
-        }
+}
+
+/// A box that shows one side of a remap and records it when clicked.
+fn key_box(view: &View, side: (usize, bool), text: &str, waiting: bool) -> Button {
+    let label = if waiting {
+        "Press keys…".to_string()
+    } else if text.is_empty() {
+        "Click to set".to_string()
+    } else {
+        text.to_string()
+    };
+    let id = if side.1 { ("remap-to", side.0) } else { ("remap-from", side.0) };
+    let button = Button::new(id).label(label).small().w(px(200.0));
+    let button = if waiting { button.primary() } else { button.outline() };
+    let view = view.clone();
+    button.on_click(move |_, _, cx| {
+        let now = view.upgrade().and_then(|v| v.read(cx).recording);
+        set_recording(&view, if now == Some(side) { None } else { Some(side) }, cx);
+    })
+}
+
+/// Changes the remap at `index` and saves.
+fn edit_remap(cx: &mut App, index: usize, change: impl FnOnce(&mut RemapEntry)) {
+    let mut entries = Store::get(cx).config.remaps();
+    if let Some(entry) = entries.get_mut(index) {
+        change(entry);
+        save_remaps(cx, &entries);
     }
 }
 
-fn remap_list(view: &View, cx: &App) -> gpui::AnyElement {
-    let entries = Store::get(cx).config.remaps();
-    let recording = view.upgrade().and_then(|v| v.read(cx).recording);
-    let theme = cx.theme().clone();
-    let key_box = |id: (&'static str, usize), text: &str, waiting: bool, view: View, side: (usize, bool)| {
-        let label = if waiting {
-            "Press keys…".to_string()
-        } else if text.is_empty() {
-            "Click to set".to_string()
-        } else {
-            text.to_string()
-        };
-        let button = Button::new(id).label(label).small().w(px(170.0));
-        let button = if waiting { button.primary() } else { button.outline() };
-        button.on_click(move |_, _, cx| {
-            let now = view.upgrade().and_then(|v| v.read(cx).recording);
-            set_recording(&view, if now == Some(side) { None } else { Some(side) }, cx);
+fn remap_group(view: &View, i: usize, entry: &RemapEntry, recording: Option<(usize, bool)>, cx: &App) -> SettingGroup {
+    let (from_view, to_view, remove_view) = (view.clone(), view.clone(), view.clone());
+    let from = entry.from.clone();
+    let shortcut = SettingItem::new(
+        "Shortcut",
+        SettingField::render(move |_, _, _| key_box(&from_view, (i, false), &from, recording == Some((i, false)))),
+    );
+    let apps = &Store::get(cx).apps;
+    let mut choices: Vec<(SharedString, SharedString)> = vec![(SharedString::default(), "Send keys".into())];
+    choices.extend(apps.iter().map(|(id, name)| (id.clone().into(), format!("Open {name}").into())));
+    if !entry.app.is_empty() && !apps.iter().any(|(id, _)| *id == entry.app) {
+        choices.push((entry.app.clone().into(), "Open an app that's gone".into()));
+    }
+    let does = SettingItem::new(
+        "Does",
+        SettingField::scrollable_dropdown(
+            choices,
+            move |cx: &App| Store::get(cx).config.remaps().get(i).map(|e| e.app.clone()).unwrap_or_default().into(),
+            move |value: SharedString, cx: &mut App| {
+                edit_remap(cx, i, |entry| {
+                    entry.app = value.to_string();
+                    if entry.opens_app() {
+                        entry.to.clear();
+                    }
+                })
+            },
+        ),
+    );
+    let mut items = vec![shortcut, does];
+    if !entry.opens_app() {
+        let to = entry.to.clone();
+        items.push(SettingItem::new(
+            "Sends",
+            SettingField::render(move |_, _, _| key_box(&to_view, (i, true), &to, recording == Some((i, true)))),
+        ));
+    }
+    items.push(SettingItem::render(move |_, _, _| {
+        let remove_view = remove_view.clone();
+        Button::new(("remap-remove", i)).label("Remove").small().ghost().on_click(move |_, _, cx| {
+            set_recording(&remove_view, None, cx);
+            let mut entries = Store::get(cx).config.remaps();
+            if i < entries.len() {
+                entries.remove(i);
+                save_remaps(cx, &entries);
+            }
         })
-    };
-    let rows = entries.iter().enumerate().map(|(i, entry)| {
-        let remove_view = view.clone();
-        let broken = !entry.from.is_empty() && !entry.to.is_empty() && entry.parse().is_none();
-        h_flex()
-            .gap_2()
-            .items_center()
-            .child(key_box(("remap-from", i), &entry.from, recording == Some((i, false)), view.clone(), (i, false)))
-            .child(div().text_color(theme.muted_foreground).child("→"))
-            .child(key_box(("remap-to", i), &entry.to, recording == Some((i, true)), view.clone(), (i, true)))
-            .child(Button::new(("remap-remove", i)).label("Remove").small().ghost().on_click(move |_, _, cx| {
-                set_recording(&remove_view, None, cx);
-                let mut entries = Store::get(cx).config.remaps();
-                if i < entries.len() {
-                    entries.remove(i);
-                    save_remaps(cx, &entries);
-                }
-            }))
-            .children(broken.then(|| div().text_color(theme.danger).text_sm().child("Can't read this one")))
-    });
-    let add_view = view.clone();
-    let add = Button::new("remap-add").label("+ Add a remap").small().outline().on_click(move |_, _, cx| {
-        let mut entries = Store::get(cx).config.remaps();
-        entries.push(RemapEntry::default());
-        let index = entries.len() - 1;
-        save(cx, |config| config.set_remaps(&entries));
-        set_recording(&add_view, Some((index, false)), cx);
-    });
-    v_flex().w_full().gap_2().children(rows).child(h_flex().child(add)).into_any_element()
+    }));
+    let broken = !entry.from.is_empty() && (entry.opens_app() || !entry.to.is_empty()) && entry.parse(i).is_none();
+    let title = if broken { format!("Remap {}: can't read it", i + 1) } else { format!("Remap {}", i + 1) };
+    SettingGroup::new().title(title).items(items)
 }
 
 const CELL_WIDTH: f32 = 52.0;
@@ -1084,7 +1121,7 @@ impl Render for SettingsWindow {
             self.deck_page(&view, cx),
             self.general_page(&view),
             self.search_page(),
-            self.keyboard_page(&view),
+            self.keyboard_page(&view, cx),
             self.look_page(),
             self.files_page(),
         ];

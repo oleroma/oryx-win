@@ -14,30 +14,49 @@ use serde::{Deserialize, Serialize};
 pub struct RemapEntry {
     #[serde(default)]
     pub from: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub to: String,
+    /// An app to open instead of sending keys, by its id in the app list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
 }
 
 impl RemapEntry {
-    /// The remap when both sides read: `from` needs a modifier, `to` may be a plain key.
-    pub fn parse(&self) -> Option<Remap> {
+    /// The remap when it reads: `from` needs a modifier, `to` may be a plain key. `index` is
+    /// the entry's place in the list, which an app remap reports when it fires.
+    pub fn parse(&self, index: usize) -> Option<Remap> {
         let from = Hotkey::parse(&self.from)?;
+        if !self.app.is_empty() {
+            return Some(Remap { from, action: Action::Open(index) });
+        }
         let to = Hotkey::parse_key(&self.to)?;
-        (from != to).then_some(Remap { from, to })
+        (from != to).then_some(Remap { from, action: Action::Keys(to) })
     }
+
+    pub fn opens_app(&self) -> bool {
+        !self.app.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Send these keys in place of the shortcut.
+    Keys(Hotkey),
+    /// Open the app of the config entry at this place in the list.
+    Open(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Remap {
     pub from: Hotkey,
-    pub to: Hotkey,
+    pub action: Action,
 }
 
-/// Turns the config's entries into the engine's table; unreadable ones are left out, and of two
+/// Turns the config's entries into the remaps to run; unreadable ones are left out, and of two
 /// with the same `from` the first wins.
 pub fn table(entries: &[RemapEntry]) -> Vec<Remap> {
     let mut table: Vec<Remap> = Vec::new();
-    for remap in entries.iter().filter_map(RemapEntry::parse) {
+    for remap in entries.iter().enumerate().filter_map(|(i, e)| e.parse(i)) {
         if !table.iter().any(|r| r.from == remap.from) {
             table.push(remap);
         }
@@ -185,12 +204,15 @@ struct Active {
     pressed: u8,
 }
 
-/// What recording a shortcut for settings found.
+/// What the engine tells the app, besides keys to send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recorded {
-    Keys(Hotkey),
-    /// Escape alone: stop recording.
+pub enum Signal {
+    /// A shortcut pressed while settings was recording.
+    Recorded(Hotkey),
+    /// Escape alone while recording: stop recording.
     Cancelled,
+    /// An app remap fired: open the app of the config entry at this place.
+    Open(usize),
 }
 
 #[derive(Default)]
@@ -235,9 +257,9 @@ impl Engine {
     }
 
     /// One key event from the keyboard (not one this engine sent). Fills `out` with keys to
-    /// send in its place and says whether the event itself goes on. `recorded` gets a shortcut
-    /// taken for settings.
-    pub fn on_key(&mut self, vk: u16, down: bool, out: &mut Out, recorded: &mut Option<Recorded>) -> Verdict {
+    /// send in its place and says whether the event itself goes on. `signal` gets a shortcut
+    /// taken for settings, or an app to open.
+    pub fn on_key(&mut self, vk: u16, down: bool, out: &mut Out, signal: &mut Option<Signal>) -> Verdict {
         if let Some(bit) = generic_modifier_bit(vk) {
             return self.on_modifier(vk, bit, down, out);
         }
@@ -246,7 +268,9 @@ impl Engine {
         {
             if down {
                 // The key repeating while held.
-                out.push(active.to_vk, true);
+                if active.to_vk != 0 {
+                    out.push(active.to_vk, true);
+                }
             } else {
                 self.finish(active, out);
             }
@@ -264,7 +288,7 @@ impl Engine {
         if self.recording {
             let keys = Hotkey { vk, ..self.mods() };
             let plain = !(keys.ctrl || keys.alt || keys.shift || keys.win);
-            *recorded = Some(if plain && vk == VK_ESCAPE { Recorded::Cancelled } else { Recorded::Keys(keys) });
+            *signal = Some(if plain && vk == VK_ESCAPE { Signal::Cancelled } else { Signal::Recorded(keys) });
             self.recording = false;
             self.recorded_vk = Some(vk);
             // The shortcut never reaches Windows, so Win or Alt held for it would read as a tap.
@@ -276,7 +300,15 @@ impl Engine {
         else {
             return Verdict::Pass;
         };
-        self.start(vk, remap.to, out);
+        match remap.action {
+            Action::Keys(to) => self.start(vk, to, out),
+            Action::Open(index) => {
+                *signal = Some(Signal::Open(index));
+                // Nothing reaches Windows, so held Win or Alt would read as a tap.
+                self.masked |= self.held & TAP_SENSITIVE;
+                self.active = Some(Active { from_vk: vk, to_vk: 0, released: 0, pressed: 0 });
+            }
+        }
         Verdict::Swallow
     }
 
@@ -340,7 +372,9 @@ impl Engine {
 
     /// Releases the target and puts back the modifiers still held.
     fn finish(&mut self, active: Active, out: &mut Out) {
-        out.push(active.to_vk, false);
+        if active.to_vk != 0 {
+            out.push(active.to_vk, false);
+        }
         for kind in Kind::ALL {
             if active.pressed & kind.bits() != 0 {
                 out.push(kind.left_vk(), false);
@@ -372,8 +406,13 @@ mod tests {
     const DOWN: u16 = 0x28;
 
     fn engine(remaps: &[(&str, &str)]) -> Engine {
-        let entries: Vec<RemapEntry> =
-            remaps.iter().map(|(f, t)| RemapEntry { from: f.to_string(), to: t.to_string() }).collect();
+        let entries: Vec<RemapEntry> = remaps
+            .iter()
+            .map(|(f, t)| match t.strip_prefix("app:") {
+                Some(app) => RemapEntry { from: f.to_string(), app: app.to_string(), ..Default::default() },
+                None => RemapEntry { from: f.to_string(), to: t.to_string(), ..Default::default() },
+            })
+            .collect();
         let mut engine = Engine::default();
         engine.set_table(table(&entries));
         engine
@@ -382,8 +421,8 @@ mod tests {
     /// Feeds a key and returns the verdict and the keys sent, as "+vk"/"-vk" pairs.
     fn key(engine: &mut Engine, vk: u16, down: bool) -> (Verdict, Vec<(u16, bool)>) {
         let mut out = Out::new();
-        let mut recorded = None;
-        let verdict = engine.on_key(vk, down, &mut out, &mut recorded);
+        let mut signal = None;
+        let verdict = engine.on_key(vk, down, &mut out, &mut signal);
         (verdict, out.keys().iter().map(|s| (s.vk, s.down)).collect())
     }
 
@@ -480,9 +519,9 @@ mod tests {
         e.set_recording(true);
         key(&mut e, WIN, true);
         let mut out = Out::new();
-        let mut recorded = None;
-        assert_eq!(e.on_key(J, true, &mut out, &mut recorded), Verdict::Swallow);
-        assert_eq!(recorded, Some(Recorded::Keys(Hotkey::parse("Win+J").unwrap())));
+        let mut signal = None;
+        assert_eq!(e.on_key(J, true, &mut out, &mut signal), Verdict::Swallow);
+        assert_eq!(signal, Some(Signal::Recorded(Hotkey::parse("Win+J").unwrap())));
         assert!(!e.recording());
         assert_eq!(key(&mut e, J, false).0, Verdict::Swallow);
         assert_eq!(key(&mut e, WIN, false).1, vec![(MASK_KEY, true), (MASK_KEY, false), (WIN, false)]);
@@ -493,22 +532,41 @@ mod tests {
     fn escape_alone_cancels_recording() {
         let mut e = engine(&[]);
         e.set_recording(true);
-        let mut recorded = None;
-        e.on_key(0x1B, true, &mut Out::new(), &mut recorded);
-        assert_eq!(recorded, Some(Recorded::Cancelled));
+        let mut signal = None;
+        e.on_key(0x1B, true, &mut Out::new(), &mut signal);
+        assert_eq!(signal, Some(Signal::Cancelled));
+    }
+
+    #[test]
+    fn opens_an_app_and_eats_the_shortcut() {
+        let mut e = engine(&[("Alt+J", "Down"), ("Win+K", "app:notepad")]);
+        key(&mut e, WIN, true);
+        let mut signal = None;
+        let mut out = Out::new();
+        assert_eq!(e.on_key(K, true, &mut out, &mut signal), Verdict::Swallow);
+        assert_eq!(signal, Some(Signal::Open(1)));
+        assert!(out.keys().is_empty());
+        // Holding it doesn't open it again.
+        let mut again = None;
+        e.on_key(K, true, &mut Out::new(), &mut again);
+        assert_eq!(again, None);
+        assert_eq!(key(&mut e, K, false), (Verdict::Swallow, vec![]));
+        // The Start menu stays shut.
+        assert_eq!(key(&mut e, WIN, false).1, vec![(MASK_KEY, true), (MASK_KEY, false), (WIN, false)]);
+        assert!(!e.busy());
     }
 
     #[test]
     fn table_skips_bad_and_duplicate_entries() {
         let entries = [
-            RemapEntry { from: "Alt+J".into(), to: "Down".into() },
-            RemapEntry { from: "J".into(), to: "Down".into() },
-            RemapEntry { from: "Alt+K".into(), to: "".into() },
-            RemapEntry { from: "Alt+J".into(), to: "Up".into() },
-            RemapEntry { from: "Alt+L".into(), to: "Alt+L".into() },
+            RemapEntry { from: "Alt+J".into(), to: "Down".into(), ..Default::default() },
+            RemapEntry { from: "J".into(), to: "Down".into(), ..Default::default() },
+            RemapEntry { from: "Alt+K".into(), ..Default::default() },
+            RemapEntry { from: "Alt+J".into(), to: "Up".into(), ..Default::default() },
+            RemapEntry { from: "Alt+L".into(), to: "Alt+L".into(), ..Default::default() },
         ];
         let table = table(&entries);
         assert_eq!(table.len(), 1);
-        assert_eq!(table[0].to.to_string(), "Down");
+        assert_eq!(table[0].action, Action::Keys(Hotkey::parse_key("Down").unwrap()));
     }
 }

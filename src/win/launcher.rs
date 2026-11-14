@@ -334,7 +334,10 @@ impl Launcher {
         let mut apps: Vec<(String, String)> =
             self.catalog.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
         apps.sort_by_key(|(_, name)| name.to_lowercase());
-        cx.global_mut::<Store>().apps = apps;
+        let targets = self.catalog.apps.iter().map(|a| (a.id.clone(), a.open.clone())).collect();
+        let store = cx.global_mut::<Store>();
+        store.apps = apps;
+        store.app_targets = targets;
     }
 
     fn query(&self, cx: &App) -> String {
@@ -816,7 +819,7 @@ impl Launcher {
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
         match Store::reload_if_changed(cx) {
-            Ok(true) => super::remapper::set(Store::get(cx).config.remap_table()),
+            Ok(true) => super::remapper::set(Store::get(cx).config.active_remaps()),
             Ok(false) => {}
             Err(error) => {
                 log::warn!("config: the edited file doesn't parse: {error}");

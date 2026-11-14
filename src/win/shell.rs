@@ -34,6 +34,8 @@ pub enum ShellEvent {
     Update,
     /// A shortcut pressed for the settings page; None when recording was cancelled or timed out.
     Recorded(Option<Hotkey>),
+    /// A remap's shortcut was pressed: open this app, by its id in the app list.
+    OpenApp(String),
     Quit,
 }
 

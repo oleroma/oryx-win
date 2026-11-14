@@ -3,11 +3,15 @@
 //! Windows makes every keystroke wait for this hook, so it lives on its own thread that does
 //! nothing else, at the highest priority, and the hook only reads a small table. The GPUI thread
 //! never touches it: new remaps arrive as a thread message and are swapped in between keys. The
-//! hook is only installed while there are remaps (or settings is recording a shortcut), so with
-//! none Oryx adds nothing to typing at all.
+//! hook is only installed while there are key remaps (or settings is recording a shortcut), so
+//! with none Oryx adds nothing to typing at all.
+//!
+//! Remaps that open an app are registered as Windows hotkeys from this thread instead, which
+//! costs typing nothing either; only one Windows won't give out (such as one it keeps for
+//! itself) falls back to the hook.
 
 use super::shell::{self, ShellEvent};
-use oryx_win::remap::{Engine, Out, Recorded, Remap, Verdict};
+use oryx_win::remap::{Action, Engine, Out, RemapEntry, Signal, Verdict};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,7 +22,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    MAPVK_VK_TO_VSC_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, MapVirtualKeyW, RegisterHotKey,
+    SendInput, UnregisterHotKey, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,10 +37,14 @@ const WM_APP_RECORD: u32 = WM_APP + 2;
 const RECORD_TIMEOUT_MS: u32 = 15_000;
 
 static THREAD: AtomicU32 = AtomicU32::new(0);
-static PENDING: Mutex<Option<Vec<Remap>>> = Mutex::new(None);
+static PENDING: Mutex<Option<Vec<RemapEntry>>> = Mutex::new(None);
 
 struct State {
     engine: Engine,
+    /// The config's remaps, which app remaps point into by place.
+    entries: Vec<RemapEntry>,
+    /// Ids of the Windows hotkeys registered for app remaps: the entry's place plus one.
+    hotkeys: Vec<i32>,
     hook: Option<HHOOK>,
     /// Each key's scan code, and whether it's an extended key, for the keys sent.
     scan: [(u16, bool); 256],
@@ -45,6 +54,8 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State {
         engine: Engine::default(),
+        entries: Vec::new(),
+        hotkeys: Vec::new(),
         hook: None,
         scan: [(0, false); 256],
         record_timer: 0,
@@ -52,8 +63,8 @@ thread_local! {
 }
 
 /// Starts the thread with the config's remaps.
-pub fn start(table: Vec<Remap>) {
-    *PENDING.lock().unwrap() = Some(table);
+pub fn start(entries: Vec<RemapEntry>) {
+    *PENDING.lock().unwrap() = Some(entries);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("oryx-remapper".into()).spawn(move || run(ready_tx));
     if spawned.is_err() {
@@ -66,8 +77,8 @@ pub fn start(table: Vec<Remap>) {
 }
 
 /// Replaces the remaps; they apply from the next key.
-pub fn set(table: Vec<Remap>) {
-    *PENDING.lock().unwrap() = Some(table);
+pub fn set(entries: Vec<RemapEntry>) {
+    *PENDING.lock().unwrap() = Some(entries);
     post(WM_APP_TABLE, 0);
 }
 
@@ -107,6 +118,7 @@ fn run(ready: std::sync::mpsc::Sender<u32>) {
         match msg.message {
             WM_APP_TABLE => swap_table(),
             WM_APP_RECORD => set_recording(msg.wParam.0 != 0),
+            WM_HOTKEY => open_app(msg.wParam.0.wrapping_sub(1)),
             WM_TIMER => {
                 let ours = STATE.with_borrow(|s| s.record_timer == msg.wParam.0 && s.engine.recording());
                 if ours {
@@ -120,10 +132,49 @@ fn run(ready: std::sync::mpsc::Sender<u32>) {
 }
 
 fn swap_table() {
-    let Some(table) = PENDING.lock().unwrap().take() else { return };
-    log::info!("remapper: {} remaps", table.len());
-    STATE.with_borrow_mut(|state| state.engine.set_table(table));
+    let Some(entries) = PENDING.lock().unwrap().take() else { return };
+    STATE.with_borrow_mut(|state| {
+        for id in state.hotkeys.drain(..) {
+            unsafe { _ = UnregisterHotKey(None, id) };
+        }
+        let mut table = oryx_win::remap::table(&entries);
+        // App remaps become Windows hotkeys where Windows allows; the rest stay with the hook.
+        table.retain(|remap| {
+            let Action::Open(index) = remap.action else { return true };
+            let id = index as i32 + 1;
+            let from = remap.from;
+            let mut modifiers = MOD_NOREPEAT;
+            for (on, flag) in
+                [(from.alt, MOD_ALT), (from.ctrl, MOD_CONTROL), (from.shift, MOD_SHIFT), (from.win, MOD_WIN)]
+            {
+                if on {
+                    modifiers |= flag;
+                }
+            }
+            match unsafe { RegisterHotKey(None, id, modifiers, from.vk as u32) } {
+                Ok(()) => {
+                    state.hotkeys.push(id);
+                    false
+                }
+                Err(err) => {
+                    log::info!("remapper: {from} isn't free as a hotkey ({err}), so the keyboard hook takes it");
+                    true
+                }
+            }
+        });
+        log::info!("remapper: {} remaps, {} as hotkeys", table.len() + state.hotkeys.len(), state.hotkeys.len());
+        state.engine.set_table(table);
+        state.entries = entries;
+    });
     sync_hook();
+}
+
+/// Asks the app to open the app of the remap at `index`.
+fn open_app(index: usize) {
+    let app = STATE.with_borrow(|state| state.entries.get(index).map(|e| e.app.clone()));
+    if let Some(app) = app.filter(|app| !app.is_empty()) {
+        shell::send(ShellEvent::OpenApp(app));
+    }
 }
 
 fn set_recording(on: bool) {
@@ -173,20 +224,20 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         if key.dwExtraInfo != SENT_BY_ORYX {
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let mut out = Out::new();
-            let mut recorded = None;
+            let mut signal = None;
             let verdict = STATE.with(|state| {
                 let Ok(mut state) = state.try_borrow_mut() else { return Verdict::Pass };
-                let verdict = state.engine.on_key(key.vkCode as u16, down, &mut out, &mut recorded);
+                let verdict = state.engine.on_key(key.vkCode as u16, down, &mut out, &mut signal);
                 if !out.keys().is_empty() {
                     send(&out, &state.scan);
                 }
                 verdict
             });
-            if let Some(recorded) = recorded {
-                shell::send(ShellEvent::Recorded(match recorded {
-                    Recorded::Keys(keys) => Some(keys),
-                    Recorded::Cancelled => None,
-                }));
+            match signal {
+                Some(Signal::Recorded(keys)) => shell::send(ShellEvent::Recorded(Some(keys))),
+                Some(Signal::Cancelled) => shell::send(ShellEvent::Recorded(None)),
+                Some(Signal::Open(index)) => open_app(index),
+                None => {}
             }
             if verdict == Verdict::Swallow {
                 return LRESULT(1);

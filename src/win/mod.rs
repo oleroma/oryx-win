@@ -71,7 +71,7 @@ pub fn run() {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
-    remapper::start(config.remap_table());
+    remapper::start(config.active_remaps());
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
@@ -153,6 +153,10 @@ impl AppState {
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
+            ShellEvent::OpenApp(id) => match Store::get(cx).app_targets.get(&id) {
+                Some(target) => launch::open(target),
+                None => log::warn!("remapper: no app {id} to open"),
+            },
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();
                 self.scanner.rescan();
