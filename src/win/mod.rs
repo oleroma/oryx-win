@@ -10,6 +10,7 @@ mod launch;
 mod launcher;
 mod logger;
 mod paths;
+mod remapper;
 mod reveal;
 mod scan;
 mod settings_window;
@@ -70,6 +71,7 @@ pub fn run() {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
+    remapper::start(config.remap_table());
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
@@ -150,6 +152,7 @@ impl AppState {
             // Handled by the event loop.
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();
                 self.scanner.rescan();

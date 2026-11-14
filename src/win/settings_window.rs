@@ -14,6 +14,7 @@ use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
 use oryx_win::config::Config;
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::hotkey::Hotkey;
+use oryx_win::remap::RemapEntry;
 use oryx_win::shellcmd::Shell as CommandShell;
 
 /// The open settings window, so a second open brings it to front.
@@ -74,12 +75,23 @@ pub struct SettingsWindow {
     /// While an item is dragged: its id, and the gap it would drop into (row, place in the row).
     dragging: Option<String>,
     slot: Option<(usize, usize)>,
+    /// The remap side waiting for a shortcut to be pressed: (place in the list, the "to" side).
+    recording: Option<(usize, bool)>,
+    /// Says why the last recorded shortcut wasn't taken.
+    remap_note: Option<&'static str>,
 }
 
 impl SettingsWindow {
     fn new(selected: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)).detach();
-        SettingsWindow { selected, hotkey_draft: Store::get(cx).config.hotkey_text(), dragging: None, slot: None }
+        SettingsWindow {
+            selected,
+            hotkey_draft: Store::get(cx).config.hotkey_text(),
+            dragging: None,
+            slot: None,
+            recording: None,
+            remap_note: None,
+        }
     }
 }
 
@@ -255,6 +267,31 @@ impl SettingsWindow {
             ),
             rescan,
         ]))
+    }
+
+    fn keyboard_page(&self, view: &View) -> SettingPage {
+        let on = SettingItem::new(
+            "Shortcut remaps",
+            SettingField::switch(
+                |cx: &App| Store::get(cx).config.remaps_on(),
+                |on, cx: &mut App| {
+                    save(cx, |config| config.set_flag("remapsOn", on));
+                    apply_remaps(cx);
+                },
+            ),
+        )
+        .description("Off stops the keyboard watcher entirely, such as for a game whose anti-cheat dislikes it.");
+        let list_view = view.clone();
+        let list = SettingItem::render(move |_, _, cx| remap_list(&list_view, cx));
+        let mut group = SettingGroup::new()
+            .description(
+                "Press a shortcut and Oryx sends another in its place, such as Alt+J → Down. Click a box, then press the keys; Esc cancels. Oryx only watches the keyboard while you have remaps.",
+            )
+            .items([on, list]);
+        if let Some(note) = self.remap_note {
+            group = group.title(note);
+        }
+        SettingPage::new("Keyboard").group(group)
     }
 
     fn look_page(&self) -> SettingPage {
@@ -672,6 +709,118 @@ fn pick(
     if description.is_empty() { item } else { item.description(description) }
 }
 
+/// Hands the saved remaps to the keyboard hook.
+fn apply_remaps(cx: &App) {
+    super::remapper::set(Store::get(cx).config.remap_table());
+}
+
+fn save_remaps(cx: &mut App, entries: &[RemapEntry]) {
+    save(cx, |config| config.set_remaps(entries));
+    apply_remaps(cx);
+}
+
+/// Starts or stops waiting for a shortcut for one side of a remap.
+fn set_recording(view: &View, recording: Option<(usize, bool)>, cx: &mut App) {
+    if let Some(view) = view.upgrade() {
+        view.update(cx, |view, cx| {
+            view.recording = recording;
+            view.remap_note = None;
+            cx.notify();
+        });
+    }
+    super::remapper::record(recording.is_some());
+}
+
+/// A shortcut pressed while settings was recording; None when cancelled or timed out.
+pub fn recorded(keys: Option<Hotkey>, cx: &mut App) {
+    let Some(OpenWindow(handle)) = cx.try_global::<OpenWindow>() else { return };
+    let handle = *handle;
+    let view = handle.update(cx, |root, _, _| root.view().clone().downcast::<SettingsWindow>().ok()).ok().flatten();
+    let Some(view) = view else { return };
+    let Some((index, to)) = view.read(cx).recording else { return };
+    let mut note = None;
+    if let Some(keys) = keys {
+        if !to && !keys.has_modifier() {
+            note = Some("A shortcut to remap needs Ctrl, Alt, Shift or Win.");
+        } else {
+            let mut entries = Store::get(cx).config.remaps();
+            if let Some(entry) = entries.get_mut(index) {
+                if to {
+                    entry.to = keys.to_string();
+                } else {
+                    entry.from = keys.to_string();
+                }
+                let taken = !to && entries.iter().enumerate().any(|(i, e)| i != index && e.from == keys.to_string());
+                if taken {
+                    note = Some("That shortcut is remapped already; the first one wins.");
+                }
+                save_remaps(cx, &entries);
+            }
+        }
+    }
+    view.update(cx, |view, cx| {
+        view.recording = None;
+        view.remap_note = note;
+        cx.notify();
+    });
+    // A new remap goes on to its "to" side.
+    if keys.is_some() && note.is_none() && !to {
+        let entries = Store::get(cx).config.remaps();
+        if entries.get(index).is_some_and(|e| e.to.is_empty()) {
+            set_recording(&view.downgrade(), Some((index, true)), cx);
+        }
+    }
+}
+
+fn remap_list(view: &View, cx: &App) -> gpui::AnyElement {
+    let entries = Store::get(cx).config.remaps();
+    let recording = view.upgrade().and_then(|v| v.read(cx).recording);
+    let theme = cx.theme().clone();
+    let key_box = |id: (&'static str, usize), text: &str, waiting: bool, view: View, side: (usize, bool)| {
+        let label = if waiting {
+            "Press keys…".to_string()
+        } else if text.is_empty() {
+            "Click to set".to_string()
+        } else {
+            text.to_string()
+        };
+        let button = Button::new(id).label(label).small().w(px(170.0));
+        let button = if waiting { button.primary() } else { button.outline() };
+        button.on_click(move |_, _, cx| {
+            let now = view.upgrade().and_then(|v| v.read(cx).recording);
+            set_recording(&view, if now == Some(side) { None } else { Some(side) }, cx);
+        })
+    };
+    let rows = entries.iter().enumerate().map(|(i, entry)| {
+        let remove_view = view.clone();
+        let broken = !entry.from.is_empty() && !entry.to.is_empty() && entry.parse().is_none();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(key_box(("remap-from", i), &entry.from, recording == Some((i, false)), view.clone(), (i, false)))
+            .child(div().text_color(theme.muted_foreground).child("→"))
+            .child(key_box(("remap-to", i), &entry.to, recording == Some((i, true)), view.clone(), (i, true)))
+            .child(Button::new(("remap-remove", i)).label("Remove").small().ghost().on_click(move |_, _, cx| {
+                set_recording(&remove_view, None, cx);
+                let mut entries = Store::get(cx).config.remaps();
+                if i < entries.len() {
+                    entries.remove(i);
+                    save_remaps(cx, &entries);
+                }
+            }))
+            .children(broken.then(|| div().text_color(theme.danger).text_sm().child("Can't read this one")))
+    });
+    let add_view = view.clone();
+    let add = Button::new("remap-add").label("+ Add a remap").small().outline().on_click(move |_, _, cx| {
+        let mut entries = Store::get(cx).config.remaps();
+        entries.push(RemapEntry::default());
+        let index = entries.len() - 1;
+        save(cx, |config| config.set_remaps(&entries));
+        set_recording(&add_view, Some((index, false)), cx);
+    });
+    v_flex().w_full().gap_2().children(rows).child(h_flex().child(add)).into_any_element()
+}
+
 const CELL_WIDTH: f32 = 52.0;
 const CELL_HEIGHT: f32 = 52.0;
 const CELL_ICON: f32 = 32.0;
@@ -935,6 +1084,7 @@ impl Render for SettingsWindow {
             self.deck_page(&view, cx),
             self.general_page(&view),
             self.search_page(),
+            self.keyboard_page(&view),
             self.look_page(),
             self.files_page(),
         ];

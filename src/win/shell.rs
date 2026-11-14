@@ -32,6 +32,8 @@ pub enum ShellEvent {
     HotkeyTaken(Hotkey),
     /// A new build waits next to the exe (from the update thread).
     Update,
+    /// A shortcut pressed for the settings page; None when recording was cancelled or timed out.
+    Recorded(Option<Hotkey>),
     Quit,
 }
 

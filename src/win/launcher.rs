@@ -815,9 +815,13 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
-        if let Err(error) = Store::reload_if_changed(cx) {
-            log::warn!("config: the edited file doesn't parse: {error}");
-            self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
+        match Store::reload_if_changed(cx) {
+            Ok(true) => super::remapper::set(Store::get(cx).config.remap_table()),
+            Ok(false) => {}
+            Err(error) => {
+                log::warn!("config: the edited file doesn't parse: {error}");
+                self.show_status("Settings file has an error; Oryx keeps the last good settings", window, cx);
+            }
         }
         // Changed by hand or in the settings window since the last show.
         let version = Store::get(cx).version;
