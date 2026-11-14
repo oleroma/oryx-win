@@ -3,6 +3,7 @@
 mod autostart;
 mod catalog;
 mod command;
+mod file_icon;
 mod handoff;
 mod instance;
 mod launch;

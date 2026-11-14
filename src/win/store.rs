@@ -20,6 +20,10 @@ pub struct Store {
     /// The launcher's app icons by app id and website icons by host, for the settings window.
     pub app_icons: std::collections::HashMap<String, std::sync::Arc<gpui::RenderImage>>,
     pub site_icons: std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
+    /// Icons from files picked for deck items, by path; see `file_icon`.
+    pub file_icons: std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,
+    pub file_icons_asked: std::collections::HashSet<String>,
+    pub file_icons_failed: std::collections::HashSet<String>,
 }
 
 impl Global for Store {}
@@ -36,6 +40,9 @@ impl Store {
             apps: Vec::new(),
             app_icons: Default::default(),
             site_icons: Default::default(),
+            file_icons: Default::default(),
+            file_icons_asked: Default::default(),
+            file_icons_failed: Default::default(),
         }
     }
 
