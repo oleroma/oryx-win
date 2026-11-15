@@ -171,9 +171,9 @@ fn swap_table() {
 
 /// Asks the app to open the app of the remap at `index`.
 fn open_app(index: usize) {
-    let app = STATE.with_borrow(|state| state.entries.get(index).map(|e| e.app.clone()));
-    if let Some(app) = app.filter(|app| !app.is_empty()) {
-        shell::send(ShellEvent::OpenApp(app));
+    let entry = STATE.with_borrow(|state| state.entries.get(index).cloned());
+    if let Some(entry) = entry.filter(|entry| entry.opens_app()) {
+        shell::send(ShellEvent::OpenApp(entry));
     }
 }
 

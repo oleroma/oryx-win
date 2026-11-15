@@ -17,8 +17,8 @@ pub struct Store {
     pub version: u64,
     /// The installed apps as (id, name), for picking one in settings; the launcher keeps it current.
     pub apps: Vec<(String, String)>,
-    /// What opens each app, by app id, for remaps that open one.
-    pub app_targets: std::collections::HashMap<String, String>,
+    /// What opens each app and the program it runs, by app id, for remaps that open one.
+    pub app_targets: std::collections::HashMap<String, (String, Option<String>)>,
     /// The launcher's app icons by app id and website icons by host, for the settings window.
     pub app_icons: std::collections::HashMap<String, std::sync::Arc<gpui::RenderImage>>,
     pub site_icons: std::collections::HashMap<String, std::sync::Arc<gpui::Image>>,

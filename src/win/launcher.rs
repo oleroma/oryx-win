@@ -334,7 +334,7 @@ impl Launcher {
         let mut apps: Vec<(String, String)> =
             self.catalog.apps.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
         apps.sort_by_key(|(_, name)| name.to_lowercase());
-        let targets = self.catalog.apps.iter().map(|a| (a.id.clone(), a.open.clone())).collect();
+        let targets = self.catalog.apps.iter().map(|a| (a.id.clone(), (a.open.clone(), a.exe.clone()))).collect();
         let store = cx.global_mut::<Store>();
         store.apps = apps;
         store.app_targets = targets;

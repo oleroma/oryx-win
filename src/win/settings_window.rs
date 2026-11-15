@@ -9,13 +9,17 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions, div, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
+use gpui_component::popover::Popover;
+use gpui_component::radio::{Radio, RadioGroup};
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::{ActiveTheme, IndexPath, Root, Sizable, h_flex, v_flex};
+use gpui_component::{Disableable, Icon, IconName};
 use oryx_win::config::Config;
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::hotkey::Hotkey;
-use oryx_win::remap::RemapEntry;
+use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell as CommandShell;
 
 /// The open settings window, so a second open brings it to front.
@@ -298,7 +302,7 @@ impl SettingsWindow {
         ]))
     }
 
-    fn keyboard_page(&self, view: &View, cx: &App) -> SettingPage {
+    fn keyboard_page(&self, view: &View) -> SettingPage {
         let on = SettingItem::new(
             "Shortcut remaps",
             SettingField::switch(
@@ -310,30 +314,17 @@ impl SettingsWindow {
             ),
         )
         .description("Off turns them all off, such as for a game whose anti-cheat dislikes sent keys.");
-        let add_view = view.clone();
-        let add = SettingItem::render(move |_, _, _| {
-            let add_view = add_view.clone();
-            Button::new("remap-add").label("+ Add a remap").small().outline().on_click(move |_, _, cx| {
-                let mut entries = Store::get(cx).config.remaps();
-                entries.push(RemapEntry::default());
-                let index = entries.len() - 1;
-                save(cx, |config| config.set_remaps(&entries));
-                set_recording(&add_view, Some((index, false)), cx);
-            })
-        });
-        let mut intro = SettingGroup::new()
+        let (table_view, recording, selects) = (view.clone(), self.recording, self.app_selects.clone());
+        let table = SettingItem::render(move |_, _, cx| remap_table(&table_view, recording, &selects, cx));
+        let mut remaps = SettingGroup::new()
             .description(
-                "A shortcut can open an app or send other keys, such as Alt+J → Down. Click a box, then press the keys; Esc cancels. Shortcuts that open apps cost typing nothing; Oryx only watches the keyboard while some send keys.",
+                "A shortcut can open an app or send other keys. Click a shortcut box, then press the keys; Esc cancels. The gear sets how the app opens.",
             )
-            .items([on, add]);
+            .item(table);
         if let Some(note) = self.remap_note {
-            intro = intro.title(note);
+            remaps = remaps.title(note);
         }
-        let mut page = SettingPage::new("Keyboard").group(intro);
-        for (i, entry) in Store::get(cx).config.remaps().iter().enumerate() {
-            page = page.group(remap_group(view, i, entry, self.recording, self.app_selects.get(i).cloned()));
-        }
-        page
+        SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(remaps)
     }
 
     /// Makes one searchable app picker per remap, for the remaps and apps as they are now.
@@ -908,61 +899,149 @@ fn choose_program(index: usize, cx: &mut App) {
     .detach();
 }
 
-fn remap_group(
-    view: &View,
-    i: usize,
-    entry: &RemapEntry,
-    recording: Option<(usize, bool)>,
-    select: Option<AppSelect>,
-) -> SettingGroup {
-    let (from_view, to_view, remove_view) = (view.clone(), view.clone(), view.clone());
-    let from = entry.from.clone();
-    let shortcut = SettingItem::new(
-        "Shortcut",
-        SettingField::render(move |_, _, _| key_box(&from_view, (i, false), &from, recording == Some((i, false)))),
-    );
-    let pick_view = view.clone();
-    let does = SettingItem::new(
-        "Does",
-        SettingField::render(move |_, _, _| {
-            let pick_view = pick_view.clone();
-            h_flex()
-                .gap_2()
-                .children(select.clone().map(|state| {
-                    div()
-                        .w(px(280.0))
-                        .child(Select::new(&state).search_placeholder("Search apps").menu_width(px(320.0)))
-                }))
-                .child(Button::new(("remap-program", i)).label("Choose a program…").small().outline().on_click(
-                    move |_, _, cx| {
-                        set_recording(&pick_view, None, cx);
-                        choose_program(i, cx);
-                    },
-                ))
-        }),
-    );
-    let mut items = vec![shortcut, does];
-    if !entry.opens_app() {
-        let to = entry.to.clone();
-        items.push(SettingItem::new(
-            "Sends",
-            SettingField::render(move |_, _, _| key_box(&to_view, (i, true), &to, recording == Some((i, true)))),
-        ));
-    }
-    items.push(SettingItem::render(move |_, _, _| {
-        let remove_view = remove_view.clone();
-        Button::new(("remap-remove", i)).label("Remove").small().ghost().on_click(move |_, _, cx| {
-            set_recording(&remove_view, None, cx);
+/// Removes the remap at `index`, after asking.
+fn delete_remap(view: &View, index: usize, window: &mut Window, cx: &mut App) {
+    let Some(entry) = Store::get(cx).config.remaps().get(index).cloned() else { return };
+    let message = if entry.from.is_empty() {
+        "Delete this remap?".to_string()
+    } else {
+        format!("Delete the {} remap?", entry.from)
+    };
+    let answer = window.prompt(gpui::PromptLevel::Warning, &message, None, &["Delete", "Cancel"], cx);
+    let view = view.clone();
+    cx.spawn(async move |cx| {
+        if answer.await != Ok(0) {
+            return;
+        }
+        cx.update(|cx| {
+            set_recording(&view, None, cx);
             let mut entries = Store::get(cx).config.remaps();
-            if i < entries.len() {
-                entries.remove(i);
+            // Only if the list didn't change while the question was up.
+            if entries.get(index) == Some(&entry) {
+                entries.remove(index);
                 save_remaps(cx, &entries);
             }
-        })
-    }));
-    let broken = !entry.from.is_empty() && (entry.opens_app() || !entry.to.is_empty()) && entry.parse(i).is_none();
-    let title = if broken { format!("Remap {}: can't read it", i + 1) } else { format!("Remap {}", i + 1) };
-    SettingGroup::new().title(title).items(items)
+        });
+    })
+    .detach();
+}
+
+const SHORTCUT_WIDTH: f32 = 170.0;
+const OPENS_WIDTH: f32 = 260.0;
+const ICON_WIDTH: f32 = 28.0;
+
+fn icon_button(id: (&'static str, usize), icon: gpui_component::Icon, tooltip: &'static str) -> Button {
+    Button::new(id).icon(icon).ghost().small().tooltip(tooltip)
+}
+
+/// The remaps as a table: gear, shortcut, what it opens, then choose-a-program and delete.
+fn remap_table(view: &View, recording: Option<(usize, bool)>, selects: &[AppSelect], cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme().clone();
+    let entries = Store::get(cx).config.remaps();
+    let header = h_flex()
+        .gap_2()
+        .text_sm()
+        .text_color(theme.muted_foreground)
+        .child(div().w(px(ICON_WIDTH)))
+        .child(div().w(px(SHORTCUT_WIDTH)).child("Shortcut"))
+        .child(div().w(px(OPENS_WIDTH)).child("Does"));
+    let rows = entries.iter().enumerate().map(|(i, entry)| {
+        let gear: gpui::AnyElement = if entry.opens_app() {
+            Popover::new(("remap-options", i))
+                .trigger(icon_button(("remap-gear", i), Icon::new(IconName::Settings), "How it opens"))
+                .content(move |_, _, cx| remap_options(i, cx))
+                .into_any_element()
+        } else {
+            icon_button(("remap-gear", i), Icon::new(IconName::Settings), "Only for apps")
+                .disabled(true)
+                .into_any_element()
+        };
+        let opens = h_flex().gap_2().w(px(OPENS_WIDTH)).children(selects.get(i).cloned().map(|state| {
+            div().flex_1().child(Select::new(&state).search_placeholder("Search apps").menu_width(px(320.0)))
+        }));
+        let sends = (!entry.opens_app())
+            .then(|| key_box(view, (i, true), &entry.to, recording == Some((i, true))).w(px(SHORTCUT_WIDTH)));
+        let (program_view, delete_view) = (view.clone(), view.clone());
+        let broken = !entry.from.is_empty() && (entry.opens_app() || !entry.to.is_empty()) && entry.parse(i).is_none();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().w(px(ICON_WIDTH)).child(gear))
+            .child(key_box(view, (i, false), &entry.from, recording == Some((i, false))).w(px(SHORTCUT_WIDTH)))
+            .child(opens)
+            .children(sends)
+            .child(icon_button(("remap-program", i), Icon::new(IconName::FolderOpen), "Choose a program").on_click(
+                move |_, _, cx| {
+                    set_recording(&program_view, None, cx);
+                    choose_program(i, cx);
+                },
+            ))
+            .child(
+                icon_button(("remap-delete", i), Icon::empty().path("icons/trash.svg"), "Delete")
+                    .on_click(move |_, window, cx| delete_remap(&delete_view, i, window, cx)),
+            )
+            .children(broken.then(|| div().text_sm().text_color(theme.danger).child("Can't read this one")))
+    });
+    let add_view = view.clone();
+    let add = Button::new("remap-add").label("+ Add a remap").small().outline().on_click(move |_, _, cx| {
+        let mut entries = Store::get(cx).config.remaps();
+        entries.push(RemapEntry::default());
+        let index = entries.len() - 1;
+        save(cx, |config| config.set_remaps(&entries));
+        set_recording(&add_view, Some((index, false)), cx);
+    });
+    let mut table = v_flex().w_full().gap_2();
+    if !entries.is_empty() {
+        table = table.child(header);
+    }
+    table.children(rows).child(h_flex().child(add)).into_any_element()
+}
+
+/// The gear's choices for the app remap at `index`.
+fn remap_options(index: usize, cx: &App) -> gpui::AnyElement {
+    let entry = Store::get(cx).config.remaps().get(index).cloned().unwrap_or_default();
+    let theme = cx.theme().clone();
+    let heading = |text: &'static str| div().text_sm().text_color(theme.muted_foreground).child(text);
+    let running = match entry.if_running {
+        IfRunning::Focus => 0,
+        IfRunning::New => 1,
+        IfRunning::Restart => 2,
+    };
+    v_flex()
+        .gap_3()
+        .p_1()
+        .w(px(240.0))
+        .child(heading("Opens it"))
+        .child(
+            RadioGroup::vertical(("remap-focus", index))
+                .child(Radio::new("front").label("In front"))
+                .child(Radio::new("background").label("In the background"))
+                .selected_index(Some(entry.background as usize))
+                .on_click(move |choice, _, cx| edit_remap(cx, index, |e| e.background = *choice == 1)),
+        )
+        .child(heading("If it's running"))
+        .child(
+            RadioGroup::vertical(("remap-running", index))
+                .child(Radio::new("focus").label("Bring its window forward"))
+                .child(Radio::new("new").label("Open a new one"))
+                .child(Radio::new("restart").label("Restart it"))
+                .selected_index(Some(running))
+                .on_click(move |choice, _, cx| {
+                    let choice = match choice {
+                        1 => IfRunning::New,
+                        2 => IfRunning::Restart,
+                        _ => IfRunning::Focus,
+                    };
+                    edit_remap(cx, index, |e| e.if_running = choice)
+                }),
+        )
+        .children((entry.if_running == IfRunning::Restart).then(|| {
+            Checkbox::new(("remap-ask", index))
+                .label("Ask before restarting")
+                .checked(entry.ask_restart)
+                .on_click(move |on, _, cx| edit_remap(cx, index, |e| e.ask_restart = *on))
+        }))
+        .into_any_element()
 }
 
 const CELL_WIDTH: f32 = 52.0;
@@ -1229,7 +1308,7 @@ impl Render for SettingsWindow {
             self.deck_page(&view, cx),
             self.general_page(&view),
             self.search_page(),
-            self.keyboard_page(&view, cx),
+            self.keyboard_page(&view),
             self.look_page(),
             self.files_page(),
         ];

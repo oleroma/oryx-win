@@ -16,9 +16,41 @@ pub struct RemapEntry {
     pub from: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub to: String,
-    /// An app to open instead of sending keys, by its id in the app list.
+    /// An app to open instead of sending keys: its id in the app list, or a program's path.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub app: String,
+    /// Opens the app without taking the focus from the window in front.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
+    /// What happens when the app is running already.
+    #[serde(default, rename = "ifRunning", skip_serializing_if = "IfRunning::is_default")]
+    pub if_running: IfRunning,
+    /// With a restart: asks first.
+    #[serde(default, rename = "askRestart", skip_serializing_if = "is_false")]
+    pub ask_restart: bool,
+}
+
+/// What an app remap does when the app is running already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IfRunning {
+    /// Bring its window forward.
+    #[default]
+    Focus,
+    /// Open another copy.
+    New,
+    /// Close it and open it again.
+    Restart,
+}
+
+impl IfRunning {
+    fn is_default(&self) -> bool {
+        *self == IfRunning::Focus
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl RemapEntry {
@@ -554,6 +586,19 @@ mod tests {
         // The Start menu stays shut.
         assert_eq!(key(&mut e, WIN, false).1, vec![(MASK_KEY, true), (MASK_KEY, false), (WIN, false)]);
         assert!(!e.busy());
+    }
+
+    #[test]
+    fn app_options_round_trip_and_stay_out_when_off() {
+        let entry = RemapEntry {
+            from: "Win+N".into(),
+            app: "notepad".into(),
+            if_running: IfRunning::Restart,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(json, r#"{"from":"Win+N","app":"notepad","ifRunning":"restart"}"#);
+        assert_eq!(serde_json::from_str::<RemapEntry>(&json).unwrap(), entry);
     }
 
     #[test]
