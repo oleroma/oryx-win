@@ -158,26 +158,27 @@ impl AppState {
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(entry) => {
-                let known = Store::get(cx).app_targets.get(&entry.app).cloned();
-                let (target, exe) = match known {
-                    Some(found) => found,
-                    // A program picked by its file.
-                    None if std::path::Path::new(&entry.app).exists() => {
-                        let exe = entry.app.to_lowercase().ends_with(".exe").then(|| entry.app.clone());
-                        (entry.app.clone(), exe)
-                    }
-                    None => {
-                        log::warn!("remapper: no app {} to open", entry.app);
-                        return;
-                    }
-                };
-                open_app::open(open_app::Request {
-                    target,
-                    exe,
-                    background: entry.background,
-                    if_running: entry.if_running,
-                    ask_restart: entry.ask_restart,
-                });
+                for app in &entry.apps {
+                    let known = Store::get(cx).app_targets.get(app).cloned();
+                    let (target, exe) = match known {
+                        Some(found) => found,
+                        // A program added by its file.
+                        None if std::path::Path::new(app).exists() => {
+                            (app.clone(), app.to_lowercase().ends_with(".exe").then(|| app.clone()))
+                        }
+                        None => {
+                            log::warn!("remapper: no app {app} to open");
+                            continue;
+                        }
+                    };
+                    open_app::open(open_app::Request {
+                        target,
+                        exe,
+                        background: entry.background,
+                        if_running: entry.if_running,
+                        ask_restart: entry.ask_restart,
+                    });
+                }
             }
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();

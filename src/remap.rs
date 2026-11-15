@@ -16,9 +16,10 @@ pub struct RemapEntry {
     pub from: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub to: String,
-    /// An app to open instead of sending keys: its id in the app list, or a program's path.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub app: String,
+    /// Apps to open instead of sending keys: ids in the app list, or programs' paths. Older
+    /// configs wrote one as "app".
+    #[serde(default, alias = "app", deserialize_with = "one_or_many", skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
     /// Opens the app without taking the focus from the window in front.
     #[serde(default, skip_serializing_if = "is_false")]
     pub background: bool,
@@ -53,12 +54,27 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+/// Reads a list, or a single text as a list of one ("" as none).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(one) if one.is_empty() => Vec::new(),
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many.into_iter().filter(|a| !a.is_empty()).collect(),
+    })
+}
+
 impl RemapEntry {
     /// The remap when it reads: `from` needs a modifier, `to` may be a plain key. `index` is
     /// the entry's place in the list, which an app remap reports when it fires.
     pub fn parse(&self, index: usize) -> Option<Remap> {
         let from = Hotkey::parse(&self.from)?;
-        if !self.app.is_empty() {
+        if self.opens_app() {
             return Some(Remap { from, action: Action::Open(index) });
         }
         let to = Hotkey::parse_key(&self.to)?;
@@ -66,7 +82,20 @@ impl RemapEntry {
     }
 
     pub fn opens_app(&self) -> bool {
-        !self.app.is_empty()
+        !self.apps.is_empty()
+    }
+
+    /// Ticks `app` when it isn't, unticks it when it is.
+    pub fn toggle_app(&mut self, app: &str) {
+        match self.apps.iter().position(|a| a == app) {
+            Some(at) => {
+                self.apps.remove(at);
+            }
+            None => {
+                self.apps.push(app.to_string());
+                self.to.clear();
+            }
+        }
     }
 }
 
@@ -441,7 +470,7 @@ mod tests {
         let entries: Vec<RemapEntry> = remaps
             .iter()
             .map(|(f, t)| match t.strip_prefix("app:") {
-                Some(app) => RemapEntry { from: f.to_string(), app: app.to_string(), ..Default::default() },
+                Some(app) => RemapEntry { from: f.to_string(), apps: vec![app.to_string()], ..Default::default() },
                 None => RemapEntry { from: f.to_string(), to: t.to_string(), ..Default::default() },
             })
             .collect();
@@ -592,13 +621,28 @@ mod tests {
     fn app_options_round_trip_and_stay_out_when_off() {
         let entry = RemapEntry {
             from: "Win+N".into(),
-            app: "notepad".into(),
+            apps: vec!["notepad".into()],
             if_running: IfRunning::Restart,
             ..Default::default()
         };
         let json = serde_json::to_string(&entry).unwrap();
-        assert_eq!(json, r#"{"from":"Win+N","app":"notepad","ifRunning":"restart"}"#);
+        assert_eq!(json, r#"{"from":"Win+N","apps":["notepad"],"ifRunning":"restart"}"#);
         assert_eq!(serde_json::from_str::<RemapEntry>(&json).unwrap(), entry);
+    }
+
+    #[test]
+    fn reads_the_old_single_app_and_toggles_apps() {
+        let mut entry: RemapEntry = serde_json::from_str(r#"{"from":"Win+N","app":"notepad"}"#).unwrap();
+        assert_eq!(entry.apps, ["notepad"]);
+        let none: RemapEntry = serde_json::from_str(r#"{"from":"Win+N","app":""}"#).unwrap();
+        assert!(!none.opens_app());
+        entry.to = "Down".into();
+        entry.toggle_app("chrome");
+        assert_eq!(entry.apps, ["notepad", "chrome"]);
+        assert!(entry.to.is_empty());
+        entry.toggle_app("notepad");
+        entry.toggle_app("chrome");
+        assert!(!entry.opens_app());
     }
 
     #[test]

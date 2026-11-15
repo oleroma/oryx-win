@@ -189,6 +189,21 @@ impl Config {
         self.root.insert("remaps".into(), Value::Array(entries));
     }
 
+    /// Programs added by their file for remaps to open, offered in every remap's app list.
+    pub fn remap_programs(&self) -> Vec<String> {
+        let programs = self.root.get("remapPrograms").and_then(Value::as_array);
+        programs.map(|p| p.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    }
+
+    /// Adds a program to that list, once.
+    pub fn add_remap_program(&mut self, path: &str) {
+        let mut programs = self.remap_programs();
+        if !programs.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            programs.push(path.to_string());
+        }
+        self.root.insert("remapPrograms".into(), Value::Array(programs.into_iter().map(Value::String).collect()));
+    }
+
     /// The remaps' on/off switch. On unless turned off.
     pub fn remaps_on(&self) -> bool {
         self.root.get("remapsOn").and_then(Value::as_bool).unwrap_or(true)
