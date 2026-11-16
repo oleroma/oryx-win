@@ -1,5 +1,6 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
+mod assets;
 mod autostart;
 mod catalog;
 mod command;
@@ -9,7 +10,9 @@ mod instance;
 mod launch;
 mod launcher;
 mod logger;
+mod open_app;
 mod paths;
+mod remapper;
 mod reveal;
 mod scan;
 mod settings_window;
@@ -70,6 +73,7 @@ pub fn run() {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
+    remapper::start(config.active_remaps());
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
@@ -79,63 +83,65 @@ pub fn run() {
     let (scans_tx, mut scans) = futures::channel::mpsc::unbounded();
     let scanner = Scanner::start(scans_tx);
 
-    gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        cx.set_global(Store::new(config, config_path));
-        cx.set_global(shell);
-        let (window, launcher) = match Launcher::open(cached_apps, cached_icons, cx) {
-            Ok(opened) => opened,
-            Err(err) => {
-                log::error!("couldn't create the launcher window: {err:#}");
-                shell.remove_icon();
-                cx.quit();
-                return;
-            }
-        };
-        log::info!("ready in {}", oryx_win::latency::ms(started.elapsed()));
-        let hwnd = launcher.read(cx).hwnd();
-        let scans_launcher = launcher.clone();
-        cx.spawn(async move |cx| {
-            while let Some(result) = scans.next().await {
-                cx.update(|cx| with_launcher(cx, window, &scans_launcher, |l, w, cx| l.scanned(result, w, cx)));
-            }
-        })
-        .detach();
-        let mut app = AppState { shell, scanner, last_scan: Instant::now() };
-        update::start();
-        cx.spawn(async move |cx| {
-            while let Some(event) = events.next().await {
-                // Showing is done here, between GPUI updates: the Win32 calls make Windows send
-                // GPUI's window messages synchronously, which must find GPUI's state free.
-                let shown = match event {
-                    ShellEvent::Toggle(_) if reveal::is_visible(hwnd) && reveal::is_foreground(hwnd) => {
-                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
-                        continue;
-                    }
-                    ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
-                        let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
-                        let height = cx.update(|cx| launcher.read(cx).desired_height());
-                        let shown = reveal::begin_show(hwnd, height, heard, by);
-                        app.rescan_if_stale();
-                        shown
-                    }
-                    // Not while the launcher or the settings window is open; asked again in a few seconds.
-                    ShellEvent::Update => {
-                        if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
-                            cx.update(|cx| app.handle(ShellEvent::Quit, cx));
+    gpui_platform::application().with_assets(assets::Assets).with_quit_mode(QuitMode::Explicit).run(
+        move |cx: &mut App| {
+            gpui_component::init(cx);
+            cx.set_global(Store::new(config, config_path));
+            cx.set_global(shell);
+            let (window, launcher) = match Launcher::open(cached_apps, cached_icons, cx) {
+                Ok(opened) => opened,
+                Err(err) => {
+                    log::error!("couldn't create the launcher window: {err:#}");
+                    shell.remove_icon();
+                    cx.quit();
+                    return;
+                }
+            };
+            log::info!("ready in {}", oryx_win::latency::ms(started.elapsed()));
+            let hwnd = launcher.read(cx).hwnd();
+            let scans_launcher = launcher.clone();
+            cx.spawn(async move |cx| {
+                while let Some(result) = scans.next().await {
+                    cx.update(|cx| with_launcher(cx, window, &scans_launcher, |l, w, cx| l.scanned(result, w, cx)));
+                }
+            })
+            .detach();
+            let mut app = AppState { shell, scanner, last_scan: Instant::now() };
+            update::start();
+            cx.spawn(async move |cx| {
+                while let Some(event) = events.next().await {
+                    // Showing is done here, between GPUI updates: the Win32 calls make Windows send
+                    // GPUI's window messages synchronously, which must find GPUI's state free.
+                    let shown = match event {
+                        ShellEvent::Toggle(_) if reveal::is_visible(hwnd) && reveal::is_foreground(hwnd) => {
+                            cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
+                            continue;
                         }
-                        continue;
-                    }
-                    event => {
-                        cx.update(|cx| app.handle(event, cx));
-                        continue;
-                    }
-                };
-                cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.finish_show(shown, w, cx)));
-            }
-        })
-        .detach();
-    });
+                        ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
+                            let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
+                            let height = cx.update(|cx| launcher.read(cx).desired_height());
+                            let shown = reveal::begin_show(hwnd, height, heard, by);
+                            app.rescan_if_stale();
+                            shown
+                        }
+                        // Not while the launcher or the settings window is open; asked again in a few seconds.
+                        ShellEvent::Update => {
+                            if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
+                                cx.update(|cx| app.handle(ShellEvent::Quit, cx));
+                            }
+                            continue;
+                        }
+                        event => {
+                            cx.update(|cx| app.handle(event, cx));
+                            continue;
+                        }
+                    };
+                    cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.finish_show(shown, w, cx)));
+                }
+            })
+            .detach();
+        },
+    );
 }
 
 struct AppState {
@@ -150,6 +156,30 @@ impl AppState {
             // Handled by the event loop.
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
+            ShellEvent::OpenApp(entry) => {
+                for app in &entry.apps {
+                    let known = Store::get(cx).app_targets.get(app).cloned();
+                    let (target, exe) = match known {
+                        Some(found) => found,
+                        // A program added by its file.
+                        None if std::path::Path::new(app).exists() => {
+                            (app.clone(), app.to_lowercase().ends_with(".exe").then(|| app.clone()))
+                        }
+                        None => {
+                            log::warn!("remapper: no app {app} to open");
+                            continue;
+                        }
+                    };
+                    open_app::open(open_app::Request {
+                        target,
+                        exe,
+                        background: entry.background,
+                        if_running: entry.if_running,
+                        ask_restart: entry.ask_restart,
+                    });
+                }
+            }
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();
                 self.scanner.rescan();

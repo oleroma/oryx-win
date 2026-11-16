@@ -177,6 +177,47 @@ impl Config {
         self.root.get("shortcuts").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Shortcut remaps, in the order written; incomplete ones too, for the settings page.
+    pub fn remaps(&self) -> Vec<crate::remap::RemapEntry> {
+        let entries = self.root.get("remaps").and_then(Value::as_array);
+        let entries = entries.into_iter().flatten();
+        entries.filter_map(|entry| serde_json::from_value(entry.clone()).ok()).collect()
+    }
+
+    pub fn set_remaps(&mut self, entries: &[crate::remap::RemapEntry]) {
+        let entries = entries.iter().filter_map(|entry| serde_json::to_value(entry).ok()).collect();
+        self.root.insert("remaps".into(), Value::Array(entries));
+    }
+
+    /// Programs added by their file for remaps to open, offered in every remap's app list.
+    pub fn remap_programs(&self) -> Vec<String> {
+        let programs = self.root.get("remapPrograms").and_then(Value::as_array);
+        programs.map(|p| p.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default()
+    }
+
+    /// Adds a program to that list, once.
+    pub fn add_remap_program(&mut self, path: &str) {
+        let mut programs = self.remap_programs();
+        if !programs.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            programs.push(path.to_string());
+        }
+        self.root.insert("remapPrograms".into(), Value::Array(programs.into_iter().map(Value::String).collect()));
+    }
+
+    /// The remaps' on/off switch. On unless turned off.
+    pub fn remaps_on(&self) -> bool {
+        self.root.get("remapsOn").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// The remaps to run now: none when switched off.
+    pub fn active_remaps(&self) -> Vec<crate::remap::RemapEntry> {
+        if self.remaps_on() { self.remaps() } else { Vec::new() }
+    }
+
+    pub fn remap_table(&self) -> Vec<crate::remap::Remap> {
+        crate::remap::table(&self.active_remaps())
+    }
+
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
     pub fn amazon(&self) -> Option<String> {
         let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");
@@ -227,6 +268,22 @@ mod tests {
         let wide = Config::parse(r#"{"rows": 9, "deck": [{"kind": "app", "label": "A"}, 5]}"#).unwrap();
         let wide = wide.deck().unwrap();
         assert_eq!((wide.rows, wide.items.len()), (6, 1));
+    }
+
+    #[test]
+    fn remaps_round_trip_and_switch_off() {
+        use crate::remap::RemapEntry;
+        let mut config = Config::default();
+        assert!(config.remaps().is_empty() && config.remap_table().is_empty());
+        let entries = vec![
+            RemapEntry { from: "Alt+J".into(), to: "Down".into(), ..Default::default() },
+            RemapEntry { from: "Alt+K".into(), ..Default::default() },
+        ];
+        config.set_remaps(&entries);
+        assert_eq!(config.remaps(), entries);
+        assert_eq!(config.remap_table().len(), 1);
+        config.set_flag("remapsOn", false);
+        assert!(config.remap_table().is_empty());
     }
 
     #[test]
