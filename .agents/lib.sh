@@ -110,6 +110,16 @@ pr_ready() {
   gh api -X POST "repos/$SLUG/pulls/$1/ccr/ready_for_review" >/dev/null || gh pr ready "$1" -R "$SLUG"
 }
 
+# gh_retry <gh args>: runs gh, trying again up to 4 times, 10 s apart, when it fails.
+gh_retry() {
+  local i
+  for i in 1 2 3 4 5; do
+    gh "$@" && return 0
+    sleep 10
+  done
+  return 1
+}
+
 # wait_main_cache: when cache.yml is still compiling main, waits for it (at most 30 minutes),
 # so the fallback run starts from main's warm caches instead of building cold. Never fails.
 wait_main_cache() {
@@ -117,7 +127,7 @@ wait_main_cache() {
   for i in $(seq 1 60); do
     [ -n "$(gh run list -R "$SLUG" --workflow cache.yml --branch main --limit 5 --json status \
       --jq '[.[] | select(.status != "completed")][0].status // empty' 2>/dev/null)" ] || return 0
-    if [ "$i" = 1 ]; then echo "Waiting for the main cache run to finish first." >&2; fi
+    if [ "$i" = 1 ]; then status "⏳ Waiting for main's cache run to finish first (up to 30 min)."; fi
     sleep 30
   done
   return 0
@@ -161,10 +171,18 @@ run_fallback() {
         release_lines "$n" >&3
       fi
     fi
-    state="$(gh api "repos/$SLUG/actions/runs/$RUN" --jq '"\(.status) \(.conclusion // "")"')"
+    # A failed poll is tried again: one lost answer from GitHub doesn't end the build.
+    state="$(gh_retry api "repos/$SLUG/actions/runs/$RUN" --jq '"\(.status) \(.conclusion // "")"')" ||
+      die "Lost contact with GitHub while CI was running: $RUN_URL (the run goes on)."
     case "$state" in completed*) break ;; esac
   done
   [ "$state" = "completed success" ]
+}
+
+# failed_steps <run>: the run's failed jobs and steps, one "job: step" per line.
+failed_steps() {
+  gh api "repos/$SLUG/actions/runs/$1/jobs" --jq '.jobs[] | select(.conclusion == "failure")
+    | "\(.name): \([.steps[]? | select(.conclusion == "failure") | .name] | join(", "))"' 2>/dev/null || true
 }
 
 # fallback_published <run>: prints true once every build job of the run that isn't skipped has
@@ -317,4 +335,46 @@ conflict_markers() {
   for f in "$@"; do
     if [ -f "$f" ] && grep -qE '^(<<<<<<<|>>>>>>>)( |$)' "$f"; then echo "$f"; fi
   done
+}
+
+# Merges made with "agent-merge --unbuilt" are listed in .agents/unbuilt, one per line:
+# "<commit> <parts> <PR number> <PR title>", where <commit> is the branch's last commit and
+# <parts> the parts it changed, comma-separated ("all" in a repo without hooks/parts). Every
+# build warns about the lines it doesn't build; a later feature's merge removes the lines its
+# build covered.
+
+# build_parts: the parts a build of this branch builds, comma-separated (hooks/parts), or "all".
+build_parts() {
+  if [ -f "$WORKTREE/.agents/hooks/parts" ]; then
+    bash "$WORKTREE/.agents/hooks/parts" | paste -sd, -
+  else
+    echo all
+  fi
+}
+
+# covers <commit> <parts> <unbuilt commit> <unbuilt parts>: true if a build of <commit> with
+# <parts> built that unbuilt merge: <commit> has its changes, and <parts> has every part it changed.
+covers() {
+  local p
+  git merge-base --is-ancestor "$3" "$1" 2>/dev/null || return 1
+  for p in ${4//,/ }; do
+    case ",$2," in *",$p,"*) ;; *) return 1 ;; esac
+  done
+}
+
+# unbuilt_lines <ref>: the lines of .agents/unbuilt at <ref>.
+unbuilt_lines() { git show "$1:.agents/unbuilt" 2>/dev/null | sed 's/[[:space:]]*$//' | grep -v '^$' || true; }
+
+# warn_unbuilt <commit>: before a build of <commit>, a ⚠️ status line lists the unbuilt merges on
+# main that this build doesn't build.
+warn_unbuilt() {
+  local c p n title parts left=""
+  git fetch -q origin main || true
+  parts="$(build_parts)"
+  while read -r c p n title; do
+    [ -n "$c" ] || continue
+    covers "$1" "$parts" "$c" "$p" && continue
+    left+="${left:+, }[PR #$n](https://github.com/$SLUG/pull/$n) $title ($p)"
+  done < <(unbuilt_lines origin/main)
+  [ -z "$left" ] || status "⚠️ Merged without a build and not in this one: $left"
 }
