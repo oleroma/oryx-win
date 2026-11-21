@@ -20,7 +20,7 @@ use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
 use oryx_win::shellcmd::Shell;
 use oryx_win::system::SystemAction;
-use oryx_win::{calc, duration, settings, shellcmd};
+use oryx_win::{calc, duration, settings, shellcmd, units};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -443,7 +443,7 @@ impl Launcher {
             // The text belongs to the chip's item.
         } else if shellcmd::bang(&query).is_some() {
             self.hint = Some(format!("Return runs this in {}", command::shell_for(config.shell()).label()));
-        } else if let Some(answer) = calc::answer(&query) {
+        } else if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query).map(|c| c.shown())) {
             self.answer = Some(answer);
         } else if query.is_empty() {
             rows = config.pins().iter().filter_map(|id| self.catalog.index_of(id)).map(Row::Entry).collect();
@@ -543,7 +543,7 @@ impl Launcher {
         if query.is_empty() {
             return;
         }
-        if let Some(answer) = calc::answer(&query) {
+        if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query).map(|c| c.value)) {
             handoff::run(Job::Copy(answer), self.hwnd());
             return self.hide(window, cx);
         }

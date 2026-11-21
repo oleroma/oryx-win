@@ -142,7 +142,7 @@ impl Parser<'_> {
 }
 
 /// At most 12 significant digits, without trailing zeros or exponent notation for everyday sizes.
-fn format(value: f64) -> String {
+pub(crate) fn format(value: f64) -> String {
     if value == 0.0 {
         return "0".into();
     }
