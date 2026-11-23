@@ -51,7 +51,7 @@ pub fn site_icon(host: &str) -> Option<Vec<u8>> {
 }
 
 /// A GET over HTTPS through the system's proxy settings; the body when the answer is 200.
-fn get(host: &str, path: &str) -> Option<Vec<u8>> {
+pub(super) fn get(host: &str, path: &str) -> Option<Vec<u8>> {
     struct Handle(*mut core::ffi::c_void);
     impl Drop for Handle {
         fn drop(&mut self) {

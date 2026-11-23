@@ -12,6 +12,7 @@ mod launcher;
 mod logger;
 mod open_app;
 mod paths;
+mod rates;
 mod remapper;
 mod reveal;
 mod scan;
