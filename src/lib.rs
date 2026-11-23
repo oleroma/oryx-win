@@ -8,6 +8,7 @@ pub mod duration;
 pub mod hotkey;
 pub mod icons;
 pub mod latency;
+pub mod rates;
 pub mod remap;
 pub mod search;
 pub mod settings;

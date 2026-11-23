@@ -281,6 +281,23 @@ impl SettingsWindow {
                 Config::settings_search_row,
                 "settingsSearchRow",
             ),
+            SettingItem::new(
+                "Currency conversion",
+                SettingField::switch(
+                    |cx: &App| Store::get(cx).config.currency_conversion(),
+                    |on, cx: &mut App| {
+                        save(cx, |config| config.set_flag("currencyConversion", on));
+                        if on {
+                            super::rates::refresh_if_stale();
+                        }
+                    },
+                ),
+            )
+            .description(
+                "Units always convert, like 5 km in mi or 70f to c. This adds currencies, like 20 usd eur or $15 in €, \
+                 for about 300 currencies and crypto, with rates fetched at most once a day from the free currency-api \
+                 (the European Central Bank's if it's down).",
+            ),
             rescan,
         ]))
     }

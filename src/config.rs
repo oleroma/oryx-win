@@ -165,6 +165,12 @@ impl Config {
         self.root.get("suggestionsWhenNoMatch").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    /// Currencies in conversions, with rates fetched once a day. Off unless turned on, since it
+    /// goes online.
+    pub fn currency_conversion(&self) -> bool {
+        self.root.get("currencyConversion").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// The row that hands the text to the Settings app's own search. Off by default: the
     /// Settings pages Oryx finds itself cover most needs.
     pub fn settings_search_row(&self) -> bool {
@@ -242,6 +248,7 @@ mod tests {
         assert_eq!(config.hotkey_text(), "Alt+Space");
         assert!(config.autostart());
         assert!(!config.suggestions() && !config.suggestions_when_no_match() && !config.settings_search_row());
+        assert!(!config.currency_conversion());
         assert_eq!(config.shell(), None);
     }
 

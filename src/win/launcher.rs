@@ -3,7 +3,7 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
-use super::{command, suggest, timers};
+use super::{command, rates, suggest, timers};
 use super::{launch, reveal};
 use gpui::prelude::*;
 use gpui::{
@@ -443,7 +443,9 @@ impl Launcher {
             // The text belongs to the chip's item.
         } else if shellcmd::bang(&query).is_some() {
             self.hint = Some(format!("Return runs this in {}", command::shell_for(config.shell()).label()));
-        } else if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query).map(|c| c.shown())) {
+        } else if let Some(answer) =
+            calc::answer(&query).or_else(|| units::convert(&query, rates_for(config).as_deref()).map(|c| c.shown()))
+        {
             self.answer = Some(answer);
         } else if query.is_empty() {
             rows = config.pins().iter().filter_map(|id| self.catalog.index_of(id)).map(Row::Entry).collect();
@@ -543,7 +545,9 @@ impl Launcher {
         if query.is_empty() {
             return;
         }
-        if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query).map(|c| c.value)) {
+        let rates = rates_for(&Store::get(cx).config);
+        if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query, rates.as_deref()).map(|c| c.value))
+        {
             handoff::run(Job::Copy(answer), self.hwnd());
             return self.hide(window, cx);
         }
@@ -838,6 +842,9 @@ impl Launcher {
             self.load_deck(cx);
             store::apply_theme(Some(window), cx);
             self.refresh_results(window, cx);
+        }
+        if Store::get(cx).config.currency_conversion() {
+            rates::refresh_if_stale();
         }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -1193,6 +1200,11 @@ impl Render for Launcher {
 fn render_image(icon: IconPixels) -> Arc<RenderImage> {
     let buffer = image::RgbaImage::from_raw(icon.width, icon.height, icon.bgra).unwrap_or_default();
     Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+}
+
+/// The exchange rates when currency conversion is on and they have been fetched.
+fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::Rates>> {
+    if config.currency_conversion() { rates::current() } else { None }
 }
 
 fn hwnd_of(window: &Window) -> isize {

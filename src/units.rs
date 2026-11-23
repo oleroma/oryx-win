@@ -1,5 +1,5 @@
 //! Converts typed amounts between units, offline: `5 km in mi`, `70f to c`, `2.5 cups in ml`,
-//! `100 km/h mph`. Only text that is a number, a unit, an optional `in`/`to`/`as`/`=` and a
+//! `100 km/h mph`; with exchange rates also currencies: `20 usd eur`, `$15 in €`. Only text that is a number, a unit, an optional `in`/`to`/`as`/`=` and a
 //! second unit of the same kind counts, so ordinary sentences never show an answer. US cups,
 //! pints, quarts and gallons. KB, MB… are powers of 1000, KiB, MiB… powers of 1024.
 
@@ -125,6 +125,8 @@ const UNITS: &[Unit] = &[
     unit(Energy, "kWh", 3.6e6, &["kwh"]),
 ];
 
+use crate::rates::Rates;
+
 /// Words between the two units, all optional.
 const JOINS: &[&str] = &["in", "to", "as", "into", "=", "->", "→"];
 
@@ -132,7 +134,7 @@ const JOINS: &[&str] = &["in", "to", "as", "into", "=", "->", "→"];
 #[derive(Debug, PartialEq)]
 pub struct Conversion {
     pub value: String,
-    pub unit: &'static str,
+    pub unit: String,
 }
 
 impl Conversion {
@@ -141,9 +143,32 @@ impl Conversion {
     }
 }
 
-/// The conversion `text` asks for, or None when it isn't one.
-pub fn convert(text: &str) -> Option<Conversion> {
-    let text = text.trim().trim_end_matches(['=', '?']).trim().to_lowercase();
+/// Currency symbols people type for a code.
+const SYMBOLS: &[(&str, &str)] = &[
+    ("$", "USD"),
+    ("€", "EUR"),
+    ("£", "GBP"),
+    ("¥", "JPY"),
+    ("₹", "INR"),
+    ("₩", "KRW"),
+    ("₺", "TRY"),
+    ("zł", "PLN"),
+    ("₴", "UAH"),
+    ("₽", "RUB"),
+    ("₿", "BTC"),
+];
+
+/// The conversion `text` asks for, or None when it isn't one. `rates` are per euro by ISO code
+/// (see `rates`); None leaves currencies out.
+pub fn convert(text: &str, rates: Option<&Rates>) -> Option<Conversion> {
+    let mut text = text.trim().trim_end_matches(['=', '?']).trim().to_lowercase();
+    // "$20 in eur": a currency symbol in front goes after the number.
+    if let Some((symbol, _)) = SYMBOLS.iter().find(|(symbol, _)| text.starts_with(symbol)) {
+        let rest = text[symbol.len()..].trim_start();
+        let (_, after) = split_number(rest)?;
+        let number = &rest[..rest.len() - after.len()];
+        text = format!("{number} {symbol}{after}");
+    }
     let (amount, rest) = split_number(&text)?;
     let words: Vec<&str> = rest.split_whitespace().collect();
     // "5 in in cm": try each place the words could split into the two units.
@@ -154,18 +179,46 @@ pub fn convert(text: &str) -> Option<Conversion> {
             join if JOINS.contains(&join) => &words[at + 1..],
             _ => &words[at..],
         };
-        let (Some(from), Some(to)) = (find(&words[..at].join(" ")), find(&to_words.join(" "))) else { continue };
-        if from.kind != to.kind {
-            continue;
+        let (from, to) = (words[..at].join(" "), to_words.join(" "));
+        if let Some(found) = convert_units(amount, &from, &to) {
+            return Some(found);
         }
-        let base = amount * from.factor + from.offset;
-        let value = (base - to.offset) / to.factor;
-        if !value.is_finite() {
-            return None;
+        if let Some(found) = rates.and_then(|rates| convert_currency(amount, &from, &to, rates)) {
+            return Some(found);
         }
-        return Some(Conversion { value: crate::calc::format(round(value)), unit: to.shown });
     }
     None
+}
+
+fn convert_units(amount: f64, from: &str, to: &str) -> Option<Conversion> {
+    let (from, to) = (find(from)?, find(to)?);
+    if from.kind != to.kind {
+        return None;
+    }
+    let value = (amount * from.factor + from.offset - to.offset) / to.factor;
+    value.is_finite().then(|| Conversion { value: crate::calc::format(round(value)), unit: to.shown.to_string() })
+}
+
+/// The ISO code `text` names when rates know it: a code like "usd" or a symbol like "$".
+fn currency(text: &str, rates: &Rates) -> Option<String> {
+    let code =
+        SYMBOLS.iter().find(|(symbol, _)| *symbol == text).map_or_else(|| text.to_uppercase(), |(_, c)| c.to_string());
+    (code == "EUR" || rates.contains_key(&code)).then_some(code)
+}
+
+fn convert_currency(amount: f64, from: &str, to: &str, rates: &Rates) -> Option<Conversion> {
+    let (from, to) = (currency(from, rates)?, currency(to, rates)?);
+    if from == to {
+        return None;
+    }
+    let per_euro = |code: &str| if code == "EUR" { 1.0 } else { rates[code] };
+    let value = amount / per_euro(&from) * per_euro(&to);
+    if !value.is_finite() {
+        return None;
+    }
+    // Money shows cents without rounding big amounts; small amounts (crypto) keep 6 digits.
+    let value = if value.abs() >= 1.0 { format!("{value:.2}") } else { crate::calc::format(round(value)) };
+    Some(Conversion { value, unit: to })
 }
 
 /// The number at the start of `text` (a comma works as the decimal point) and the text after it.
@@ -195,9 +248,18 @@ fn round(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::convert;
+    use crate::rates::Rates;
 
     fn shown(text: &str) -> Option<String> {
-        convert(text).map(|c| c.shown())
+        convert(text, None).map(|c| c.shown())
+    }
+
+    fn rates() -> Rates {
+        [("USD", 1.25), ("GBP", 0.8), ("BTC", 0.00001), ("UAH", 50.0)].map(|(c, r)| (c.to_string(), r)).into()
+    }
+
+    fn money(text: &str) -> Option<String> {
+        convert(text, Some(&rates())).map(|c| c.shown())
     }
 
     #[test]
@@ -225,7 +287,25 @@ mod tests {
 
     #[test]
     fn copies_the_number_only() {
-        assert_eq!(convert("1 km in m").unwrap().value, "1000");
+        assert_eq!(convert("1 km in m", None).unwrap().value, "1000");
+        assert_eq!(convert("10 eur in usd", Some(&rates())).unwrap().value, "12.50");
+    }
+
+    #[test]
+    fn currencies() {
+        assert_eq!(money("10 eur in usd").as_deref(), Some("12.50 USD"));
+        assert_eq!(money("20 usd gbp").as_deref(), Some("12.80 GBP"));
+        assert_eq!(money("$15 in €").as_deref(), Some("12.00 EUR"));
+        assert_eq!(money("€2,4 to $").as_deref(), Some("3.00 USD"));
+        assert_eq!(money("15$ to uah").as_deref(), Some("600.00 UAH"));
+        assert_eq!(money("100 eur btc").as_deref(), Some("0.001 BTC"));
+        assert_eq!(money("1000000 uah to usd").as_deref(), Some("25000.00 USD"));
+        // Units still win, and unknown codes or a missing rate list show nothing.
+        assert_eq!(money("5 km in mi").as_deref(), Some("3.10686 mi"));
+        for text in ["10 eur in xyz", "10 usd in usd", "5 usd in km", "$", "$ in eur"] {
+            assert_eq!(money(text), None, "{text}");
+        }
+        assert_eq!(shown("10 eur in usd"), None);
     }
 
     #[test]

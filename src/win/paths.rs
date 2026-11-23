@@ -34,6 +34,11 @@ pub fn site_icons_dir() -> PathBuf {
     local_dir().join("cache").join("sites")
 }
 
+/// The last exchange rates fetched, for currency conversion.
+pub fn rates_cache() -> PathBuf {
+    local_dir().join("cache").join("rates.json")
+}
+
 pub fn launches_file() -> PathBuf {
     local_dir().join("launches.json")
 }
