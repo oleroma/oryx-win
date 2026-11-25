@@ -1,0 +1,384 @@
+//! Answers from a local model, the way Zed uses one: Oryx talks to a model server over the
+//! OpenAI-style API, llama.cpp's `llama-server` first (Ollama and LM Studio speak it too), so one
+//! installed model serves Oryx, Zed and any other app at the same address. This part reads and
+//! writes what goes over the wire; `win/ai.rs` runs the server and the requests.
+
+use serde_json::{Value, json};
+
+/// Where llama-server listens unless set otherwise: the address Zed and other apps point at too.
+pub const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
+
+/// What the model is told before every question, unless the user writes their own.
+pub const DEFAULT_INSTRUCTION: &str = "Answer the question directly and briefly, in plain words. \
+Lead with the answer, then only the detail that helps. Use short lists when they make it clearer. \
+If you aren't sure, say so rather than guess.";
+
+/// Models offered for download in settings: a llama.cpp Hugging Face name (`user/repo:quant`),
+/// a short description, and roughly how big it is.
+pub struct Starter {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub size: &'static str,
+}
+
+pub const STARTERS: &[Starter] = &[
+    Starter {
+        name: "unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M",
+        label: "Qwen3 4B Instruct: quick, good all-rounder",
+        size: "2.5 GB",
+    },
+    Starter {
+        name: "unsloth/gemma-3-4b-it-GGUF:Q4_K_M",
+        label: "Gemma 3 4B: quick, good with languages",
+        size: "2.5 GB",
+    },
+    Starter {
+        name: "ggml-org/gpt-oss-20b-GGUF",
+        label: "gpt-oss 20B: smarter, needs about 16 GB of GPU or system memory",
+        size: "12 GB",
+    },
+];
+
+/// A server address split up for the HTTP client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub secure: bool,
+    pub host: String,
+    pub port: u16,
+    /// Any path before the API's own, without a trailing slash: "" for llama-server.
+    pub base: String,
+}
+
+impl Endpoint {
+    /// Reads `http://127.0.0.1:8080`, `localhost:11434`, `https://example.com/api`… A `/v1` at
+    /// the end is dropped, since Oryx adds it where needed.
+    pub fn parse(text: &str) -> Option<Endpoint> {
+        let text = text.trim();
+        let (secure, rest) = if let Some(rest) = text.strip_prefix("https://") {
+            (true, rest)
+        } else {
+            (false, text.strip_prefix("http://").unwrap_or(text))
+        };
+        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (authority, if secure { 443 } else { 80 }),
+        };
+        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) {
+            return None;
+        }
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix("v1").unwrap_or(path).trim_end_matches('/');
+        let base = if path.is_empty() { String::new() } else { format!("/{path}") };
+        Some(Endpoint { secure, host: host.to_string(), port, base })
+    }
+
+    /// Whether the server is on this PC, so Oryx may start one there.
+    pub fn is_local(&self) -> bool {
+        matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    }
+
+    pub fn path(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
+/// One message of a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub role: &'static str,
+    pub content: String,
+}
+
+/// The messages for a question: the instruction, and the question.
+pub fn messages(instruction: &str, question: &str) -> Vec<Message> {
+    let mut list = Vec::new();
+    if !instruction.trim().is_empty() {
+        list.push(Message { role: "system", content: instruction.trim().to_string() });
+    }
+    list.push(Message { role: "user", content: question.trim().to_string() });
+    list
+}
+
+/// The body of a streamed chat request.
+pub fn chat_body(model: &str, messages: &[Message]) -> String {
+    let messages: Vec<Value> = messages.iter().map(|m| json!({ "role": m.role, "content": m.content })).collect();
+    json!({ "model": model, "messages": messages, "stream": true }).to_string()
+}
+
+/// A model the server offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// Listed by a server that doesn't say (Ollama, LM Studio, llama-server with one model).
+    Unknown,
+    Unloaded,
+    Loading,
+    Loaded,
+    Sleeping,
+    /// Bytes done and in all, over every file of the download.
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+    /// A download that stopped before it finished.
+    Incomplete,
+    Failed,
+}
+
+impl Status {
+    pub fn label(&self) -> String {
+        match self {
+            Status::Unknown | Status::Unloaded => "ready".into(),
+            Status::Loading => "loading".into(),
+            Status::Loaded => "loaded".into(),
+            Status::Sleeping => "asleep".into(),
+            Status::Downloading { done, total } if *total > 0 => {
+                format!("downloading {}%", done * 100 / total)
+            }
+            Status::Downloading { .. } => "downloading".into(),
+            Status::Incomplete => "download stopped".into(),
+            Status::Failed => "failed to load".into(),
+        }
+    }
+
+    /// Whether a question can go to it now or once it loads.
+    pub fn usable(&self) -> bool {
+        !matches!(self, Status::Downloading { .. } | Status::Incomplete)
+    }
+}
+
+/// Reads a model list: llama-server's router `/models` with each model's status, or the
+/// OpenAI-style `/v1/models` that every server has.
+pub fn parse_models(body: &[u8]) -> Option<Vec<Model>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let list = value.get("data").or_else(|| value.get("models"))?.as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").or_else(|| entry.get("model")).or_else(|| entry.get("name"))?.as_str()?;
+                Some(Model { id: id.to_string(), status: parse_status(entry.get("status")) })
+            })
+            .collect(),
+    )
+}
+
+fn parse_status(status: Option<&Value>) -> Status {
+    let Some(status) = status else { return Status::Unknown };
+    let failed = status.get("failed").and_then(Value::as_bool).unwrap_or(false);
+    match status.get("value").and_then(Value::as_str) {
+        Some("loaded") => Status::Loaded,
+        Some("loading") => Status::Loading,
+        Some("sleeping") => Status::Sleeping,
+        Some("incomplete") => Status::Incomplete,
+        Some("downloading") => {
+            let files = status.get("progress").and_then(Value::as_object);
+            let (done, total) = files.into_iter().flatten().fold((0, 0), |(done, total), (_, file)| {
+                let get = |key| file.get(key).and_then(Value::as_u64).unwrap_or(0);
+                (done + get("done"), total + get("total"))
+            });
+            Status::Downloading { done, total }
+        }
+        Some("unloaded") if failed => Status::Failed,
+        Some("unloaded") => Status::Unloaded,
+        _ => Status::Unknown,
+    }
+}
+
+/// The model a question goes to: the picked one when the server has it, else one already
+/// loaded, else the first that can be used.
+pub fn pick_model<'a>(models: &'a [Model], picked: Option<&str>) -> Option<&'a Model> {
+    let usable = || models.iter().filter(|m| m.status.usable());
+    picked
+        .and_then(|name| usable().find(|m| m.id == name))
+        .or_else(|| usable().find(|m| m.status == Status::Loaded))
+        .or_else(|| usable().next())
+}
+
+/// A piece of a streamed answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    /// More of the answer.
+    Text(String),
+    /// More of a thinking model's reasoning, shown only as a sign of life.
+    Thinking(String),
+    Error(String),
+    Done,
+}
+
+/// Reads a server-sent event stream as it arrives, in whatever chunks the network gives.
+#[derive(Default)]
+pub struct Stream {
+    pending: Vec<u8>,
+}
+
+impl Stream {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Piece> {
+        self.pending.extend_from_slice(bytes);
+        let mut pieces = Vec::new();
+        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            pieces.extend(read_line(line.trim()));
+        }
+        pieces
+    }
+}
+
+fn read_line(line: &str) -> Option<Piece> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data == "[DONE]" {
+        return Some(Piece::Done);
+    }
+    let value: Value = serde_json::from_str(data).ok()?;
+    if let Some(error) = value.get("error") {
+        let message = error.get("message").and_then(Value::as_str).map(String::from);
+        return Some(Piece::Error(message.unwrap_or_else(|| error.to_string())));
+    }
+    let delta = value.get("choices")?.get(0)?.get("delta")?;
+    let text = |key| delta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    text("content")
+        .map(Piece::Text)
+        .or_else(|| text("reasoning_content").or_else(|| text("reasoning")).map(Piece::Thinking))
+}
+
+/// The error a server answered with instead of a stream, readable for the status line.
+pub fn error_message(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    error.get("message").and_then(Value::as_str).or_else(|| error.as_str()).map(String::from)
+}
+
+/// The asset of a llama.cpp release to install on this PC: the Vulkan build, which uses any
+/// GPU (NVIDIA, AMD or Intel) and falls back to the CPU. Releases with no Windows builds
+/// are skipped. Returns (tag, asset name, download URL).
+pub fn llama_asset(releases: &[u8]) -> Option<(String, String, String)> {
+    let releases: Value = serde_json::from_slice(releases).ok()?;
+    releases.as_array()?.iter().find_map(|release| {
+        let tag = release.get("tag_name")?.as_str()?;
+        release.get("assets")?.as_array()?.iter().find_map(|asset| {
+            let name = asset.get("name")?.as_str()?;
+            let url = asset.get("browser_download_url")?.as_str()?;
+            (name.starts_with("llama-") && name.ends_with("-bin-win-vulkan-x64.zip"))
+                .then(|| (tag.to_string(), name.to_string(), url.to_string()))
+        })
+    })
+}
+
+/// Splits an https URL into host and path, for the HTTP client.
+pub fn split_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    Some((host.to_string(), format!("/{path}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_server_addresses() {
+        let local = Endpoint::parse("http://127.0.0.1:8080").unwrap();
+        assert_eq!(local, Endpoint { secure: false, host: "127.0.0.1".into(), port: 8080, base: String::new() });
+        assert!(local.is_local());
+        let ollama = Endpoint::parse("localhost:11434/v1/").unwrap();
+        assert_eq!((ollama.port, ollama.base.as_str()), (11434, ""));
+        let remote = Endpoint::parse("https://example.com/api/v1").unwrap();
+        assert_eq!((remote.secure, remote.port, remote.path("/v1/models")), (true, 443, "/api/v1/models".into()));
+        assert!(!remote.is_local());
+        assert_eq!(Endpoint::parse("http://:80"), None);
+        assert_eq!(Endpoint::parse("http://a b:80"), None);
+        assert_eq!(Endpoint::parse("localhost:port"), None);
+    }
+
+    #[test]
+    fn builds_a_chat_request() {
+        let body = chat_body("m", &messages(" Be brief. ", " what is a pangolin? "));
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["messages"][0]["role"], "system");
+        assert_eq!(value["messages"][1]["content"], "what is a pangolin?");
+        assert_eq!(messages("", "hi").len(), 1);
+    }
+
+    #[test]
+    fn reads_router_and_openai_model_lists() {
+        let router = br#"{"data":[
+            {"id":"a:Q4","status":{"value":"loaded"}},
+            {"id":"b","status":{"value":"downloading","progress":{"x":{"done":25,"total":100},"y":{"done":25,"total":100}}}},
+            {"id":"c","status":{"value":"unloaded","failed":true,"exit_code":1}},
+            {"id":"d","status":{"value":"unloaded"}}
+        ]}"#;
+        let models = parse_models(router).unwrap();
+        assert_eq!(models[0].status, Status::Loaded);
+        assert_eq!(models[1].status, Status::Downloading { done: 50, total: 200 });
+        assert_eq!(models[1].status.label(), "downloading 25%");
+        assert_eq!(models[2].status, Status::Failed);
+        assert_eq!(models[3].status, Status::Unloaded);
+        let openai = br#"{"object":"list","data":[{"id":"llama3.2:latest","object":"model"}]}"#;
+        assert_eq!(parse_models(openai).unwrap()[0], Model { id: "llama3.2:latest".into(), status: Status::Unknown });
+        assert_eq!(parse_models(b"<html>"), None);
+    }
+
+    #[test]
+    fn picks_a_model() {
+        let model = |id: &str, status| Model { id: id.into(), status };
+        let models = [
+            model("a", Status::Downloading { done: 1, total: 2 }),
+            model("b", Status::Unloaded),
+            model("c", Status::Loaded),
+        ];
+        assert_eq!(pick_model(&models, Some("b")).unwrap().id, "b");
+        assert_eq!(pick_model(&models, Some("a")).unwrap().id, "c");
+        assert_eq!(pick_model(&models, Some("gone")).unwrap().id, "c");
+        assert_eq!(pick_model(&models[..2], None).unwrap().id, "b");
+        assert_eq!(pick_model(&models[..1], None), None);
+    }
+
+    #[test]
+    fn reads_a_stream_in_any_chunks() {
+        let text = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n\
+                    : keep-alive\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"lo ✓\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{}}]}\n\n\
+                    data: [DONE]\n\n";
+        let mut stream = Stream::default();
+        let mut pieces = Vec::new();
+        // Split mid-line and mid-character.
+        for chunk in text.as_bytes().chunks(7) {
+            pieces.extend(stream.feed(chunk));
+        }
+        assert_eq!(
+            pieces,
+            [Piece::Thinking("hm".into()), Piece::Text("Hel".into()), Piece::Text("lo ✓".into()), Piece::Done]
+        );
+        let mut stream = Stream::default();
+        assert_eq!(
+            stream.feed(b"data: {\"error\":{\"message\":\"model not found\"}}\n"),
+            [Piece::Error("model not found".into())]
+        );
+        assert_eq!(error_message(br#"{"error":{"code":400,"message":"no model"}}"#).as_deref(), Some("no model"));
+    }
+
+    #[test]
+    fn finds_the_windows_build() {
+        let releases = br#"[
+            {"tag_name":"v0.7.0","assets":[{"name":"nightly-tag.txt","browser_download_url":"https://x/n"}]},
+            {"tag_name":"b11669","assets":[
+                {"name":"llama-b11669-bin-win-cpu-x64.zip","browser_download_url":"https://x/cpu"},
+                {"name":"llama-b11669-bin-win-vulkan-x64.zip","browser_download_url":"https://github.com/a/b.zip"}
+            ]}
+        ]"#;
+        let (tag, name, url) = llama_asset(releases).unwrap();
+        assert_eq!((tag.as_str(), name.as_str()), ("b11669", "llama-b11669-bin-win-vulkan-x64.zip"));
+        assert_eq!(split_url(&url), Some(("github.com".into(), "/a/b.zip".into())));
+        assert_eq!(llama_asset(b"[]"), None);
+    }
+}

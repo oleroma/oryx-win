@@ -29,10 +29,12 @@ pub enum ItemKind {
     Settings,
     /// Starts a screen snip.
     Screenshot,
+    /// Answers the text with the local model; the template is extra instruction for it.
+    Ask,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 9] = [
+    pub const ALL: [ItemKind; 10] = [
         ItemKind::App,
         ItemKind::Terminal,
         ItemKind::Link,
@@ -42,6 +44,7 @@ impl ItemKind {
         ItemKind::Timer,
         ItemKind::Settings,
         ItemKind::Screenshot,
+        ItemKind::Ask,
     ];
 
     /// The name kept in the config file.
@@ -56,6 +59,7 @@ impl ItemKind {
             ItemKind::Timer => "timer",
             ItemKind::Settings => "settings",
             ItemKind::Screenshot => "screenshot",
+            ItemKind::Ask => "ask",
         }
     }
 

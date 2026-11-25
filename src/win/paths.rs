@@ -39,6 +39,20 @@ pub fn rates_cache() -> PathBuf {
     local_dir().join("cache").join("rates.json")
 }
 
+/// Where Oryx keeps the llama.cpp it downloads, one folder per release.
+pub fn llama_dir() -> PathBuf {
+    local_dir().join("llama")
+}
+
+/// The default models folder: `D:\models` on a PC with a D: drive, else `models` in the user's folder.
+pub fn default_models_dir() -> PathBuf {
+    if std::path::Path::new("D:\\").is_dir() {
+        PathBuf::from("D:\\models")
+    } else {
+        known_dir("USERPROFILE").join("models")
+    }
+}
+
 pub fn launches_file() -> PathBuf {
     local_dir().join("launches.json")
 }

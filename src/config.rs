@@ -224,6 +224,59 @@ impl Config {
         crate::remap::table(&self.active_remaps())
     }
 
+    /// The model server's address: llama-server's unless set, which Zed and other apps can use too.
+    pub fn ai_server(&self) -> String {
+        let text = self.root.get("aiServer").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() { crate::ai::DEFAULT_SERVER.to_string() } else { text.to_string() }
+    }
+
+    /// The model questions go to, by the server's name for it; None takes the one loaded or the first.
+    pub fn ai_model(&self) -> Option<String> {
+        let name = self.root.get("aiModel").and_then(Value::as_str)?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// The folder models are downloaded to and served from, when one is picked.
+    pub fn ai_models_dir(&self) -> Option<String> {
+        let dir = self.root.get("aiModelsDir").and_then(Value::as_str)?.trim();
+        (!dir.is_empty()).then(|| dir.to_string())
+    }
+
+    /// Whether Oryx starts llama-server when nothing answers at a local address. On unless turned off.
+    pub fn ai_run_server(&self) -> bool {
+        self.root.get("aiRunServer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// When the model loads: "ask" (the first question, the default), "show" (the launcher
+    /// opens) or "start" (Oryx starts).
+    pub fn ai_load(&self) -> &str {
+        match self.root.get("aiLoad").and_then(Value::as_str) {
+            Some("show") => "show",
+            Some("start") => "start",
+            _ => "ask",
+        }
+    }
+
+    /// Whether the instruction goes with questions. On unless turned off.
+    pub fn ai_instruction_on(&self) -> bool {
+        self.root.get("aiInstructionOn").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// What the model is told before each question; the default unless written, and nothing
+    /// when switched off.
+    pub fn ai_instruction(&self) -> String {
+        if !self.ai_instruction_on() {
+            return String::new();
+        }
+        self.ai_instruction_text()
+    }
+
+    /// The instruction as written, or the default.
+    pub fn ai_instruction_text(&self) -> String {
+        let text = self.root.get("aiInstruction").and_then(Value::as_str).unwrap_or("");
+        if text.trim().is_empty() { crate::ai::DEFAULT_INSTRUCTION.to_string() } else { text.to_string() }
+    }
+
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
     pub fn amazon(&self) -> Option<String> {
         let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");
@@ -250,6 +303,21 @@ mod tests {
         assert!(!config.suggestions() && !config.suggestions_when_no_match() && !config.settings_search_row());
         assert!(!config.currency_conversion());
         assert_eq!(config.shell(), None);
+        assert_eq!(config.ai_server(), "http://127.0.0.1:8080");
+        assert_eq!((config.ai_model(), config.ai_models_dir()), (None, None));
+        assert!(config.ai_run_server());
+        assert_eq!(config.ai_load(), "ask");
+        assert_eq!(config.ai_instruction(), crate::ai::DEFAULT_INSTRUCTION);
+    }
+
+    #[test]
+    fn ai_instruction_can_be_rewritten_or_switched_off() {
+        let mut config = Config::parse(r#"{"aiInstruction": "Talk like a pirate.", "aiLoad": "nonsense"}"#).unwrap();
+        assert_eq!(config.ai_instruction(), "Talk like a pirate.");
+        assert_eq!(config.ai_load(), "ask");
+        config.set_flag("aiInstructionOn", false);
+        assert_eq!(config.ai_instruction(), "");
+        assert_eq!(config.ai_instruction_text(), "Talk like a pirate.");
     }
 
     #[test]

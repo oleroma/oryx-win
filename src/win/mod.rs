@@ -1,11 +1,13 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
+mod ai;
 mod assets;
 mod autostart;
 mod catalog;
 mod command;
 mod file_icon;
 mod handoff;
+mod http;
 mod instance;
 mod launch;
 mod launcher;
@@ -109,6 +111,9 @@ pub fn run() {
             .detach();
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
+            if Store::get(cx).config.ai_load() == "start" {
+                ai::preload(ai::Setup::from(&Store::get(cx).config));
+            }
             cx.spawn(async move |cx| {
                 while let Some(event) = events.next().await {
                     // Showing is done here, between GPUI updates: the Win32 calls make Windows send

@@ -3,8 +3,9 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
-use super::{command, rates, suggest, timers};
+use super::{ai, command, rates, suggest, timers};
 use super::{launch, reveal};
+use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, RenderImage, ScrollHandle, SharedString,
@@ -12,6 +13,7 @@ use gpui::{
     div, img, point, px, size,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
@@ -24,6 +26,7 @@ use oryx_win::{calc, duration, settings, shellcmd, units};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
@@ -70,6 +73,30 @@ fn deck_cell_height(labels: bool) -> f32 {
 const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
+/// The most room an answer takes under the deck, in DIPs.
+const REPLY_HEIGHT: f32 = 420.0;
+
+/// An Ask item's answer, which shows instead of the results while its chip stays.
+struct Reply {
+    question: String,
+    /// The model answering, once known.
+    model: Option<String>,
+    text: String,
+    /// Shown before the first word: starting the server, loading the model, thinking.
+    waiting: Option<String>,
+    error: Option<String>,
+    done: bool,
+    /// Tells the request's thread to stop reading.
+    stop: Arc<AtomicBool>,
+    scroll: ScrollHandle,
+    _task: Task<()>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
 
 /// One line in the results.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +157,7 @@ pub struct Launcher {
     site_icons_asked: std::collections::HashSet<String>,
     /// The deck item the typed text goes to, by id, shown as a chip before the input.
     chip: Option<String>,
+    reply: Option<Reply>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -248,6 +276,7 @@ impl Launcher {
             site_icons: HashMap::new(),
             site_icons_asked: Default::default(),
             chip: None,
+            reply: None,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -269,6 +298,13 @@ impl Launcher {
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
         let mut height = INPUT_HEIGHT;
+        if self.reply.is_some() {
+            let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
+            if deck_rows > 0 {
+                height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
+            }
+            return (height + REPLY_HEIGHT).min(self.max_height);
+        }
         let lines = if self.hint.is_some() { 1 } else { self.rows.len() };
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
@@ -397,6 +433,9 @@ impl Launcher {
     }
 
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if chip != self.chip {
+            self.reply = None;
+        }
         self.chip = chip;
         self.scroll_to_chip();
         let placeholder = match self.chip_item() {
@@ -528,6 +567,15 @@ impl Launcher {
     /// Return: the first rule that applies, and exactly one thing.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
+        if let Some(reply) = &self.reply
+            && reply.question == query
+        {
+            if reply.done && reply.error.is_none() && !reply.text.trim().is_empty() {
+                handoff::run(Job::Copy(reply.text.trim().to_string()), self.hwnd());
+                self.hide(window, cx);
+            }
+            return;
+        }
         if let Some(item) = self.chip_item().cloned() {
             if !self.loaded {
                 self.submit_when_loaded = true;
@@ -651,6 +699,13 @@ impl Launcher {
                 Job::Open(if page.is_empty() { "ms-settings:".into() } else { page.to_string() })
             }
             Some(ItemKind::Screenshot) => Job::Open("ms-screenclip:".into()),
+            Some(ItemKind::Ask) => {
+                if text.trim().is_empty() {
+                    return self.show_status("Type a question", window, cx);
+                }
+                log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
+                return self.ask(item, text, window, cx);
+            }
             Some(ItemKind::Terminal) => {
                 let picked = Shell::parse(&item.app).or_else(|| Store::get(cx).config.shell());
                 Job::Terminal {
@@ -685,6 +740,131 @@ impl Launcher {
         log::info!("deck: {} ({}) with {typed} characters", item.label, item.kind);
         handoff::run(job, self.hwnd());
         self.hide(window, cx);
+    }
+
+    /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
+    /// changing the text and pressing Return asks again.
+    fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());
+        std::thread::spawn(move || {
+            ai::ask(&setup, &asked, &extra, thread_stop, |event| _ = events_tx.unbounded_send(event));
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this.update_in(cx, |this, _, cx| this.reply_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        if self.chip.as_ref() != Some(&item.id) {
+            self.chip = Some(item.id.clone());
+            self.scroll_to_chip();
+            let placeholder = format!("Text for {}", item.label);
+            self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+        }
+        self.reply = Some(Reply {
+            question,
+            model: None,
+            text: String::new(),
+            waiting: Some("Asking…".into()),
+            error: None,
+            done: false,
+            stop,
+            scroll: ScrollHandle::new(),
+            _task: task,
+        });
+        self.rows.clear();
+        self.answer = None;
+        self.status = None;
+        self.fit(window);
+        cx.notify();
+    }
+
+    fn reply_event(&mut self, event: ai::Event, cx: &mut Context<Self>) {
+        let Some(reply) = self.reply.as_mut() else { return };
+        match event {
+            ai::Event::Waiting(text) => reply.waiting = Some(text),
+            ai::Event::Model(id) => reply.model = Some(ai::short_name(&id)),
+            ai::Event::Piece(ai_piece) => match ai_piece {
+                oryx_win::ai::Piece::Text(text) => {
+                    reply.waiting = None;
+                    reply.text.push_str(&text);
+                    reply.scroll.scroll_to_bottom();
+                }
+                oryx_win::ai::Piece::Thinking(_) => {
+                    if reply.text.is_empty() {
+                        reply.waiting = Some("Thinking…".into());
+                    }
+                }
+                oryx_win::ai::Piece::Error(error) => {
+                    reply.waiting = None;
+                    reply.error = Some(error);
+                    reply.done = true;
+                }
+                oryx_win::ai::Piece::Done => {
+                    reply.waiting = None;
+                    reply.done = true;
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    fn render_reply(&self, reply: &Reply, cx: &App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let body = if let Some(error) = &reply.error {
+            div().text_color(theme.danger).child(error.clone()).into_any_element()
+        } else if reply.text.is_empty() {
+            div().text_color(theme.muted_foreground).child(reply.waiting.clone().unwrap_or_default()).into_any_element()
+        } else {
+            TextView::markdown("reply-text", reply.text.clone()).selectable(true).stream_fade(true).into_any_element()
+        };
+        let mut footer = Vec::new();
+        if let Some(model) = &reply.model {
+            footer.push(model.clone());
+        }
+        footer.push("From the model's own knowledge, unchecked".into());
+        if reply.done && reply.error.is_none() {
+            footer.push("Return copies".into());
+        }
+        footer.push("Esc closes".into());
+        div()
+            .id("reply")
+            .border_t_1()
+            .border_color(theme.border)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("reply-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&reply.scroll)
+                    .px_4()
+                    .py_3()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .h(px(STATUS_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(footer.join("  ·  ")),
+            )
+            .into_any_element()
     }
 
     /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
@@ -846,6 +1026,9 @@ impl Launcher {
         if Store::get(cx).config.currency_conversion() {
             rates::refresh_if_stale();
         }
+        if Store::get(cx).config.ai_load() == "show" {
+            ai::preload(ai::Setup::from(&Store::get(cx).config));
+        }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
         if !shown.cloaked {
@@ -893,6 +1076,7 @@ impl Launcher {
             self.chip = None;
             self.input.update(cx, |input, cx| input.set_placeholder(PLACEHOLDER, window, cx));
         }
+        self.reply = None;
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -902,7 +1086,10 @@ impl Launcher {
 
     /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chip.is_some() {
+        if self.reply.take().is_some() {
+            self.fit(window);
+            cx.notify();
+        } else if self.chip.is_some() {
             self.set_chip(None, window, cx);
         } else {
             self.hide(window, cx);
@@ -1019,6 +1206,7 @@ impl Render for Launcher {
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
+        let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -1149,7 +1337,8 @@ impl Render for Launcher {
             )
             // The deck stays right under the input; results come after it.
             .children(deck)
-            .when(!self.rows.is_empty(), |this| {
+            .children(reply)
+            .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                 this.child(
                     div()
                         .id("results")
