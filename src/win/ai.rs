@@ -175,9 +175,9 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
 const CONTEXT: &str = "32768";
 /// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory.
 /// Loading a model unloads the least used one when less than 2 GB of the GPU would stay free, so
-/// the desktop always has room, and a model unused for five minutes is put to sleep, giving its
-/// memory back to games.
-const SERVER_OPTIONS: [&str; 10] = [
+/// the desktop always has room, and a model unused for 15 minutes is put to sleep, giving its
+/// memory back to games. Oryx asks in text only, so the image and audio part isn't loaded.
+const SERVER_OPTIONS: [&str; 11] = [
     "--models-max",
     "2",
     "--models-memory-margin",
@@ -187,7 +187,8 @@ const SERVER_OPTIONS: [&str; 10] = [
     "--cache-type-k",
     "q8_0",
     "--sleep-idle-seconds",
-    "300",
+    "900",
+    "--no-mmproj",
 ];
 
 /// Where the options of the server Oryx started last are kept, to notice when they change.
@@ -241,10 +242,21 @@ pub fn preload(setup: Setup) {
         let loaded = ensure_server(&setup).and_then(|endpoint| {
             let list = models(&endpoint)?;
             let model = ai::pick_model(&list, setup.model.as_deref()).ok_or("no model")?;
-            if matches!(model.status, Status::Unloaded | Status::Sleeping) {
+            if model.status == Status::Unloaded {
                 let body = serde_json::json!({ "model": model.id }).to_string();
                 http::post(&endpoint, &endpoint.path("/models/load"), &body, QUICK)?;
                 log::info!("ai: loading {} ahead", model.id);
+            } else if model.status == Status::Sleeping {
+                // Any question wakes it: a one-word one, answered in one token.
+                let body = serde_json::json!({
+                    "model": model.id,
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "max_tokens": 1,
+                    "chat_template_kwargs": { "enable_thinking": false },
+                })
+                .to_string();
+                http::post(&endpoint, &endpoint.path("/v1/chat/completions"), &body, SLOW)?;
+                log::info!("ai: woke {}", model.id);
             }
             Ok(())
         });
@@ -463,6 +475,9 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
         if model.status != Status::Loaded && model.status != Status::Unknown {
             send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
         }
+    }
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
     }
     let body =
         if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };

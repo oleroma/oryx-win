@@ -90,6 +90,8 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
+    /// Asked and waiting for the first words: the strip under the input moves meanwhile.
+    busy: bool,
     answering: bool,
     stop: Arc<AtomicBool>,
     _task: Task<()>,
@@ -103,6 +105,8 @@ impl Drop for Card {
 
 /// What the card's thread sends back.
 enum CardEvent {
+    /// The question went out.
+    Started,
     Passages(Vec<oryx_win::kiwix::Passage>),
     Text(String),
     Done,
@@ -588,7 +592,9 @@ impl Launcher {
             && self.hint.is_none()
             && oryx_win::answers::looks_like_question(query);
         if !wanted {
-            self.card = None;
+            if self.card.take().is_some() {
+                log::info!("card: gone (a chip, a calculation, or not a question)");
+            }
             return;
         }
         if self.card.as_ref().is_some_and(|card| card.query == query) {
@@ -619,6 +625,7 @@ impl Launcher {
                 return;
             }
             let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+            _ = events_tx.unbounded_send(CardEvent::Started);
             std::thread::spawn(move || {
                 if answer {
                     let request = ai::Request {
@@ -628,11 +635,13 @@ impl Launcher {
                         reading: kiwix::CARD_READ,
                         quick: true,
                     };
+                    log::info!("card: asking the model ({} characters)", request.question.chars().count());
                     ai::ask_with(&setup, &request, thread_stop, |event| match event {
                         ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => {
                             _ = events_tx.unbounded_send(CardEvent::Text(text))
                         }
+                        ai::Event::Piece(oryx_win::ai::Piece::Error(err)) => log::warn!("card: {err}"),
                         _ => {}
                     });
                 } else {
@@ -651,13 +660,23 @@ impl Launcher {
         });
         // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
         let answering = answer && (!passages.is_empty() || !text.is_empty());
-        self.card = Some(Card { query: query.to_string(), passages, text, stale: true, answering, stop, _task: task });
+        self.card = Some(Card {
+            query: query.to_string(),
+            passages,
+            text,
+            stale: true,
+            busy: false,
+            answering,
+            stop,
+            _task: task,
+        });
     }
 
     fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mode = Store::get(cx).config.ai_as_you_type();
         let Some(card) = self.card.as_mut() else { return };
         match event {
+            CardEvent::Started => card.busy = true,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
@@ -665,6 +684,7 @@ impl Launcher {
                 card.answering = mode == "answer";
             }
             CardEvent::Text(text) => {
+                card.busy = false;
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -673,6 +693,7 @@ impl Launcher {
                 card.text.push_str(&text);
             }
             CardEvent::Done => {
+                card.busy = false;
                 card.answering = false;
                 if card.stale {
                     // Nothing for the new question: the old one's card goes.
@@ -683,6 +704,14 @@ impl Launcher {
         }
         self.fit(window);
         cx.notify();
+    }
+
+    /// Whether an answer is on its way and nothing of it shows yet.
+    fn busy(&self) -> bool {
+        match &self.reply {
+            Some(reply) => !reply.done && reply.text.is_empty(),
+            None => self.card.as_ref().is_some_and(|card| card.busy),
+        }
     }
 
     /// Ctrl+Return: the answer page. A finished answer opens in it; otherwise the typed text is
@@ -1355,8 +1384,10 @@ impl Launcher {
             ai::look(ai::Setup::from(&Store::get(cx).config));
             self.load_site_icons(cx);
         }
-        if Store::get(cx).config.ai_load() == "show" {
-            ai::preload(ai::Setup::from(&Store::get(cx).config));
+        // Woken while the question is typed, so the answer as you type doesn't wait for loading.
+        let config = &Store::get(cx).config;
+        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "memory" | "answer") {
+            ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -1678,8 +1709,10 @@ impl Render for Launcher {
                     .items_center()
                     .gap_2()
                     .px_3()
+                    .relative()
                     .children(chip)
-                    .child(div().flex_1().min_w_0().child(input)),
+                    .child(div().flex_1().min_w_0().child(input))
+                    .when(self.busy(), |this| this.child(working_strip(theme.primary))),
             )
             // The deck stays right under the input; results come after it.
             .children(deck)
@@ -1730,6 +1763,30 @@ impl Render for Launcher {
                 )
             })
     }
+}
+
+/// A thin glow that sweeps back and forth along the input's bottom edge while an answer is on
+/// its way: the model loading or thinking.
+fn working_strip(color: gpui::Hsla) -> gpui::AnyElement {
+    use gpui::{Animation, AnimationExt, linear_color_stop, linear_gradient, relative};
+    let glow = linear_gradient(90.0, linear_color_stop(color.opacity(0.0), 0.0), linear_color_stop(color, 1.0));
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(2.0))
+        .overflow_hidden()
+        .child(div().absolute().top_0().h_full().w(relative(0.3)).bg(glow).rounded_full().with_animation(
+            "working",
+            Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::ease_in_out),
+            |this, t| {
+                // There and back: 0 → 1 → 0, from off the left edge to off the right.
+                let x = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
+                this.left(relative(x * 1.3 - 0.3))
+            },
+        ))
+        .into_any_element()
 }
 
 /// An icon with a small badge on its bottom-right corner, like an Ask item's model version.
