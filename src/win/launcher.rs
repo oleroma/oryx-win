@@ -1870,9 +1870,11 @@ fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
         (0..3)
             .map(|i| {
                 let i = i as f32;
+                // Slow, smooth drift: every term is a whole number of waves per loop, so the
+                // loop's end meets its start with no jump.
                 let hue = (t + i / 3.0).fract();
-                let shimmer = 0.8 + 0.2 * ((t * 7.0 + i * 1.7) * TAU).sin();
-                let x = (i - 1.0) * 150.0 + 30.0 * ((t + i * 0.3) * TAU).sin();
+                let shimmer = 0.88 + 0.12 * ((t * 3.0 + i / 3.0) * TAU).sin();
+                let x = (i - 1.0) * 150.0 + 18.0 * ((t + i / 3.0) * TAU).sin();
                 shadow(hsla(hue, 0.95, 0.6, 0.6 * shimmer * strength), x, 16.0, 34.0, -14.0)
             })
             .collect::<Vec<_>>()
@@ -1903,8 +1905,8 @@ fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow) -> gpui::AnyEle
     use gpui::{Animation, AnimationExt};
     let (id, seconds) = match glow {
         Glow::Off => return panel.into_any_element(),
-        Glow::Waiting => ("glow-waiting", 1.6),
-        Glow::Writing | Glow::Ending(_) => ("glow-writing", 4.0),
+        Glow::Waiting => ("glow-waiting", 2.4),
+        Glow::Writing | Glow::Ending(_) => ("glow-writing", 9.0),
     };
     panel
         .with_animation(id, Animation::new(Duration::from_secs_f32(seconds)).repeat(), move |panel, t| {
@@ -1921,7 +1923,7 @@ fn answer_panel(content: gpui::AnyElement, glow: Glow, background: gpui::Hsla, b
     let light = lit.then(|| {
         div().absolute().top_0().left_0().right_0().h(px(46.0)).with_animation(
             "answer-light",
-            Animation::new(Duration::from_secs(4)).repeat(),
+            Animation::new(Duration::from_secs(9)).repeat(),
             move |this, t| {
                 let strength = match glow {
                     Glow::Ending(at) => {

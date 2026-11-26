@@ -318,11 +318,15 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
             log::info!("kiwix: downloading {url}");
             // Big downloads lose their connection now and then: go on from where it stopped.
             let mut tries = 0;
+            let mut server_total = None;
             loop {
                 let mut last = Instant::now();
                 let result = http::download_resume(&host, &url_path, &part, |done, total| {
                     if cancelled(&path) {
                         return false;
+                    }
+                    if total.is_some() {
+                        server_total = total;
                     }
                     if last.elapsed() > Duration::from_millis(500) {
                         last = Instant::now();
@@ -349,7 +353,9 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
                 }
             }
             let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            if bytes > 0 && got < bytes {
+            // The server's size is the truth; the catalog's can be off by a little.
+            let expected = server_total.unwrap_or(bytes.saturating_sub(CATALOG_SLACK));
+            if got < expected {
                 return Err(format!("it stopped at {} of {}", kiwix::size_label(got), kiwix::size_label(bytes)));
             }
             std::fs::rename(&part, &to).map_err(|e| e.to_string())
@@ -368,6 +374,10 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
         }
     });
 }
+
+/// How far the catalog's size for a book may be off from the real file, in bytes. Wikipedia's
+/// 127 GB book is listed 800 bytes bigger than the server sends.
+const CATALOG_SLACK: u64 = 1 << 20;
 
 /// Where a book downloads to before it's whole.
 pub fn part_file(to: &Path) -> PathBuf {
@@ -426,7 +436,7 @@ pub fn resume_downloads(sources: &[Source]) {
     for source in sources {
         let to = PathBuf::from(&source.file);
         // A file shorter than the book is a download that was cut: it goes on.
-        let short = source.size > 0 && std::fs::metadata(&to).is_ok_and(|m| m.len() < source.size);
+        let short = source.size > 0 && std::fs::metadata(&to).is_ok_and(|m| m.len() + CATALOG_SLACK < source.size);
         if short && part_size(&to).is_none() && std::fs::rename(&to, part_file(&to)).is_ok() {
             log::info!("kiwix: {} is cut short", to.display());
         }
