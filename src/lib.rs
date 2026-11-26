@@ -8,6 +8,7 @@ pub mod deck;
 pub mod duration;
 pub mod hotkey;
 pub mod icons;
+pub mod kiwix;
 pub mod latency;
 pub mod rates;
 pub mod remap;

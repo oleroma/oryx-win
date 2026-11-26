@@ -265,6 +265,29 @@ impl Config {
         }
     }
 
+    /// The offline sources (ZIM files) in priority order, each on or off.
+    pub fn sources(&self) -> Vec<crate::kiwix::Source> {
+        let entries = self.root.get("sources").and_then(Value::as_array).into_iter().flatten();
+        entries.filter_map(|entry| serde_json::from_value(entry.clone()).ok()).collect()
+    }
+
+    pub fn set_sources(&mut self, sources: &[crate::kiwix::Source]) {
+        let entries = sources.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+        self.root.insert("sources".into(), Value::Array(entries));
+    }
+
+    /// The folder sources are downloaded to, when one is picked.
+    pub fn sources_dir(&self) -> Option<String> {
+        let dir = self.root.get("sourcesDir").and_then(Value::as_str)?.trim();
+        (!dir.is_empty()).then(|| dir.to_string())
+    }
+
+    /// Whether the model may answer from its own knowledge when the sources don't have it.
+    /// On unless turned off.
+    pub fn ai_from_memory(&self) -> bool {
+        self.root.get("aiFromMemory").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// Whether an Ask item's chip names the model's version too ("Ask Alibaba Qwen 3.5"). On
     /// unless turned off.
     pub fn ai_show_version(&self) -> bool {
@@ -416,5 +439,18 @@ mod tests {
         let loaded = Config::load(&dir.join("config.json"));
         assert!(loaded.error.is_none() && loaded.broken_copy.is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_sources_in_order() {
+        let mut config = Config::default();
+        assert!(config.sources().is_empty());
+        assert!(config.ai_from_memory());
+        let sources = vec![
+            crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true },
+            crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false },
+        ];
+        config.set_sources(&sources);
+        assert_eq!(config.sources(), sources);
     }
 }
