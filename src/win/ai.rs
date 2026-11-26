@@ -128,7 +128,13 @@ fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
 pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
     let endpoint = setup.endpoint()?;
     if models(&endpoint).is_ok() {
-        return Ok(endpoint);
+        // Started by an earlier Oryx with other options: start it again with these. A server
+        // that isn't Oryx's own stays as it is.
+        if !(endpoint.is_local() && setup.run_server && started_with_old_options() && stop_old_servers() > 0) {
+            return Ok(endpoint);
+        }
+        log::info!("ai: restarted llama-server for new options");
+        std::thread::sleep(Duration::from_millis(500));
     }
     if !endpoint.is_local() {
         return Err(format!("{} doesn't answer", setup.server));
@@ -159,6 +165,21 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
     Err("llama-server didn't start in a minute; see llama-server.log in the logs folder".into())
 }
 
+/// Context per model: room for long prompts such as a code editor's agent (Zed sends about 18k).
+const CONTEXT: &str = "32768";
+/// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory,
+/// so two models with long contexts still fit an 8 GB GPU.
+const SERVER_OPTIONS: [&str; 6] = ["--models-max", "2", "--ctx-size", CONTEXT, "--cache-type-k", "q8_0"];
+
+/// Where the options of the server Oryx started last are kept, to notice when they change.
+fn options_file() -> std::path::PathBuf {
+    paths::llama_dir().join("server-options.txt")
+}
+
+fn started_with_old_options() -> bool {
+    std::fs::read_to_string(options_file()).ok().as_deref() != Some(&SERVER_OPTIONS.join(" "))
+}
+
 fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -169,7 +190,8 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), St
     let host = if endpoint.host == "localhost" { "127.0.0.1" } else { endpoint.host.as_str() };
     log::info!("ai: starting {} on port {}, models in {}", exe.display(), endpoint.port, setup.models_dir.display());
     let child = Command::new(exe)
-        .args(["--host", host, "--port", &endpoint.port.to_string(), "--models-max", "2", "--ctx-size", "16384"])
+        .args(["--host", host, "--port", &endpoint.port.to_string()])
+        .args(SERVER_OPTIONS)
         // Downloads go to the models folder and the router serves what's there.
         .env("LLAMA_CACHE", &setup.models_dir)
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
@@ -180,6 +202,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), St
         .spawn()
         .map_err(|e| format!("couldn't start llama-server: {e}"))?;
     *SERVER.lock().unwrap() = Some(child);
+    _ = std::fs::write(options_file(), SERVER_OPTIONS.join(" "));
     Ok(())
 }
 
@@ -445,7 +468,7 @@ fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
 
 /// Stops the llama-servers that run from Oryx's own llama.cpp folder, started by this Oryx or
 /// an earlier one, so the next question starts the new build. Servers from elsewhere stay.
-fn stop_old_servers() {
+fn stop_old_servers() -> usize {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -454,12 +477,13 @@ fn stop_old_servers() {
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         QueryFullProcessImageNameW, TerminateProcess,
     };
+    let mut stopped = 0;
     if let Some(mut child) = SERVER.lock().unwrap().take() {
-        _ = child.kill();
+        stopped += usize::from(child.kill().is_ok());
     }
     let ours = paths::llama_dir().to_string_lossy().to_lowercase();
     unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return stopped };
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
@@ -482,7 +506,7 @@ fn stop_old_servers() {
                     let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
                     if path.starts_with(&ours) {
                         log::info!("ai: stopping the old llama-server {}", entry.th32ProcessID);
-                        _ = TerminateProcess(process, 0);
+                        stopped += usize::from(TerminateProcess(process, 0).is_ok());
                     }
                 }
                 _ = CloseHandle(process);
@@ -491,4 +515,5 @@ fn stop_old_servers() {
         }
         _ = CloseHandle(snapshot);
     }
+    stopped
 }
