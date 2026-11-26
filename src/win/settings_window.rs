@@ -814,6 +814,7 @@ impl SettingsWindow {
                                                 file: file.clone(),
                                                 on: true,
                                                 url: book.url.clone(),
+                                                size: book.bytes,
                                             });
                                         }
                                     });
@@ -1264,7 +1265,7 @@ fn choose_zim_file(cx: &mut App) {
                     let file = path.to_string_lossy().to_string();
                     if file.to_lowercase().ends_with(".zim") && !list.iter().any(|s| s.file.eq_ignore_ascii_case(&file))
                     {
-                        list.push(oryx_win::kiwix::Source { file, on: true, url: String::new() });
+                        list.push(oryx_win::kiwix::Source { file, on: true, url: String::new(), size: 0 });
                     }
                 }
             })

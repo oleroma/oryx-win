@@ -15,6 +15,13 @@ pub struct Source {
     /// Where it downloads from, for books from the catalog, so a stopped download can go on.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Its whole size in bytes, from the catalog, to tell a finished download from a cut one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn on() -> bool {
@@ -684,8 +691,12 @@ mod tests {
 
     #[test]
     fn names_books() {
-        let source =
-            Source { file: r"D:\kiwix\wikipedia_en_all_nopic_2026-06.zim".into(), on: true, url: String::new() };
+        let source = Source {
+            file: r"D:\kiwix\wikipedia_en_all_nopic_2026-06.zim".into(),
+            on: true,
+            url: String::new(),
+            size: 0,
+        };
         assert_eq!(
             guess_url("wikipedia_en_all_maxi_2026-08.zim"),
             "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2026-08.zim"

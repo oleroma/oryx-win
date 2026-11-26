@@ -291,20 +291,37 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
             }
             let part = part_file(&to);
             log::info!("kiwix: downloading {url}");
-            let mut last = Instant::now();
-            http::download_resume(&host, &url_path, &part, |done, total| {
-                if last.elapsed() > Duration::from_millis(500) {
-                    last = Instant::now();
-                    change(|state| {
-                        if let Some(d) = state.downloads.iter_mut().find(|(p, _, _)| *p == path) {
-                            d.1 = done;
-                            if let Some(total) = total {
-                                d.2 = total;
+            // Big downloads lose their connection now and then: go on from where it stopped.
+            let mut tries = 0;
+            loop {
+                let mut last = Instant::now();
+                let result = http::download_resume(&host, &url_path, &part, |done, total| {
+                    if last.elapsed() > Duration::from_millis(500) {
+                        last = Instant::now();
+                        change(|state| {
+                            if let Some(d) = state.downloads.iter_mut().find(|(p, _, _)| *p == path) {
+                                d.1 = done;
+                                if let Some(total) = total {
+                                    d.2 = total;
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
+                });
+                match result {
+                    Ok(()) => break,
+                    Err(err) if tries < 20 && !err.contains("answered 4") => {
+                        tries += 1;
+                        log::warn!("kiwix: {err}; going on in a moment (try {tries})");
+                        std::thread::sleep(Duration::from_secs(5 * tries.min(6)));
+                    }
+                    Err(err) => return Err(err),
                 }
-            })?;
+            }
+            let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if bytes > 0 && got < bytes {
+                return Err(format!("it stopped at {} of {}", kiwix::size_label(got), kiwix::size_label(bytes)));
+            }
             std::fs::rename(&part, &to).map_err(|e| e.to_string())
         })();
         change(|state| {
@@ -334,12 +351,17 @@ pub fn part_size(to: &Path) -> Option<u64> {
 pub fn resume_downloads(sources: &[Source]) {
     for source in sources {
         let to = PathBuf::from(&source.file);
+        // A file shorter than the book is a download that was cut: it goes on.
+        let short = source.size > 0 && std::fs::metadata(&to).is_ok_and(|m| m.len() < source.size);
+        if short && part_size(&to).is_none() && std::fs::rename(&to, part_file(&to)).is_ok() {
+            log::info!("kiwix: {} is cut short", to.display());
+        }
         if to.is_file() || part_size(&to).is_none() {
             continue;
         }
         let file_name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let url = if source.url.is_empty() { kiwix::guess_url(&file_name) } else { source.url.clone() };
         log::info!("kiwix: going on with {file_name}");
-        download(source.book(), url, 0, to);
+        download(source.book(), url, source.size, to);
     }
 }

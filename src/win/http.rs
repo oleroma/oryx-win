@@ -212,7 +212,12 @@ pub fn download_resume(
     if status != 200 && status != 206 {
         return Err(format!("the download answered {status}"));
     }
-    file.map_or(Ok(()), |mut f| f.flush().map_err(|e| e.to_string()))
+    file.map_or(Ok(()), |mut f| f.flush().map_err(|e| e.to_string()))?;
+    // A connection that ends early reads as the end: only the whole size counts as done.
+    match total {
+        Some(total) if done < total => Err(format!("the connection ended at {done} of {total} bytes")),
+        _ => Ok(()),
+    }
 }
 
 /// Downloads to a file, following redirects, reporting the bytes done so far.
