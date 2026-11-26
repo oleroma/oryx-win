@@ -257,6 +257,12 @@ impl Config {
         }
     }
 
+    /// Whether an Ask item's chip names the model's version too ("Ask Alibaba Qwen 3.5"). On
+    /// unless turned off.
+    pub fn ai_show_version(&self) -> bool {
+        self.root.get("aiShowVersion").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// Whether the instruction goes with questions. On unless turned off.
     pub fn ai_instruction_on(&self) -> bool {
         self.root.get("aiInstructionOn").and_then(Value::as_bool).unwrap_or(true)

@@ -447,7 +447,7 @@ impl Launcher {
         self.chip = chip;
         self.scroll_to_chip();
         let placeholder = match self.chip_item() {
-            Some(item) => format!("Text for {}", item.label),
+            Some(item) => format!("Text for {}", ai::chip_label(item, &Store::get(cx).config)),
             None => PLACEHOLDER.to_string(),
         };
         self.input.update(cx, |input, cx| {
@@ -770,7 +770,7 @@ impl Launcher {
         if self.chip.as_ref() != Some(&item.id) {
             self.chip = Some(item.id.clone());
             self.scroll_to_chip();
-            let placeholder = format!("Text for {}", item.label);
+            let placeholder = format!("Text for {}", ai::chip_label(&item, &Store::get(cx).config));
             self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
         }
         self.reply = Some(Reply {
@@ -1224,7 +1224,7 @@ impl Render for Launcher {
                 .bg(theme.secondary)
                 .text_color(theme.secondary_foreground)
                 .child(self.item_icon(item, 24.0, cx))
-                .child(div().text_sm().child(item.label.clone()))
+                .child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
                 .into_any_element()
         });

@@ -440,6 +440,12 @@ impl SettingsWindow {
             ),
         )
         .description("Loading first makes the first answer quicker; a loaded model holds GPU memory.");
+        let show_version = switch(
+            "Model version on Ask",
+            "A picked Ask item says which model it asks, like \"Ask Alibaba Qwen 3.5\"; off leaves out the version.",
+            Config::ai_show_version,
+            "aiShowVersion",
+        );
 
         let mut models = Vec::new();
         if info.models.is_empty() {
@@ -563,7 +569,7 @@ impl SettingsWindow {
                     .description(
                         "Answers from a model on this PC. Type a question, then click the Ask item on the deck (or Tab to it).",
                     )
-                    .items([state, llama, server, run, models_dir, load, add]),
+                    .items([state, llama, server, run, models_dir, load, show_version, add]),
             )
             .group(models_group)
             .group(

@@ -63,23 +63,42 @@ pub const STARTERS: &[Starter] = &[
     },
 ];
 
+/// Model families by how their names start: the name as written in files, the maker's
+/// website (for its icon), the maker, and the family as the maker writes it.
+const MAKERS: &[(&str, &str, &str, &str)] = &[
+    ("qwen", "qwen.ai", "Alibaba", "Qwen"),
+    ("gemma", "deepmind.google", "Google", "Gemma"),
+    ("gpt-oss", "openai.com", "OpenAI", "gpt-oss"),
+    ("llama", "www.llama.com", "Meta", "Llama"),
+    ("ministral", "mistral.ai", "Mistral", "Ministral"),
+    ("mistral", "mistral.ai", "Mistral", "Mistral"),
+    ("phi", "www.microsoft.com", "Microsoft", "Phi"),
+    ("deepseek", "www.deepseek.com", "DeepSeek", "DeepSeek"),
+    ("smollm", "huggingface.co", "Hugging Face", "SmolLM"),
+    ("granite", "www.ibm.com", "IBM", "Granite"),
+];
+
+/// What an Ask item says it asks: "Alibaba Qwen 3.5", or "Alibaba Qwen" without the version.
+/// The maker is left out where the family carries its name ("Mistral 3"). None for models
+/// Oryx doesn't know.
+pub fn model_title(id: &str, with_version: bool) -> Option<String> {
+    let lower = id.to_lowercase();
+    let (_, _, maker, family) = MAKERS.iter().find(|(name, ..)| lower.contains(name))?;
+    let mut title = if maker == family { family.to_string() } else { format!("{maker} {family}") };
+    if with_version
+        && let Some((_, version)) = model_badge(id)
+        && !version.is_empty()
+    {
+        title = format!("{title} {version}");
+    }
+    Some(title)
+}
+
 /// The website whose icon stands for a model's maker, and the version (or, without one, the
 /// size) for the badge on an Ask item: ("qwen.ai", "3.5") for Qwen3.5 9B.
 pub fn model_badge(id: &str) -> Option<(&'static str, String)> {
     let name = id.rsplit(['/', '\\']).next().unwrap_or(id).split(':').next().unwrap_or(id).to_lowercase();
-    const MAKERS: &[(&str, &str)] = &[
-        ("qwen", "qwen.ai"),
-        ("gemma", "deepmind.google"),
-        ("gpt-oss", "openai.com"),
-        ("llama", "www.llama.com"),
-        ("ministral", "mistral.ai"),
-        ("mistral", "mistral.ai"),
-        ("phi", "www.microsoft.com"),
-        ("deepseek", "www.deepseek.com"),
-        ("smollm", "huggingface.co"),
-        ("granite", "www.ibm.com"),
-    ];
-    let (family, host) = MAKERS.iter().find(|(family, _)| name.contains(family))?;
+    let (family, host, _, _) = MAKERS.iter().find(|(family, ..)| name.contains(family))?;
     let after = &name[name.find(family)? + family.len()..];
     let version: String =
         after.trim_start_matches(['-', '_']).chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
@@ -481,6 +500,16 @@ mod tests {
         assert_eq!(model_badge("llama3.2:latest"), Some(("www.llama.com", "3.2".into())));
         assert_eq!(model_badge(r"D:\models\Phi-4-mini-Q4_K_M.gguf"), Some(("www.microsoft.com", "4".into())));
         assert_eq!(model_badge("my-own-model"), None);
+    }
+
+    #[test]
+    fn titles_a_model() {
+        assert_eq!(model_title("unsloth/Qwen3.5-9B-GGUF:Q4_K_M", true).as_deref(), Some("Alibaba Qwen 3.5"));
+        assert_eq!(model_title("unsloth/Qwen3.5-9B-GGUF:Q4_K_M", false).as_deref(), Some("Alibaba Qwen"));
+        assert_eq!(model_title("unsloth/gemma-4-E2B-it-GGUF:Q4_K_M", true).as_deref(), Some("Google Gemma 4"));
+        assert_eq!(model_title("ggml-org/gpt-oss-20b-GGUF", true).as_deref(), Some("OpenAI gpt-oss 20B"));
+        assert_eq!(model_title("mistral-small-3.2", true).as_deref(), Some("Mistral"));
+        assert_eq!(model_title("other", true), None);
     }
 
     #[test]

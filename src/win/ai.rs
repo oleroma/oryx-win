@@ -223,6 +223,18 @@ pub fn ask_badge(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<(&'
     ai::model_badge(&ask_model(config)?)
 }
 
+/// What an Ask item's chip says: "Ask Alibaba Qwen 3.5", its name and the model it asks.
+pub fn chip_label(item: &oryx_win::deck::DeckItem, config: &Config) -> String {
+    let title = (item.kind() == Some(oryx_win::deck::ItemKind::Ask))
+        .then(|| ask_model(config))
+        .flatten()
+        .and_then(|model| ai::model_title(&model, config.ai_show_version()));
+    match title {
+        Some(title) => format!("{} {title}", item.label),
+        None => item.label.clone(),
+    }
+}
+
 /// Something for the launcher to show while an answer comes.
 #[derive(Clone, Debug)]
 pub enum Event {
