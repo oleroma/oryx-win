@@ -129,6 +129,7 @@ pub fn run() {
             if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
                 open_settings(cx);
             }
+            ai::watch_games(ai::Setup::from(&Store::get(cx).config));
             if Store::get(cx).config.ai_load() == "start" {
                 ai::preload(ai::Setup::from(&Store::get(cx).config));
             }

@@ -173,9 +173,22 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
 
 /// Context per model: room for long prompts such as a code editor's agent (Zed sends about 18k).
 const CONTEXT: &str = "32768";
-/// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory,
-/// so two models with long contexts still fit an 8 GB GPU.
-const SERVER_OPTIONS: [&str; 6] = ["--models-max", "2", "--ctx-size", CONTEXT, "--cache-type-k", "q8_0"];
+/// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory.
+/// Loading a model unloads the least used one when less than 2 GB of the GPU would stay free, so
+/// the desktop always has room, and a model unused for five minutes is put to sleep, giving its
+/// memory back to games.
+const SERVER_OPTIONS: [&str; 10] = [
+    "--models-max",
+    "2",
+    "--models-memory-margin",
+    "2048",
+    "--ctx-size",
+    CONTEXT,
+    "--cache-type-k",
+    "q8_0",
+    "--sleep-idle-seconds",
+    "300",
+];
 
 /// Where the options of the server Oryx started last are kept, to notice when they change.
 fn options_file() -> std::path::PathBuf {
@@ -219,6 +232,11 @@ pub fn preload(setup: Setup) {
     if PRELOADING.swap(true, Ordering::SeqCst) {
         return;
     }
+    if game_running() {
+        // Loaded only when asked while a game plays.
+        PRELOADING.store(false, Ordering::SeqCst);
+        return;
+    }
     std::thread::spawn(move || {
         let loaded = ensure_server(&setup).and_then(|endpoint| {
             let list = models(&endpoint)?;
@@ -235,6 +253,43 @@ pub fn preload(setup: Setup) {
         }
         PRELOADING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Whether a full-screen game (or anything else full screen that wants quiet, such as a
+/// presentation) is in front, as Windows tells apps so they keep notifications away.
+pub fn game_running() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    // SAFETY: a plain query with no arguments.
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Watches for a full-screen game starting and unloads the server's models when one does, so the
+/// game gets the GPU's memory. They load again on the next question.
+pub fn watch_games(setup: Setup) {
+    std::thread::spawn(move || {
+        let mut playing = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let now = game_running();
+            if now && !playing {
+                unload_all(&setup);
+            }
+            playing = now;
+        }
+    });
+}
+
+fn unload_all(setup: &Setup) {
+    let Ok(endpoint) = setup.endpoint() else { return };
+    let Ok(list) = models(&endpoint) else { return };
+    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading)) {
+        let body = serde_json::json!({ "model": model.id }).to_string();
+        match http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK) {
+            Ok(_) => log::info!("ai: a game is on: unloaded {}", model.id),
+            Err(err) => log::warn!("ai: couldn't unload {}: {err}", model.id),
+        }
+    }
 }
 
 /// The model an Ask item uses: its own, else the one picked in settings, else the one the
