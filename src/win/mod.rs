@@ -111,6 +111,9 @@ pub fn run() {
             .detach();
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
+            if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
+                open_settings(cx);
+            }
             if Store::get(cx).config.ai_load() == "start" {
                 ai::preload(ai::Setup::from(&Store::get(cx).config));
             }
@@ -130,9 +133,11 @@ pub fn run() {
                             app.rescan_if_stale();
                             shown
                         }
-                        // Not while the launcher or the settings window is open; asked again in a few seconds.
+                        // Not while the launcher is open (asked again in a couple of seconds); an
+                        // open settings window opens again in the new Oryx.
                         ShellEvent::Update => {
-                            if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
+                            let settings = cx.update(settings_window::is_open);
+                            if !reveal::is_visible(hwnd) && update::apply(settings) {
                                 cx.update(|cx| app.handle(ShellEvent::Quit, cx));
                             }
                             continue;
