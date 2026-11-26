@@ -665,7 +665,8 @@ impl Launcher {
             passages,
             text,
             stale: true,
-            busy: false,
+            // From the pause in typing on, so the glow shows every time.
+            busy: true,
             answering,
             stop,
             _task: task,
@@ -1765,25 +1766,36 @@ impl Render for Launcher {
     }
 }
 
-/// A thin glow that sweeps back and forth along the input's bottom edge while an answer is on
-/// its way: the model loading or thinking.
+/// A glow that sweeps back and forth along the input's bottom edge while an answer is on its
+/// way: from the pause in typing, through the model loading and thinking, to the first words.
 fn working_strip(color: gpui::Hsla) -> gpui::AnyElement {
     use gpui::{Animation, AnimationExt, linear_color_stop, linear_gradient, relative};
-    let glow = linear_gradient(90.0, linear_color_stop(color.opacity(0.0), 0.0), linear_color_stop(color, 1.0));
+    // A comet with soft ends: two halves fading out from a bright middle.
+    let fade_in = linear_gradient(90.0, linear_color_stop(color.opacity(0.0), 0.0), linear_color_stop(color, 1.0));
+    let fade_out = linear_gradient(90.0, linear_color_stop(color, 0.0), linear_color_stop(color.opacity(0.0), 1.0));
+    let comet = div()
+        .absolute()
+        .top_0()
+        .h_full()
+        .w(relative(0.35))
+        .flex()
+        .child(div().flex_1().h_full().bg(fade_in))
+        .child(div().flex_1().h_full().bg(fade_out));
     div()
         .absolute()
         .left_0()
         .right_0()
         .bottom_0()
-        .h(px(2.0))
+        .h(px(3.0))
         .overflow_hidden()
-        .child(div().absolute().top_0().h_full().w(relative(0.3)).bg(glow).rounded_full().with_animation(
+        .bg(color.opacity(0.12))
+        .child(comet.with_animation(
             "working",
-            Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::ease_in_out),
+            Animation::new(Duration::from_millis(1600)).repeat().with_easing(gpui::ease_in_out),
             |this, t| {
                 // There and back: 0 → 1 → 0, from off the left edge to off the right.
                 let x = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-                this.left(relative(x * 1.3 - 0.3))
+                this.left(relative(x * 1.35 - 0.35))
             },
         ))
         .into_any_element()
