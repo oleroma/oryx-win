@@ -644,13 +644,14 @@ impl SettingsWindow {
             "Answers as you type",
             SettingField::dropdown(
                 options([
-                    ("sources", "Passages from your sources"),
-                    ("answer", "Passages, then a short answer"),
+                    ("memory", "A short answer from the model's own knowledge"),
+                    ("answer", "Passages from your sources, then a short answer"),
+                    ("sources", "Passages from your sources only"),
                     ("off", "Off: only on request"),
                 ]),
                 |cx: &App| Store::get(cx).config.ai_as_you_type().to_string().into(),
                 |value: SharedString, cx: &mut App| {
-                    save(cx, |config| config.set_text("aiAsYouType", if value == "sources" { "" } else { &value }))
+                    save(cx, |config| config.set_text("aiAsYouType", if value == "memory" { "" } else { &value }))
                 },
             ),
         )

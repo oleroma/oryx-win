@@ -288,6 +288,7 @@ pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, se
         extra: extra.to_string(),
         earlier: Vec::new(),
         reading: super::kiwix::QUICK_READ,
+        quick: false,
     };
     ask_with(setup, &request, stop, send)
 }
@@ -300,6 +301,8 @@ pub struct Request {
     pub extra: String,
     pub earlier: Vec<oryx_win::answers::Turn>,
     pub reading: super::kiwix::Reading,
+    /// Answers straight away, without the model thinking first.
+    pub quick: bool,
 }
 
 /// `ask` for a follow-up or a Deep answer.
@@ -363,7 +366,8 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
             send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
         }
     }
-    let body = ai::chat_body(&model.id, &messages);
+    let body =
+        if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();

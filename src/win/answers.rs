@@ -144,6 +144,7 @@ pub fn ask(setup: Setup, conversation: String, question: String, deep: bool) {
         extra: String::new(),
         earlier,
         reading: if deep { super::kiwix::DEEP_READ } else { super::kiwix::QUICK_READ },
+        quick: false,
     };
     std::thread::spawn(move || {
         let (c, q) = (conversation.clone(), question.clone());

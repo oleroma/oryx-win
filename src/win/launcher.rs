@@ -75,8 +75,8 @@ const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The most room an answer takes under the deck, in DIPs.
 const REPLY_HEIGHT: f32 = 420.0;
-/// The answer card's height with passages only, and the room its answer adds, in DIPs.
-const CARD_HEIGHT: f32 = 168.0;
+/// The room the answer card's passages take, and its answer, in DIPs.
+const CARD_SOURCES_HEIGHT: f32 = 132.0;
 const CARD_ANSWER_HEIGHT: f32 = 150.0;
 /// How long typing pauses before the answer card looks in the sources.
 const CARD_DELAY: Duration = Duration::from_millis(600);
@@ -88,6 +88,8 @@ struct Card {
     passages: Vec<oryx_win::kiwix::Passage>,
     /// The answer, in "answer" mode.
     text: String,
+    /// Still showing the last question's passages and answer, until the new ones come.
+    stale: bool,
     answering: bool,
     stop: Arc<AtomicBool>,
     _task: Task<()>,
@@ -564,12 +566,14 @@ impl Launcher {
 
     /// The answer card's height now; nothing until it has something to show.
     fn card_height(&self) -> f32 {
-        match &self.card {
-            Some(card) if !card.passages.is_empty() || !card.text.is_empty() => {
-                CARD_HEIGHT + if card.answering || !card.text.is_empty() { CARD_ANSWER_HEIGHT } else { 0.0 }
-            }
-            _ => 0.0,
-        }
+        let Some(card) = &self.card else { return 0.0 };
+        let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
+        let answer = if !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+            CARD_ANSWER_HEIGHT
+        } else {
+            0.0
+        };
+        if sources + answer == 0.0 { 0.0 } else { sources + answer + STATUS_HEIGHT + LIST_PADDING }
     }
 
     /// Starts the answer card for what's typed once typing pauses, or takes it away when the
@@ -590,16 +594,25 @@ impl Launcher {
         if self.card.as_ref().is_some_and(|card| card.query == query) {
             return;
         }
-        let setup = ai::Setup::from(config);
+        let mut setup = ai::Setup::from(config);
+        if mode == "memory" {
+            // The model's own knowledge only: no sources needed or searched.
+            setup.sources.clear();
+            setup.from_memory = true;
+        }
         if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
             self.card = None;
             return;
         }
         // The old card stays up until the new one has something, so the window doesn't jump.
-        let passages = self.card.take().map(|mut old| std::mem::take(&mut old.passages)).unwrap_or_default();
+        let (passages, text) = self
+            .card
+            .take()
+            .map(|mut old| (std::mem::take(&mut old.passages), std::mem::take(&mut old.text)))
+            .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer";
+        let answer = mode == "answer" || mode == "memory";
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -613,6 +626,7 @@ impl Launcher {
                         extra: "Answer in two or three sentences.".into(),
                         earlier: Vec::new(),
                         reading: kiwix::CARD_READ,
+                        quick: true,
                     };
                     ai::ask_with(&setup, &request, thread_stop, |event| match event {
                         ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
@@ -636,22 +650,36 @@ impl Launcher {
             }
         });
         // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
-        let answering = answer && !passages.is_empty();
-        self.card =
-            Some(Card { query: query.to_string(), passages, text: String::new(), answering, stop, _task: task });
+        let answering = answer && (!passages.is_empty() || !text.is_empty());
+        self.card = Some(Card { query: query.to_string(), passages, text, stale: true, answering, stop, _task: task });
     }
 
     fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let answer_mode = Store::get(cx).config.ai_as_you_type() == "answer";
+        let mode = Store::get(cx).config.ai_as_you_type();
         let Some(card) = self.card.as_mut() else { return };
         match event {
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
-                card.answering = answer_mode;
+                card.stale = false;
+                card.answering = mode == "answer";
             }
-            CardEvent::Text(text) => card.text.push_str(&text),
-            CardEvent::Done => card.answering = false,
+            CardEvent::Text(text) => {
+                if card.stale {
+                    card.text.clear();
+                    card.passages.clear();
+                    card.stale = false;
+                }
+                card.text.push_str(&text);
+            }
+            CardEvent::Done => {
+                card.answering = false;
+                if card.stale {
+                    // Nothing for the new question: the old one's card goes.
+                    card.text.clear();
+                    card.passages.clear();
+                }
+            }
         }
         self.fit(window);
         cx.notify();
@@ -742,14 +770,11 @@ impl Launcher {
             .border_color(theme.border)
             .px(px(LIST_PADDING))
             .pt(px(LIST_PADDING))
-            .child(
-                div()
-                    .id("card-sources")
-                    .h(px(CARD_HEIGHT - STATUS_HEIGHT - LIST_PADDING))
-                    .flex_none()
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .when(!card.passages.is_empty(), |this| {
+                this.child(
+                    div().id("card-sources").h(px(CARD_SOURCES_HEIGHT)).flex_none().overflow_y_scroll().children(rows),
+                )
+            })
             .children(answer)
             .child(
                 div()
@@ -762,7 +787,7 @@ impl Launcher {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(if card.passages.is_empty() {
-                        "Not in your sources: unchecked  ·  Ctrl+Return opens the answer page"
+                        "From the model's own knowledge, unchecked  ·  Ctrl+Return opens the answer page"
                     } else {
                         "From your offline sources  ·  Ctrl+Return opens the answer page"
                     }),
