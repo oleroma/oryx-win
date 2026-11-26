@@ -283,7 +283,28 @@ pub enum Event {
 
 /// Asks the model, streaming what it says to `send` until it's done or `stop` is set. Blocks.
 pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, send: impl Fn(Event)) {
-    match try_ask(setup, question, extra, &stop, &send) {
+    let request = Request {
+        question: question.to_string(),
+        extra: extra.to_string(),
+        earlier: Vec::new(),
+        reading: super::kiwix::QUICK_READ,
+    };
+    ask_with(setup, &request, stop, send)
+}
+
+/// A question with what goes with it: the item's own instruction, the conversation so far
+/// and how much to read in the sources.
+#[derive(Clone)]
+pub struct Request {
+    pub question: String,
+    pub extra: String,
+    pub earlier: Vec<oryx_win::answers::Turn>,
+    pub reading: super::kiwix::Reading,
+}
+
+/// `ask` for a follow-up or a Deep answer.
+pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: impl Fn(Event)) {
+    match try_ask(setup, request, &stop, &send) {
         Ok(()) => send(Event::Piece(Piece::Done)),
         Err(err) => {
             log::warn!("ai: {err}");
@@ -292,7 +313,8 @@ pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, se
     }
 }
 
-fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
+fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
+    let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = setup.endpoint()?;
     let endpoint = if models(&endpoint).is_ok() {
         endpoint
@@ -310,10 +332,10 @@ fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: 
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let instruction = instruction.join("\n\n");
-    let mut messages = ai::messages(&instruction, question);
+    let mut messages = oryx_win::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
     if !super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Waiting("Searching your sources…".into()));
-        let passages = match super::kiwix::find(question, &setup.sources) {
+        let passages = match super::kiwix::find(question, &setup.sources, request.reading) {
             Ok(passages) => passages,
             Err(err) => {
                 log::warn!("kiwix: {err}");
@@ -329,7 +351,13 @@ fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: 
             return Ok(());
         }
         if !passages.is_empty() {
-            messages = oryx_win::kiwix::grounded_messages(&instruction, question, &passages, setup.from_memory);
+            messages = oryx_win::answers::follow_up_messages(
+                &instruction,
+                &request.earlier,
+                question,
+                &passages,
+                setup.from_memory,
+            );
         }
         if model.status != Status::Loaded && model.status != Status::Unknown {
             send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));

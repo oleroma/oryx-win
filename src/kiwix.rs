@@ -185,7 +185,7 @@ pub fn flavour_label(flavour: &str) -> &'static str {
 }
 
 /// A passage from a source article, numbered in the answer as [n].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Passage {
     /// The book's title, such as "Wikipedia".
     pub book: String,

@@ -1,6 +1,8 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
 mod ai;
+mod answer_window;
+mod answers;
 mod assets;
 mod autostart;
 mod catalog;

@@ -282,6 +282,17 @@ impl Config {
         (!dir.is_empty()).then(|| dir.to_string())
     }
 
+    /// What shows above the results while a question is typed: "off", "sources" (passages
+    /// from the sources, the answer on request, the default) or "answer" (passages, then the
+    /// model's answer).
+    pub fn ai_as_you_type(&self) -> &str {
+        match self.root.get("aiAsYouType").and_then(Value::as_str) {
+            Some("off") => "off",
+            Some("answer") => "answer",
+            _ => "sources",
+        }
+    }
+
     /// Whether the model may answer from its own knowledge when the sources don't have it.
     /// On unless turned off.
     pub fn ai_from_memory(&self) -> bool {

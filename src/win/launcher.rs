@@ -3,7 +3,7 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
-use super::{ai, command, rates, suggest, timers};
+use super::{ai, answer_window, answers, command, kiwix, rates, suggest, timers};
 use super::{launch, reveal};
 use futures::StreamExt;
 use gpui::prelude::*;
@@ -75,10 +75,42 @@ const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The most room an answer takes under the deck, in DIPs.
 const REPLY_HEIGHT: f32 = 420.0;
+/// The answer card's height with passages only, and the room its answer adds, in DIPs.
+const CARD_HEIGHT: f32 = 168.0;
+const CARD_ANSWER_HEIGHT: f32 = 150.0;
+/// How long typing pauses before the answer card looks in the sources.
+const CARD_DELAY: Duration = Duration::from_millis(600);
+
+/// The answer card above the results: passages from the offline sources for what's typed,
+/// and in "answer" mode a short answer from them, as you type.
+struct Card {
+    query: String,
+    passages: Vec<oryx_win::kiwix::Passage>,
+    /// The answer, in "answer" mode.
+    text: String,
+    answering: bool,
+    stop: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What the card's thread sends back.
+enum CardEvent {
+    Passages(Vec<oryx_win::kiwix::Passage>),
+    Text(String),
+    Done,
+}
 
 /// An Ask item's answer, which shows instead of the results while its chip stays.
 struct Reply {
     question: String,
+    /// Its conversation in the answers history, which it's kept in once done.
+    conversation: String,
     /// The model answering, once known.
     model: Option<String>,
     text: String,
@@ -160,6 +192,7 @@ pub struct Launcher {
     /// The deck item the typed text goes to, by id, shown as a chip before the input.
     chip: Option<String>,
     reply: Option<Reply>,
+    card: Option<Card>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,6 +264,7 @@ impl Launcher {
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.refresh_results(window, cx),
+                InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
             }),
@@ -279,6 +313,7 @@ impl Launcher {
             site_icons_asked: Default::default(),
             chip: None,
             reply: None,
+            card: None,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -311,6 +346,7 @@ impl Launcher {
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
+        height += self.card_height();
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
         if deck_rows > 0 {
             height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
@@ -517,12 +553,221 @@ impl Launcher {
             self.suggest_task = None;
             self.suggesting.clear();
         } else if self.suggested_for != query && self.suggesting != query {
-            self.request_suggestions(query, window, cx);
+            self.request_suggestions(query.clone(), window, cx);
         }
         self.selected = None;
         self.scroll.scroll_to_item(0);
+        self.update_card(&query, window, cx);
         self.fit(window);
         cx.notify();
+    }
+
+    /// The answer card's height now; nothing until it has something to show.
+    fn card_height(&self) -> f32 {
+        match &self.card {
+            Some(card) if !card.passages.is_empty() || !card.text.is_empty() => {
+                CARD_HEIGHT + if card.answering || !card.text.is_empty() { CARD_ANSWER_HEIGHT } else { 0.0 }
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Starts the answer card for what's typed once typing pauses, or takes it away when the
+    /// text isn't a question, a chip or calculation has it, or it's turned off.
+    fn update_card(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let config = &Store::get(cx).config;
+        let mode = config.ai_as_you_type().to_string();
+        let wanted = mode != "off"
+            && self.chip.is_none()
+            && self.reply.is_none()
+            && self.answer.is_none()
+            && self.hint.is_none()
+            && oryx_win::answers::looks_like_question(query);
+        if !wanted {
+            self.card = None;
+            return;
+        }
+        if self.card.as_ref().is_some_and(|card| card.query == query) {
+            return;
+        }
+        let setup = ai::Setup::from(config);
+        if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
+            self.card = None;
+            return;
+        }
+        // The old card stays up until the new one has something, so the window doesn't jump.
+        let passages = self.card.take().map(|mut old| std::mem::take(&mut old.passages)).unwrap_or_default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_stop, asked) = (stop.clone(), query.to_string());
+        let answer = mode == "answer";
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CARD_DELAY).await;
+            if thread_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+            std::thread::spawn(move || {
+                if answer {
+                    let request = ai::Request {
+                        question: asked,
+                        extra: "Answer in two or three sentences.".into(),
+                        earlier: Vec::new(),
+                        reading: kiwix::CARD_READ,
+                    };
+                    ai::ask_with(&setup, &request, thread_stop, |event| match event {
+                        ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => {
+                            _ = events_tx.unbounded_send(CardEvent::Text(text))
+                        }
+                        _ => {}
+                    });
+                } else {
+                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ) {
+                        Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        Err(err) => log::warn!("kiwix: card: {err}"),
+                    }
+                }
+                _ = events_tx.unbounded_send(CardEvent::Done);
+            });
+            while let Some(event) = events.next().await {
+                if this.update_in(cx, |this, window, cx| this.card_event(event, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
+        let answering = answer && !passages.is_empty();
+        self.card =
+            Some(Card { query: query.to_string(), passages, text: String::new(), answering, stop, _task: task });
+    }
+
+    fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let answer_mode = Store::get(cx).config.ai_as_you_type() == "answer";
+        let Some(card) = self.card.as_mut() else { return };
+        match event {
+            CardEvent::Passages(passages) => {
+                card.passages = passages;
+                card.text.clear();
+                card.answering = answer_mode;
+            }
+            CardEvent::Text(text) => card.text.push_str(&text),
+            CardEvent::Done => card.answering = false,
+        }
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Ctrl+Return: the answer page. A finished answer opens in it; otherwise the typed text is
+    /// asked there, as a new conversation.
+    fn open_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if let Some(reply) = &self.reply
+            && reply.question == query
+            && reply.done
+            && reply.error.is_none()
+        {
+            let id = reply.conversation.clone();
+            self.hide(window, cx);
+            answer_window::open(Some(id), cx);
+            return;
+        }
+        let question = query.trim().to_string();
+        if question.is_empty() {
+            self.hide(window, cx);
+            answer_window::open(None, cx);
+            return;
+        }
+        let mut setup = ai::Setup::from(&Store::get(cx).config);
+        if let Some(model) = self.chip_item().and_then(|item| item.model()) {
+            setup.model = Some(model.to_string());
+        }
+        let id = answers::new_id();
+        answers::ask(setup, id.clone(), question, false);
+        self.hide(window, cx);
+        answer_window::open(Some(id), cx);
+    }
+
+    fn render_card(&self, card: &Card, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let rows =
+            card.passages.iter().enumerate().map(|(n, passage)| {
+                let url = passage.url.clone();
+                let snippet: String = passage.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                div()
+                    .id(("card-source", n))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.secondary))
+                    .child(div().flex().gap_2().text_sm().child(div().truncate().child(passage.title.clone())).child(
+                        div().flex_none().text_xs().text_color(theme.muted_foreground).child(passage.book.clone()),
+                    ))
+                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(snippet))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        handoff::run(Job::Open(url.clone()), this.hwnd());
+                        this.hide(window, cx);
+                    }))
+            });
+        let answer = (card.answering || !card.text.is_empty()).then(|| {
+            let passages = card.passages.as_slice();
+            let body = if card.text.is_empty() {
+                div().text_sm().text_color(theme.muted_foreground).child("Answering…").into_any_element()
+            } else {
+                let text = oryx_win::kiwix::link_citations(&card.text, passages);
+                TextView::markdown("card-text", text).selectable(true).into_any_element()
+            };
+            div()
+                .id("card-answer")
+                .h(px(CARD_ANSWER_HEIGHT))
+                .flex_none()
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_sm()
+                .child(body)
+        });
+        div()
+            .id("card")
+            .flex_none()
+            .h(px(self.card_height()))
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(LIST_PADDING))
+            .pt(px(LIST_PADDING))
+            .child(
+                div()
+                    .id("card-sources")
+                    .h(px(CARD_HEIGHT - STATUS_HEIGHT - LIST_PADDING))
+                    .flex_none()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .children(answer)
+            .child(
+                div()
+                    .h(px(STATUS_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(if card.passages.is_empty() {
+                        "Not in your sources: unchecked  ·  Ctrl+Return opens the answer page"
+                    } else {
+                        "From your offline sources  ·  Ctrl+Return opens the answer page"
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
@@ -778,8 +1023,10 @@ impl Launcher {
             let placeholder = format!("Text for {}", ai::chip_label(&item, &Store::get(cx).config));
             self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
         }
+        self.card = None;
         self.reply = Some(Reply {
             question,
+            conversation: answers::new_id(),
             model: None,
             text: String::new(),
             waiting: Some("Asking…".into()),
@@ -822,6 +1069,21 @@ impl Launcher {
                 oryx_win::ai::Piece::Done => {
                     reply.waiting = None;
                     reply.done = true;
+                    if !reply.text.trim().is_empty() {
+                        // Kept, so the answer page can show it and take follow-ups.
+                        let sources = reply.sources.clone().unwrap_or_default();
+                        answers::keep(
+                            &reply.conversation,
+                            oryx_win::answers::Turn {
+                                question: reply.question.clone(),
+                                answer: reply.text.clone(),
+                                unchecked: sources.is_empty(),
+                                sources,
+                                model: reply.model.clone().unwrap_or_default(),
+                                deep: false,
+                            },
+                        );
+                    }
                 }
             },
         }
@@ -865,6 +1127,7 @@ impl Launcher {
         });
         if reply.done && reply.error.is_none() {
             footer.push("Return copies".into());
+            footer.push("Ctrl+Return opens the answer page".into());
         }
         footer.push("Esc closes".into());
         div()
@@ -1118,6 +1381,7 @@ impl Launcher {
             self.input.update(cx, |input, cx| input.set_placeholder(PLACEHOLDER, window, cx));
         }
         self.reply = None;
+        self.card = None;
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -1260,6 +1524,10 @@ impl Render for Launcher {
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
+        let card = match &self.card {
+            Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
+            _ => None,
+        };
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -1390,6 +1658,7 @@ impl Render for Launcher {
             )
             // The deck stays right under the input; results come after it.
             .children(deck)
+            .children(card)
             .children(reply)
             .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                 this.child(
