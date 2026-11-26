@@ -254,20 +254,63 @@ pub fn error_message(body: &[u8]) -> Option<String> {
     error.get("message").and_then(Value::as_str).or_else(|| error.as_str()).map(String::from)
 }
 
-/// The asset of a llama.cpp release to install on this PC: the Vulkan build, which uses any
-/// GPU (NVIDIA, AMD or Intel) and falls back to the CPU. Releases with no Windows builds
-/// are skipped. Returns (tag, asset name, download URL).
-pub fn llama_asset(releases: &[u8]) -> Option<(String, String, String)> {
+/// A llama.cpp build for Windows: the release, which kind, and the zips that make it up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlamaBuild {
+    pub tag: String,
+    /// "cuda" or "vulkan".
+    pub kind: &'static str,
+    /// (file name, download URL) of each zip, unpacked into one folder.
+    pub files: Vec<(String, String)>,
+}
+
+impl LlamaBuild {
+    /// The folder it goes in and the name Oryx shows, like "b11669-cuda".
+    pub fn version(&self) -> String {
+        format!("{}-{}", self.tag, self.kind)
+    }
+}
+
+/// The llama.cpp build to install on this PC. With an NVIDIA card, the CUDA 13 build with
+/// its CUDA runtime, the fastest there (and the one that knows the newest cards); otherwise
+/// the Vulkan build, which uses any GPU (AMD, Intel) and falls back to the CPU. Releases with
+/// no Windows builds are skipped.
+pub fn llama_build(releases: &[u8], nvidia: bool) -> Option<LlamaBuild> {
     let releases: Value = serde_json::from_slice(releases).ok()?;
-    releases.as_array()?.iter().find_map(|release| {
-        let tag = release.get("tag_name")?.as_str()?;
-        release.get("assets")?.as_array()?.iter().find_map(|asset| {
-            let name = asset.get("name")?.as_str()?;
-            let url = asset.get("browser_download_url")?.as_str()?;
-            (name.starts_with("llama-") && name.ends_with("-bin-win-vulkan-x64.zip"))
-                .then(|| (tag.to_string(), name.to_string(), url.to_string()))
+    let releases = releases.as_array()?;
+    let assets = |release: &Value| -> Option<Vec<(String, String)>> {
+        let list = release.get("assets")?.as_array()?;
+        Some(
+            list.iter()
+                .filter_map(|asset| {
+                    let name = asset.get("name")?.as_str()?;
+                    let url = asset.get("browser_download_url")?.as_str()?;
+                    Some((name.to_string(), url.to_string()))
+                })
+                .collect(),
+        )
+    };
+    let find = |want_cuda: bool| {
+        releases.iter().find_map(|release| {
+            let tag = release.get("tag_name")?.as_str()?.to_string();
+            let assets = assets(release)?;
+            if want_cuda {
+                // llama-<tag>-bin-win-cuda-13.4-x64.zip, and cudart-llama-bin-win-cuda-13.4-x64.zip.
+                let main = assets.iter().find(|(name, _)| {
+                    name.starts_with("llama-") && name.contains("-bin-win-cuda-13") && name.ends_with("-x64.zip")
+                })?;
+                let cuda = main.0.split("-bin-win-").nth(1)?;
+                let runtime = assets.iter().find(|(name, _)| name == &format!("cudart-llama-bin-win-{cuda}"))?;
+                Some(LlamaBuild { tag, kind: "cuda", files: vec![main.clone(), runtime.clone()] })
+            } else {
+                let main = assets
+                    .iter()
+                    .find(|(name, _)| name.starts_with("llama-") && name.ends_with("-bin-win-vulkan-x64.zip"))?;
+                Some(LlamaBuild { tag, kind: "vulkan", files: vec![main.clone()] })
+            }
         })
-    })
+    };
+    if nvidia { find(true).or_else(|| find(false)) } else { find(false) }
 }
 
 /// Splits an https URL into host and path, for the HTTP client.
@@ -376,9 +419,24 @@ mod tests {
                 {"name":"llama-b11669-bin-win-vulkan-x64.zip","browser_download_url":"https://github.com/a/b.zip"}
             ]}
         ]"#;
-        let (tag, name, url) = llama_asset(releases).unwrap();
-        assert_eq!((tag.as_str(), name.as_str()), ("b11669", "llama-b11669-bin-win-vulkan-x64.zip"));
-        assert_eq!(split_url(&url), Some(("github.com".into(), "/a/b.zip".into())));
-        assert_eq!(llama_asset(b"[]"), None);
+        let vulkan = llama_build(releases, false).unwrap();
+        assert_eq!(vulkan.version(), "b11669-vulkan");
+        assert_eq!(vulkan.files, [("llama-b11669-bin-win-vulkan-x64.zip".into(), "https://github.com/a/b.zip".into())]);
+        assert_eq!(split_url(&vulkan.files[0].1), Some(("github.com".into(), "/a/b.zip".into())));
+        // No CUDA build there: Vulkan it is.
+        assert_eq!(llama_build(releases, true).unwrap().kind, "vulkan");
+        let with_cuda = br#"[{"tag_name":"b11670","assets":[
+            {"name":"llama-b11670-bin-win-cuda-12.4-x64.zip","browser_download_url":"https://x/c12"},
+            {"name":"llama-b11670-bin-win-cuda-13.4-x64.zip","browser_download_url":"https://x/c13"},
+            {"name":"cudart-llama-bin-win-cuda-12.4-x64.zip","browser_download_url":"https://x/r12"},
+            {"name":"cudart-llama-bin-win-cuda-13.4-x64.zip","browser_download_url":"https://x/r13"},
+            {"name":"llama-b11670-bin-win-vulkan-x64.zip","browser_download_url":"https://x/v"}
+        ]}]"#;
+        let cuda = llama_build(with_cuda, true).unwrap();
+        assert_eq!(cuda.version(), "b11670-cuda");
+        let urls: Vec<&str> = cuda.files.iter().map(|(_, url)| url.as_str()).collect();
+        assert_eq!(urls, ["https://x/c13", "https://x/r13"]);
+        assert_eq!(llama_build(with_cuda, false).unwrap().files[0].1, "https://x/v");
+        assert_eq!(llama_build(b"[]", true), None);
     }
 }

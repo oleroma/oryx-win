@@ -387,9 +387,9 @@ impl SettingsWindow {
         .description(running);
         let llama_text = match (&info.busy, &info.llama) {
             (Some(busy), _) => busy.clone(),
-            (None, Some(tag)) => format!("Oryx has llama.cpp {tag}, the Vulkan build that runs on any GPU."),
+            (None, Some(version)) => format!("Oryx has llama.cpp {version}. Update gets the newest: the CUDA build on an NVIDIA card, else the Vulkan one for any GPU."),
             (None, None) => {
-                "Oryx downloads llama.cpp from its GitHub releases, about 50 MB. One on your PATH works too.".into()
+                "Oryx downloads llama.cpp from its GitHub releases: the CUDA build on an NVIDIA card (about 620 MB with its runtime), else the Vulkan one (about 40 MB). One on your PATH works too.".into()
             }
         };
         let has_llama = info.llama.is_some();

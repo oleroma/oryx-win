@@ -298,7 +298,7 @@ pub fn download_model(setup: Setup, name: String) {
     });
 }
 
-/// The llama.cpp release Oryx has: its tag and folder.
+/// The llama.cpp build Oryx has, like "b11669-cuda", and its folder.
 fn installed_llama() -> Option<(String, PathBuf)> {
     let tag = std::fs::read_to_string(paths::llama_dir().join("current.txt")).ok()?;
     let tag = tag.trim().to_string();
@@ -323,9 +323,9 @@ fn llama_server_exe() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join(EXE)).find(|p| p.is_file())
 }
 
-/// Downloads the newest llama.cpp for Windows (its Vulkan build, for any GPU) next to Oryx's
-/// other files, in the background. A server this Oryx started is stopped, so the next question
-/// starts the new one.
+/// Downloads the newest llama.cpp for Windows next to Oryx's other files, in the background:
+/// the CUDA build on a PC with an NVIDIA card, else the Vulkan one. The llama-server Oryx
+/// started from an older one is stopped, so the next question starts the new one.
 pub fn install_llama(setup: Setup) {
     if INSTALLING.swap(true, Ordering::SeqCst) {
         return;
@@ -335,8 +335,8 @@ pub fn install_llama(setup: Setup) {
         change(|info| {
             info.busy = None;
             match &result {
-                Ok(tag) => {
-                    info.llama = Some(tag.clone());
+                Ok(version) => {
+                    info.llama = Some(version.clone());
                     info.problem = None;
                 }
                 Err(err) => info.problem = Some(format!("Couldn't get llama.cpp: {err}")),
@@ -350,49 +350,109 @@ pub fn install_llama(setup: Setup) {
     });
 }
 
+/// Whether the PC has an NVIDIA card: its driver puts the CUDA driver library in System32.
+fn has_nvidia() -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|root| PathBuf::from(root).join("System32").join("nvcuda.dll").is_file())
+}
+
 fn try_install_llama() -> Result<String, String> {
     set_busy(Some("Looking for the newest llama.cpp…".into()));
     let github = http::site("api.github.com");
     let releases = http::get(&github, "/repos/ggml-org/llama.cpp/releases?per_page=10", SLOW, 16 << 20)?;
-    let (tag, name, url) = ai::llama_asset(&releases).ok_or("no Windows build in the latest releases")?;
-    if installed_llama().is_some_and(|(have, _)| have == tag) {
-        log::info!("ai: llama.cpp {tag} is the newest");
-        return Ok(tag);
+    let nvidia = has_nvidia();
+    let build = ai::llama_build(&releases, nvidia).ok_or("no Windows build in the latest releases")?;
+    let version = build.version();
+    if installed_llama().is_some_and(|(have, _)| have == version) {
+        log::info!("ai: llama.cpp {version} is the newest");
+        return Ok(version);
     }
-    let (host, path) = ai::split_url(&url).ok_or("odd download link")?;
     let dir = paths::llama_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip = dir.join(&name);
-    log::info!("ai: downloading {name}");
-    http::download(&host, &path, &zip, |done| {
-        set_busy(Some(format!("Downloading llama.cpp {tag}: {} MB", done >> 20)));
-    })?;
-    set_busy(Some(format!("Unpacking llama.cpp {tag}…")));
-    let into = dir.join(&tag);
+    let into = dir.join(&version);
     std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
-    // Windows' own tar unpacks zips.
+    log::info!("ai: getting llama.cpp {version} (NVIDIA card: {nvidia})");
+    for (name, url) in &build.files {
+        let (host, path) = ai::split_url(url).ok_or("odd download link")?;
+        let zip = dir.join(name);
+        log::info!("ai: downloading {name}");
+        http::download(&host, &path, &zip, |done| {
+            set_busy(Some(format!("Downloading llama.cpp {version}: {name}, {} MB", done >> 20)));
+        })?;
+        set_busy(Some(format!("Unpacking {name}…")));
+        let unpacked = unpack(&zip, &into);
+        _ = std::fs::remove_file(&zip);
+        unpacked?;
+    }
+    stop_old_servers();
+    std::fs::write(dir.join("current.txt"), &version).map_err(|e| e.to_string())?;
+    log::info!("ai: llama.cpp {version} installed");
+    Ok(version)
+}
+
+/// Unpacks a zip with Windows' own tar.
+fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let tar = std::env::var_os("SystemRoot")
         .map_or(PathBuf::from("tar.exe"), |root| PathBuf::from(root).join("System32").join("tar.exe"));
-    let unpacked = Command::new(tar)
+    let status = Command::new(tar)
         .arg("-xf")
-        .arg(&zip)
+        .arg(zip)
         .arg("-C")
-        .arg(&into)
+        .arg(into)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map_err(|e| format!("couldn't unpack it: {e}"))?;
-    _ = std::fs::remove_file(&zip);
-    if !unpacked.success() {
-        return Err("couldn't unpack it".into());
-    }
-    std::fs::write(dir.join("current.txt"), &tag).map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err("couldn't unpack it".into()) }
+}
+
+/// Stops the llama-servers that run from Oryx's own llama.cpp folder, started by this Oryx or
+/// an earlier one, so the next question starts the new build. Servers from elsewhere stay.
+fn stop_old_servers() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess,
+    };
     if let Some(mut child) = SERVER.lock().unwrap().take() {
         _ = child.kill();
     }
-    log::info!("ai: llama.cpp {tag} installed");
-    Ok(tag)
+    let ours = paths::llama_dir().to_string_lossy().to_lowercase();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("llama-server.exe")
+                && let Ok(process) =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, entry.th32ProcessID)
+            {
+                let mut buf = [0u16; 1024];
+                let mut size = buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_WIN32,
+                    windows::core::PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+                .is_ok()
+                {
+                    let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+                    if path.starts_with(&ours) {
+                        log::info!("ai: stopping the old llama-server {}", entry.th32ProcessID);
+                        _ = TerminateProcess(process, 0);
+                    }
+                }
+                _ = CloseHandle(process);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        _ = CloseHandle(snapshot);
+    }
 }
