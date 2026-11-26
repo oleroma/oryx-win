@@ -474,7 +474,10 @@ impl SettingsWindow {
                             })
                     }),
                 )
-                .description(SharedString::from(format!("{}\n{}", model.id, model.status.label()))),
+                .description(SharedString::from(match model.memory() {
+                    Some(memory) => format!("Needs {memory} of GPU memory · {}\n{}", model.status.label(), model.id),
+                    None => format!("{}\n{}", model.status.label(), model.id),
+                })),
             );
         }
         let mut downloads = Vec::new();
@@ -487,7 +490,7 @@ impl SettingsWindow {
                     starter.label,
                     SettingField::render(move |_, _, _| {
                         Button::new(("ai-get", index))
-                            .label(format!("Download, {}", starter.size))
+                            .label(format!("Download {} · needs {} GPU", starter.size, starter.vram))
                             .small()
                             .outline()
                             .on_click(move |_, _, cx| {
@@ -495,7 +498,7 @@ impl SettingsWindow {
                             })
                     }),
                 )
-                .description(SharedString::from(format!("Needs {} of GPU memory.\n{}", starter.vram, starter.name))),
+                .description(SharedString::from(format!("Needs {} of GPU memory\n{}", starter.vram, starter.name))),
             );
         }
         let (draft, typed, chosen) = (view.clone(), view.clone(), view.clone());

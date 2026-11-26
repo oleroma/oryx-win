@@ -135,6 +135,33 @@ pub fn chat_body(model: &str, messages: &[Message]) -> String {
 pub struct Model {
     pub id: String,
     pub status: Status,
+    /// Where the server keeps its file, when it says (llama-server's router does).
+    pub path: Option<String>,
+    /// The file's size, filled in by whoever can look at the file.
+    pub bytes: Option<u64>,
+}
+
+impl Model {
+    /// How much GPU memory it takes to run whole on the GPU, like "4 GB": the known figure
+    /// for the models Oryx offers, else an estimate from the file's size (while downloading,
+    /// the download's size). None when nothing says how big it is.
+    pub fn memory(&self) -> Option<String> {
+        if let Some(starter) = STARTERS.iter().find(|s| s.name == self.id) {
+            return Some(starter.vram.to_string());
+        }
+        let bytes = match self.status {
+            Status::Downloading { total, .. } if total > 0 => total,
+            _ => self.bytes?,
+        };
+        Some(memory_for(bytes))
+    }
+}
+
+/// GPU memory for a model file of this size: the file, plus about a tenth and a gigabyte for
+/// the 16K-token context and llama.cpp's working space, rounded up to whole gigabytes.
+pub fn memory_for(bytes: u64) -> String {
+    let gb = (bytes as f64 * 1.1 / 1e9 + 1.0).ceil();
+    format!("about {gb} GB")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,7 +213,8 @@ pub fn parse_models(body: &[u8]) -> Option<Vec<Model>> {
         list.iter()
             .filter_map(|entry| {
                 let id = entry.get("id").or_else(|| entry.get("model")).or_else(|| entry.get("name"))?.as_str()?;
-                Some(Model { id: id.to_string(), status: parse_status(entry.get("status")) })
+                let path = entry.get("path").and_then(Value::as_str).map(String::from);
+                Some(Model { id: id.to_string(), status: parse_status(entry.get("status")), path, bytes: None })
             })
             .collect(),
     )
@@ -389,13 +417,28 @@ mod tests {
         assert_eq!(models[2].status, Status::Failed);
         assert_eq!(models[3].status, Status::Unloaded);
         let openai = br#"{"object":"list","data":[{"id":"llama3.2:latest","object":"model"}]}"#;
-        assert_eq!(parse_models(openai).unwrap()[0], Model { id: "llama3.2:latest".into(), status: Status::Unknown });
+        assert_eq!(
+            parse_models(openai).unwrap()[0],
+            Model { id: "llama3.2:latest".into(), status: Status::Unknown, path: None, bytes: None }
+        );
         assert_eq!(parse_models(b"<html>"), None);
     }
 
     #[test]
+    fn says_how_much_gpu_memory_a_model_needs() {
+        let model = |id: &str, status, bytes| Model { id: id.into(), status, path: None, bytes };
+        assert_eq!(model("unsloth/Qwen3.5-4B-GGUF:Q4_K_M", Status::Unloaded, None).memory().as_deref(), Some("4 GB"));
+        assert_eq!(model("mine", Status::Unloaded, Some(5_000_000_000)).memory().as_deref(), Some("about 7 GB"));
+        let downloading = Status::Downloading { done: 1, total: 2_700_000_000 };
+        assert_eq!(model("x", downloading, None).memory().as_deref(), Some("about 4 GB"));
+        assert_eq!(model("x", Status::Unknown, None).memory(), None);
+        let router = br#"{"data":[{"id":"a","path":"D:\\models\\a.gguf","status":{"value":"loaded"}}]}"#;
+        assert_eq!(parse_models(router).unwrap()[0].path.as_deref(), Some(r"D:\models\a.gguf"));
+    }
+
+    #[test]
     fn picks_a_model() {
-        let model = |id: &str, status| Model { id: id.into(), status };
+        let model = |id: &str, status| Model { id: id.into(), status, path: None, bytes: None };
         let models = [
             model("a", Status::Downloading { done: 1, total: 2 }),
             model("b", Status::Unloaded),

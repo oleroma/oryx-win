@@ -91,7 +91,11 @@ pub fn look(setup: Setup) {
         return;
     }
     std::thread::spawn(move || {
-        let found = setup.endpoint().and_then(|endpoint| models(&endpoint));
+        let mut found = setup.endpoint().and_then(|endpoint| models(&endpoint));
+        // File sizes, for how much memory each model needs.
+        for model in found.iter_mut().flatten() {
+            model.bytes = model.path.as_ref().and_then(|path| std::fs::metadata(path).ok()).map(|m| m.len());
+        }
         let llama = installed_llama().map(|(tag, _)| tag);
         change(|info| {
             info.llama = llama;
