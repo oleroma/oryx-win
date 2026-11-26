@@ -77,6 +77,43 @@ pub fn round_corners(hwnd: HWND) {
     }
 }
 
+/// GPUI asks Windows for a "transparent gradient" accent on see-through windows, which some
+/// Windows versions draw as a faint tint behind the whole window. The window's pixels already
+/// carry their own transparency, so the accent is switched off.
+pub fn clear_accent(hwnd: HWND) {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct CompositionData {
+        attrib: u32,
+        data: *mut std::ffi::c_void,
+        size: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(windows::core::w!("user32.dll")) else {
+            return;
+        };
+        let Some(raw) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")) else {
+            return;
+        };
+        let set: SetAttribute = std::mem::transmute(raw);
+        let mut accent = AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 };
+        let mut data = CompositionData {
+            attrib: 0x13, // WCA_ACCENT_POLICY
+            data: (&mut accent as *mut AccentPolicy).cast(),
+            size: size_of::<AccentPolicy>(),
+        };
+        _ = set(hwnd, &mut data);
+    }
+}
+
 /// A cloaked window is shown and drawn, but DWM doesn't put it on screen. Showing cloaked and
 /// uncloaking after the first frame means no stale frame from the last time ever flashes.
 pub fn set_cloaked(hwnd: HWND, cloaked: bool) {

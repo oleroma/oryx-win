@@ -205,6 +205,10 @@ pub struct Launcher {
     card: Option<Card>,
     /// The text whose card Esc took away, so it doesn't come back for the same text.
     card_dismissed: Option<String>,
+    /// When the glow's loops began, so each frame knows how far along they are.
+    glow_since: std::time::Instant,
+    /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
+    glow_ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,6 +279,7 @@ impl Launcher {
     ) -> Self {
         let hwnd = hwnd_of(window);
         reveal::round_corners(HWND(hwnd as _));
+        reveal::clear_accent(HWND(hwnd as _));
         store::apply_theme(Some(window), cx);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscriptions = vec![
@@ -331,6 +336,8 @@ impl Launcher {
             reply: None,
             card: None,
             card_dismissed: None,
+            glow_since: std::time::Instant::now(),
+            glow_ticker: None,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -387,6 +394,26 @@ impl Launcher {
             height += STATUS_HEIGHT;
         }
         height
+    }
+
+    /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
+    fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+        if glow == Glow::Off {
+            self.glow_ticker = None;
+            return;
+        }
+        if self.glow_ticker.is_some() {
+            return;
+        }
+        self.glow_since = std::time::Instant::now();
+        self.glow_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// What the glow under the panel shows now.
@@ -1475,6 +1502,7 @@ impl Launcher {
             return;
         }
         reveal::hide(self.hwnd());
+        self.glow_ticker = None;
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if self.chip.is_some() {
             self.chip = None;
@@ -1633,6 +1661,8 @@ impl Render for Launcher {
         let deck = self.render_deck(cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
+        self.tick_glow(glow, cx);
+        let since = self.glow_since;
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -1824,9 +1854,10 @@ impl Render for Launcher {
                         )
                     }),
                 glow,
+                since,
             ))
             .when_some(card.or(reply), |this, answer| {
-                this.child(answer_panel(answer, glow, theme.background, theme.border))
+                this.child(answer_panel(answer, glow, since, theme.background, theme.border))
             })
     }
 }
@@ -1960,48 +1991,51 @@ fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
     }
 }
 
-/// The main panel with its glow drawn below it, moving every frame while it shows.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow) -> gpui::AnyElement {
-    use gpui::{Animation, AnimationExt};
-    let (id, seconds) = match glow {
+/// How far along a loop of `period` the glow is, 0 → 1, counted from when it started.
+fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
+    (since.elapsed().as_secs_f32() / period).fract()
+}
+
+/// The main panel with its glow drawn below it, as it is at this frame.
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow, since: std::time::Instant) -> gpui::AnyElement {
+    let period = match glow {
         Glow::Off => return panel.into_any_element(),
-        Glow::Waiting => ("glow-waiting", 2.4),
-        Glow::Writing | Glow::Ending(_) => ("glow-writing", 9.0),
+        Glow::Waiting => 2.4,
+        Glow::Writing | Glow::Ending(_) => 9.0,
     };
-    panel
-        .with_animation(id, Animation::new(Duration::from_secs_f32(seconds)).repeat(), move |panel, t| {
-            panel.shadow(glow_shadows(glow, t))
-        })
-        .into_any_element()
+    panel.shadow(glow_shadows(glow, glow_phase(since, period))).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While the model writes, light from the top
 /// edge plays over it in the glow's colours.
-fn answer_panel(content: gpui::AnyElement, glow: Glow, background: gpui::Hsla, border: gpui::Hsla) -> gpui::AnyElement {
-    use gpui::{Animation, AnimationExt, hsla, linear_color_stop, linear_gradient};
+fn answer_panel(
+    content: gpui::AnyElement,
+    glow: Glow,
+    since: std::time::Instant,
+    background: gpui::Hsla,
+    border: gpui::Hsla,
+) -> gpui::AnyElement {
+    use gpui::{hsla, linear_color_stop, linear_gradient};
     let lit = matches!(glow, Glow::Writing | Glow::Ending(_));
     let light = lit.then(|| {
-        div().absolute().top_0().left_0().right_0().h(px(46.0)).with_animation(
-            "answer-light",
-            Animation::new(Duration::from_secs(9)).repeat(),
-            move |this, t| {
-                let strength = match glow {
-                    Glow::Ending(at) => {
-                        let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
-                        if gone < 0.3 { 1.0 } else { (1.0 - (gone - 0.3) / 0.7).max(0.0) }
-                    }
-                    _ => 1.0,
-                };
-                let color = hsla(t, 0.95, 0.6, 0.22 * strength);
-                this.bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(color, 0.0),
-                    linear_color_stop(color.opacity(0.0), 1.0),
-                ))
-                .border_t_2()
-                .border_color(hsla(t, 0.95, 0.65, 0.9 * strength))
-            },
-        )
+        let t = glow_phase(since, 9.0);
+        let strength = match glow {
+            Glow::Ending(at) => {
+                let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
+                if gone < 0.3 { 1.0 } else { (1.0 - (gone - 0.3) / 0.7).max(0.0) }
+            }
+            _ => 1.0,
+        };
+        let color = hsla(t, 0.95, 0.6, 0.22 * strength);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(46.0))
+            .bg(linear_gradient(180.0, linear_color_stop(color, 0.0), linear_color_stop(color.opacity(0.0), 1.0)))
+            .border_t_2()
+            .border_color(hsla(t, 0.95, 0.65, 0.9 * strength))
     });
     div()
         .id("answer-panel")
