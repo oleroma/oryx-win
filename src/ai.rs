@@ -63,6 +63,42 @@ pub const STARTERS: &[Starter] = &[
     },
 ];
 
+/// The website whose icon stands for a model's maker, and the version (or, without one, the
+/// size) for the badge on an Ask item: ("qwen.ai", "3.5") for Qwen3.5 9B.
+pub fn model_badge(id: &str) -> Option<(&'static str, String)> {
+    let name = id.rsplit(['/', '\\']).next().unwrap_or(id).split(':').next().unwrap_or(id).to_lowercase();
+    const MAKERS: &[(&str, &str)] = &[
+        ("qwen", "qwen.ai"),
+        ("gemma", "deepmind.google"),
+        ("gpt-oss", "openai.com"),
+        ("llama", "www.llama.com"),
+        ("ministral", "mistral.ai"),
+        ("mistral", "mistral.ai"),
+        ("phi", "www.microsoft.com"),
+        ("deepseek", "www.deepseek.com"),
+        ("smollm", "huggingface.co"),
+        ("granite", "www.ibm.com"),
+    ];
+    let (family, host) = MAKERS.iter().find(|(family, _)| name.contains(family))?;
+    let after = &name[name.find(family)? + family.len()..];
+    let version: String =
+        after.trim_start_matches(['-', '_']).chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let rest = after.trim_start_matches(['-', '_']);
+    // "gpt-oss-20b": the number right after the name is its size, not a version.
+    if !version.is_empty() && rest[version.len()..].starts_with('b') {
+        return Some((host, format!("{version}B")));
+    }
+    let version = version.trim_end_matches('.').to_string();
+    if !version.is_empty() {
+        return Some((host, version));
+    }
+    // No version in the name, like gpt-oss-20b: its size instead.
+    let size = name.split(['-', '_']).find(|part| {
+        part.len() >= 2 && part.ends_with('b') && part[..part.len() - 1].chars().all(|c| c.is_ascii_digit() || c == '.')
+    });
+    Some((host, size.map(|s| s.to_uppercase()).unwrap_or_default()))
+}
+
 /// A server address split up for the HTTP client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -434,6 +470,17 @@ mod tests {
         assert_eq!(model("x", Status::Unknown, None).memory(), None);
         let router = br#"{"data":[{"id":"a","path":"D:\\models\\a.gguf","status":{"value":"loaded"}}]}"#;
         assert_eq!(parse_models(router).unwrap()[0].path.as_deref(), Some(r"D:\models\a.gguf"));
+    }
+
+    #[test]
+    fn names_the_maker_and_version() {
+        assert_eq!(model_badge("unsloth/Qwen3.5-9B-GGUF:Q4_K_M"), Some(("qwen.ai", "3.5".into())));
+        assert_eq!(model_badge("unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M"), Some(("qwen.ai", "3".into())));
+        assert_eq!(model_badge("unsloth/gemma-4-E4B-it-GGUF:Q4_K_M"), Some(("deepmind.google", "4".into())));
+        assert_eq!(model_badge("ggml-org/gpt-oss-20b-GGUF"), Some(("openai.com", "20B".into())));
+        assert_eq!(model_badge("llama3.2:latest"), Some(("www.llama.com", "3.2".into())));
+        assert_eq!(model_badge(r"D:\models\Phi-4-mini-Q4_K_M.gguf"), Some(("www.microsoft.com", "4".into())));
+        assert_eq!(model_badge("my-own-model"), None);
     }
 
     #[test]

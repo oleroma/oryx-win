@@ -551,9 +551,8 @@ impl SettingsWindow {
             let on_deck = current_deck(cx).items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
             button_item("ai-add-ask", "Add Ask to the deck", |cx| {
                 let mut deck = current_deck(cx);
-                let mut item = DeckItem::new(ItemKind::Ask, "Ask");
-                item.icon = "✨".into();
-                deck.items.push(item);
+                // The automatic icon: the model maker's, with its version.
+                deck.items.push(DeckItem::new(ItemKind::Ask, "Ask"));
                 save_deck(cx, &deck);
             })
             .disabled(on_deck)
@@ -1395,7 +1394,15 @@ fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
     if let Some(image) = deck::site_host(item).and_then(|host| store.site_icons.get(&host)) {
         return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element();
     }
-    glyph_icon(&deck::glyph(item), cx.theme())
+    let badge = ai::ask_badge(item, &store.config);
+    let face = match badge.as_ref().and_then(|(host, _)| store.site_icons.get(*host)) {
+        Some(image) => tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element(),
+        None => glyph_icon(&deck::glyph(item), cx.theme()),
+    };
+    match badge {
+        Some((_, version)) if !version.is_empty() => super::launcher::badged(face, version, CELL_ICON, cx),
+        _ => face,
+    }
 }
 
 /// The rounded square every deck icon sits on.

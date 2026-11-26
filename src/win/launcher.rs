@@ -405,7 +405,15 @@ impl Launcher {
 
     /// Fetches the icons of the deck's websites that aren't loaded yet.
     fn load_site_icons(&mut self, cx: &mut Context<Self>) {
-        let hosts: Vec<String> = self.deck.items.iter().filter_map(deck::site_host).collect();
+        let config = &Store::get(cx).config;
+        let hosts: Vec<String> = self
+            .deck
+            .items
+            .iter()
+            .filter_map(|item| {
+                deck::site_host(item).or_else(|| ai::ask_badge(item, config).map(|(h, _)| h.to_string()))
+            })
+            .collect();
         for host in hosts {
             if !self.site_icons_asked.insert(host.clone()) {
                 continue;
@@ -1026,6 +1034,11 @@ impl Launcher {
         if Store::get(cx).config.currency_conversion() {
             rates::refresh_if_stale();
         }
+        // Ask items show their model's maker and version, so keep the model list fresh.
+        if self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask)) {
+            ai::look(ai::Setup::from(&Store::get(cx).config));
+            self.load_site_icons(cx);
+        }
         if Store::get(cx).config.ai_load() == "show" {
             ai::preload(ai::Setup::from(&Store::get(cx).config));
         }
@@ -1099,6 +1112,14 @@ impl Launcher {
     /// The item's icon on a rounded tile: its file's, the app's, the website's, or its glyph.
     /// Images sit inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
+        let icon = self.item_face(item, size, cx);
+        match ai::ask_badge(item, &Store::get(cx).config) {
+            Some((_, version)) if !version.is_empty() => badged(icon, version, size, cx),
+            _ => icon,
+        }
+    }
+
+    fn item_face(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
         let tile = div()
             .size(px(size))
             .flex_none()
@@ -1115,6 +1136,10 @@ impl Launcher {
         }
         if let Some(image) = deck::site_host(item).and_then(|host| self.site_icons.get(&host)) {
             // Favicons are small, so they stay a little smaller than app icons.
+            return tile.child(img(image.clone()).size(px(size * 0.6))).into_any_element();
+        }
+        if let Some(image) = ai::ask_badge(item, &Store::get(cx).config).and_then(|(host, _)| self.site_icons.get(host))
+        {
             return tile.child(img(image.clone()).size(px(size * 0.6))).into_any_element();
         }
         tile.text_size(px(size * 0.5)).child(deck::glyph(item)).into_any_element()
@@ -1383,6 +1408,29 @@ impl Render for Launcher {
                 )
             })
     }
+}
+
+/// An icon with a small badge on its bottom-right corner, like an Ask item's model version.
+pub fn badged(icon: gpui::AnyElement, text: String, size: f32, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    div()
+        .relative()
+        .flex_none()
+        .child(icon)
+        .child(
+            div()
+                .absolute()
+                .bottom(px(-3.0))
+                .right(px(-6.0))
+                .px(px(3.0))
+                .rounded(px(4.0))
+                .bg(theme.primary)
+                .text_color(theme.primary_foreground)
+                .text_size(px((size * 0.3).max(8.0)))
+                .line_height(px((size * 0.4).max(10.0)))
+                .child(text),
+        )
+        .into_any_element()
 }
 
 /// Wraps icon pixels for GPUI, which draws BGRA with straight alpha.

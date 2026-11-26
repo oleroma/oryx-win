@@ -333,7 +333,9 @@ pub fn icon_app(item: &DeckItem) -> Option<&str> {
 
 /// The text drawn when no picture shows: the item's glyph, or its name's first letter.
 pub fn glyph(item: &DeckItem) -> String {
-    if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
+    if item.icon.is_empty() && item.kind() == Some(ItemKind::Ask) {
+        "✨".into()
+    } else if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
         item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
     } else {
         item.icon.clone()

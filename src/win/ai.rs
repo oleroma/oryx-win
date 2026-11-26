@@ -208,6 +208,21 @@ pub fn preload(setup: Setup) {
     });
 }
 
+/// The model Ask items use: the one picked in settings, else the one the server would take.
+pub fn ask_model(config: &Config) -> Option<String> {
+    config.ai_model().or_else(|| ai::pick_model(&info().models, None).map(|m| m.id.clone()))
+}
+
+/// For an Ask item with the automatic icon: its model maker's website, for the icon, and the
+/// model's version for the badge on it. "✨", what the first Ask items got as their icon,
+/// counts as automatic too.
+pub fn ask_badge(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<(&'static str, String)> {
+    if item.kind() != Some(oryx_win::deck::ItemKind::Ask) || !(item.icon.is_empty() || item.icon == "✨") {
+        return None;
+    }
+    ai::model_badge(&ask_model(config)?)
+}
+
 /// Something for the launcher to show while an answer comes.
 #[derive(Clone, Debug)]
 pub enum Event {
