@@ -260,8 +260,51 @@ pub fn preload(setup: Setup) {
 pub fn game_running() -> bool {
     use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     // SAFETY: a plain query with no arguments.
-    unsafe { SHQueryUserNotificationState() }
-        .is_ok_and(|state| state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN)
+    let full_screen = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN);
+    full_screen || borderless_in_front()
+}
+
+/// Whether the window in front covers its whole monitor, as a game in a borderless window does,
+/// which Windows doesn't always count as full screen. The desktop, the taskbar and maximized
+/// apps don't count.
+fn borderless_in_front() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+    };
+    // SAFETY: plain queries on the foreground window, with buffers that outlive the calls.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut buffer = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut buffer).max(0) as usize;
+        let class = String::from_utf16_lossy(&buffer[..length]);
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str()) {
+            return false;
+        }
+        // A maximized app keeps its title bar; a borderless game has none.
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut window = RECT::default();
+        if GetWindowRect(hwnd, &mut window).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        window.left <= screen.left
+            && window.top <= screen.top
+            && window.right >= screen.right
+            && window.bottom >= screen.bottom
+    }
 }
 
 /// Watches for a full-screen game starting and unloads the server's models when one does, so the
