@@ -321,6 +321,114 @@ pub fn decode_entities(text: &str) -> String {
     out
 }
 
+/// The port kiwix-serve listens on, on this PC only.
+pub const PORT: u16 = 8095;
+
+/// A full-text search in one book, `count` hits.
+pub fn search_path(book: &str, query: &str, count: usize) -> String {
+    format!("/search?books.name={}&pattern={}&format=xml&pageLength={count}", encode(book), encode(query))
+}
+
+/// An article's page without kiwix-serve's top bar.
+pub fn raw_path(book: &str, article: &str) -> String {
+    format!("/raw/{}/content/{}", book, article.trim_start_matches('/'))
+}
+
+/// A search hit: the article's title and its path in the book.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub title: String,
+    /// The article's path inside the book, such as `Ray_Charles`.
+    pub path: String,
+    pub snippet: String,
+    /// The book's title, such as "Wikipedia".
+    pub book: String,
+}
+
+/// The hits of a search answer. Read leniently: snippets hold raw `<b>` tags.
+pub fn parse_search(xml: &str, book: &str) -> Vec<Hit> {
+    let prefix = format!("/content/{book}/");
+    xml.split("<item>")
+        .skip(1)
+        .filter_map(|item| {
+            let item = item.split("</item>").next()?;
+            let between = |tag: &str| {
+                let start = item.find(&format!("<{tag}>"))? + tag.len() + 2;
+                let end = item[start..].find(&format!("</{tag}>"))? + start;
+                Some(&item[start..end])
+            };
+            let link = decode_entities(between("link")?.trim());
+            let path = link.strip_prefix(&prefix).unwrap_or(link.rsplit('/').next()?).to_string();
+            let title = decode_entities(&strip_tags(between("title")?)).trim().to_string();
+            let snippet = between("description").map(|d| decode_entities(&strip_tags(d))).unwrap_or_default();
+            let snippet = snippet.trim().trim_matches('.').trim().to_string();
+            let book = item
+                .split("<book>")
+                .nth(1)
+                .and_then(|b| b.split("<title>").nth(1))
+                .and_then(|t| t.split("</title>").next())
+                .map(|t| decode_entities(t).trim().to_string())
+                .unwrap_or_default();
+            Some(Hit { title, path, snippet, book })
+        })
+        .collect()
+}
+
+fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match c {
+            '<' => inside = true,
+            '>' if inside => inside = false,
+            _ if !inside => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The article's address on the real site, which Wikipedia pages carry.
+pub fn canonical_url(html: &str) -> Option<String> {
+    let at = html.find("rel=\"canonical\"")?;
+    let tag_start = html[..at].rfind('<')?;
+    let tag_end = at + html[at..].find('>')?;
+    let tag = &html[tag_start..tag_end];
+    let href = tag.find("href=\"")? + 6;
+    let end = tag[href..].find('"')? + href;
+    let url = decode_entities(&tag[href..end]);
+    url.starts_with("http").then_some(url)
+}
+
+/// The article's title from its page.
+pub fn page_title(html: &str) -> Option<String> {
+    let start = html.find("<title>")? + 7;
+    let end = html[start..].find("</title>")? + start;
+    let title = decode_entities(html[start..end].trim());
+    (!title.is_empty()).then_some(title)
+}
+
+/// The search words for a question: its key words, or the question itself when it has none.
+pub fn search_query(question: &str) -> String {
+    let words = key_words(question);
+    if words.is_empty() { question.trim().to_string() } else { words.join(" ") }
+}
+
+/// The newest Windows kiwix-tools in a listing of download.kiwix.org/release/kiwix-tools/.
+pub fn newest_tools(listing: &str) -> Option<String> {
+    let mut found: Vec<(Vec<u32>, String)> = listing
+        .split('"')
+        .filter(|part| part.starts_with("kiwix-tools_win-x86_64-") && part.ends_with(".zip"))
+        .filter_map(|name| {
+            let version = name.strip_prefix("kiwix-tools_win-x86_64-")?.strip_suffix(".zip")?;
+            let numbers: Option<Vec<u32>> = version.split('.').map(|n| n.parse().ok()).collect();
+            Some((numbers?, name.to_string()))
+        })
+        .collect();
+    found.sort();
+    found.pop().map(|(_, name)| name)
+}
+
 /// Words that say little about what's asked.
 const STOP: &[&str] = &[
     "a", "an", "the", "is", "are", "was", "were", "be", "of", "in", "on", "at", "to", "for", "and", "or", "what",
@@ -570,6 +678,44 @@ mod tests {
         assert_eq!(source.book(), "wikipedia_en_all_nopic_2026-06");
         assert_eq!(source.name(), "wikipedia_en_all");
         assert_eq!(book_name("my_notes"), "my_notes");
+    }
+
+    #[test]
+    fn reads_search_answers() {
+        let xml = r#"<rss version="2.0"><channel><title>Search: water</title>
+<opensearch:totalResults>24</opensearch:totalResults>
+<item>
+  <title>Together Again (Buck Owens song)</title>
+  <link>/content/wikipedia_en_ray-charles_nopic_2026-08/Together_Again_(Buck_Owens_song)</link>
+    <description>...<b>Water</b>" "Rollin' in My Sweet Baby&apos;s Arms" ...</description>
+    <book><title>Ray Charles</title></book>
+    <wordCount>2,441</wordCount>
+</item>
+<item><title>Ray Charles</title><link>/content/wikipedia_en_ray-charles_nopic_2026-08/Ray_Charles</link></item>
+</channel></rss>"#;
+        let hits = parse_search(xml, "wikipedia_en_ray-charles_nopic_2026-08");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Together Again (Buck Owens song)");
+        assert_eq!(hits[0].path, "Together_Again_(Buck_Owens_song)");
+        assert_eq!(hits[0].snippet, "Water\" \"Rollin' in My Sweet Baby's Arms\"");
+        assert_eq!(hits[1].path, "Ray_Charles");
+        assert_eq!(hits[0].book, "Ray Charles");
+        assert_eq!(hits[1].book, "");
+        assert_eq!(
+            search_path("wikipedia_en_ray-charles_nopic_2026-08", "ray charles piano", 3),
+            "/search?books.name=wikipedia_en_ray-charles_nopic_2026-08&pattern=ray+charles+piano&format=xml&pageLength=3"
+        );
+        assert_eq!(raw_path("b", "Ray_Charles"), "/raw/b/content/Ray_Charles");
+    }
+
+    #[test]
+    fn reads_article_pages() {
+        let html = r#"<html><head><title>Ray Charles</title><link rel="canonical" href="https://en.wikipedia.org/wiki/Ray_Charles"></head></html>"#;
+        assert_eq!(canonical_url(html).as_deref(), Some("https://en.wikipedia.org/wiki/Ray_Charles"));
+        assert_eq!(page_title(html).as_deref(), Some("Ray Charles"));
+        assert_eq!(search_query("When did Ray Charles go blind?"), "ray charles go blind");
+        let listing = r#"<a href="kiwix-tools_win-x86_64-3.7.0.zip">x</a> <a href="kiwix-tools_win-x86_64-3.8.1.zip">y</a> <a href="kiwix-tools_win-x86_64-3.10.0.zip.md5">z</a> <a href="kiwix-tools_win-i686-3.9.0.zip">w</a>"#;
+        assert_eq!(newest_tools(listing).as_deref(), Some("kiwix-tools_win-x86_64-3.8.1.zip"));
     }
 
     #[test]

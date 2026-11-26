@@ -24,6 +24,10 @@ pub struct Setup {
     pub models_dir: PathBuf,
     pub run_server: bool,
     pub instruction: String,
+    /// Offline sources searched before the model answers, in priority order.
+    pub sources: Vec<oryx_win::kiwix::Source>,
+    /// Whether the model answers from its own knowledge when the sources don't have it.
+    pub from_memory: bool,
 }
 
 impl Setup {
@@ -34,6 +38,8 @@ impl Setup {
             models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             run_server: config.ai_run_server(),
             instruction: config.ai_instruction(),
+            sources: config.sources(),
+            from_memory: config.ai_from_memory(),
         }
     }
 
@@ -269,6 +275,9 @@ pub enum Event {
     Waiting(String),
     /// Which model answers.
     Model(String),
+    /// The passages found in the sources, numbered as the answer cites them; sent before
+    /// the answer, empty when nothing fit.
+    Sources(Vec<oryx_win::kiwix::Passage>),
     Piece(Piece),
 }
 
@@ -300,7 +309,33 @@ fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: 
     }
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-    let body = ai::chat_body(&model.id, &ai::messages(&instruction.join("\n\n"), question));
+    let instruction = instruction.join("\n\n");
+    let mut messages = ai::messages(&instruction, question);
+    if !super::kiwix::usable(&setup.sources).is_empty() {
+        send(Event::Waiting("Searching your sources…".into()));
+        let passages = match super::kiwix::find(question, &setup.sources) {
+            Ok(passages) => passages,
+            Err(err) => {
+                log::warn!("kiwix: {err}");
+                if !setup.from_memory {
+                    return Err(format!("Couldn't search the sources: {err}"));
+                }
+                Vec::new()
+            }
+        };
+        send(Event::Sources(passages.clone()));
+        if passages.is_empty() && !setup.from_memory {
+            send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));
+            return Ok(());
+        }
+        if !passages.is_empty() {
+            messages = oryx_win::kiwix::grounded_messages(&instruction, question, &passages, setup.from_memory);
+        }
+        if model.status != Status::Loaded && model.status != Status::Unknown {
+            send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
+        }
+    }
+    let body = ai::chat_body(&model.id, &messages);
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();
@@ -448,7 +483,7 @@ fn try_install_llama() -> Result<String, String> {
 }
 
 /// Unpacks a zip with Windows' own tar.
-fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
+pub fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let tar = std::env::var_os("SystemRoot")
         .map_or(PathBuf::from("tar.exe"), |root| PathBuf::from(root).join("System32").join("tar.exe"));

@@ -1,0 +1,311 @@
+//! Offline sources: kiwix-tools' `kiwix-serve` serves the ZIM files on a local port with
+//! full-text search, the way llama-server serves models. Oryx downloads kiwix-tools and the
+//! books, starts the server with the books that are on, and finds passages for a question.
+
+use super::ai::unpack;
+use super::http::{self, QUICK, SLOW};
+use super::paths;
+use oryx_win::ai::{Endpoint, split_url};
+use oryx_win::kiwix::{self, Book, Passage, Source};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// At most this many articles go with a question.
+const MAX_PASSAGES: usize = 4;
+/// How much of each article goes with it, in characters.
+const PASSAGE_CHARS: usize = 1400;
+
+/// What the settings window shows.
+#[derive(Clone, Default)]
+pub struct State {
+    /// The kiwix-tools version Oryx has.
+    pub tools: Option<String>,
+    /// What's being done, such as "Downloading kiwix-tools…".
+    pub busy: Option<String>,
+    pub problem: Option<String>,
+    /// Downloads going on: the file's path, bytes done and the whole size.
+    pub downloads: Vec<(String, u64, u64)>,
+    /// The last catalog search: what was asked, the books and how many match in all.
+    pub catalog: Option<(String, Vec<Book>, usize)>,
+    pub searching: bool,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static VERSION: AtomicU64 = AtomicU64::new(0);
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// The kiwix-serve this Oryx started, and the books it serves.
+static SERVER: Mutex<Option<(Child, Vec<String>)>> = Mutex::new(None);
+
+pub fn state() -> State {
+    let mut state = STATE.lock().unwrap();
+    state.get_or_insert_with(|| State { tools: installed_tools().map(|(v, _)| v), ..Default::default() }).clone()
+}
+
+pub fn version() -> u64 {
+    VERSION.load(Ordering::SeqCst)
+}
+
+fn change(f: impl FnOnce(&mut State)) {
+    let mut state = STATE.lock().unwrap();
+    f(state.get_or_insert_with(|| State { tools: installed_tools().map(|(v, _)| v), ..Default::default() }));
+    VERSION.fetch_add(1, Ordering::SeqCst);
+}
+
+fn tools_dir() -> PathBuf {
+    paths::llama_dir().with_file_name("kiwix")
+}
+
+/// The default folder for books: `D:\kiwix` on a PC with a D: drive, else `kiwix` in the user's folder.
+pub fn default_dir() -> PathBuf {
+    paths::default_models_dir().with_file_name("kiwix")
+}
+
+/// The folder books download to.
+pub fn sources_dir(config: &oryx_win::config::Config) -> PathBuf {
+    config.sources_dir().map(PathBuf::from).unwrap_or_else(default_dir)
+}
+
+/// The installed kiwix-tools version and its kiwix-serve.exe.
+fn installed_tools() -> Option<(String, PathBuf)> {
+    let dir = tools_dir();
+    let version = std::fs::read_to_string(dir.join("current.txt")).ok()?.trim().to_string();
+    let exe = find_file(&dir.join(&version), "kiwix-serve.exe", 3)?;
+    Some((version, exe))
+}
+
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .find_map(|e| find_file(&e.path(), name, depth - 1))
+}
+
+/// Downloads the newest kiwix-tools for Windows, in the background.
+pub fn install_tools() {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let result = try_install_tools();
+        change(|state| {
+            state.busy = None;
+            match &result {
+                Ok(version) => {
+                    state.tools = Some(version.clone());
+                    state.problem = None;
+                }
+                Err(err) => state.problem = Some(format!("Couldn't get kiwix-tools: {err}")),
+            }
+        });
+        if let Err(err) = &result {
+            log::warn!("kiwix: couldn't get kiwix-tools: {err}");
+        }
+        INSTALLING.store(false, Ordering::SeqCst);
+    });
+}
+
+fn try_install_tools() -> Result<String, String> {
+    change(|state| state.busy = Some("Looking for the newest kiwix-tools…".into()));
+    const HOST: &str = "download.kiwix.org";
+    const DIR: &str = "/release/kiwix-tools/";
+    let listing = http::get(&http::site(HOST), DIR, SLOW, 4 << 20)?;
+    let name = kiwix::newest_tools(&String::from_utf8_lossy(&listing)).ok_or("no Windows build listed")?;
+    let version = name.trim_start_matches("kiwix-tools_win-x86_64-").trim_end_matches(".zip").to_string();
+    if installed_tools().is_some_and(|(have, _)| have == version) {
+        return Ok(version);
+    }
+    let dir = tools_dir();
+    let into = dir.join(&version);
+    std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+    let zip = dir.join(&name);
+    log::info!("kiwix: downloading {name}");
+    http::download(HOST, &format!("{DIR}{name}"), &zip, |done| {
+        change(|state| state.busy = Some(format!("Downloading kiwix-tools {version}: {} MB", done >> 20)));
+    })?;
+    change(|state| state.busy = Some("Unpacking kiwix-tools…".into()));
+    let unpacked = unpack(&zip, &into);
+    _ = std::fs::remove_file(&zip);
+    unpacked?;
+    find_file(&into, "kiwix-serve.exe", 3).ok_or("kiwix-serve.exe isn't in the download")?;
+    std::fs::write(dir.join("current.txt"), &version).map_err(|e| e.to_string())?;
+    log::info!("kiwix: kiwix-tools {version} installed");
+    Ok(version)
+}
+
+fn endpoint() -> Endpoint {
+    Endpoint { secure: false, host: "127.0.0.1".into(), port: kiwix::PORT, base: String::new() }
+}
+
+/// The sources that are on and whose file is there, in priority order.
+pub fn usable(sources: &[Source]) -> Vec<Source> {
+    sources.iter().filter(|s| s.on && Path::new(&s.file).is_file()).cloned().collect()
+}
+
+/// Makes sure kiwix-serve runs with these books, starting or restarting it.
+fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
+    let mut server = SERVER.lock().unwrap();
+    if let Some((child, served)) = server.as_mut() {
+        if served.as_slice() == files && matches!(child.try_wait(), Ok(None)) {
+            return Ok(endpoint());
+        }
+        _ = child.kill();
+        _ = child.wait();
+    }
+    *server = None;
+    let (_, exe) = installed_tools().ok_or("Get kiwix-tools in Settings → Sources first")?;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    _ = std::fs::create_dir_all(paths::log_dir());
+    let log = std::fs::File::create(paths::log_dir().join("kiwix-serve.log")).map_err(|e| e.to_string())?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    log::info!("kiwix: starting kiwix-serve with {} books", files.len());
+    let mut child = Command::new(&exe)
+        // Only this PC can reach it, and it ends with Oryx.
+        .args(["-i", "127.0.0.1", "-p", &kiwix::PORT.to_string(), "-a", &std::process::id().to_string()])
+        .args(files)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(log_err)
+        .spawn()
+        .map_err(|e| format!("couldn't start kiwix-serve: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if http::get(&endpoint(), "/catalog/v2/entries?count=1", QUICK, 1 << 20).is_ok() {
+            break;
+        }
+        if let Ok(Some(code)) = child.try_wait() {
+            return Err(format!("kiwix-serve stopped ({code}); see kiwix-serve.log in the logs folder"));
+        }
+        if Instant::now() > deadline {
+            _ = child.kill();
+            return Err("kiwix-serve didn't start".into());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    *server = Some((child, files.to_vec()));
+    Ok(endpoint())
+}
+
+/// Passages for a question from the sources that are on: a few articles, the best of them
+/// first, taken from the books in their order. Blocks.
+pub fn find(question: &str, sources: &[Source]) -> Result<Vec<Passage>, String> {
+    let sources = usable(sources);
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let files: Vec<String> = sources.iter().map(|s| s.file.clone()).collect();
+    let endpoint = ensure_server(&files)?;
+    let query = kiwix::search_query(question);
+    let started = Instant::now();
+    // Each book's best hits, then taken in turns so the first book leads and others still count.
+    let mut lists: Vec<(Source, Vec<kiwix::Hit>)> = Vec::new();
+    for source in &sources {
+        let book = source.book();
+        match http::get(&endpoint, &kiwix::search_path(&book, &query, 3), SLOW, 4 << 20) {
+            Ok(xml) => lists.push((source.clone(), kiwix::parse_search(&String::from_utf8_lossy(&xml), &book))),
+            Err(err) => log::warn!("kiwix: searching {book}: {err}"),
+        }
+    }
+    let mut picked = Vec::new();
+    for round in 0..3 {
+        for (source, hits) in &lists {
+            if let Some(hit) = hits.get(round)
+                && picked.len() < MAX_PASSAGES
+            {
+                picked.push((source.clone(), hit.clone()));
+            }
+        }
+    }
+    let mut passages = Vec::new();
+    for (source, hit) in picked {
+        let book = source.book();
+        let Ok(page) = http::get(&endpoint, &kiwix::raw_path(&book, &hit.path), SLOW, 8 << 20) else { continue };
+        let html = String::from_utf8_lossy(&page);
+        let text = kiwix::best_paragraphs(&kiwix::html_text(&html), question, PASSAGE_CHARS);
+        let text = if text.is_empty() { hit.snippet.clone() } else { text };
+        if text.is_empty() {
+            continue;
+        }
+        let url = kiwix::canonical_url(&html)
+            .or_else(|| kiwix::web_url(&source.name(), &hit.path))
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}/content/{book}/{}", kiwix::PORT, hit.path));
+        let book_title = if hit.book.is_empty() { source.name() } else { hit.book.clone() };
+        passages.push(Passage { book: book_title, title: hit.title.clone(), url, text });
+    }
+    log::info!("kiwix: {} passages in {:.1}s", passages.len(), started.elapsed().as_secs_f32());
+    Ok(passages)
+}
+
+/// Searches the online catalog, in the background; the settings window shows the result.
+pub fn search_catalog(query: String, lang: String) {
+    change(|state| state.searching = true);
+    std::thread::spawn(move || {
+        let path = kiwix::catalog_path(&query, &lang, 0, 40);
+        let result = http::get(&http::site(kiwix::CATALOG_HOST), &path, SLOW, 16 << 20)
+            .and_then(|xml| kiwix::parse_catalog(&String::from_utf8_lossy(&xml)));
+        change(|state| {
+            state.searching = false;
+            match result {
+                Ok((books, total)) => {
+                    state.catalog = Some((query, books, total));
+                    state.problem = None;
+                }
+                Err(err) => state.problem = Some(format!("Couldn't search the Kiwix catalog: {err}")),
+            }
+        });
+    });
+}
+
+/// Downloads a book into `to` in the background, as a .part file renamed when done.
+pub fn download(book: Book, to: PathBuf) {
+    let path = to.to_string_lossy().to_string();
+    if state().downloads.iter().any(|(p, _, _)| *p == path) {
+        return;
+    }
+    change(|state| state.downloads.push((path.clone(), 0, book.bytes)));
+    std::thread::spawn(move || {
+        let result = (|| {
+            let (host, url_path) = split_url(&book.url).ok_or("odd download link")?;
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let part = to.with_extension("zim.part");
+            log::info!("kiwix: downloading {}", book.url);
+            let mut last = Instant::now();
+            http::download(&host, &url_path, &part, |done| {
+                if last.elapsed() > Duration::from_millis(500) {
+                    last = Instant::now();
+                    change(|state| {
+                        if let Some(d) = state.downloads.iter_mut().find(|(p, _, _)| *p == path) {
+                            d.1 = done;
+                        }
+                    });
+                }
+            })?;
+            std::fs::rename(&part, &to).map_err(|e| e.to_string())
+        })();
+        change(|state| {
+            state.downloads.retain(|(p, _, _)| *p != path);
+            if let Err(err) = &result {
+                state.problem = Some(format!("Couldn't download {}: {err}", book.title));
+            }
+        });
+        match result {
+            Ok(()) => log::info!("kiwix: downloaded {}", to.display()),
+            Err(err) => log::warn!("kiwix: download of {} failed: {err}", book.url),
+        }
+    });
+}

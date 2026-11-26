@@ -9,6 +9,7 @@ mod file_icon;
 mod handoff;
 mod http;
 mod instance;
+mod kiwix;
 mod launch;
 mod launcher;
 mod logger;
