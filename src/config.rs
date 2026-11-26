@@ -447,8 +447,8 @@ mod tests {
         assert!(config.sources().is_empty());
         assert!(config.ai_from_memory());
         let sources = vec![
-            crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true },
-            crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false },
+            crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true, url: "https://x/a.zim".into() },
+            crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false, url: String::new() },
         ];
         config.set_sources(&sources);
         assert_eq!(config.sources(), sources);

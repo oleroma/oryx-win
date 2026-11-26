@@ -12,6 +12,9 @@ pub struct Source {
     pub file: String,
     #[serde(default = "on")]
     pub on: bool,
+    /// Where it downloads from, for books from the catalog, so a stopped download can go on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
 }
 
 fn on() -> bool {
@@ -30,6 +33,13 @@ impl Source {
     pub fn name(&self) -> String {
         book_name(&self.book())
     }
+}
+
+/// Where a book downloads from, by its file name: download.kiwix.org keeps books in a folder
+/// named for the first part of their name, such as `zim/wikipedia/`.
+pub fn guess_url(file_name: &str) -> String {
+    let folder = file_name.split('_').next().unwrap_or_default();
+    format!("https://download.kiwix.org/zim/{folder}/{file_name}")
 }
 
 /// `wikipedia_en_all_nopic_2026-06` → `wikipedia_en_all`.
@@ -674,7 +684,12 @@ mod tests {
 
     #[test]
     fn names_books() {
-        let source = Source { file: r"D:\kiwix\wikipedia_en_all_nopic_2026-06.zim".into(), on: true };
+        let source =
+            Source { file: r"D:\kiwix\wikipedia_en_all_nopic_2026-06.zim".into(), on: true, url: String::new() };
+        assert_eq!(
+            guess_url("wikipedia_en_all_maxi_2026-08.zim"),
+            "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2026-08.zim"
+        );
         assert_eq!(source.book(), "wikipedia_en_all_nopic_2026-06");
         assert_eq!(source.name(), "wikipedia_en_all");
         assert_eq!(book_name("my_notes"), "my_notes");

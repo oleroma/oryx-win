@@ -112,6 +112,8 @@ pub fn run() {
             .detach();
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
+            // Downloads stopped by the last restart go on.
+            kiwix::resume_downloads(&Store::get(cx).config.sources());
             if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
                 open_settings(cx);
             }

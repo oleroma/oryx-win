@@ -660,16 +660,28 @@ impl SettingsWindow {
                 format!("Downloading: {percent}%, {} of {}", kiwix_size(*done), kiwix_size(*total))
             } else if let Ok(meta) = std::fs::metadata(path) {
                 format!("{} · {}", kiwix_size(meta.len()), if source.on { "used for answers" } else { "off" })
+            } else if let Some(have) = kiwix::part_size(path) {
+                format!("Download stopped at {}; Resume goes on from there", kiwix_size(have))
             } else {
                 "The file isn't there".into()
             };
+            let stopped = download.is_none() && !path.is_file() && kiwix::part_size(path).is_some();
+            let resume_source = source.clone();
             let on = source.on;
             yours.push(
                 SettingItem::new(
                     source.book(),
                     SettingField::render(move |_, _, _| {
+                        let resume_source = resume_source.clone();
                         h_flex()
                             .gap_1()
+                            .when(stopped, |row| {
+                                row.child(
+                                    Button::new(("source-resume", index)).label("Resume").small().outline().on_click(
+                                        move |_, _, _| kiwix::resume_downloads(std::slice::from_ref(&resume_source)),
+                                    ),
+                                )
+                            })
                             .child(
                                 Checkbox::new(("source-on", index))
                                     .label("On")
@@ -798,10 +810,14 @@ impl SettingsWindow {
                                     let file = to.to_string_lossy().to_string();
                                     edit_sources(cx, |list| {
                                         if !list.iter().any(|s| s.file.eq_ignore_ascii_case(&file)) {
-                                            list.push(oryx_win::kiwix::Source { file: file.clone(), on: true });
+                                            list.push(oryx_win::kiwix::Source {
+                                                file: file.clone(),
+                                                on: true,
+                                                url: book.url.clone(),
+                                            });
                                         }
                                     });
-                                    kiwix::download(book.clone(), to.clone());
+                                    kiwix::download(book.title.clone(), book.url.clone(), book.bytes, to.clone());
                                 })
                         }),
                     )
@@ -1248,7 +1264,7 @@ fn choose_zim_file(cx: &mut App) {
                     let file = path.to_string_lossy().to_string();
                     if file.to_lowercase().ends_with(".zim") && !list.iter().any(|s| s.file.eq_ignore_ascii_case(&file))
                     {
-                        list.push(oryx_win::kiwix::Source { file, on: true });
+                        list.push(oryx_win::kiwix::Source { file, on: true, url: String::new() });
                     }
                 }
             })

@@ -269,28 +269,38 @@ pub fn search_catalog(query: String, lang: String) {
     });
 }
 
-/// Downloads a book into `to` in the background, as a .part file renamed when done.
-pub fn download(book: Book, to: PathBuf) {
+/// Downloads a book into `to` in the background, as a .part file renamed when done. A
+/// .part file from an earlier try goes on from where it stopped.
+pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
     let path = to.to_string_lossy().to_string();
-    if state().downloads.iter().any(|(p, _, _)| *p == path) {
-        return;
+    {
+        let mut state = STATE.lock().unwrap();
+        let state =
+            state.get_or_insert_with(|| State { tools: installed_tools().map(|(v, _)| v), ..Default::default() });
+        if state.downloads.iter().any(|(p, _, _)| *p == path) {
+            return;
+        }
+        state.downloads.push((path.clone(), 0, bytes));
     }
-    change(|state| state.downloads.push((path.clone(), 0, book.bytes)));
+    VERSION.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
         let result = (|| {
-            let (host, url_path) = split_url(&book.url).ok_or("odd download link")?;
+            let (host, url_path) = split_url(&url).ok_or("odd download link")?;
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            let part = to.with_extension("zim.part");
-            log::info!("kiwix: downloading {}", book.url);
+            let part = part_file(&to);
+            log::info!("kiwix: downloading {url}");
             let mut last = Instant::now();
-            http::download(&host, &url_path, &part, |done| {
+            http::download_resume(&host, &url_path, &part, |done, total| {
                 if last.elapsed() > Duration::from_millis(500) {
                     last = Instant::now();
                     change(|state| {
                         if let Some(d) = state.downloads.iter_mut().find(|(p, _, _)| *p == path) {
                             d.1 = done;
+                            if let Some(total) = total {
+                                d.2 = total;
+                            }
                         }
                     });
                 }
@@ -300,12 +310,36 @@ pub fn download(book: Book, to: PathBuf) {
         change(|state| {
             state.downloads.retain(|(p, _, _)| *p != path);
             if let Err(err) = &result {
-                state.problem = Some(format!("Couldn't download {}: {err}", book.title));
+                state.problem = Some(format!("Couldn't download {title}: {err}"));
             }
         });
         match result {
             Ok(()) => log::info!("kiwix: downloaded {}", to.display()),
-            Err(err) => log::warn!("kiwix: download of {} failed: {err}", book.url),
+            Err(err) => log::warn!("kiwix: download of {url} stopped: {err}"),
         }
     });
+}
+
+/// Where a book downloads to before it's whole.
+pub fn part_file(to: &Path) -> PathBuf {
+    to.with_extension("zim.part")
+}
+
+/// Bytes downloaded so far of a book that isn't whole yet.
+pub fn part_size(to: &Path) -> Option<u64> {
+    std::fs::metadata(part_file(to)).ok().map(|m| m.len())
+}
+
+/// Goes on with the downloads that stopped, such as when Oryx restarted for an update.
+pub fn resume_downloads(sources: &[Source]) {
+    for source in sources {
+        let to = PathBuf::from(&source.file);
+        if to.is_file() || part_size(&to).is_none() {
+            continue;
+        }
+        let file_name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let url = if source.url.is_empty() { kiwix::guess_url(&file_name) } else { source.url.clone() };
+        log::info!("kiwix: going on with {file_name}");
+        download(source.book(), url, 0, to);
+    }
 }
