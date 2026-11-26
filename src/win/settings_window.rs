@@ -711,10 +711,11 @@ impl SettingsWindow {
                                     .label("Remove")
                                     .small()
                                     .ghost()
-                                    .tooltip("Takes it off the list; the file stays")
+                                    .tooltip("Takes it off the list and stops its download; the file stays")
                                     .on_click(move |_, _, cx| {
                                         edit_sources(cx, |list| {
-                                            list.remove(index);
+                                            let removed = list.remove(index);
+                                            kiwix::cancel(&removed.file);
                                         })
                                     }),
                             )

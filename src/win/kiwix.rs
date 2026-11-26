@@ -39,6 +39,19 @@ static VERSION: AtomicU64 = AtomicU64::new(0);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 /// The kiwix-serve this Oryx started, and the books it serves.
 static SERVER: Mutex<Option<(Child, Vec<String>)>> = Mutex::new(None);
+/// Downloads asked to stop, by the book's path.
+static CANCELLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Stops a book's download, keeping what's done so a later Download goes on from there.
+pub fn cancel(file: &str) {
+    if state().downloads.iter().any(|(p, _, _)| p == file) {
+        CANCELLED.lock().unwrap().push(file.to_string());
+    }
+}
+
+fn cancelled(file: &str) -> bool {
+    CANCELLED.lock().unwrap().iter().any(|p| p == file)
+}
 
 pub fn state() -> State {
     let mut state = STATE.lock().unwrap();
@@ -273,6 +286,8 @@ pub fn search_catalog(query: String, lang: String) {
 /// .part file from an earlier try goes on from where it stopped.
 pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
     let path = to.to_string_lossy().to_string();
+    // Asked again before a stop took effect: it just goes on.
+    CANCELLED.lock().unwrap().retain(|p| *p != path);
     {
         let mut state = STATE.lock().unwrap();
         let state =
@@ -296,6 +311,9 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
             loop {
                 let mut last = Instant::now();
                 let result = http::download_resume(&host, &url_path, &part, |done, total| {
+                    if cancelled(&path) {
+                        return false;
+                    }
                     if last.elapsed() > Duration::from_millis(500) {
                         last = Instant::now();
                         change(|state| {
@@ -307,9 +325,11 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
                             }
                         });
                     }
+                    true
                 });
                 match result {
                     Ok(()) => break,
+                    Err(err) if err == http::STOPPED => return Err(err),
                     Err(err) if tries < 20 && !err.contains("answered 4") => {
                         tries += 1;
                         log::warn!("kiwix: {err}; going on in a moment (try {tries})");
@@ -326,7 +346,9 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
         })();
         change(|state| {
             state.downloads.retain(|(p, _, _)| *p != path);
-            if let Err(err) = &result {
+            if let Err(err) = &result
+                && err != http::STOPPED
+            {
                 state.problem = Some(format!("Couldn't download {title}: {err}"));
             }
         });

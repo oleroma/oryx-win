@@ -160,13 +160,17 @@ pub fn site(host: &str) -> Endpoint {
     Endpoint { secure: true, host: host.to_string(), port: 443, base: String::new() }
 }
 
+/// What `download_resume` says when its `progress` stopped it.
+pub const STOPPED: &str = "stopped";
+
 /// Downloads to a file, going on from where an earlier try stopped when the file is there
-/// already. Reports the bytes done and the whole size when known. Follows redirects.
+/// already. Reports the bytes done and the whole size when known; `progress` returning false
+/// stops it, keeping what's done. Follows redirects.
 pub fn download_resume(
     host: &str,
     path: &str,
     to: &std::path::Path,
-    mut progress: impl FnMut(u64, Option<u64>),
+    mut progress: impl FnMut(u64, Option<u64>) -> bool,
 ) -> Result<(), String> {
     use std::io::Write;
     let have = std::fs::metadata(to).map(|m| m.len()).unwrap_or(0);
@@ -175,6 +179,7 @@ pub fn download_resume(
     let mut done = 0u64;
     let mut total = None;
     let mut failed = None;
+    let mut stopped = false;
     let status = send(&site(host), "GET", path, None, &range, SLOW, |head, bytes| {
         if file.is_none() {
             // 206 goes on from the end of the file; anything else starts it over.
@@ -199,9 +204,13 @@ pub fn download_resume(
             return false;
         }
         done += bytes.len() as u64;
-        progress(done, total);
-        true
+        stopped = !progress(done, total);
+        !stopped
     })?;
+    if stopped {
+        _ = file.map(|mut f| f.flush());
+        return Err(STOPPED.into());
+    }
     if let Some(err) = failed {
         return Err(err);
     }
