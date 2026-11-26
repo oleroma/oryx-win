@@ -1592,12 +1592,7 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
         let menu_view = view.clone();
         // One split pill: + adds a link, the arrow lists every type to add.
         let half = |button: Button| {
-            button
-                .ghost()
-                .small()
-                .rounded(gpui_component::button::ButtonRounded::None)
-                .h_full()
-                .w(px(CELL_WIDTH * 0.75))
+            button.ghost().small().rounded(gpui_component::button::ButtonRounded::None).h_full().w(px(CELL_WIDTH * 0.7))
         };
         let add = h_flex()
             .h(px(CELL_HEIGHT))
@@ -1606,14 +1601,14 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .rounded_full()
             .overflow_hidden()
             .border_1()
-            .border_dashed()
             .border_color(theme.border)
+            .bg(theme.secondary)
             .child(
                 half(Button::new(SharedString::from(format!("add-{row}"))).icon(IconName::Plus))
                     .tooltip("Add a link to this row")
                     .on_click(move |_, _, cx| add_item(&add_view, ItemKind::Link, row, cx)),
             )
-            .child(div().w(px(1.0)).h(px(CELL_HEIGHT * 0.5)).bg(theme.border))
+            .child(div().w(px(1.0)).h(px(CELL_HEIGHT * 0.5)).bg(theme.muted_foreground.opacity(0.4)))
             .child(
                 half(Button::new(SharedString::from(format!("add-kind-{row}"))).icon(IconName::ChevronDown))
                     .tooltip("Add an item of a type")
