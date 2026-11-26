@@ -23,6 +23,8 @@ mod reveal;
 mod scan;
 mod settings_window;
 mod shell;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod store;
 mod suggest;
 mod timers;
@@ -45,6 +47,12 @@ pub fn run() {
     if std::env::args().any(|arg| arg == "--scan") {
         logger::init(&paths::log_dir());
         catalog::scan_process();
+        return;
+    }
+    #[cfg(feature = "snapshot")]
+    if let Some(at) = std::env::args().position(|arg| arg == "--snapshot") {
+        let dir = std::env::args().nth(at + 1).unwrap_or_else(|| "snapshots".into());
+        snapshot::run(std::path::PathBuf::from(dir));
         return;
     }
     let start = if std::env::args().any(|arg| arg == "--quit") {

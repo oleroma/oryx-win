@@ -1847,6 +1847,64 @@ enum Glow {
     Ending(std::time::Instant),
 }
 
+/// The states the snapshot build draws, to check the launcher's look without showing it.
+#[cfg(feature = "snapshot")]
+#[derive(Clone, Copy, Debug)]
+pub enum Scene {
+    Typed,
+    Waiting,
+    Writing,
+    Ending,
+    Reply,
+}
+
+#[cfg(feature = "snapshot")]
+impl Launcher {
+    /// Puts the launcher in a state for a picture: a typed question and an answer at some stage.
+    pub fn stage(&mut self, scene: Scene, window: &mut Window, cx: &mut Context<Self>) {
+        const QUESTION: &str = "why is the sky blue?";
+        const ANSWER: &str = "The sky looks blue because air scatters short, blue wavelengths of \
+            sunlight much more than long, red ones (Rayleigh scattering). At sunset the light \
+            crosses more air, so the blue is scattered away and reds and oranges remain.";
+        self.input.update(cx, |input, cx| input.set_value(QUESTION, window, cx));
+        self.reply = None;
+        let card = |busy: bool, text: &str, done_at: Option<std::time::Instant>| Card {
+            query: QUESTION.into(),
+            passages: Vec::new(),
+            text: text.into(),
+            stale: false,
+            busy,
+            done_at,
+            answering: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            _task: Task::ready(()),
+        };
+        self.card = match scene {
+            Scene::Typed | Scene::Reply => None,
+            Scene::Waiting => Some(card(true, "", None)),
+            Scene::Writing => Some(card(false, &ANSWER[..90], None)),
+            Scene::Ending => Some(card(false, ANSWER, Some(std::time::Instant::now()))),
+        };
+        if let Scene::Reply = scene {
+            self.reply = Some(Reply {
+                question: QUESTION.into(),
+                conversation: String::new(),
+                model: Some("gemma-4-E4B-it-GGUF".into()),
+                text: format!("{ANSWER}\n\n{ANSWER}"),
+                waiting: None,
+                error: None,
+                done: false,
+                done_at: None,
+                sources: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                scroll: ScrollHandle::new(),
+                _task: Task::ready(()),
+            });
+        }
+        cx.notify();
+    }
+}
+
 /// Draws the launcher again once `wait` has passed, so a fading glow ends on time.
 fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     cx.spawn(async move |this, cx| {
