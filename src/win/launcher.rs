@@ -90,8 +90,10 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
-    /// Asked and waiting for the first words: the strip under the input moves meanwhile.
+    /// Asked and waiting for the first words: the glow under the panel shimmers meanwhile.
     busy: bool,
+    /// When it finished, for the glow's fade.
+    done_at: Option<std::time::Instant>,
     answering: bool,
     stop: Arc<AtomicBool>,
     _task: Task<()>,
@@ -124,6 +126,8 @@ struct Reply {
     waiting: Option<String>,
     error: Option<String>,
     done: bool,
+    /// When it finished, for the glow's fade.
+    done_at: Option<std::time::Instant>,
     /// The passages from the offline sources the answer cites as [n]; None when none were searched.
     sources: Option<Vec<oryx_win::kiwix::Passage>>,
     /// Tells the request's thread to stop reading.
@@ -199,6 +203,8 @@ pub struct Launcher {
     chip: Option<String>,
     reply: Option<Reply>,
     card: Option<Card>,
+    /// The text whose card Esc took away, so it doesn't come back for the same text.
+    card_dismissed: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -234,12 +240,14 @@ impl Launcher {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(680.0), px(INPUT_HEIGHT)),
+                size(px(680.0 + reveal::MARGIN * 2.0), px(INPUT_HEIGHT)),
             ))),
             titlebar: None,
             focus: false,
             show: false,
             kind: WindowKind::PopUp,
+            // See-through around the panels, where the glow spreads.
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -320,6 +328,7 @@ impl Launcher {
             chip: None,
             reply: None,
             card: None,
+            card_dismissed: None,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -340,19 +349,34 @@ impl Launcher {
 
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
-        let mut height = INPUT_HEIGHT;
-        if self.reply.is_some() {
-            let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-            if deck_rows > 0 {
-                height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
-            }
-            return (height + REPLY_HEIGHT).min(self.max_height);
+        let answer = self.answer_height();
+        let gap = if answer > 0.0 { ANSWER_GAP + answer } else { 0.0 };
+        (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
+    }
+
+    /// The detached answer panel's height: an Ask item's reply, or the card once it has
+    /// something to show; nothing while the answer is only on its way.
+    fn answer_height(&self) -> f32 {
+        match &self.reply {
+            Some(reply) if !reply.text.is_empty() || reply.error.is_some() => REPLY_HEIGHT,
+            Some(_) => 0.0,
+            None => self.card_height(),
         }
-        let lines = if self.hint.is_some() { 1 } else { self.rows.len() };
+    }
+
+    /// The main panel's height: the input, the deck, and the results.
+    fn panel_height(&self) -> f32 {
+        let mut height = INPUT_HEIGHT;
+        let lines = if self.reply.is_some() {
+            0
+        } else if self.hint.is_some() {
+            1
+        } else {
+            self.rows.len()
+        };
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
-        height += self.card_height();
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
         if deck_rows > 0 {
             height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
@@ -360,7 +384,30 @@ impl Launcher {
         if self.status.is_some() {
             height += STATUS_HEIGHT;
         }
-        height.min(self.max_height)
+        height
+    }
+
+    /// What the glow under the panel shows now.
+    fn glow(&self) -> Glow {
+        let ending = |at: Option<std::time::Instant>| match at {
+            Some(at) if at.elapsed() < GLOW_END => Glow::Ending(at),
+            _ => Glow::Off,
+        };
+        if let Some(reply) = &self.reply {
+            return if !reply.done && reply.text.is_empty() {
+                Glow::Waiting
+            } else if !reply.done {
+                Glow::Writing
+            } else {
+                ending(reply.done_at)
+            };
+        }
+        match &self.card {
+            Some(card) if card.busy => Glow::Waiting,
+            Some(card) if card.done_at.is_none() && !card.text.is_empty() => Glow::Writing,
+            Some(card) if !card.text.is_empty() || !card.passages.is_empty() => ending(card.done_at),
+            _ => Glow::Off,
+        }
     }
 
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
@@ -597,9 +644,10 @@ impl Launcher {
             }
             return;
         }
-        if self.card.as_ref().is_some_and(|card| card.query == query) {
+        if self.card.as_ref().is_some_and(|card| card.query == query) || self.card_dismissed.as_deref() == Some(query) {
             return;
         }
+        self.card_dismissed = None;
         let mut setup = ai::Setup::from(config);
         if mode == "memory" {
             // The model's own knowledge only: no sources needed or searched.
@@ -667,6 +715,7 @@ impl Launcher {
             stale: true,
             // From the pause in typing on, so the glow shows every time.
             busy: true,
+            done_at: None,
             answering,
             stop,
             _task: task,
@@ -695,6 +744,8 @@ impl Launcher {
             }
             CardEvent::Done => {
                 card.busy = false;
+                card.done_at = Some(std::time::Instant::now());
+                redraw_after(GLOW_END, cx);
                 card.answering = false;
                 if card.stale {
                     // Nothing for the new question: the old one's card goes.
@@ -705,14 +756,6 @@ impl Launcher {
         }
         self.fit(window);
         cx.notify();
-    }
-
-    /// Whether an answer is on its way and nothing of it shows yet.
-    fn busy(&self) -> bool {
-        match &self.reply {
-            Some(reply) => !reply.done && reply.text.is_empty(),
-            None => self.card.as_ref().is_some_and(|card| card.busy),
-        }
     }
 
     /// Ctrl+Return: the answer page. A finished answer opens in it; otherwise the typed text is
@@ -792,12 +835,9 @@ impl Launcher {
         });
         div()
             .id("card")
-            .flex_none()
-            .h(px(self.card_height()))
+            .size_full()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(theme.border)
             .px(px(LIST_PADDING))
             .pt(px(LIST_PADDING))
             .when(!card.passages.is_empty(), |this| {
@@ -1087,6 +1127,7 @@ impl Launcher {
             waiting: Some("Asking…".into()),
             error: None,
             done: false,
+            done_at: None,
             sources: None,
             stop,
             scroll: ScrollHandle::new(),
@@ -1120,10 +1161,13 @@ impl Launcher {
                     reply.waiting = None;
                     reply.error = Some(error);
                     reply.done = true;
+                    reply.done_at = Some(std::time::Instant::now());
                 }
                 oryx_win::ai::Piece::Done => {
                     reply.waiting = None;
                     reply.done = true;
+                    reply.done_at = Some(std::time::Instant::now());
+                    redraw_after(GLOW_END, cx);
                     if !reply.text.trim().is_empty() {
                         // Kept, so the answer page can show it and take follow-ups.
                         let sources = reply.sources.clone().unwrap_or_default();
@@ -1187,10 +1231,7 @@ impl Launcher {
         footer.push("Esc closes".into());
         div()
             .id("reply")
-            .border_t_1()
-            .border_color(theme.border)
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex()
             .flex_col()
             .child(
@@ -1448,7 +1489,15 @@ impl Launcher {
 
     /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reply.take().is_some() {
+        // An answer on its way or being written stops first.
+        if let Some(card) = &self.card
+            && card.done_at.is_none()
+        {
+            self.card_dismissed = Some(card.query.clone());
+            self.card = None;
+            self.fit(window);
+            cx.notify();
+        } else if self.reply.take().is_some() {
             self.fit(window);
             cx.notify();
         } else if self.chip.is_some() {
@@ -1581,6 +1630,7 @@ impl Render for Launcher {
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
+        let glow = self.glow();
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -1699,105 +1749,211 @@ impl Render for Launcher {
             .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .bg(theme.background)
+            .pt(px(reveal::MARGIN_TOP))
+            .px(px(reveal::MARGIN))
             .text_color(theme.foreground)
-            .child(
+            .child(panel_with_glow(
                 div()
-                    .h(px(INPUT_HEIGHT))
+                    .id("panel")
                     .flex_none()
+                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM)))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .relative()
-                    .children(chip)
-                    .child(div().flex_1().min_w_0().child(input))
-                    .when(self.busy(), |this| this.child(working_strip(theme.primary))),
-            )
-            // The deck stays right under the input; results come after it.
-            .children(deck)
-            .children(card)
-            .children(reply)
-            .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
-                this.child(
-                    div()
-                        .id("results")
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .px(px(LIST_PADDING))
-                        .py(px(LIST_PADDING))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .children(rows),
-                )
-            })
-            .when_some(self.hint.clone(), |this, hint| {
-                this.child(
-                    div()
-                        .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                )
-            })
-            .when_some(self.status.clone(), |this, status| {
-                this.child(
-                    div()
-                        .h(px(STATUS_HEIGHT))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(status),
-                )
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(PANEL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .h(px(INPUT_HEIGHT))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .children(chip)
+                            .child(div().flex_1().min_w_0().child(input)),
+                    )
+                    // The deck stays right under the input; results come after it.
+                    .children(deck)
+                    .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
+                        this.child(
+                            div()
+                                .id("results")
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .px(px(LIST_PADDING))
+                                .py(px(LIST_PADDING))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children(rows),
+                        )
+                    })
+                    .when_some(self.hint.clone(), |this, hint| {
+                        this.child(
+                            div()
+                                .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                    })
+                    .when_some(self.status.clone(), |this, status| {
+                        this.child(
+                            div()
+                                .h(px(STATUS_HEIGHT))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(status),
+                        )
+                    }),
+                glow,
+            ))
+            .when_some(card.or(reply), |this, answer| {
+                this.child(answer_panel(answer, glow, theme.background, theme.border))
             })
     }
 }
 
-/// A glow that sweeps back and forth along the input's bottom edge while an answer is on its
-/// way: from the pause in typing, through the model loading and thinking, to the first words.
-fn working_strip(color: gpui::Hsla) -> gpui::AnyElement {
-    use gpui::{Animation, AnimationExt, linear_color_stop, linear_gradient, relative};
-    // A comet with soft ends: two halves fading out from a bright middle.
-    let fade_in = linear_gradient(90.0, linear_color_stop(color.opacity(0.0), 0.0), linear_color_stop(color, 1.0));
-    let fade_out = linear_gradient(90.0, linear_color_stop(color, 0.0), linear_color_stop(color.opacity(0.0), 1.0));
-    let comet = div()
-        .absolute()
-        .top_0()
-        .h_full()
-        .w(relative(0.35))
-        .flex()
-        .child(div().flex_1().h_full().bg(fade_in))
-        .child(div().flex_1().h_full().bg(fade_out));
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .h(px(3.0))
-        .overflow_hidden()
-        .bg(color.opacity(0.12))
-        .child(comet.with_animation(
-            "working",
-            Animation::new(Duration::from_millis(1600)).repeat().with_easing(gpui::ease_in_out),
-            |this, t| {
-                // There and back: 0 → 1 → 0, from off the left edge to off the right.
-                let x = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-                this.left(relative(x * 1.35 - 0.35))
+/// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
+const ANSWER_GAP: f32 = 10.0;
+const PANEL_RADIUS: f32 = 12.0;
+/// How long the glow lingers once an answer is written, then fades.
+const GLOW_END: Duration = Duration::from_millis(1600);
+
+/// The glow under the panel: off; a soft white shimmer while the answer is on its way (Esc
+/// stops it); shifting neon colours while the model writes; and a short fade once it's done.
+#[derive(Clone, Copy, PartialEq)]
+enum Glow {
+    Off,
+    Waiting,
+    Writing,
+    Ending(std::time::Instant),
+}
+
+/// Draws the launcher again once `wait` has passed, so a fading glow ends on time.
+fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+/// The glow's light at a moment: shadows spreading below the panel. `t` runs 0 → 1 per loop.
+fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
+    use gpui::{BoxShadow, hsla, point};
+    use std::f32::consts::TAU;
+    let shadow = |color: gpui::Hsla, x: f32, y: f32, blur: f32, spread: f32| BoxShadow {
+        color,
+        offset: point(px(x), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    };
+    // Neon: three hues drifting around the wheel, each flickering a little on its own beat.
+    let neon = |t: f32, strength: f32| {
+        (0..3)
+            .map(|i| {
+                let i = i as f32;
+                let hue = (t + i / 3.0).fract();
+                let shimmer = 0.8 + 0.2 * ((t * 7.0 + i * 1.7) * TAU).sin();
+                let x = (i - 1.0) * 150.0 + 30.0 * ((t + i * 0.3) * TAU).sin();
+                shadow(hsla(hue, 0.95, 0.6, 0.6 * shimmer * strength), x, 16.0, 34.0, -14.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    match glow {
+        Glow::Off => Vec::new(),
+        Glow::Waiting => {
+            // White light breathing, with a cooler grey under it sweeping side to side.
+            let breath = 0.5 - 0.5 * (t * TAU).cos();
+            let sweep = 120.0 * (t * TAU).sin();
+            vec![
+                shadow(hsla(0.0, 0.0, 0.95, 0.18 + 0.3 * breath), 0.0, 12.0, 30.0, -10.0),
+                shadow(hsla(0.6, 0.1, 0.7, 0.12 + 0.18 * breath), sweep, 16.0, 26.0, -12.0),
+            ]
+        }
+        Glow::Writing => neon(t, 1.0),
+        Glow::Ending(at) => {
+            // Holds a moment, then fades out.
+            let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
+            let strength = if gone < 0.3 { 1.0 } else { 1.0 - (gone - 0.3) / 0.7 };
+            neon(t, strength.max(0.0))
+        }
+    }
+}
+
+/// The main panel with its glow drawn below it, moving every frame while it shows.
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow) -> gpui::AnyElement {
+    use gpui::{Animation, AnimationExt};
+    let (id, seconds) = match glow {
+        Glow::Off => return panel.into_any_element(),
+        Glow::Waiting => ("glow-waiting", 1.6),
+        Glow::Writing | Glow::Ending(_) => ("glow-writing", 4.0),
+    };
+    panel
+        .with_animation(id, Animation::new(Duration::from_secs_f32(seconds)).repeat(), move |panel, t| {
+            panel.shadow(glow_shadows(glow, t))
+        })
+        .into_any_element()
+}
+
+/// The answer, in its own panel under the main one. While the model writes, light from the top
+/// edge plays over it in the glow's colours.
+fn answer_panel(content: gpui::AnyElement, glow: Glow, background: gpui::Hsla, border: gpui::Hsla) -> gpui::AnyElement {
+    use gpui::{Animation, AnimationExt, hsla, linear_color_stop, linear_gradient};
+    let lit = matches!(glow, Glow::Writing | Glow::Ending(_));
+    let light = lit.then(|| {
+        div().absolute().top_0().left_0().right_0().h(px(46.0)).with_animation(
+            "answer-light",
+            Animation::new(Duration::from_secs(4)).repeat(),
+            move |this, t| {
+                let strength = match glow {
+                    Glow::Ending(at) => {
+                        let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
+                        if gone < 0.3 { 1.0 } else { (1.0 - (gone - 0.3) / 0.7).max(0.0) }
+                    }
+                    _ => 1.0,
+                };
+                let color = hsla(t, 0.95, 0.6, 0.22 * strength);
+                this.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(color, 0.0),
+                    linear_color_stop(color.opacity(0.0), 1.0),
+                ))
+                .border_t_2()
+                .border_color(hsla(t, 0.95, 0.65, 0.9 * strength))
             },
-        ))
+        )
+    });
+    div()
+        .id("answer-panel")
+        .mt(px(ANSWER_GAP))
+        .flex_1()
+        .min_h_0()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(PANEL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .child(content)
+        .children(light)
         .into_any_element()
 }
 
