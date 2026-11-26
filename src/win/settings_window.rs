@@ -685,6 +685,7 @@ impl SettingsWindow {
             let stopped = download.is_none() && !path.is_file() && kiwix::part_size(path).is_some();
             let resume_source = source.clone();
             let on = source.on;
+            let whole = path.is_file();
             yours.push(
                 SettingItem::new(
                     source.book(),
@@ -728,11 +729,15 @@ impl SettingsWindow {
                                     .label("Remove")
                                     .small()
                                     .ghost()
-                                    .tooltip("Takes it off the list and stops its download; the file stays")
+                                    .tooltip(if whole {
+                                        "Takes it off the list; the file stays"
+                                    } else {
+                                        "Stops the download and deletes the unfinished file"
+                                    })
                                     .on_click(move |_, _, cx| {
                                         edit_sources(cx, |list| {
                                             let removed = list.remove(index);
-                                            kiwix::cancel(&removed.file);
+                                            kiwix::forget(&removed.file);
                                         })
                                     }),
                             )

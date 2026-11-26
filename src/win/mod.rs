@@ -115,6 +115,16 @@ pub fn run() {
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
             // Downloads stopped by the last restart go on.
+            let config = &Store::get(cx).config;
+            let orphans = kiwix::orphans(&kiwix::sources_dir(config), &config.sources());
+            if !orphans.is_empty() {
+                log::info!("kiwix: {} unfinished downloads back on the list", orphans.len());
+                Store::update_config(cx, |config| {
+                    let mut list = config.sources();
+                    list.extend(orphans);
+                    config.set_sources(&list);
+                });
+            }
             kiwix::resume_downloads(&Store::get(cx).config.sources());
             if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
                 open_settings(cx);

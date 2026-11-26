@@ -379,6 +379,48 @@ pub fn part_size(to: &Path) -> Option<u64> {
     std::fs::metadata(part_file(to)).ok().map(|m| m.len())
 }
 
+/// Unfinished downloads in the sources folder that aren't on the list, such as one whose
+/// entry was lost: back on the list, so they go on.
+pub fn orphans(dir: &Path, sources: &[Source]) -> Vec<Source> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<Source> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let book = name.strip_suffix(".part").filter(|b| b.ends_with(".zim"))?;
+            let file = dir.join(book).to_string_lossy().to_string();
+            let listed = sources.iter().any(|s| Path::new(&s.file) == Path::new(&file));
+            (!listed).then(|| Source { file, on: true, url: kiwix::guess_url(book), size: 0 })
+        })
+        .collect();
+    found.sort_by(|a, b| a.file.cmp(&b.file));
+    found
+}
+
+/// Takes a book off for good: stops its download and deletes what's downloaded so far, so it
+/// doesn't come back on the next start. A whole book's file stays.
+pub fn forget(file: &str) {
+    cancel(file);
+    let part = part_file(Path::new(file));
+    let file = file.to_string();
+    std::thread::spawn(move || {
+        // The download stops at its next chunk; then its file can go.
+        for _ in 0..20 {
+            if !state().downloads.iter().any(|(p, _, _)| *p == file) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if part.is_file() {
+            match std::fs::remove_file(&part) {
+                Ok(()) => log::info!("kiwix: deleted {}", part.display()),
+                Err(err) => log::warn!("kiwix: couldn't delete {}: {err}", part.display()),
+            }
+        }
+        VERSION.fetch_add(1, Ordering::SeqCst);
+    });
+}
+
 /// Goes on with the downloads that stopped, such as when Oryx restarted for an update.
 pub fn resume_downloads(sources: &[Source]) {
     for source in sources {
