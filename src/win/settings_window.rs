@@ -1529,26 +1529,6 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
     let theme = cx.theme().clone();
     let rows = deck.rows();
     let row_count = rows.len();
-    let plus = |id: SharedString, title: &'static str, theme: &gpui_component::Theme| {
-        div()
-            .id(id)
-            .w(px(CELL_WIDTH))
-            .h(px(CELL_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .border_1()
-            .border_dashed()
-            .border_color(theme.border)
-            .text_color(theme.muted_foreground)
-            .text_xl()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.secondary))
-            .child("+")
-            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(title).build(window, cx))
-    };
     // While dragging, the dragged item leaves its place and a gap opens where it would land.
     let (dragging, slot) = match view.upgrade() {
         Some(v) if cx.has_active_drag() => (v.read(cx).dragging.clone(), v.read(cx).slot),
@@ -1609,24 +1589,45 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             cells.insert(place.min(count), gap());
         }
         let add_view = view.clone();
-        let add = plus(SharedString::from(format!("add-{row}")), "Add a link to this row", &theme)
-            .on_click(move |_, _, cx| add_item(&add_view, ItemKind::Link, row, cx));
         let menu_view = view.clone();
-        // The other types, picked from a list next to +.
-        let add_kind = Button::new(SharedString::from(format!("add-kind-{row}")))
-            .icon(IconName::ChevronDown)
-            .xsmall()
-            .ghost()
-            .tooltip("Add an item of a type")
-            .dropdown_menu(move |mut menu, _, _| {
-                for kind in ItemKind::ALL {
-                    let view = menu_view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(kind_label(kind)).on_click(move |_, _, cx| add_item(&view, kind, row, cx)),
-                    );
-                }
-                menu
-            });
+        // One split pill: + adds a link, the arrow lists every type to add.
+        let half = |button: Button| {
+            button
+                .ghost()
+                .small()
+                .rounded(gpui_component::button::ButtonRounded::None)
+                .h_full()
+                .w(px(CELL_WIDTH * 0.75))
+        };
+        let add = h_flex()
+            .h(px(CELL_HEIGHT))
+            .flex_none()
+            .items_center()
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .child(
+                half(Button::new(SharedString::from(format!("add-{row}"))).icon(IconName::Plus))
+                    .tooltip("Add a link to this row")
+                    .on_click(move |_, _, cx| add_item(&add_view, ItemKind::Link, row, cx)),
+            )
+            .child(div().w(px(1.0)).h(px(CELL_HEIGHT * 0.5)).bg(theme.border))
+            .child(
+                half(Button::new(SharedString::from(format!("add-kind-{row}"))).icon(IconName::ChevronDown))
+                    .tooltip("Add an item of a type")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for kind in ItemKind::ALL {
+                            let view = menu_view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(kind_label(kind))
+                                    .on_click(move |_, _, cx| add_item(&view, kind, row, cx)),
+                            );
+                        }
+                        menu
+                    }),
+            );
         let empty = deck.items.iter().all(|item| deck.row_of(item) != row);
         let remove_row = (empty && row_count > 1).then(|| {
             Button::new(SharedString::from(format!("remove-row-{row}"))).label("Remove row").xsmall().ghost().on_click(
@@ -1656,7 +1657,6 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .on_drop(move |dragged: &Dragged, _, cx| drop_item(&drop_view, dragged, cx))
             .children(cells)
             .child(add)
-            .child(add_kind)
             .children(remove_row)
     }));
     let add_row = (row_count < deck::MAX_ROWS).then(|| {
