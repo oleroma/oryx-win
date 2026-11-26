@@ -162,6 +162,10 @@ impl AppState {
             // Handled by the event loop.
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::TrayDoubleClick => match Store::get(cx).config.tray_double_click() {
+                "launcher" => shell::send(ShellEvent::Show(Instant::now())),
+                _ => open_settings(cx),
+            },
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(entry) => {
                 for app in &entry.apps {

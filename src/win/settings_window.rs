@@ -267,7 +267,18 @@ impl SettingsWindow {
             ),
         )
         .description("Where Amazon searches go.");
-        SettingPage::new("General").group(SettingGroup::new().items([hotkey, login, shell, amazon]))
+        let tray = SettingItem::new(
+            "Double-click on the tray icon",
+            SettingField::dropdown(
+                options([("settings", "Opens settings"), ("launcher", "Opens the launcher")]),
+                |cx: &App| Store::get(cx).config.tray_double_click().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("trayDoubleClick", if value == "settings" { "" } else { &value }))
+                },
+            ),
+        )
+        .description("A single click always opens the launcher.");
+        SettingPage::new("General").group(SettingGroup::new().items([hotkey, login, tray, shell, amazon]))
     }
 
     fn search_page(&self) -> SettingPage {

@@ -106,6 +106,14 @@ impl Config {
         }
     }
 
+    /// What double-clicking the tray icon opens: "settings" (the default) or "launcher".
+    pub fn tray_double_click(&self) -> &str {
+        match self.root.get("trayDoubleClick").and_then(Value::as_str) {
+            Some("launcher") => "launcher",
+            _ => "settings",
+        }
+    }
+
     /// Whether Oryx starts hidden at login. On by default.
     pub fn autostart(&self) -> bool {
         self.root.get("autostart").and_then(Value::as_bool).unwrap_or(true)
