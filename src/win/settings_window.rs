@@ -1601,8 +1601,8 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .rounded_full()
             .overflow_hidden()
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
+            .border_color(theme.muted_foreground.opacity(0.35))
+            .bg(theme.background)
             .child(
                 half(Button::new(SharedString::from(format!("add-{row}"))).icon(IconName::Plus))
                     .tooltip("Add a link to this row")
