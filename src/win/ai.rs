@@ -281,7 +281,8 @@ pub fn download_model(setup: Setup, name: String) {
     std::thread::spawn(move || {
         set_busy(Some(format!("Asking the server for {}…", short_name(&name))));
         let result = ensure_server(&setup).and_then(|endpoint| {
-            let body = serde_json::json!({ "model": name }).to_string();
+            // Text only: no picture reader (mmproj), which would take more memory and download.
+            let body = serde_json::json!({ "model": name, "sidecars": [] }).to_string();
             let (status, answer) = http::post(&endpoint, &endpoint.path("/models"), &body, QUICK)?;
             match status {
                 200 => Ok(()),

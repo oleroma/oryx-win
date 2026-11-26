@@ -13,29 +13,53 @@ pub const DEFAULT_INSTRUCTION: &str = "Answer the question directly and briefly,
 Lead with the answer, then only the detail that helps. Use short lists when they make it clearer. \
 If you aren't sure, say so rather than guess.";
 
-/// Models offered for download in settings: a llama.cpp Hugging Face name (`user/repo:quant`),
-/// a short description, and roughly how big it is.
+/// Models offered for download in settings, smallest first: a llama.cpp Hugging Face name
+/// (`user/repo:quant`), what it's good for, its download size and the GPU memory it needs.
+/// All run whole on an 8 GB card, the most common size. The memory is for the model at 4 bits
+/// plus Oryx's 16K-token context, rounded up.
 pub struct Starter {
     pub name: &'static str,
     pub label: &'static str,
     pub size: &'static str,
+    pub vram: &'static str,
 }
 
 pub const STARTERS: &[Starter] = &[
     Starter {
+        name: "unsloth/Qwen3.5-2B-GGUF:Q4_K_M",
+        label: "Qwen3.5 2B: tiny and very quick, for short facts",
+        size: "1.3 GB",
+        vram: "2 GB",
+    },
+    Starter {
+        name: "unsloth/gemma-4-E2B-it-GGUF:Q4_K_M",
+        label: "Gemma 4 E2B: small and quick, good with languages",
+        size: "3.1 GB",
+        vram: "4 GB",
+    },
+    Starter {
+        name: "unsloth/Qwen3.5-4B-GGUF:Q4_K_M",
+        label: "Qwen3.5 4B: quick all-rounder, thinks before hard answers",
+        size: "2.7 GB",
+        vram: "4 GB",
+    },
+    Starter {
         name: "unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M",
-        label: "Qwen3 4B Instruct: quick, good all-rounder",
+        label: "Qwen3 4B Instruct: quick, answers straight away",
         size: "2.5 GB",
+        vram: "5 GB",
     },
     Starter {
-        name: "unsloth/gemma-3-4b-it-GGUF:Q4_K_M",
-        label: "Gemma 3 4B: quick, good with languages",
-        size: "2.5 GB",
+        name: "unsloth/gemma-4-E4B-it-GGUF:Q4_K_M",
+        label: "Gemma 4 E4B: smarter, good with languages and writing",
+        size: "5.0 GB",
+        vram: "6 GB",
     },
     Starter {
-        name: "ggml-org/gpt-oss-20b-GGUF",
-        label: "gpt-oss 20B: smarter, needs about 16 GB of GPU or system memory",
-        size: "12 GB",
+        name: "unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
+        label: "Qwen3.5 9B: the smartest that fits 8 GB, a bit slower",
+        size: "5.7 GB",
+        vram: "7 GB",
     },
 ];
 

@@ -495,7 +495,7 @@ impl SettingsWindow {
                             })
                     }),
                 )
-                .description(starter.name),
+                .description(SharedString::from(format!("Needs {} of GPU memory.\n{}", starter.vram, starter.name))),
             );
         }
         let (draft, typed, chosen) = (view.clone(), view.clone(), view.clone());
@@ -564,7 +564,12 @@ impl SettingsWindow {
                     .items([state, llama, server, run, models_dir, load, add]),
             )
             .group(models_group)
-            .group(SettingGroup::new().title("Download a model").items(downloads))
+            .group(
+                SettingGroup::new()
+                    .title("Download a model")
+                    .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
+                    .items(downloads),
+            )
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
