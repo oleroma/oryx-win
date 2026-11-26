@@ -130,6 +130,19 @@ impl DeckItem {
     pub fn takes_text(&self) -> bool {
         self.kind().is_none_or(ItemKind::takes_text)
     }
+
+    /// Ask items: the model this item asks, by the server's name; None follows Settings → AI.
+    pub fn model(&self) -> Option<&str> {
+        self.extra.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        if model.trim().is_empty() {
+            self.extra.remove("model");
+        } else {
+            self.extra.insert("model".into(), Value::from(model.trim()));
+        }
+    }
 }
 
 /// A fresh item id: the label made safe, plus the time, so ids stay readable in the config file.

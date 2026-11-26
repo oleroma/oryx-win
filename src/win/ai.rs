@@ -208,9 +208,13 @@ pub fn preload(setup: Setup) {
     });
 }
 
-/// The model Ask items use: the one picked in settings, else the one the server would take.
-pub fn ask_model(config: &Config) -> Option<String> {
-    config.ai_model().or_else(|| ai::pick_model(&info().models, None).map(|m| m.id.clone()))
+/// The model an Ask item uses: its own, else the one picked in settings, else the one the
+/// server would take.
+pub fn ask_model(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<String> {
+    item.model()
+        .map(String::from)
+        .or_else(|| config.ai_model())
+        .or_else(|| ai::pick_model(&info().models, None).map(|m| m.id.clone()))
 }
 
 /// For an Ask item with the automatic icon: its model maker's website, for the icon, and the
@@ -220,13 +224,13 @@ pub fn ask_badge(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<(&'
     if item.kind() != Some(oryx_win::deck::ItemKind::Ask) || !(item.icon.is_empty() || item.icon == "✨") {
         return None;
     }
-    ai::model_badge(&ask_model(config)?)
+    ai::model_badge(&ask_model(item, config)?)
 }
 
 /// What an Ask item's chip says: "Ask Alibaba Qwen 3.5", its name and the model it asks.
 pub fn chip_label(item: &oryx_win::deck::DeckItem, config: &Config) -> String {
     let title = (item.kind() == Some(oryx_win::deck::ItemKind::Ask))
-        .then(|| ask_model(config))
+        .then(|| ask_model(item, config))
         .flatten()
         .and_then(|model| ai::model_title(&model, config.ai_show_version()));
     match title {

@@ -753,7 +753,10 @@ impl Launcher {
     /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = ai::Setup::from(&Store::get(cx).config);
+        let mut setup = ai::Setup::from(&Store::get(cx).config);
+        if let Some(model) = item.model() {
+            setup.model = Some(model.to_string());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());

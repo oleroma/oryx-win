@@ -11,6 +11,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::{Radio, RadioGroup};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
@@ -740,6 +741,23 @@ impl SettingsWindow {
                     |item, value| item.app = value,
                 ));
             }
+            Some(ItemKind::Ask) => {
+                let models: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "The one from Settings → AI".into()))
+                        .chain(ai::info().models.iter().filter(|m| m.status.usable()).map(|m| {
+                            let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
+                            (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())
+                        }))
+                        .collect();
+                items.push(pick(
+                    view,
+                    "Model",
+                    "Which downloaded model this item asks.",
+                    models,
+                    |item| item.model().unwrap_or_default().to_string(),
+                    |item, value| item.set_model(&value),
+                ));
+            }
             Some(ItemKind::Settings) => {
                 let pages: Vec<(SharedString, SharedString)> =
                     std::iter::once((SharedString::default(), "Settings home".into()))
@@ -898,6 +916,28 @@ fn choose_icon_file(view: &View, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Adds a new item of a type at the end of a row and opens its editor.
+fn add_item(view: &View, kind: ItemKind, row: usize, cx: &mut App) {
+    let mut deck = current_deck(cx);
+    let label = match kind {
+        ItemKind::Link => "New link",
+        ItemKind::App => "New app",
+        ItemKind::Ask => "Ask",
+        other => kind_label(other),
+    };
+    let mut item = DeckItem::new(kind, label);
+    match kind {
+        ItemKind::Link => item.template = "https://www.google.com/search?q={q}".into(),
+        ItemKind::Timer => item.template = "5m".into(),
+        _ => {}
+    }
+    item.row = row;
+    let id = item.id.clone();
+    deck.items.push(item);
+    save_deck(cx, &deck);
+    select(view, Some(id), cx);
 }
 
 /// Asks for the models folder.
@@ -1558,18 +1598,24 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             cells.insert(place.min(count), gap());
         }
         let add_view = view.clone();
-        let add = plus(SharedString::from(format!("add-{row}")), "Add an item to this row", &theme).on_click(
-            move |_, _, cx| {
-                let mut deck = current_deck(cx);
-                let mut item = DeckItem::new(ItemKind::Link, "New link");
-                item.template = "https://www.google.com/search?q={q}".into();
-                item.row = row;
-                let id = item.id.clone();
-                deck.items.push(item);
-                save_deck(cx, &deck);
-                select(&add_view, Some(id), cx);
-            },
-        );
+        let add = plus(SharedString::from(format!("add-{row}")), "Add a link to this row", &theme)
+            .on_click(move |_, _, cx| add_item(&add_view, ItemKind::Link, row, cx));
+        let menu_view = view.clone();
+        // The other types, picked from a list next to +.
+        let add_kind = Button::new(SharedString::from(format!("add-kind-{row}")))
+            .icon(IconName::ChevronDown)
+            .xsmall()
+            .ghost()
+            .tooltip("Add an item of a type")
+            .dropdown_menu(move |mut menu, _, _| {
+                for kind in ItemKind::ALL {
+                    let view = menu_view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(kind_label(kind)).on_click(move |_, _, cx| add_item(&view, kind, row, cx)),
+                    );
+                }
+                menu
+            });
         let empty = deck.items.iter().all(|item| deck.row_of(item) != row);
         let remove_row = (empty && row_count > 1).then(|| {
             Button::new(SharedString::from(format!("remove-row-{row}"))).label("Remove row").xsmall().ghost().on_click(
@@ -1599,6 +1645,7 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             .on_drop(move |dragged: &Dragged, _, cx| drop_item(&drop_view, dragged, cx))
             .children(cells)
             .child(add)
+            .child(add_kind)
             .children(remove_row)
     }));
     let add_row = (row_count < deck::MAX_ROWS).then(|| {
