@@ -29,10 +29,12 @@ pub enum ItemKind {
     Settings,
     /// Starts a screen snip.
     Screenshot,
+    /// Answers the text with the local model; the template is extra instruction for it.
+    Ask,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 9] = [
+    pub const ALL: [ItemKind; 10] = [
         ItemKind::App,
         ItemKind::Terminal,
         ItemKind::Link,
@@ -42,6 +44,7 @@ impl ItemKind {
         ItemKind::Timer,
         ItemKind::Settings,
         ItemKind::Screenshot,
+        ItemKind::Ask,
     ];
 
     /// The name kept in the config file.
@@ -56,6 +59,7 @@ impl ItemKind {
             ItemKind::Timer => "timer",
             ItemKind::Settings => "settings",
             ItemKind::Screenshot => "screenshot",
+            ItemKind::Ask => "ask",
         }
     }
 
@@ -125,6 +129,19 @@ impl DeckItem {
 
     pub fn takes_text(&self) -> bool {
         self.kind().is_none_or(ItemKind::takes_text)
+    }
+
+    /// Ask items: the model this item asks, by the server's name; None follows Settings → AI.
+    pub fn model(&self) -> Option<&str> {
+        self.extra.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        if model.trim().is_empty() {
+            self.extra.remove("model");
+        } else {
+            self.extra.insert("model".into(), Value::from(model.trim()));
+        }
     }
 }
 
@@ -329,7 +346,9 @@ pub fn icon_app(item: &DeckItem) -> Option<&str> {
 
 /// The text drawn when no picture shows: the item's glyph, or its name's first letter.
 pub fn glyph(item: &DeckItem) -> String {
-    if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
+    if item.icon.is_empty() && item.kind() == Some(ItemKind::Ask) {
+        "✨".into()
+    } else if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
         item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
     } else {
         item.icon.clone()

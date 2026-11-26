@@ -1,11 +1,13 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
+mod ai;
 mod assets;
 mod autostart;
 mod catalog;
 mod command;
 mod file_icon;
 mod handoff;
+mod http;
 mod instance;
 mod launch;
 mod launcher;
@@ -109,6 +111,12 @@ pub fn run() {
             .detach();
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
+            if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
+                open_settings(cx);
+            }
+            if Store::get(cx).config.ai_load() == "start" {
+                ai::preload(ai::Setup::from(&Store::get(cx).config));
+            }
             cx.spawn(async move |cx| {
                 while let Some(event) = events.next().await {
                     // Showing is done here, between GPUI updates: the Win32 calls make Windows send
@@ -125,9 +133,11 @@ pub fn run() {
                             app.rescan_if_stale();
                             shown
                         }
-                        // Not while the launcher or the settings window is open; asked again in a few seconds.
+                        // Not while the launcher is open (asked again in a couple of seconds); an
+                        // open settings window opens again in the new Oryx.
                         ShellEvent::Update => {
-                            if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
+                            let settings = cx.update(settings_window::is_open);
+                            if !reveal::is_visible(hwnd) && update::apply(settings) {
                                 cx.update(|cx| app.handle(ShellEvent::Quit, cx));
                             }
                             continue;
@@ -157,6 +167,10 @@ impl AppState {
             // Handled by the event loop.
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::TrayDoubleClick => match Store::get(cx).config.tray_double_click() {
+                "launcher" => shell::send(ShellEvent::Show(Instant::now())),
+                _ => open_settings(cx),
+            },
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(entry) => {
                 for app in &entry.apps {

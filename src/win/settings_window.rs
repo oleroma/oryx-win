@@ -2,7 +2,7 @@
 
 use super::shell::{Shell, ShellEvent};
 use super::store::{self, Store};
-use super::{autostart, paths};
+use super::{ai, autostart, paths};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Global, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds,
@@ -11,6 +11,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::{Radio, RadioGroup};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
@@ -86,6 +87,8 @@ pub struct SettingsWindow {
     remap_note: Option<&'static str>,
     /// The search box of the app checklist that's open; one is open at a time.
     app_search: gpui::Entity<InputState>,
+    /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
+    model_draft: String,
 }
 
 impl SettingsWindow {
@@ -99,7 +102,26 @@ impl SettingsWindow {
             }
         })
         .detach();
+        // The AI page shows the model server as it is: looked at every couple of seconds while open.
+        cx.spawn(async move |this, cx| {
+            let mut seen = ai::version();
+            loop {
+                let setup = cx.update(|cx| ai::Setup::from(&Store::get(cx).config));
+                ai::look(setup);
+                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                if this.upgrade().is_none() {
+                    break;
+                }
+                let now = ai::version();
+                if now != seen {
+                    seen = now;
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            }
+        })
+        .detach();
         SettingsWindow {
+            model_draft: String::new(),
             selected,
             hotkey_draft: Store::get(cx).config.hotkey_text(),
             dragging: None,
@@ -245,7 +267,18 @@ impl SettingsWindow {
             ),
         )
         .description("Where Amazon searches go.");
-        SettingPage::new("General").group(SettingGroup::new().items([hotkey, login, shell, amazon]))
+        let tray = SettingItem::new(
+            "Double-click on the tray icon",
+            SettingField::dropdown(
+                options([("settings", "Opens settings"), ("launcher", "Opens the launcher")]),
+                |cx: &App| Store::get(cx).config.tray_double_click().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("trayDoubleClick", if value == "settings" { "" } else { &value }))
+                },
+            ),
+        )
+        .description("A single click always opens the launcher.");
+        SettingPage::new("General").group(SettingGroup::new().items([hotkey, login, tray, shell, amazon]))
     }
 
     fn search_page(&self) -> SettingPage {
@@ -325,6 +358,239 @@ impl SettingsWindow {
             remaps = remaps.title(note);
         }
         SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(remaps)
+    }
+
+    fn ai_page(&self, view: &View, cx: &App) -> SettingPage {
+        let info = ai::info();
+        let server = SettingItem::new(
+            "Server address",
+            SettingField::input(
+                |cx: &App| Store::get(cx).config.ai_server().into(),
+                |text: SharedString, cx: &mut App| {
+                    let text = if text.trim() == oryx_win::ai::DEFAULT_SERVER { "" } else { text.as_ref() };
+                    save(cx, |config| config.set_text("aiServer", text));
+                },
+            ),
+        )
+        .description(
+            "llama.cpp's llama-server, or Ollama (http://127.0.0.1:11434) or LM Studio (http://127.0.0.1:1234). \
+             Other apps can use the same server: in Zed, add an OpenAI-compatible provider with this address and /v1 after it.",
+        );
+        let running = match info.running {
+            Some(true) => "Running: models load when a question needs them.",
+            Some(false) => "Not running. Oryx starts llama-server with the first question.",
+            None => "Looking…",
+        };
+        let state = SettingItem::new(
+            "Server",
+            SettingField::render(move |_, _, _| {
+                let start = Button::new("ai-start").label("Start now").small().outline().on_click(|_, _, cx| {
+                    let setup = ai::Setup::from(&Store::get(cx).config);
+                    std::thread::spawn(move || {
+                        if let Err(err) = ai::ensure_server(&setup) {
+                            log::warn!("ai: {err}");
+                        }
+                        ai::look(setup);
+                    });
+                });
+                h_flex().gap_2().when(ai::info().running == Some(false), |row| row.child(start))
+            }),
+        )
+        .description(running);
+        let llama_text = match (&info.busy, &info.llama) {
+            (Some(busy), _) => busy.clone(),
+            (None, Some(version)) => format!("Oryx has llama.cpp {version}. Update gets the newest: the CUDA build on an NVIDIA card, else the Vulkan one for any GPU."),
+            (None, None) => {
+                "Oryx downloads llama.cpp from its GitHub releases: the CUDA build on an NVIDIA card (about 620 MB with its runtime), else the Vulkan one (about 40 MB). One on your PATH works too.".into()
+            }
+        };
+        let has_llama = info.llama.is_some();
+        let llama = SettingItem::new(
+            "llama.cpp",
+            SettingField::render(move |_, _, _| {
+                button_item("ai-llama", if has_llama { "Update llama.cpp" } else { "Get llama.cpp" }, |cx| {
+                    ai::install_llama(ai::Setup::from(&Store::get(cx).config))
+                })
+            }),
+        )
+        .description(SharedString::from(llama_text));
+        let folder = ai::Setup::from(&Store::get(cx).config).models_dir.display().to_string();
+        let models_dir = SettingItem::new(
+            "Models folder",
+            SettingField::render(|_, _, _| {
+                h_flex()
+                    .gap_2()
+                    .child(button_item("ai-folder", "Choose folder", choose_models_dir))
+                    .child(button_item("ai-open-folder", "Open", |cx| {
+                        let dir = ai::Setup::from(&Store::get(cx).config).models_dir;
+                        _ = std::fs::create_dir_all(&dir);
+                        super::open_path(&dir);
+                    }))
+            }),
+        )
+        .description(SharedString::from(format!(
+            "{folder}\nDownloads go here, and llama-server serves every model in it. Restart the server after changing it."
+        )));
+        let run = switch(
+            "Start llama-server",
+            "When nothing answers at a local address, Oryx starts its llama-server, which stays on for other apps.",
+            Config::ai_run_server,
+            "aiRunServer",
+        );
+        let load = SettingItem::new(
+            "Load the model",
+            SettingField::dropdown(
+                options([
+                    ("ask", "With the first question"),
+                    ("show", "When the launcher opens"),
+                    ("start", "When Oryx starts"),
+                ]),
+                |cx: &App| Store::get(cx).config.ai_load().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("aiLoad", if value == "ask" { "" } else { &value }));
+                },
+            ),
+        )
+        .description("Loading first makes the first answer quicker; a loaded model holds GPU memory.");
+        let show_version = switch(
+            "Model version on Ask",
+            "A picked Ask item says which model it asks, like \"Ask Alibaba Qwen 3.5\"; off leaves out the version.",
+            Config::ai_show_version,
+            "aiShowVersion",
+        );
+
+        let mut models = Vec::new();
+        if info.models.is_empty() {
+            let text = if info.running == Some(true) {
+                "The server has no models yet: download one below."
+            } else {
+                "Models show here while the server runs."
+            };
+            models.push(SettingItem::render(move |_, _, cx| {
+                div().text_sm().text_color(cx.theme().muted_foreground).child(text)
+            }));
+        }
+        for (index, model) in info.models.iter().enumerate() {
+            let id = model.id.clone();
+            let usable = model.status.usable();
+            models.push(
+                SettingItem::new(
+                    ai::short_name(&model.id),
+                    SettingField::render(move |_, _, cx| {
+                        let picked = Store::get(cx).config.ai_model();
+                        let id = id.clone();
+                        let current = picked.as_deref() == Some(id.as_str());
+                        Button::new(("ai-use", index))
+                            .label(if current { "Answers questions" } else { "Use" })
+                            .small()
+                            .when(current, |b| b.primary())
+                            .when(!current, |b| b.outline())
+                            .disabled(!usable)
+                            .on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                save(cx, |config| config.set_text("aiModel", &id));
+                            })
+                    }),
+                )
+                .description(SharedString::from(match model.memory() {
+                    Some(memory) => format!("Needs {memory} of GPU memory · {}\n{}", model.status.label(), model.id),
+                    None => format!("{}\n{}", model.status.label(), model.id),
+                })),
+            );
+        }
+        let mut downloads = Vec::new();
+        for (index, starter) in oryx_win::ai::STARTERS.iter().enumerate() {
+            if info.models.iter().any(|m| m.id == starter.name) {
+                continue;
+            }
+            downloads.push(
+                SettingItem::new(
+                    starter.label,
+                    SettingField::render(move |_, _, _| {
+                        Button::new(("ai-get", index))
+                            .label(format!("Download {} · needs {} GPU", starter.size, starter.vram))
+                            .small()
+                            .outline()
+                            .on_click(move |_, _, cx| {
+                                ai::download_model(ai::Setup::from(&Store::get(cx).config), starter.name.to_string())
+                            })
+                    }),
+                )
+                .description(SharedString::from(format!("Needs {} of GPU memory\n{}", starter.vram, starter.name))),
+            );
+        }
+        let (draft, typed, chosen) = (view.clone(), view.clone(), view.clone());
+        downloads.push(
+            SettingItem::new(
+                "Another model",
+                SettingField::input(
+                    move |cx: &App| draft.upgrade().map(|v| v.read(cx).model_draft.clone().into()).unwrap_or_default(),
+                    move |text: SharedString, cx: &mut App| {
+                        if let Some(view) = typed.upgrade() {
+                            view.update(cx, |view, _| view.model_draft = text.trim().to_string());
+                        }
+                    },
+                ),
+            )
+            .description("A Hugging Face GGUF name like unsloth/Qwen3-8B-GGUF:Q4_K_M, then Download."),
+        );
+        downloads.push(SettingItem::render(move |_, _, _| {
+            let chosen = chosen.clone();
+            Button::new("ai-get-other").label("Download").small().outline().on_click(move |_, _, cx| {
+                let Some(name) = chosen.upgrade().map(|v| v.read(cx).model_draft.clone()) else { return };
+                if !name.is_empty() {
+                    ai::download_model(ai::Setup::from(&Store::get(cx).config), name);
+                }
+            })
+        }));
+        let mut models_group = SettingGroup::new().title("Models").items(models);
+        if let Some(problem) = info.problem.clone() {
+            models_group = models_group.description(problem);
+        }
+
+        let instruction_on = switch(
+            "Instruction",
+            "Told to the model before every question. Off sends just the question.",
+            Config::ai_instruction_on,
+            "aiInstructionOn",
+        );
+        let instruction = SettingItem::new(
+            "Instruction text",
+            SettingField::input(
+                |cx: &App| Store::get(cx).config.ai_instruction_text().into(),
+                |text: SharedString, cx: &mut App| {
+                    let text = if text.trim() == oryx_win::ai::DEFAULT_INSTRUCTION { "" } else { text.as_ref() };
+                    save(cx, |config| config.set_text("aiInstruction", text));
+                },
+            ),
+        )
+        .description("Empty goes back to the default.");
+        let add = SettingItem::render(|_, _, cx| {
+            let on_deck = current_deck(cx).items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
+            button_item("ai-add-ask", "Add Ask to the deck", |cx| {
+                let mut deck = current_deck(cx);
+                // The automatic icon: the model maker's, with its version.
+                deck.items.push(DeckItem::new(ItemKind::Ask, "Ask"));
+                save_deck(cx, &deck);
+            })
+            .disabled(on_deck)
+        });
+        SettingPage::new("AI")
+            .group(
+                SettingGroup::new()
+                    .description(
+                        "Answers from a model on this PC. Type a question, then click the Ask item on the deck (or Tab to it).",
+                    )
+                    .items([state, llama, server, run, models_dir, load, show_version, add]),
+            )
+            .group(models_group)
+            .group(
+                SettingGroup::new()
+                    .title("Download a model")
+                    .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
+                    .items(downloads),
+            )
+            .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
     fn look_page(&self) -> SettingPage {
@@ -484,6 +750,23 @@ impl SettingsWindow {
                     options(shells),
                     |item| item.app.clone(),
                     |item, value| item.app = value,
+                ));
+            }
+            Some(ItemKind::Ask) => {
+                let models: Vec<(SharedString, SharedString)> =
+                    std::iter::once((SharedString::default(), "The one from Settings → AI".into()))
+                        .chain(ai::info().models.iter().filter(|m| m.status.usable()).map(|m| {
+                            let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
+                            (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())
+                        }))
+                        .collect();
+                items.push(pick(
+                    view,
+                    "Model",
+                    "Which downloaded model this item asks.",
+                    models,
+                    |item| item.model().unwrap_or_default().to_string(),
+                    |item, value| item.set_model(&value),
                 ));
             }
             Some(ItemKind::Settings) => {
@@ -646,6 +929,44 @@ fn choose_icon_file(view: &View, cx: &mut App) {
     .detach();
 }
 
+/// Adds a new item of a type at the end of a row and opens its editor.
+fn add_item(view: &View, kind: ItemKind, row: usize, cx: &mut App) {
+    let mut deck = current_deck(cx);
+    let label = match kind {
+        ItemKind::Link => "New link",
+        ItemKind::App => "New app",
+        ItemKind::Ask => "Ask",
+        other => kind_label(other),
+    };
+    let mut item = DeckItem::new(kind, label);
+    match kind {
+        ItemKind::Link => item.template = "https://www.google.com/search?q={q}".into(),
+        ItemKind::Timer => item.template = "5m".into(),
+        _ => {}
+    }
+    item.row = row;
+    let id = item.id.clone();
+    deck.items.push(item);
+    save_deck(cx, &deck);
+    select(view, Some(id), cx);
+}
+
+/// Asks for the models folder.
+fn choose_models_dir(cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Keep models here".into()),
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = picked.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        cx.update(|cx| save(cx, |config| config.set_text("aiModelsDir", &path.to_string_lossy())));
+    })
+    .detach();
+}
+
 /// Saves a copy of the settings file where the user picks, then shows it in Explorer.
 fn export_settings(cx: &mut App) {
     let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(paths::config_dir);
@@ -685,6 +1006,7 @@ fn kind_label(kind: ItemKind) -> &'static str {
         ItemKind::Timer => "Timer",
         ItemKind::Settings => "Settings page",
         ItemKind::Screenshot => "Screenshot",
+        ItemKind::Ask => "Ask the model",
     }
 }
 
@@ -700,6 +1022,10 @@ fn template_help(kind: ItemKind) -> Option<(&'static str, &'static str)> {
         ItemKind::Text => ("Saved text", "Typed text is added to it, or goes where {q} is."),
         ItemKind::Timer => ("Length", "Used when nothing is typed, like 5m or 1h30m."),
         ItemKind::Terminal => ("Command", "Runs with the typed text added, or where {q} is. Empty runs what's typed."),
+        ItemKind::Ask => (
+            "Extra instruction",
+            "Optional: added to the instruction from AI for this item, like \"Answer in Italian.\"",
+        ),
         ItemKind::Settings | ItemKind::Screenshot => return None,
     })
 }
@@ -1125,7 +1451,15 @@ fn item_icon(item: &DeckItem, cx: &App) -> gpui::AnyElement {
     if let Some(image) = deck::site_host(item).and_then(|host| store.site_icons.get(&host)) {
         return tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element();
     }
-    glyph_icon(&deck::glyph(item), cx.theme())
+    let badge = ai::ask_badge(item, &store.config);
+    let face = match badge.as_ref().and_then(|(host, _)| store.site_icons.get(*host)) {
+        Some(image) => tile.child(gpui::img(image.clone()).size(px(CELL_ICON * 0.6))).into_any_element(),
+        None => glyph_icon(&deck::glyph(item), cx.theme()),
+    };
+    match badge {
+        Some((_, version)) if !version.is_empty() => super::launcher::badged(face, version, CELL_ICON, cx),
+        _ => face,
+    }
 }
 
 /// The rounded square every deck icon sits on.
@@ -1195,26 +1529,6 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
     let theme = cx.theme().clone();
     let rows = deck.rows();
     let row_count = rows.len();
-    let plus = |id: SharedString, title: &'static str, theme: &gpui_component::Theme| {
-        div()
-            .id(id)
-            .w(px(CELL_WIDTH))
-            .h(px(CELL_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .border_1()
-            .border_dashed()
-            .border_color(theme.border)
-            .text_color(theme.muted_foreground)
-            .text_xl()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.secondary))
-            .child("+")
-            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(title).build(window, cx))
-    };
     // While dragging, the dragged item leaves its place and a gap opens where it would land.
     let (dragging, slot) = match view.upgrade() {
         Some(v) if cx.has_active_drag() => (v.read(cx).dragging.clone(), v.read(cx).slot),
@@ -1275,18 +1589,40 @@ fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
             cells.insert(place.min(count), gap());
         }
         let add_view = view.clone();
-        let add = plus(SharedString::from(format!("add-{row}")), "Add an item to this row", &theme).on_click(
-            move |_, _, cx| {
-                let mut deck = current_deck(cx);
-                let mut item = DeckItem::new(ItemKind::Link, "New link");
-                item.template = "https://www.google.com/search?q={q}".into();
-                item.row = row;
-                let id = item.id.clone();
-                deck.items.push(item);
-                save_deck(cx, &deck);
-                select(&add_view, Some(id), cx);
-            },
-        );
+        let menu_view = view.clone();
+        // One split pill: + adds a link, the arrow lists every type to add.
+        let half = |button: Button| {
+            button.ghost().small().rounded(gpui_component::button::ButtonRounded::None).h_full().w(px(28.0))
+        };
+        let add = h_flex()
+            .h(px(30.0))
+            .flex_none()
+            .items_center()
+            .rounded_full()
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.muted_foreground.opacity(0.35))
+            .bg(theme.background)
+            .child(
+                half(Button::new(SharedString::from(format!("add-{row}"))).icon(IconName::Plus))
+                    .tooltip("Add a link to this row")
+                    .on_click(move |_, _, cx| add_item(&add_view, ItemKind::Link, row, cx)),
+            )
+            .child(div().w(px(1.0)).h(px(16.0)).bg(theme.muted_foreground.opacity(0.4)))
+            .child(
+                half(Button::new(SharedString::from(format!("add-kind-{row}"))).icon(IconName::ChevronDown))
+                    .tooltip("Add an item of a type")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for kind in ItemKind::ALL {
+                            let view = menu_view.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(kind_label(kind))
+                                    .on_click(move |_, _, cx| add_item(&view, kind, row, cx)),
+                            );
+                        }
+                        menu
+                    }),
+            );
         let empty = deck.items.iter().all(|item| deck.row_of(item) != row);
         let remove_row = (empty && row_count > 1).then(|| {
             Button::new(SharedString::from(format!("remove-row-{row}"))).label("Remove row").xsmall().ghost().on_click(
@@ -1351,6 +1687,7 @@ impl Render for SettingsWindow {
             self.general_page(&view),
             self.search_page(),
             self.keyboard_page(&view),
+            self.ai_page(&view, cx),
             self.look_page(),
             self.files_page(),
         ];

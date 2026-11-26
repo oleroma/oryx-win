@@ -2,8 +2,9 @@
 //! install hook, which never stops or starts Oryx) is swapped in and started, and this Oryx
 //! quits. See `oryx_win::update` for the file side.
 //!
-//! A thread looks for the file every few seconds and tells the app. The app waits while the
-//! launcher or the settings window is open, so an update never interrupts typing. The new
+//! A thread looks for the file every couple of seconds and tells the app. The app waits while
+//! the launcher is open, so an update never interrupts typing; an open settings window is
+//! opened again by the new Oryx. The new
 //! Oryx starts hidden with `--after <pid>` and waits for this one to quit before it takes over.
 
 use super::shell::{self, ShellEvent};
@@ -15,7 +16,9 @@ use std::time::Duration;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-const TICK: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_secs(2);
+/// Passed to the new build when the settings window was open, so it opens it again.
+pub const SETTINGS_ARG: &str = "--settings";
 /// Passed to the new build with this process's id.
 pub const AFTER_ARG: &str = "--after";
 
@@ -51,7 +54,7 @@ pub fn start() {
 }
 
 /// Swaps the waiting build in and starts it. True when it runs, and this Oryx should quit now.
-pub fn apply() -> bool {
+pub fn apply(reopen_settings: bool) -> bool {
     let Some(exe) = EXE.get() else { return false };
     let Some(stamp) = update::waiting(exe) else { return false };
     let fail = |what: String| {
@@ -63,7 +66,7 @@ pub fn apply() -> bool {
         Ok(old) => old,
         Err(err) => return fail(format!("couldn't move the new build into place: {err}")),
     };
-    match spawn(exe) {
+    match spawn(exe, reopen_settings) {
         Ok(()) => {
             log::info!("update: new build started, quitting");
             true
@@ -81,11 +84,12 @@ pub fn apply() -> bool {
 
 /// Starts `exe` hidden, waiting for this process to quit. Started directly rather than through
 /// the shell, and with no handles of ours, so it runs just like this Oryx did.
-fn spawn(exe: &Path) -> std::io::Result<()> {
+fn spawn(exe: &Path, reopen_settings: bool) -> std::io::Result<()> {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     std::process::Command::new(exe)
         .args(["--hidden", AFTER_ARG, &std::process::id().to_string()])
+        .args(reopen_settings.then_some(SETTINGS_ARG))
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .stdin(std::process::Stdio::null())

@@ -26,6 +26,8 @@ pub enum ShellEvent {
     /// Tray click, tray "Open", or a second instance started by the user.
     Show(Instant),
     OpenSettings,
+    /// The tray icon was double-clicked: open what the settings say.
+    TrayDoubleClick,
     Rescan,
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
@@ -51,6 +53,9 @@ const WM_APP_SHARE: u32 = WM_APP + 4;
 /// Registers the hotkey in `NEW_HOTKEY` in place of the current one.
 const WM_APP_HOTKEY: u32 = WM_APP + 5;
 static NEW_HOTKEY: std::sync::Mutex<Option<Hotkey>> = std::sync::Mutex::new(None);
+/// When the tray icon was last double-clicked; the click that ends a double-click doesn't also
+/// count as a click.
+static TRAY_DOUBLE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
@@ -382,7 +387,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (wparam.0 & 0xFFFF) as i16 as i32;
             let y = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             match event {
-                NIN_SELECT | NIN_KEYSELECT => send(ShellEvent::Show(Instant::now())),
+                NIN_SELECT | NIN_KEYSELECT => {
+                    let after_double = TRAY_DOUBLE.lock().unwrap().is_some_and(|at| at.elapsed().as_millis() < 700);
+                    if !after_double {
+                        send(ShellEvent::Show(Instant::now()));
+                    }
+                }
+                WM_LBUTTONDBLCLK => {
+                    *TRAY_DOUBLE.lock().unwrap() = Some(Instant::now());
+                    send(ShellEvent::TrayDoubleClick);
+                }
                 WM_CONTEXTMENU => show_menu(hwnd, x, y),
                 _ => {}
             }
