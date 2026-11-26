@@ -86,6 +86,8 @@ struct Reply {
     waiting: Option<String>,
     error: Option<String>,
     done: bool,
+    /// The passages from the offline sources the answer cites as [n]; None when none were searched.
+    sources: Option<Vec<oryx_win::kiwix::Passage>>,
     /// Tells the request's thread to stop reading.
     stop: Arc<AtomicBool>,
     scroll: ScrollHandle,
@@ -783,6 +785,7 @@ impl Launcher {
             waiting: Some("Asking…".into()),
             error: None,
             done: false,
+            sources: None,
             stop,
             scroll: ScrollHandle::new(),
             _task: task,
@@ -799,6 +802,7 @@ impl Launcher {
         match event {
             ai::Event::Waiting(text) => reply.waiting = Some(text),
             ai::Event::Model(id) => reply.model = Some(ai::short_name(&id)),
+            ai::Event::Sources(passages) => reply.sources = Some(passages),
             ai::Event::Piece(ai_piece) => match ai_piece {
                 oryx_win::ai::Piece::Text(text) => {
                     reply.waiting = None;
@@ -831,13 +835,34 @@ impl Launcher {
         } else if reply.text.is_empty() {
             div().text_color(theme.muted_foreground).child(reply.waiting.clone().unwrap_or_default()).into_any_element()
         } else {
-            TextView::markdown("reply-text", reply.text.clone()).selectable(true).stream_fade(true).into_any_element()
+            let passages = reply.sources.as_deref().unwrap_or_default();
+            let mut text = oryx_win::kiwix::link_citations(&reply.text, passages);
+            if reply.done && !passages.is_empty() {
+                // The sources the answer cites, or all of them when it cites none; each opens its article.
+                let cited = oryx_win::kiwix::citations(&reply.text);
+                let shown: Vec<usize> = if cited.iter().any(|&n| n <= passages.len()) {
+                    cited.into_iter().filter(|&n| n >= 1 && n <= passages.len()).collect()
+                } else {
+                    (1..=passages.len()).collect()
+                };
+                text.push_str("\n\n---\n");
+                for n in shown {
+                    let passage = &passages[n - 1];
+                    let url = passage.url.replace(' ', "%20").replace(')', "%29");
+                    text.push_str(&format!("\n\\[{n}\\] [{}]({url}) · {}  ", passage.title, passage.book));
+                }
+            }
+            TextView::markdown("reply-text", text).selectable(true).stream_fade(true).into_any_element()
         };
         let mut footer = Vec::new();
         if let Some(model) = &reply.model {
             footer.push(model.clone());
         }
-        footer.push("From the model's own knowledge, unchecked".into());
+        footer.push(match reply.sources.as_deref() {
+            Some([]) => "Not in your sources: from the model's own knowledge, unchecked".to_string(),
+            Some(_) => "From your offline sources".to_string(),
+            None => "From the model's own knowledge, unchecked".to_string(),
+        });
         if reply.done && reply.error.is_none() {
             footer.push("Return copies".into());
         }

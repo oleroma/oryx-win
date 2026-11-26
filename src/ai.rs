@@ -16,7 +16,7 @@ If you aren't sure, say so rather than guess.";
 /// Models offered for download in settings, smallest first: a llama.cpp Hugging Face name
 /// (`user/repo:quant`), what it's good for, its download size and the GPU memory it needs.
 /// All run whole on an 8 GB card, the most common size. The memory is for the model at 4 bits
-/// plus Oryx's 16K-token context, rounded up.
+/// plus Oryx's 32K-token context, rounded up.
 pub struct Starter {
     pub name: &'static str,
     pub label: &'static str,
