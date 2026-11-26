@@ -260,7 +260,9 @@ impl Launcher {
         let handle = cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| Launcher::new(cached_apps, cached_icons, window, cx));
             launcher = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
+            // The component root paints the theme's background over the whole window; the
+            // launcher's window is see-through around its panels, so it paints none.
+            cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
         })?;
         Ok((handle, launcher.expect("the window builds its view")))
     }
