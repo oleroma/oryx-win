@@ -156,22 +156,6 @@ pub fn ease(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Faint black-and-white noise, `size` pixels square, as BGRA: laid over the glow, it breaks the
-/// steps of its 8-bit gradients into grain too fine to see, so they show no bands.
-pub fn dither(size: u32) -> Vec<u8> {
-    // A fixed xorshift, so the grain is the same every time.
-    let mut state: u32 = 0x9e37_79b9;
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    for _ in 0..size * size {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let v = if state & 1 == 0 { 0 } else { 255 };
-        out.extend_from_slice(&[v, v, v, 3]);
-    }
-    out
-}
-
 fn dim(mut layer: Layer, by: f32) -> Layer {
     layer.color[3] *= by.clamp(0.0, 1.0);
     layer
@@ -290,6 +274,5 @@ mod tests {
         let (a, b) = (glow(Light::Waiting, 0.0), glow(Light::Writing, 0.0));
         let n = a.len() + b.len();
         assert_eq!(blend(a, b, 0.5).len(), n);
-        assert_eq!(dither(4).len(), 64);
     }
 }

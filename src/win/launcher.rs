@@ -2048,15 +2048,14 @@ impl GlowFrame {
         }
     }
 
-    /// The light as shapes to draw behind the panel, each blurred, with fine grain over them so
-    /// their gradients show no bands.
+    /// The light as shapes to draw behind the panel, each blurred.
     fn lights(self) -> Vec<gpui::AnyElement> {
         use oryx_win::glow::Place;
         let layers = self.layers();
         if layers.is_empty() {
             return Vec::new();
         }
-        let mut out: Vec<gpui::AnyElement> = layers
+        layers
             .into_iter()
             .map(|l| {
                 let light = div().absolute().rounded(px(l.radius)).shadow(vec![gpui::BoxShadow {
@@ -2074,35 +2073,12 @@ impl GlowFrame {
                 }
                 .into_any_element()
             })
-            .collect();
-        out.push(
-            div()
-                .absolute()
-                .left(px(-reveal::MARGIN))
-                .right(px(-reveal::MARGIN))
-                .top(px(-reveal::MARGIN_TOP))
-                .bottom(px(-reveal::MARGIN_BOTTOM))
-                .child(img(dither_image()).size_full().object_fit(gpui::ObjectFit::Fill))
-                .into_any_element(),
-        );
-        out
+            .collect()
     }
 
     fn off(self) -> GlowFrame {
         GlowFrame { now: Glow::Off, was: Glow::Off, ..self }
     }
-}
-
-/// The grain laid over the glow, made once.
-fn dither_image() -> Arc<RenderImage> {
-    static IMAGE: std::sync::OnceLock<Arc<RenderImage>> = std::sync::OnceLock::new();
-    IMAGE
-        .get_or_init(|| {
-            const SIZE: u32 = 1024;
-            let buffer = image::RgbaImage::from_raw(SIZE, SIZE, oryx_win::glow::dither(SIZE)).unwrap_or_default();
-            Arc::new(RenderImage::new([image::Frame::new(buffer)]))
-        })
-        .clone()
 }
 
 /// The main panel with its glow drawn behind it, as it is at this frame.
