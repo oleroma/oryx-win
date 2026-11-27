@@ -1041,6 +1041,14 @@ impl SettingsWindow {
                         deck::apply_web_preset(item, &value);
                     },
                 ));
+                items.push(pick(
+                    view,
+                    "Opens",
+                    "In the answer popup: a light page to look through under the launcher, and what you click there opens in the browser. Return on the page opens it in the browser too.",
+                    options([("", "In the browser"), ("popup", "In the answer popup first")]),
+                    |item| if item.popup() { "popup".into() } else { String::new() },
+                    |item, value| item.set_popup(value == "popup"),
+                ));
             }
             Some(ItemKind::Text) => {
                 items.push(pick(

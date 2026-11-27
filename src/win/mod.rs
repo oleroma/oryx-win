@@ -16,6 +16,7 @@ mod launch;
 mod launcher;
 mod logger;
 mod open_app;
+mod page;
 mod paths;
 mod rates;
 mod remapper;

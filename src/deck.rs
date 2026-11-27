@@ -144,6 +144,19 @@ impl DeckItem {
         }
     }
 
+    /// Link items: whether the page shows in the answer popup first, instead of the browser.
+    pub fn popup(&self) -> bool {
+        self.extra.get("popup").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    pub fn set_popup(&mut self, on: bool) {
+        if on {
+            self.extra.insert("popup".into(), Value::Bool(true));
+        } else {
+            self.extra.remove("popup");
+        }
+    }
+
     /// Ask items: how this item uses the sources. "on" searches them and may still answer from
     /// the model's own knowledge, "only" answers only from them, "off" asks the model alone, and
     /// "" follows Settings → Sources.

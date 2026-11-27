@@ -185,7 +185,7 @@ pub fn flavour_label(flavour: &str) -> &'static str {
 }
 
 /// A passage from a source article, numbered in the answer as [n].
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Passage {
     /// The book's title, such as "Wikipedia".
     pub book: String,
@@ -193,6 +193,9 @@ pub struct Passage {
     /// Where the article opens: the real site when known, else the local server.
     pub url: String,
     pub text: String,
+    /// The article on the local server, with its pictures, for the page view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local: String,
 }
 
 /// The real web page for an article of a known site, so a source opens the live article.
@@ -663,12 +666,14 @@ mod tests {
                 title: "Ray Charles".into(),
                 url: "https://en.wikipedia.org/wiki/Ray_Charles".into(),
                 text: String::new(),
+                local: String::new(),
             },
             Passage {
                 book: "Wikipedia".into(),
                 title: "Soul".into(),
                 url: "http://127.0.0.1:8095/content/x/Soul (music)".into(),
                 text: String::new(),
+                local: String::new(),
             },
         ];
         let answer = "He was blind by seven [1]. Soul music [2][1] came later [3]. See [note].";

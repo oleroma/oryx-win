@@ -212,6 +212,7 @@ mod tests {
             title: "Ray Charles".into(),
             url: "https://en.wikipedia.org/wiki/Ray_Charles".into(),
             text: String::new(),
+            local: String::new(),
         }];
         let c = Conversation {
             id: "1".into(),

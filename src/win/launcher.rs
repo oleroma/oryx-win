@@ -75,6 +75,10 @@ const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The most room an answer takes under the deck, in DIPs.
 const REPLY_HEIGHT: f32 = 420.0;
+/// The page view's panel height, in DIPs, when the window has room.
+const PAGE_HEIGHT: f32 = 560.0;
+/// Room between the page view and its panel's edge: its border.
+const PAGE_INSET: f32 = 1.0;
 /// The room the answer card's passages take, and its answer, in DIPs.
 const CARD_SOURCES_HEIGHT: f32 = 132.0;
 const CARD_ANSWER_HEIGHT: f32 = 150.0;
@@ -193,6 +197,12 @@ pub struct Launcher {
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
+    /// A page shown in the answer popup, and the text it was opened for: typing something else
+    /// closes it.
+    page: Option<(super::page::Page, String)>,
+    page_task: Option<Task<()>>,
+    /// Asks from the answer's source links to show an article in the page view.
+    page_requests: futures::channel::mpsc::UnboundedSender<String>,
     scroll: ScrollHandle,
     deck: Deck,
     /// One per deck row that has items, so each row scrolls sideways on its own.
@@ -304,6 +314,15 @@ impl Launcher {
             }),
             cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
         ];
+        let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = page_asked.next().await {
+                if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let loaded = cached_apps.is_some();
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
         let mut this = Launcher {
@@ -333,6 +352,9 @@ impl Launcher {
             status: None,
             status_timer: None,
             max_height: 600.0,
+            page: None,
+            page_task: None,
+            page_requests,
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scrolls: Vec::new(),
@@ -376,6 +398,9 @@ impl Launcher {
     /// The detached answer panel's height: an Ask item's reply, or the card once it has
     /// something to show; nothing while the answer is only on its way.
     fn answer_height(&self) -> f32 {
+        if self.page.is_some() {
+            return PAGE_HEIGHT;
+        }
         match &self.reply {
             Some(reply) if !reply.text.is_empty() || reply.error.is_some() => REPLY_HEIGHT,
             Some(_) => 0.0,
@@ -386,7 +411,7 @@ impl Launcher {
     /// The main panel's height: the input, the deck, and the results.
     fn panel_height(&self) -> f32 {
         let mut height = INPUT_HEIGHT;
-        let lines = if self.reply.is_some() {
+        let lines = if self.reply.is_some() || self.page.is_some() {
             0
         } else if self.hint.is_some() {
             1
@@ -588,6 +613,7 @@ impl Launcher {
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if chip != self.chip {
             self.reply = None;
+            self.close_page();
         }
         self.chip = chip;
         self.scroll_to_chip();
@@ -625,6 +651,9 @@ impl Launcher {
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
+        if self.page.as_ref().is_some_and(|(_, typed)| *typed != query) {
+            self.close_page();
+        }
         let store = Store::get(cx);
         let config = &store.config;
         self.answer = None;
@@ -870,7 +899,8 @@ impl Launcher {
         let theme = cx.theme().clone();
         let rows =
             card.passages.iter().enumerate().map(|(n, passage)| {
-                let url = passage.url.clone();
+                let (url, local) = (passage.url.clone(), passage.local.clone());
+                let web = url.clone();
                 let snippet: String = passage.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 div()
                     .id(("card-source", n))
@@ -886,10 +916,26 @@ impl Launcher {
                         div().flex_none().text_xs().text_color(theme.muted_foreground).child(passage.book.clone()),
                     ))
                     .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(snippet))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        handoff::run(Job::Open(url.clone()), this.hwnd());
-                        this.hide(window, cx);
+                    // Click shows the article from the offline book in the popup, with its pictures;
+                    // right click opens it in the browser.
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            return;
+                        }
+                        if local.is_empty() {
+                            handoff::run(Job::Open(url.clone()), this.hwnd());
+                            this.hide(window, cx);
+                        } else {
+                            this.show_page(local.clone(), None, true, window, cx);
+                        }
                     }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            handoff::run(Job::Open(web.clone()), this.hwnd());
+                            this.hide(window, cx);
+                        }),
+                    )
             });
         let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
             let passages = card.passages.as_slice();
@@ -1097,6 +1143,11 @@ impl Launcher {
                 }
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
+                // Shown in the answer popup first; Return on the page shown opens it in the browser.
+                Some(url) if item.popup() && self.page.as_ref().is_none_or(|(page, _)| page.url != url) => {
+                    log::info!("deck: {} in the page view with {typed} characters", item.label);
+                    return self.show_page(url, Some(text), false, window, cx);
+                }
                 Some(url) => Job::Open(url),
                 None => return self.show_status(format!("Type something for {}", item.label), window, cx),
             },
@@ -1291,7 +1342,25 @@ impl Launcher {
                     text.push_str(&format!("\n\\[{n}\\] [{}]({url}) · {}  ", passage.title, passage.book));
                 }
             }
-            TextView::markdown("reply-text", text).selectable(true).stream_fade(true).into_any_element()
+            // A source link shows the article from the offline book in the popup; Ctrl+click
+            // opens it in the browser.
+            let locals: Vec<(String, String)> = passages
+                .iter()
+                .filter(|p| !p.local.is_empty())
+                .map(|p| (p.url.replace(' ', "%20").replace(')', "%29"), p.local.clone()))
+                .collect();
+            let asks = self.page_requests.clone();
+            TextView::markdown("reply-text", text)
+                .selectable(true)
+                .stream_fade(true)
+                .on_link_click(move |link, event, _, cx| {
+                    let local = locals.iter().find(|(url, _)| url.as_str() == link.as_ref()).map(|(_, l)| l.clone());
+                    match local {
+                        Some(local) if !event.modifiers().control => _ = asks.unbounded_send(local),
+                        _ => cx.open_url(link),
+                    }
+                })
+                .into_any_element()
         };
         let mut footer = Vec::new();
         if let Some(model) = &reply.model {
@@ -1377,8 +1446,14 @@ impl Launcher {
         }
         let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
-        // An assistant answers what's typed as soon as Tab lands on it, in the same panel.
+        // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
+        // website shown in the popup shows its page.
         let query = self.query(cx);
+        if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Link) && item.popup()).cloned()
+            && !query.is_empty()
+        {
+            return self.run_item(item, query, window, cx);
+        }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
             && !query.is_empty()
         {
@@ -1567,6 +1642,7 @@ impl Launcher {
         }
         self.reply = None;
         self.card = None;
+        self.close_page();
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -1574,10 +1650,95 @@ impl Launcher {
         self.refresh_results(window, cx);
     }
 
+    /// Shows `url` in the answer popup's page view, for the text `typed` (what's typed now when
+    /// None). `local` pages are articles from the offline sources.
+    fn show_page(
+        &mut self,
+        url: String,
+        typed: Option<String>,
+        local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = typed.unwrap_or_else(|| self.query(cx));
+        // An answer stays under the page and shows again once the page closes.
+        self.close_page();
+        self.rows.clear();
+        self.answer = None;
+        self.status = None;
+        // The page goes where the answer panel will be, once the window has grown for it.
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        let shown = super::page::Page::open(
+            window,
+            &url,
+            local,
+            super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 },
+            move |event| {
+                _ = events_tx.unbounded_send(event);
+            },
+        );
+        match shown {
+            Ok(page) => {
+                self.page = Some((page, typed));
+                self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    while let Some(event) = events.next().await {
+                        let done = this.update_in(cx, |this, window, cx| match event {
+                            super::page::PageEvent::Open(url) => {
+                                handoff::run(Job::Open(url), this.hwnd());
+                                this.hide(window, cx);
+                            }
+                            super::page::PageEvent::Close => {
+                                this.close_page();
+                                this.input.update(cx, |input, cx| input.focus(window, cx));
+                                this.fit(window);
+                                cx.notify();
+                            }
+                        });
+                        if done.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(err) => {
+                log::warn!("page: {err}");
+                handoff::run(Job::Open(url), self.hwnd());
+                return self.hide(window, cx);
+            }
+        }
+        self.fit(window);
+        cx.notify();
+    }
+
+    fn close_page(&mut self) {
+        if let Some((page, _)) = self.page.take() {
+            page.unfocus();
+        }
+        self.page_task = None;
+    }
+
+    /// Where the page view goes: inside the answer panel under the main one, in DIPs.
+    fn page_bounds(&self) -> super::page::Bounds {
+        let panel = self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM);
+        let top = reveal::MARGIN_TOP + panel + ANSWER_GAP + PAGE_INSET;
+        let bottom = self.desired_height() - reveal::MARGIN_BOTTOM - PAGE_INSET;
+        super::page::Bounds {
+            x: reveal::MARGIN + PAGE_INSET,
+            y: top,
+            width: reveal::WIDTH - 2.0 * PAGE_INSET,
+            height: (bottom - top).max(1.0),
+            radius: PANEL_RADIUS - PAGE_INSET,
+        }
+    }
+
     /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        // An answer on its way or being written stops first.
-        if let Some(card) = &self.card
+        // A page in the answer popup closes first, then an answer on its way or being written stops.
+        if self.page.is_some() {
+            self.close_page();
+            self.fit(window);
+            cx.notify();
+        } else if let Some(card) = &self.card
             && card.done_at.is_none()
         {
             self.card_dismissed = Some(card.query.clone());
@@ -1721,7 +1882,11 @@ impl Render for Launcher {
         self.tick_glow(glow, cx);
         let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
-        let answer_below = reply.is_some() || self.card_height() > 0.0;
+        if let Some((page, _)) = &self.page {
+            page.place(self.page_bounds());
+        }
+        let page = self.page.as_ref().map(|_| div().size_full().into_any_element());
+        let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
@@ -1916,8 +2081,10 @@ impl Render for Launcher {
                     }),
                 panel_glow,
             ))
-            .when_some(card.or(reply), |this, answer| {
-                this.child(answer_panel(answer, glow, theme.background, theme.border))
+            .when_some(page.or(card).or(reply), |this, answer| {
+                // The launcher draws over the page view's window, so its panel stays see-through.
+                let background = if self.page.is_some() { gpui::transparent_black() } else { theme.background };
+                this.child(answer_panel(answer, glow, background, theme.border))
             })
     }
 }

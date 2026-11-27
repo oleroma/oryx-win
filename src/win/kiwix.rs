@@ -262,11 +262,11 @@ pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<
         if text.is_empty() {
             continue;
         }
-        let url = kiwix::canonical_url(&html)
-            .or_else(|| kiwix::web_url(&source.name(), &hit.path))
-            .unwrap_or_else(|| format!("http://127.0.0.1:{}/content/{book}/{}", kiwix::PORT, hit.path));
+        let local = format!("http://127.0.0.1:{}/content/{book}/{}", kiwix::PORT, hit.path).replace(' ', "%20");
+        let url =
+            kiwix::canonical_url(&html).or_else(|| kiwix::web_url(&source.name(), &hit.path)).unwrap_or(local.clone());
         let book_title = if hit.book.is_empty() { source.name() } else { hit.book.clone() };
-        passages.push(Passage { book: book_title, title: hit.title.clone(), url, text });
+        passages.push(Passage { book: book_title, title: hit.title.clone(), url, text, local });
     }
     log::info!("kiwix: {} passages in {:.1}s", passages.len(), started.elapsed().as_secs_f32());
     Ok(passages)

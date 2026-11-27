@@ -34,6 +34,11 @@ pub fn site_icons_dir() -> PathBuf {
     local_dir().join("cache").join("sites")
 }
 
+/// The page view's browser data (WebView2): cookies and cache of the pages it shows.
+pub fn webview_dir() -> PathBuf {
+    local_dir().join("webview")
+}
+
 /// The last exchange rates fetched, for currency conversion.
 pub fn rates_cache() -> PathBuf {
     local_dir().join("cache").join("rates.json")
