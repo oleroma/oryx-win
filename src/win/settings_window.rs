@@ -640,6 +640,24 @@ impl SettingsWindow {
             Config::ai_from_memory,
             "aiFromMemory",
         );
+        let as_you_type = SettingItem::new(
+            "Answers as you type",
+            SettingField::dropdown(
+                options([
+                    ("memory", "A short answer from the model's own knowledge"),
+                    ("answer", "Passages from your sources, then a short answer"),
+                    ("sources", "Passages from your sources only"),
+                    ("off", "Off: only on request"),
+                ]),
+                |cx: &App| Store::get(cx).config.ai_as_you_type().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("aiAsYouType", if value == "memory" { "" } else { &value }))
+                },
+            ),
+        )
+        .description(
+            "A card above the launcher's results when you type a question. Ctrl+Return asks it on the answer page.",
+        );
 
         let sources = config.sources();
         let count = sources.len();
@@ -668,6 +686,7 @@ impl SettingsWindow {
             let stopped = download.is_none() && !path.is_file() && kiwix::part_size(path).is_some();
             let resume_source = source.clone();
             let on = source.on;
+            let whole = path.is_file();
             yours.push(
                 SettingItem::new(
                     source.book(),
@@ -711,11 +730,15 @@ impl SettingsWindow {
                                     .label("Remove")
                                     .small()
                                     .ghost()
-                                    .tooltip("Takes it off the list and stops its download; the file stays")
+                                    .tooltip(if whole {
+                                        "Takes it off the list; the file stays"
+                                    } else {
+                                        "Stops the download and deletes the unfinished file"
+                                    })
                                     .on_click(move |_, _, cx| {
                                         edit_sources(cx, |list| {
                                             let removed = list.remove(index);
-                                            kiwix::cancel(&removed.file);
+                                            kiwix::forget(&removed.file);
                                         })
                                     }),
                             )
@@ -838,7 +861,7 @@ impl SettingsWindow {
                 "Answers search these offline books first and cite them like [1]; clicking a source opens the article. \
                  The books come from the Kiwix library: Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.",
             )
-            .items([tools, dir, memory]);
+            .items([tools, dir, memory, as_you_type]);
         if let Some(problem) = state.problem.clone() {
             first = first.description(problem);
         }

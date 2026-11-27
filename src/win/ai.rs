@@ -173,9 +173,23 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
 
 /// Context per model: room for long prompts such as a code editor's agent (Zed sends about 18k).
 const CONTEXT: &str = "32768";
-/// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory,
-/// so two models with long contexts still fit an 8 GB GPU.
-const SERVER_OPTIONS: [&str; 6] = ["--models-max", "2", "--ctx-size", CONTEXT, "--cache-type-k", "q8_0"];
+/// What Oryx starts llama-server with besides the address. The K cache in 8 bits halves its memory.
+/// Loading a model unloads the least used one when less than 2 GB of the GPU would stay free, so
+/// the desktop always has room, and a model unused for 15 minutes is put to sleep, giving its
+/// memory back to games. Oryx asks in text only, so the image and audio part isn't loaded.
+const SERVER_OPTIONS: [&str; 11] = [
+    "--models-max",
+    "2",
+    "--models-memory-margin",
+    "2048",
+    "--ctx-size",
+    CONTEXT,
+    "--cache-type-k",
+    "q8_0",
+    "--sleep-idle-seconds",
+    "900",
+    "--no-mmproj",
+];
 
 /// Where the options of the server Oryx started last are kept, to notice when they change.
 fn options_file() -> std::path::PathBuf {
@@ -219,14 +233,30 @@ pub fn preload(setup: Setup) {
     if PRELOADING.swap(true, Ordering::SeqCst) {
         return;
     }
+    if game_running() {
+        // Loaded only when asked while a game plays.
+        PRELOADING.store(false, Ordering::SeqCst);
+        return;
+    }
     std::thread::spawn(move || {
         let loaded = ensure_server(&setup).and_then(|endpoint| {
             let list = models(&endpoint)?;
             let model = ai::pick_model(&list, setup.model.as_deref()).ok_or("no model")?;
-            if matches!(model.status, Status::Unloaded | Status::Sleeping) {
+            if model.status == Status::Unloaded {
                 let body = serde_json::json!({ "model": model.id }).to_string();
                 http::post(&endpoint, &endpoint.path("/models/load"), &body, QUICK)?;
                 log::info!("ai: loading {} ahead", model.id);
+            } else if model.status == Status::Sleeping {
+                // Any question wakes it: a one-word one, answered in one token.
+                let body = serde_json::json!({
+                    "model": model.id,
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "max_tokens": 1,
+                    "chat_template_kwargs": { "enable_thinking": false },
+                })
+                .to_string();
+                http::post(&endpoint, &endpoint.path("/v1/chat/completions"), &body, SLOW)?;
+                log::info!("ai: woke {}", model.id);
             }
             Ok(())
         });
@@ -235,6 +265,86 @@ pub fn preload(setup: Setup) {
         }
         PRELOADING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Whether a full-screen game (or anything else full screen that wants quiet, such as a
+/// presentation) is in front, as Windows tells apps so they keep notifications away.
+pub fn game_running() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    // SAFETY: a plain query with no arguments.
+    let full_screen = unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN);
+    full_screen || borderless_in_front()
+}
+
+/// Whether the window in front covers its whole monitor, as a game in a borderless window does,
+/// which Windows doesn't always count as full screen. The desktop, the taskbar and maximized
+/// apps don't count.
+fn borderless_in_front() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+    };
+    // SAFETY: plain queries on the foreground window, with buffers that outlive the calls.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut buffer = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut buffer).max(0) as usize;
+        let class = String::from_utf16_lossy(&buffer[..length]);
+        if ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class.as_str()) {
+            return false;
+        }
+        // A maximized app keeps its title bar; a borderless game has none.
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut window = RECT::default();
+        if GetWindowRect(hwnd, &mut window).is_err() {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        window.left <= screen.left
+            && window.top <= screen.top
+            && window.right >= screen.right
+            && window.bottom >= screen.bottom
+    }
+}
+
+/// Watches for a full-screen game starting and unloads the server's models when one does, so the
+/// game gets the GPU's memory. They load again on the next question.
+pub fn watch_games(setup: Setup) {
+    std::thread::spawn(move || {
+        let mut playing = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let now = game_running();
+            if now && !playing {
+                unload_all(&setup);
+            }
+            playing = now;
+        }
+    });
+}
+
+fn unload_all(setup: &Setup) {
+    let Ok(endpoint) = setup.endpoint() else { return };
+    let Ok(list) = models(&endpoint) else { return };
+    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading)) {
+        let body = serde_json::json!({ "model": model.id }).to_string();
+        match http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK) {
+            Ok(_) => log::info!("ai: a game is on: unloaded {}", model.id),
+            Err(err) => log::warn!("ai: couldn't unload {}: {err}", model.id),
+        }
+    }
 }
 
 /// The model an Ask item uses: its own, else the one picked in settings, else the one the
@@ -283,7 +393,31 @@ pub enum Event {
 
 /// Asks the model, streaming what it says to `send` until it's done or `stop` is set. Blocks.
 pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, send: impl Fn(Event)) {
-    match try_ask(setup, question, extra, &stop, &send) {
+    let request = Request {
+        question: question.to_string(),
+        extra: extra.to_string(),
+        earlier: Vec::new(),
+        reading: super::kiwix::QUICK_READ,
+        quick: false,
+    };
+    ask_with(setup, &request, stop, send)
+}
+
+/// A question with what goes with it: the item's own instruction, the conversation so far
+/// and how much to read in the sources.
+#[derive(Clone)]
+pub struct Request {
+    pub question: String,
+    pub extra: String,
+    pub earlier: Vec<oryx_win::answers::Turn>,
+    pub reading: super::kiwix::Reading,
+    /// Answers straight away, without the model thinking first.
+    pub quick: bool,
+}
+
+/// `ask` for a follow-up or a Deep answer.
+pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: impl Fn(Event)) {
+    match try_ask(setup, request, &stop, &send) {
         Ok(()) => send(Event::Piece(Piece::Done)),
         Err(err) => {
             log::warn!("ai: {err}");
@@ -292,7 +426,8 @@ pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, se
     }
 }
 
-fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
+fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
+    let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = setup.endpoint()?;
     let endpoint = if models(&endpoint).is_ok() {
         endpoint
@@ -310,10 +445,10 @@ fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: 
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let instruction = instruction.join("\n\n");
-    let mut messages = ai::messages(&instruction, question);
+    let mut messages = oryx_win::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
     if !super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Waiting("Searching your sources…".into()));
-        let passages = match super::kiwix::find(question, &setup.sources) {
+        let passages = match super::kiwix::find(question, &setup.sources, request.reading) {
             Ok(passages) => passages,
             Err(err) => {
                 log::warn!("kiwix: {err}");
@@ -329,13 +464,23 @@ fn try_ask(setup: &Setup, question: &str, extra: &str, stop: &AtomicBool, send: 
             return Ok(());
         }
         if !passages.is_empty() {
-            messages = oryx_win::kiwix::grounded_messages(&instruction, question, &passages, setup.from_memory);
+            messages = oryx_win::answers::follow_up_messages(
+                &instruction,
+                &request.earlier,
+                question,
+                &passages,
+                setup.from_memory,
+            );
         }
         if model.status != Status::Loaded && model.status != Status::Unknown {
             send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
         }
     }
-    let body = ai::chat_body(&model.id, &messages);
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let body =
+        if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();

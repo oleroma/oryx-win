@@ -185,6 +185,13 @@ pub fn chat_body(model: &str, messages: &[Message]) -> String {
     json!({ "model": model, "messages": messages, "stream": true }).to_string()
 }
 
+/// `chat_body` for a quick answer: models that think first (Qwen3.5, Gemma 4) skip it.
+pub fn quick_chat_body(model: &str, messages: &[Message]) -> String {
+    let mut body: Value = serde_json::from_str(&chat_body(model, messages)).unwrap_or_default();
+    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    body.to_string()
+}
+
 /// A model the server offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -455,6 +462,9 @@ mod tests {
         assert_eq!(value["messages"][0]["role"], "system");
         assert_eq!(value["messages"][1]["content"], "what is a pangolin?");
         assert_eq!(messages("", "hi").len(), 1);
+        let quick: Value = serde_json::from_str(&quick_chat_body("m", &messages("", "hi"))).unwrap();
+        assert_eq!(quick["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(quick["stream"], true);
     }
 
     #[test]

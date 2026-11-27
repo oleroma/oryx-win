@@ -3,7 +3,7 @@
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
-use super::{ai, command, rates, suggest, timers};
+use super::{ai, answer_window, answers, command, kiwix, rates, suggest, timers};
 use super::{launch, reveal};
 use futures::StreamExt;
 use gpui::prelude::*;
@@ -75,10 +75,50 @@ const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The most room an answer takes under the deck, in DIPs.
 const REPLY_HEIGHT: f32 = 420.0;
+/// The room the answer card's passages take, and its answer, in DIPs.
+const CARD_SOURCES_HEIGHT: f32 = 132.0;
+const CARD_ANSWER_HEIGHT: f32 = 150.0;
+/// How long typing pauses before the answer card looks in the sources.
+const CARD_DELAY: Duration = Duration::from_millis(600);
+
+/// The answer card above the results: passages from the offline sources for what's typed,
+/// and in "answer" mode a short answer from them, as you type.
+struct Card {
+    query: String,
+    passages: Vec<oryx_win::kiwix::Passage>,
+    /// The answer, in "answer" mode.
+    text: String,
+    /// Still showing the last question's passages and answer, until the new ones come.
+    stale: bool,
+    /// Asked and waiting for the first words: the glow under the panel shimmers meanwhile.
+    busy: bool,
+    /// When it finished, for the glow's fade.
+    done_at: Option<std::time::Instant>,
+    answering: bool,
+    stop: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What the card's thread sends back.
+enum CardEvent {
+    /// The question went out.
+    Started,
+    Passages(Vec<oryx_win::kiwix::Passage>),
+    Text(String),
+    Done,
+}
 
 /// An Ask item's answer, which shows instead of the results while its chip stays.
 struct Reply {
     question: String,
+    /// Its conversation in the answers history, which it's kept in once done.
+    conversation: String,
     /// The model answering, once known.
     model: Option<String>,
     text: String,
@@ -86,6 +126,8 @@ struct Reply {
     waiting: Option<String>,
     error: Option<String>,
     done: bool,
+    /// When it finished, for the glow's fade.
+    done_at: Option<std::time::Instant>,
     /// The passages from the offline sources the answer cites as [n]; None when none were searched.
     sources: Option<Vec<oryx_win::kiwix::Passage>>,
     /// Tells the request's thread to stop reading.
@@ -160,6 +202,13 @@ pub struct Launcher {
     /// The deck item the typed text goes to, by id, shown as a chip before the input.
     chip: Option<String>,
     reply: Option<Reply>,
+    card: Option<Card>,
+    /// The text whose card Esc took away, so it doesn't come back for the same text.
+    card_dismissed: Option<String>,
+    /// When the glow's loops began, so each frame knows how far along they are.
+    glow_since: std::time::Instant,
+    /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
+    glow_ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -195,12 +244,14 @@ impl Launcher {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(680.0), px(INPUT_HEIGHT)),
+                size(px(680.0 + reveal::MARGIN * 2.0), px(INPUT_HEIGHT)),
             ))),
             titlebar: None,
             focus: false,
             show: false,
             kind: WindowKind::PopUp,
+            // See-through around the panels, where the glow spreads.
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -213,7 +264,9 @@ impl Launcher {
         let handle = cx.open_window(options, |window, cx| {
             let view = cx.new(|cx| Launcher::new(cached_apps, cached_icons, window, cx));
             launcher = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
+            // The component root paints the theme's background over the whole window; the
+            // launcher's window is see-through around its panels, so it paints none.
+            cx.new(|cx| Root::new(view, window, cx).bg(gpui::transparent_black()))
         })?;
         Ok((handle, launcher.expect("the window builds its view")))
     }
@@ -226,11 +279,13 @@ impl Launcher {
     ) -> Self {
         let hwnd = hwnd_of(window);
         reveal::round_corners(HWND(hwnd as _));
+        reveal::clear_accent(HWND(hwnd as _));
         store::apply_theme(Some(window), cx);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.refresh_results(window, cx),
+                InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
             }),
@@ -279,6 +334,10 @@ impl Launcher {
             site_icons_asked: Default::default(),
             chip: None,
             reply: None,
+            card: None,
+            card_dismissed: None,
+            glow_since: std::time::Instant::now(),
+            glow_ticker: None,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -299,15 +358,31 @@ impl Launcher {
 
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
-        let mut height = INPUT_HEIGHT;
-        if self.reply.is_some() {
-            let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-            if deck_rows > 0 {
-                height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
-            }
-            return (height + REPLY_HEIGHT).min(self.max_height);
+        let answer = self.answer_height();
+        let gap = if answer > 0.0 { ANSWER_GAP + answer } else { 0.0 };
+        (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
+    }
+
+    /// The detached answer panel's height: an Ask item's reply, or the card once it has
+    /// something to show; nothing while the answer is only on its way.
+    fn answer_height(&self) -> f32 {
+        match &self.reply {
+            Some(reply) if !reply.text.is_empty() || reply.error.is_some() => REPLY_HEIGHT,
+            Some(_) => 0.0,
+            None => self.card_height(),
         }
-        let lines = if self.hint.is_some() { 1 } else { self.rows.len() };
+    }
+
+    /// The main panel's height: the input, the deck, and the results.
+    fn panel_height(&self) -> f32 {
+        let mut height = INPUT_HEIGHT;
+        let lines = if self.reply.is_some() {
+            0
+        } else if self.hint.is_some() {
+            1
+        } else {
+            self.rows.len()
+        };
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
@@ -318,7 +393,59 @@ impl Launcher {
         if self.status.is_some() {
             height += STATUS_HEIGHT;
         }
-        height.min(self.max_height)
+        height
+    }
+
+    /// One to three dots, stepping every 400 ms while the answer is on its way.
+    fn dots(&self) -> &'static str {
+        match (self.glow_since.elapsed().as_millis() / 400) % 3 {
+            0 => ".",
+            1 => "..",
+            _ => "...",
+        }
+    }
+
+    /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
+    fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+        if glow == Glow::Off {
+            self.glow_ticker = None;
+            return;
+        }
+        if self.glow_ticker.is_some() {
+            return;
+        }
+        self.glow_since = std::time::Instant::now();
+        self.glow_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// What the glow under the panel shows now.
+    fn glow(&self) -> Glow {
+        let ending = |at: Option<std::time::Instant>| match at {
+            Some(at) if at.elapsed() < GLOW_END => Glow::Ending(at),
+            _ => Glow::Off,
+        };
+        if let Some(reply) = &self.reply {
+            return if !reply.done && reply.text.is_empty() {
+                Glow::Waiting
+            } else if !reply.done {
+                Glow::Writing
+            } else {
+                ending(reply.done_at)
+            };
+        }
+        match &self.card {
+            Some(card) if card.busy => Glow::Waiting,
+            Some(card) if card.done_at.is_none() && !card.text.is_empty() => Glow::Writing,
+            Some(card) if !card.text.is_empty() || !card.passages.is_empty() => ending(card.done_at),
+            _ => Glow::Off,
+        }
     }
 
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
@@ -517,12 +644,263 @@ impl Launcher {
             self.suggest_task = None;
             self.suggesting.clear();
         } else if self.suggested_for != query && self.suggesting != query {
-            self.request_suggestions(query, window, cx);
+            self.request_suggestions(query.clone(), window, cx);
         }
         self.selected = None;
         self.scroll.scroll_to_item(0);
+        self.update_card(&query, window, cx);
         self.fit(window);
         cx.notify();
+    }
+
+    /// The answer card's height now; nothing until it has something to show.
+    fn card_height(&self) -> f32 {
+        let Some(card) = &self.card else { return 0.0 };
+        let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
+        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+            CARD_ANSWER_HEIGHT
+        } else {
+            0.0
+        };
+        if sources + answer == 0.0 { 0.0 } else { sources + answer + STATUS_HEIGHT + LIST_PADDING }
+    }
+
+    /// Starts the answer card for what's typed once typing pauses, or takes it away when the
+    /// text isn't a question, a chip or calculation has it, or it's turned off.
+    fn update_card(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let config = &Store::get(cx).config;
+        let mode = config.ai_as_you_type().to_string();
+        let wanted = mode != "off"
+            && self.chip.is_none()
+            && self.reply.is_none()
+            && self.answer.is_none()
+            && self.hint.is_none()
+            && oryx_win::answers::looks_like_question(query);
+        if !wanted {
+            if self.card.take().is_some() {
+                log::info!("card: gone (a chip, a calculation, or not a question)");
+            }
+            return;
+        }
+        if self.card.as_ref().is_some_and(|card| card.query == query) || self.card_dismissed.as_deref() == Some(query) {
+            return;
+        }
+        self.card_dismissed = None;
+        let mut setup = ai::Setup::from(config);
+        if mode == "memory" {
+            // The model's own knowledge only: no sources needed or searched.
+            setup.sources.clear();
+            setup.from_memory = true;
+        }
+        if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
+            self.card = None;
+            return;
+        }
+        // The old card stays up until the new one has something, so the window doesn't jump.
+        let (passages, text) = self
+            .card
+            .take()
+            .map(|mut old| (std::mem::take(&mut old.passages), std::mem::take(&mut old.text)))
+            .unwrap_or_default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_stop, asked) = (stop.clone(), query.to_string());
+        let answer = mode == "answer" || mode == "memory";
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CARD_DELAY).await;
+            if thread_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+            _ = events_tx.unbounded_send(CardEvent::Started);
+            std::thread::spawn(move || {
+                if answer {
+                    let request = ai::Request {
+                        question: asked,
+                        extra: "Answer in two or three sentences.".into(),
+                        earlier: Vec::new(),
+                        reading: kiwix::CARD_READ,
+                        quick: true,
+                    };
+                    log::info!("card: asking the model ({} characters)", request.question.chars().count());
+                    ai::ask_with(&setup, &request, thread_stop, |event| match event {
+                        ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => {
+                            _ = events_tx.unbounded_send(CardEvent::Text(text))
+                        }
+                        ai::Event::Piece(oryx_win::ai::Piece::Error(err)) => log::warn!("card: {err}"),
+                        _ => {}
+                    });
+                } else {
+                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ) {
+                        Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        Err(err) => log::warn!("kiwix: card: {err}"),
+                    }
+                }
+                _ = events_tx.unbounded_send(CardEvent::Done);
+            });
+            while let Some(event) = events.next().await {
+                if this.update_in(cx, |this, window, cx| this.card_event(event, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
+        let answering = answer && (!passages.is_empty() || !text.is_empty());
+        self.card = Some(Card {
+            query: query.to_string(),
+            passages,
+            text,
+            stale: true,
+            // From the pause in typing on, so the glow shows every time.
+            busy: true,
+            done_at: None,
+            answering,
+            stop,
+            _task: task,
+        });
+    }
+
+    fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = Store::get(cx).config.ai_as_you_type();
+        let Some(card) = self.card.as_mut() else { return };
+        match event {
+            CardEvent::Started => card.busy = true,
+            CardEvent::Passages(passages) => {
+                card.passages = passages;
+                card.text.clear();
+                card.stale = false;
+                card.answering = mode == "answer";
+            }
+            CardEvent::Text(text) => {
+                card.busy = false;
+                if card.stale {
+                    card.text.clear();
+                    card.passages.clear();
+                    card.stale = false;
+                }
+                card.text.push_str(&text);
+            }
+            CardEvent::Done => {
+                card.busy = false;
+                card.done_at = Some(std::time::Instant::now());
+                redraw_after(GLOW_END, cx);
+                card.answering = false;
+                if card.stale {
+                    // Nothing for the new question: the old one's card goes.
+                    card.text.clear();
+                    card.passages.clear();
+                }
+            }
+        }
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Ctrl+Return: the answer page. A finished answer opens in it; otherwise the typed text is
+    /// asked there, as a new conversation.
+    fn open_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if let Some(reply) = &self.reply
+            && reply.question == query
+            && reply.done
+            && reply.error.is_none()
+        {
+            let id = reply.conversation.clone();
+            self.hide(window, cx);
+            answer_window::open(Some(id), cx);
+            return;
+        }
+        let question = query.trim().to_string();
+        if question.is_empty() {
+            self.hide(window, cx);
+            answer_window::open(None, cx);
+            return;
+        }
+        let mut setup = ai::Setup::from(&Store::get(cx).config);
+        if let Some(model) = self.chip_item().and_then(|item| item.model()) {
+            setup.model = Some(model.to_string());
+        }
+        let id = answers::new_id();
+        answers::ask(setup, id.clone(), question, false);
+        self.hide(window, cx);
+        answer_window::open(Some(id), cx);
+    }
+
+    fn render_card(&self, card: &Card, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let rows =
+            card.passages.iter().enumerate().map(|(n, passage)| {
+                let url = passage.url.clone();
+                let snippet: String = passage.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                div()
+                    .id(("card-source", n))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.secondary))
+                    .child(div().flex().gap_2().text_sm().child(div().truncate().child(passage.title.clone())).child(
+                        div().flex_none().text_xs().text_color(theme.muted_foreground).child(passage.book.clone()),
+                    ))
+                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(snippet))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        handoff::run(Job::Open(url.clone()), this.hwnd());
+                        this.hide(window, cx);
+                    }))
+            });
+        let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
+            let passages = card.passages.as_slice();
+            let body = if card.text.is_empty() {
+                div().text_sm().text_color(theme.muted_foreground).child(self.dots()).into_any_element()
+            } else {
+                let text = oryx_win::kiwix::link_citations(&card.text, passages);
+                TextView::markdown("card-text", text).selectable(true).into_any_element()
+            };
+            div()
+                .id("card-answer")
+                .h(px(CARD_ANSWER_HEIGHT))
+                .flex_none()
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_sm()
+                .child(body)
+        });
+        div()
+            .id("card")
+            .size_full()
+            .flex()
+            .flex_col()
+            .px(px(LIST_PADDING))
+            .pt(px(LIST_PADDING))
+            .when(!card.passages.is_empty(), |this| {
+                this.child(
+                    div().id("card-sources").h(px(CARD_SOURCES_HEIGHT)).flex_none().overflow_y_scroll().children(rows),
+                )
+            })
+            .children(answer)
+            .child(
+                div()
+                    .h(px(STATUS_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(if card.passages.is_empty() {
+                        "From the model's own knowledge, unchecked  ·  Ctrl+Return opens the answer page"
+                    } else {
+                        "From your offline sources  ·  Ctrl+Return opens the answer page"
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
@@ -778,13 +1156,16 @@ impl Launcher {
             let placeholder = format!("Text for {}", ai::chip_label(&item, &Store::get(cx).config));
             self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
         }
+        self.card = None;
         self.reply = Some(Reply {
             question,
+            conversation: answers::new_id(),
             model: None,
             text: String::new(),
             waiting: Some("Asking…".into()),
             error: None,
             done: false,
+            done_at: None,
             sources: None,
             stop,
             scroll: ScrollHandle::new(),
@@ -818,10 +1199,28 @@ impl Launcher {
                     reply.waiting = None;
                     reply.error = Some(error);
                     reply.done = true;
+                    reply.done_at = Some(std::time::Instant::now());
                 }
                 oryx_win::ai::Piece::Done => {
                     reply.waiting = None;
                     reply.done = true;
+                    reply.done_at = Some(std::time::Instant::now());
+                    redraw_after(GLOW_END, cx);
+                    if !reply.text.trim().is_empty() {
+                        // Kept, so the answer page can show it and take follow-ups.
+                        let sources = reply.sources.clone().unwrap_or_default();
+                        answers::keep(
+                            &reply.conversation,
+                            oryx_win::answers::Turn {
+                                question: reply.question.clone(),
+                                answer: reply.text.clone(),
+                                unchecked: sources.is_empty(),
+                                sources,
+                                model: reply.model.clone().unwrap_or_default(),
+                                deep: false,
+                            },
+                        );
+                    }
                 }
             },
         }
@@ -833,7 +1232,10 @@ impl Launcher {
         let body = if let Some(error) = &reply.error {
             div().text_color(theme.danger).child(error.clone()).into_any_element()
         } else if reply.text.is_empty() {
-            div().text_color(theme.muted_foreground).child(reply.waiting.clone().unwrap_or_default()).into_any_element()
+            div()
+                .text_color(theme.muted_foreground)
+                .child(reply.waiting.clone().unwrap_or_else(|| self.dots().into()))
+                .into_any_element()
         } else {
             let passages = reply.sources.as_deref().unwrap_or_default();
             let mut text = oryx_win::kiwix::link_citations(&reply.text, passages);
@@ -865,14 +1267,12 @@ impl Launcher {
         });
         if reply.done && reply.error.is_none() {
             footer.push("Return copies".into());
+            footer.push("Ctrl+Return opens the answer page".into());
         }
         footer.push("Esc closes".into());
         div()
             .id("reply")
-            .border_t_1()
-            .border_color(theme.border)
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex()
             .flex_col()
             .child(
@@ -1067,8 +1467,10 @@ impl Launcher {
             ai::look(ai::Setup::from(&Store::get(cx).config));
             self.load_site_icons(cx);
         }
-        if Store::get(cx).config.ai_load() == "show" {
-            ai::preload(ai::Setup::from(&Store::get(cx).config));
+        // Woken while the question is typed, so the answer as you type doesn't wait for loading.
+        let config = &Store::get(cx).config;
+        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "memory" | "answer") {
+            ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
@@ -1112,12 +1514,14 @@ impl Launcher {
             return;
         }
         reveal::hide(self.hwnd());
+        self.glow_ticker = None;
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if self.chip.is_some() {
             self.chip = None;
             self.input.update(cx, |input, cx| input.set_placeholder(PLACEHOLDER, window, cx));
         }
         self.reply = None;
+        self.card = None;
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -1127,7 +1531,15 @@ impl Launcher {
 
     /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reply.take().is_some() {
+        // An answer on its way or being written stops first.
+        if let Some(card) = &self.card
+            && card.done_at.is_none()
+        {
+            self.card_dismissed = Some(card.query.clone());
+            self.card = None;
+            self.fit(window);
+            cx.notify();
+        } else if self.reply.take().is_some() {
             self.fit(window);
             cx.notify();
         } else if self.chip.is_some() {
@@ -1260,6 +1672,16 @@ impl Render for Launcher {
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
+        let glow = self.glow();
+        self.tick_glow(glow, cx);
+        let since = self.glow_since;
+        // The glow lights the bottom panel: the answer's when one shows.
+        let answer_below = reply.is_some() || self.card_height() > 0.0;
+        let panel_glow = if answer_below { Glow::Off } else { glow };
+        let card = match &self.card {
+            Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
+            _ => None,
+        };
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -1374,68 +1796,273 @@ impl Render for Launcher {
             .size_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .bg(theme.background)
+            .pt(px(reveal::MARGIN_TOP))
+            .pb(px(reveal::MARGIN_BOTTOM))
+            .px(px(reveal::MARGIN))
             .text_color(theme.foreground)
-            .child(
+            .child(panel_with_glow(
                 div()
-                    .h(px(INPUT_HEIGHT))
+                    .id("panel")
                     .flex_none()
+                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM)))
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .children(chip)
-                    .child(div().flex_1().min_w_0().child(input)),
-            )
-            // The deck stays right under the input; results come after it.
-            .children(deck)
-            .children(reply)
-            .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
-                this.child(
-                    div()
-                        .id("results")
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .px(px(LIST_PADDING))
-                        .py(px(LIST_PADDING))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .children(rows),
-                )
-            })
-            .when_some(self.hint.clone(), |this, hint| {
-                this.child(
-                    div()
-                        .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                )
-            })
-            .when_some(self.status.clone(), |this, status| {
-                this.child(
-                    div()
-                        .h(px(STATUS_HEIGHT))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(status),
-                )
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(PANEL_RADIUS))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        div()
+                            .h(px(INPUT_HEIGHT))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .children(chip)
+                            .child(div().flex_1().min_w_0().child(input)),
+                    )
+                    // The deck stays right under the input; results come after it.
+                    .children(deck)
+                    .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
+                        this.child(
+                            div()
+                                .id("results")
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .px(px(LIST_PADDING))
+                                .py(px(LIST_PADDING))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children(rows),
+                        )
+                    })
+                    .when_some(self.hint.clone(), |this, hint| {
+                        this.child(
+                            div()
+                                .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_color(theme.muted_foreground)
+                                .child(hint),
+                        )
+                    })
+                    .when_some(self.status.clone(), |this, status| {
+                        this.child(
+                            div()
+                                .h(px(STATUS_HEIGHT))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(status),
+                        )
+                    }),
+                panel_glow,
+                since,
+            ))
+            .when_some(card.or(reply), |this, answer| {
+                this.child(answer_panel(answer, glow, since, theme.background, theme.border))
             })
     }
+}
+
+/// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
+const ANSWER_GAP: f32 = 10.0;
+const PANEL_RADIUS: f32 = 12.0;
+/// How long the glow lingers once an answer is written, then fades.
+const GLOW_END: Duration = Duration::from_millis(1600);
+
+/// The glow under the panel: off; a soft white shimmer while the answer is on its way (Esc
+/// stops it); shifting neon colours while the model writes; and a short fade once it's done.
+#[derive(Clone, Copy, PartialEq)]
+enum Glow {
+    Off,
+    Waiting,
+    Writing,
+    Ending(std::time::Instant),
+}
+
+/// The states the snapshot build draws, to check the launcher's look without showing it.
+#[cfg(feature = "snapshot")]
+#[derive(Clone, Copy, Debug)]
+pub enum Scene {
+    Typed,
+    Waiting,
+    Writing,
+    Ending,
+    Reply,
+}
+
+#[cfg(feature = "snapshot")]
+impl Launcher {
+    /// Puts the launcher in a state for a picture: a typed question and an answer at some stage.
+    pub fn stage(&mut self, scene: Scene, window: &mut Window, cx: &mut Context<Self>) {
+        const QUESTION: &str = "why is the sky blue?";
+        const ANSWER: &str = "The sky looks blue because air scatters short, blue wavelengths of \
+            sunlight much more than long, red ones (Rayleigh scattering). At sunset the light \
+            crosses more air, so the blue is scattered away and reds and oranges remain.";
+        self.input.update(cx, |input, cx| input.set_value(QUESTION, window, cx));
+        self.reply = None;
+        let card = |busy: bool, text: &str, done_at: Option<std::time::Instant>| Card {
+            query: QUESTION.into(),
+            passages: Vec::new(),
+            text: text.into(),
+            stale: false,
+            busy,
+            done_at,
+            answering: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            _task: Task::ready(()),
+        };
+        self.card = match scene {
+            Scene::Typed | Scene::Reply => None,
+            Scene::Waiting => Some(card(true, "", None)),
+            Scene::Writing => Some(card(false, &ANSWER[..90], None)),
+            Scene::Ending => Some(card(false, ANSWER, Some(std::time::Instant::now()))),
+        };
+        if let Scene::Reply = scene {
+            self.reply = Some(Reply {
+                question: QUESTION.into(),
+                conversation: String::new(),
+                model: Some("gemma-4-E4B-it-GGUF".into()),
+                text: format!("{ANSWER}\n\n{ANSWER}"),
+                waiting: None,
+                error: None,
+                done: false,
+                done_at: None,
+                sources: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                scroll: ScrollHandle::new(),
+                _task: Task::ready(()),
+            });
+        }
+        cx.notify();
+    }
+}
+
+/// Draws the launcher again once `wait` has passed, so a fading glow ends on time.
+fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        _ = this.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+/// The glow's size, in DIPs. GPUI's blur reaches three times its radius, so the glow's farthest
+/// edge is `drift + drop - shrink + 3 × blur` from the panel, which must stay inside the window's
+/// see-through margin on every side, or the glow is cut off.
+const GLOW_BLUR: f32 = 6.0;
+const GLOW_SHRINK: f32 = 2.0;
+const GLOW_DROP: f32 = 6.0;
+const GLOW_DRIFT: f32 = 10.0;
+const _: () = {
+    let reach = 3.0 * GLOW_BLUR - GLOW_SHRINK;
+    assert!(GLOW_DRIFT + reach <= reveal::MARGIN);
+    assert!(GLOW_DROP + reach <= reveal::MARGIN_BOTTOM);
+    assert!(reach - GLOW_DROP <= reveal::MARGIN_TOP);
+};
+
+/// The glow's light at a moment: shadows spreading below the panel. `t` runs 0 → 1 per loop.
+/// Every shadow stays within the sizes above.
+fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
+    use gpui::{BoxShadow, hsla, point};
+    use std::f32::consts::TAU;
+    // `side` from -1 to 1 shifts the light sideways, at most GLOW_DRIFT.
+    let shadow = |color: gpui::Hsla, side: f32| BoxShadow {
+        color,
+        offset: point(px(GLOW_DRIFT * side.clamp(-1.0, 1.0)), px(GLOW_DROP)),
+        blur_radius: px(GLOW_BLUR),
+        spread_radius: px(-GLOW_SHRINK),
+        inset: false,
+    };
+    // Neon: three hues drifting around the wheel, each flickering a little on its own beat. Every
+    // term is a whole number of waves per loop, so the loop's end meets its start with no jump.
+    let neon = |t: f32, strength: f32| {
+        (0..3)
+            .map(|i| {
+                let i = i as f32;
+                let hue = (t + i / 3.0).fract();
+                let shimmer = 0.85 + 0.15 * ((t * 3.0 + i / 3.0) * TAU).sin();
+                let side = (i - 1.0) * 0.6 + 0.4 * ((t * 2.0 + i / 3.0) * TAU).sin();
+                shadow(hsla(hue, 0.95, 0.6, 0.55 * shimmer * strength), side)
+            })
+            .collect::<Vec<_>>()
+    };
+    match glow {
+        Glow::Off => Vec::new(),
+        Glow::Waiting => {
+            // White light breathing, with a cooler grey under it sweeping side to side.
+            let breath = 0.5 - 0.5 * (t * TAU).cos();
+            vec![
+                shadow(hsla(0.0, 0.0, 0.95, 0.15 + 0.3 * breath), 0.0),
+                shadow(hsla(0.6, 0.1, 0.7, 0.1 + 0.2 * breath), (t * TAU).sin()),
+            ]
+        }
+        Glow::Writing => neon(t, 1.0),
+        Glow::Ending(at) => {
+            // Holds a moment, then fades out.
+            let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
+            let strength = if gone < 0.3 { 1.0 } else { 1.0 - (gone - 0.3) / 0.7 };
+            neon(t, strength.max(0.0))
+        }
+    }
+}
+
+/// How long one loop of the glow takes, in seconds.
+fn glow_period(glow: Glow) -> f32 {
+    if glow == Glow::Waiting { 2.4 } else { 9.0 }
+}
+
+/// How far along a loop of `period` the glow is, 0 → 1, counted from when it started.
+fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
+    (since.elapsed().as_secs_f32() / period).fract()
+}
+
+/// The main panel with its glow drawn below it, as it is at this frame.
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow, since: std::time::Instant) -> gpui::AnyElement {
+    if glow == Glow::Off {
+        return panel.into_any_element();
+    }
+    let period = glow_period(glow);
+    panel.shadow(glow_shadows(glow, glow_phase(since, period))).into_any_element()
+}
+
+/// The answer, in its own panel under the main one. While it's on its way and being written,
+/// the glow shines below this panel instead of the main one.
+fn answer_panel(
+    content: gpui::AnyElement,
+    glow: Glow,
+    since: std::time::Instant,
+    background: gpui::Hsla,
+    border: gpui::Hsla,
+) -> gpui::AnyElement {
+    div()
+        .id("answer-panel")
+        .mt(px(ANSWER_GAP))
+        .flex_1()
+        .min_h_0()
+        .relative()
+        .overflow_hidden()
+        .rounded(px(PANEL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .shadow(glow_shadows(glow, glow_phase(since, glow_period(glow))))
+        .child(content)
+        .into_any_element()
 }
 
 /// An icon with a small badge on its bottom-right corner, like an Ask item's model version.

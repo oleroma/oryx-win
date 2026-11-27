@@ -14,10 +14,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// At most this many articles go with a question.
-const MAX_PASSAGES: usize = 4;
-/// How much of each article goes with it, in characters.
-const PASSAGE_CHARS: usize = 1400;
+/// How much is read for a question: how many articles, and how much of each in characters.
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub articles: usize,
+    pub chars: usize,
+}
+
+/// For a usual answer.
+pub const QUICK_READ: Reading = Reading { articles: 4, chars: 1400 };
+/// For a Deep answer, which reads many sources in the background.
+pub const DEEP_READ: Reading = Reading { articles: 10, chars: 2400 };
+/// For the card while typing: the passages show, so short ones.
+pub const CARD_READ: Reading = Reading { articles: 3, chars: 600 };
 
 /// What the settings window shows.
 #[derive(Clone, Default)]
@@ -214,7 +223,7 @@ fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
 
 /// Passages for a question from the sources that are on: a few articles, the best of them
 /// first, taken from the books in their order. Blocks.
-pub fn find(question: &str, sources: &[Source]) -> Result<Vec<Passage>, String> {
+pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<Passage>, String> {
     let sources = usable(sources);
     if sources.is_empty() {
         return Ok(Vec::new());
@@ -227,16 +236,17 @@ pub fn find(question: &str, sources: &[Source]) -> Result<Vec<Passage>, String> 
     let mut lists: Vec<(Source, Vec<kiwix::Hit>)> = Vec::new();
     for source in &sources {
         let book = source.book();
-        match http::get(&endpoint, &kiwix::search_path(&book, &query, 3), SLOW, 4 << 20) {
+        let per_book = reading.articles.clamp(3, 8);
+        match http::get(&endpoint, &kiwix::search_path(&book, &query, per_book), SLOW, 4 << 20) {
             Ok(xml) => lists.push((source.clone(), kiwix::parse_search(&String::from_utf8_lossy(&xml), &book))),
             Err(err) => log::warn!("kiwix: searching {book}: {err}"),
         }
     }
     let mut picked = Vec::new();
-    for round in 0..3 {
+    for round in 0..8 {
         for (source, hits) in &lists {
             if let Some(hit) = hits.get(round)
-                && picked.len() < MAX_PASSAGES
+                && picked.len() < reading.articles
             {
                 picked.push((source.clone(), hit.clone()));
             }
@@ -247,7 +257,7 @@ pub fn find(question: &str, sources: &[Source]) -> Result<Vec<Passage>, String> 
         let book = source.book();
         let Ok(page) = http::get(&endpoint, &kiwix::raw_path(&book, &hit.path), SLOW, 8 << 20) else { continue };
         let html = String::from_utf8_lossy(&page);
-        let text = kiwix::best_paragraphs(&kiwix::html_text(&html), question, PASSAGE_CHARS);
+        let text = kiwix::best_paragraphs(&kiwix::html_text(&html), question, reading.chars);
         let text = if text.is_empty() { hit.snippet.clone() } else { text };
         if text.is_empty() {
             continue;
@@ -308,11 +318,15 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
             log::info!("kiwix: downloading {url}");
             // Big downloads lose their connection now and then: go on from where it stopped.
             let mut tries = 0;
+            let mut server_total = None;
             loop {
                 let mut last = Instant::now();
                 let result = http::download_resume(&host, &url_path, &part, |done, total| {
                     if cancelled(&path) {
                         return false;
+                    }
+                    if total.is_some() {
+                        server_total = total;
                     }
                     if last.elapsed() > Duration::from_millis(500) {
                         last = Instant::now();
@@ -339,7 +353,9 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
                 }
             }
             let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            if bytes > 0 && got < bytes {
+            // The server's size is the truth; the catalog's can be off by a little.
+            let expected = server_total.unwrap_or(bytes.saturating_sub(CATALOG_SLACK));
+            if got < expected {
                 return Err(format!("it stopped at {} of {}", kiwix::size_label(got), kiwix::size_label(bytes)));
             }
             std::fs::rename(&part, &to).map_err(|e| e.to_string())
@@ -359,6 +375,10 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
     });
 }
 
+/// How far the catalog's size for a book may be off from the real file, in bytes. Wikipedia's
+/// 127 GB book is listed 800 bytes bigger than the server sends.
+const CATALOG_SLACK: u64 = 1 << 20;
+
 /// Where a book downloads to before it's whole.
 pub fn part_file(to: &Path) -> PathBuf {
     to.with_extension("zim.part")
@@ -369,12 +389,54 @@ pub fn part_size(to: &Path) -> Option<u64> {
     std::fs::metadata(part_file(to)).ok().map(|m| m.len())
 }
 
+/// Unfinished downloads in the sources folder that aren't on the list, such as one whose
+/// entry was lost: back on the list, so they go on.
+pub fn orphans(dir: &Path, sources: &[Source]) -> Vec<Source> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<Source> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let book = name.strip_suffix(".part").filter(|b| b.ends_with(".zim"))?;
+            let file = dir.join(book).to_string_lossy().to_string();
+            let listed = sources.iter().any(|s| Path::new(&s.file) == Path::new(&file));
+            (!listed).then(|| Source { file, on: true, url: kiwix::guess_url(book), size: 0 })
+        })
+        .collect();
+    found.sort_by(|a, b| a.file.cmp(&b.file));
+    found
+}
+
+/// Takes a book off for good: stops its download and deletes what's downloaded so far, so it
+/// doesn't come back on the next start. A whole book's file stays.
+pub fn forget(file: &str) {
+    cancel(file);
+    let part = part_file(Path::new(file));
+    let file = file.to_string();
+    std::thread::spawn(move || {
+        // The download stops at its next chunk; then its file can go.
+        for _ in 0..20 {
+            if !state().downloads.iter().any(|(p, _, _)| *p == file) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if part.is_file() {
+            match std::fs::remove_file(&part) {
+                Ok(()) => log::info!("kiwix: deleted {}", part.display()),
+                Err(err) => log::warn!("kiwix: couldn't delete {}: {err}", part.display()),
+            }
+        }
+        VERSION.fetch_add(1, Ordering::SeqCst);
+    });
+}
+
 /// Goes on with the downloads that stopped, such as when Oryx restarted for an update.
 pub fn resume_downloads(sources: &[Source]) {
     for source in sources {
         let to = PathBuf::from(&source.file);
         // A file shorter than the book is a download that was cut: it goes on.
-        let short = source.size > 0 && std::fs::metadata(&to).is_ok_and(|m| m.len() < source.size);
+        let short = source.size > 0 && std::fs::metadata(&to).is_ok_and(|m| m.len() + CATALOG_SLACK < source.size);
         if short && part_size(&to).is_none() && std::fs::rename(&to, part_file(&to)).is_ok() {
             log::info!("kiwix: {} is cut short", to.display());
         }

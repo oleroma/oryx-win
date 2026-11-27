@@ -11,7 +11,13 @@ unicode-normalization = "0.1"
 
 # The app itself is Windows only. Everything that can be tested on Linux lives in the
 # platform-neutral library (src/lib.rs), so the Linux checks never build GPUI.
+[features]
+# A build that can draw the launcher's states into pictures (`--snapshot <folder>`), to check how
+# it looks without showing it. Not in the builds that ship.
+snapshot = ["gpui/test-support", "dep:gpui_windows", "gpui_windows/test-support"]
+
 [target.'cfg(windows)'.dependencies]
+gpui_windows = { package = "gpui-pre-windows", version = "=0.3.10", optional = true }
 anyhow = "1"
 futures = "0.3"
 log = "0.4"

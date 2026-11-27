@@ -1,6 +1,8 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
 mod ai;
+mod answer_window;
+mod answers;
 mod assets;
 mod autostart;
 mod catalog;
@@ -21,6 +23,8 @@ mod reveal;
 mod scan;
 mod settings_window;
 mod shell;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod store;
 mod suggest;
 mod timers;
@@ -43,6 +47,12 @@ pub fn run() {
     if std::env::args().any(|arg| arg == "--scan") {
         logger::init(&paths::log_dir());
         catalog::scan_process();
+        return;
+    }
+    #[cfg(feature = "snapshot")]
+    if let Some(at) = std::env::args().position(|arg| arg == "--snapshot") {
+        let dir = std::env::args().nth(at + 1).unwrap_or_else(|| "snapshots".into());
+        snapshot::run(std::path::PathBuf::from(dir));
         return;
     }
     let start = if std::env::args().any(|arg| arg == "--quit") {
@@ -113,10 +123,21 @@ pub fn run() {
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
             // Downloads stopped by the last restart go on.
+            let config = &Store::get(cx).config;
+            let orphans = kiwix::orphans(&kiwix::sources_dir(config), &config.sources());
+            if !orphans.is_empty() {
+                log::info!("kiwix: {} unfinished downloads back on the list", orphans.len());
+                Store::update_config(cx, |config| {
+                    let mut list = config.sources();
+                    list.extend(orphans);
+                    config.set_sources(&list);
+                });
+            }
             kiwix::resume_downloads(&Store::get(cx).config.sources());
             if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
                 open_settings(cx);
             }
+            ai::watch_games(ai::Setup::from(&Store::get(cx).config));
             if Store::get(cx).config.ai_load() == "start" {
                 ai::preload(ai::Setup::from(&Store::get(cx).config));
             }

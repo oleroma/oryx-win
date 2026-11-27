@@ -3,7 +3,7 @@
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -22,8 +22,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-/// Width in DIPs, and how far down the work area the window's top sits.
+/// The panel's width in DIPs, and how far down the work area the window's top sits.
 const WIDTH: f32 = 680.0;
+/// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
+/// below. The window is that much bigger than the panel.
+pub const MARGIN: f32 = 32.0;
+pub const MARGIN_TOP: f32 = 24.0;
+pub const MARGIN_BOTTOM: f32 = 32.0;
 const TOP: f32 = 0.25;
 /// The tallest the window may grow, as a share of the work area.
 pub const MAX_HEIGHT: f32 = 0.70;
@@ -50,7 +55,29 @@ pub fn opt_out_of_power_throttling() {
 }
 
 pub fn round_corners(hwnd: HWND) {
-    let preference = DWMWCP_ROUND;
+    // The window is see-through and its panels round their own corners: Windows adds no
+    // corners or border of its own.
+    let preference = DWMWCP_DONOTROUND;
+    let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+    // Windows also draws its frame's shadow around the whole see-through window, a grey haze
+    // where only the glow should be. Turning off frame drawing takes the shadow away.
+    let no_frame: u32 = 1; // DWMNCRP_DISABLED
+    unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
+            (&no_frame as *const u32).cast(),
+            size_of_val(&no_frame) as u32,
+        );
+    }
+    unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
+            (&no_border as *const u32).cast(),
+            size_of_val(&no_border) as u32,
+        );
+    }
     unsafe {
         _ = DwmSetWindowAttribute(
             hwnd,
@@ -58,6 +85,43 @@ pub fn round_corners(hwnd: HWND) {
             (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
             size_of_val(&preference) as u32,
         );
+    }
+}
+
+/// GPUI asks Windows for a "transparent gradient" accent on see-through windows, which some
+/// Windows versions draw as a faint tint behind the whole window. The window's pixels already
+/// carry their own transparency, so the accent is switched off.
+pub fn clear_accent(hwnd: HWND) {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct CompositionData {
+        attrib: u32,
+        data: *mut std::ffi::c_void,
+        size: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(windows::core::w!("user32.dll")) else {
+            return;
+        };
+        let Some(raw) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")) else {
+            return;
+        };
+        let set: SetAttribute = std::mem::transmute(raw);
+        let mut accent = AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 };
+        let mut data = CompositionData {
+            attrib: 0x13, // WCA_ACCENT_POLICY
+            data: (&mut accent as *mut AccentPolicy).cast(),
+            size: size_of::<AccentPolicy>(),
+        };
+        _ = set(hwnd, &mut data);
     }
 }
 
@@ -115,10 +179,10 @@ pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
     let max_height = work_h * MAX_HEIGHT / scale;
-    let w = (WIDTH * scale).round().min(work_w) as i32;
+    let w = ((WIDTH + MARGIN * 2.0) * scale).round().min(work_w) as i32;
     let h = (height.min(max_height) * scale).round() as i32;
     let x = work.left + ((work_w - w as f32) / 2.0).round() as i32;
-    let y = work.top + (work_h * TOP).round() as i32;
+    let y = work.top + (work_h * TOP - MARGIN_TOP * scale).round() as i32;
     unsafe {
         // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
         // the second call then sets the exact size.

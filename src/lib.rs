@@ -1,6 +1,7 @@
 //! Platform-neutral parts of Oryx, tested on any OS. The Windows app is in `src/win/`.
 
 pub mod ai;
+pub mod answers;
 pub mod apps;
 pub mod calc;
 pub mod config;
