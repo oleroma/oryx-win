@@ -95,6 +95,8 @@ struct Card {
     /// When it finished, for the glow's fade.
     done_at: Option<std::time::Instant>,
     answering: bool,
+    /// The model that answered, for the answer page.
+    model: String,
     stop: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -109,6 +111,7 @@ impl Drop for Card {
 enum CardEvent {
     /// The question went out.
     Started,
+    Model(String),
     Passages(Vec<oryx_win::kiwix::Passage>),
     Text(String),
     Done,
@@ -688,10 +691,11 @@ impl Launcher {
             && self.reply.is_none()
             && self.answer.is_none()
             && self.hint.is_none()
-            && oryx_win::answers::looks_like_question(query);
+            && oryx_win::answers::worth_answering(query, config.ai_min_words())
+            && !(config.ai_only_without_matches() && self.rows.iter().any(|row| matches!(row, Row::Entry(_))));
         if !wanted {
             if self.card.take().is_some() {
-                log::info!("card: gone (a chip, a calculation, or not a question)");
+                log::info!("card: gone (a chip, a calculation, a program match, or too short)");
             }
             return;
         }
@@ -699,11 +703,9 @@ impl Launcher {
             return;
         }
         self.card_dismissed = None;
-        let mut setup = ai::Setup::from(config);
-        if mode == "memory" {
-            // The model's own knowledge only: no sources needed or searched.
-            setup.sources.clear();
-            setup.from_memory = true;
+        let mut setup = ai::Setup::quick(config);
+        if mode == "sources" {
+            setup.sources = config.sources();
         }
         if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
             self.card = None;
@@ -717,7 +719,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer" || mode == "memory";
+        let answer = mode == "answer";
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -737,6 +739,7 @@ impl Launcher {
                     log::info!("card: asking the model ({} characters)", request.question.chars().count());
                     ai::ask_with(&setup, &request, thread_stop, |event| match event {
                         ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        ai::Event::Model(id) => _ = events_tx.unbounded_send(CardEvent::Model(id)),
                         ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => {
                             _ = events_tx.unbounded_send(CardEvent::Text(text))
                         }
@@ -768,6 +771,7 @@ impl Launcher {
             busy: true,
             done_at: None,
             answering,
+            model: String::new(),
             stop,
             _task: task,
         });
@@ -778,6 +782,7 @@ impl Launcher {
         let Some(card) = self.card.as_mut() else { return };
         match event {
             CardEvent::Started => card.busy = true,
+            CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
@@ -829,10 +834,32 @@ impl Launcher {
             answer_window::open(None, cx);
             return;
         }
-        let mut setup = ai::Setup::from(&Store::get(cx).config);
-        if let Some(model) = self.chip_item().and_then(|item| item.model()) {
-            setup.model = Some(model.to_string());
+        // A finished quick answer to this question goes on the answer page as it is, so its
+        // follow-ups build on it instead of asking again.
+        if let Some(card) = &self.card
+            && self.chip.is_none()
+            && card.query == question
+            && card.done_at.is_some()
+            && !card.stale
+            && !card.text.trim().is_empty()
+        {
+            let id = answers::new_id();
+            answers::keep(
+                &id,
+                oryx_win::answers::Turn {
+                    question: question.clone(),
+                    answer: card.text.clone(),
+                    unchecked: card.passages.is_empty(),
+                    sources: card.passages.clone(),
+                    model: ai::short_name(&card.model),
+                    deep: false,
+                },
+            );
+            self.hide(window, cx);
+            answer_window::open(Some(id), cx);
+            return;
         }
+        let setup = ai::Setup::for_item(&Store::get(cx).config, self.chip_item());
         let id = answers::new_id();
         answers::ask(setup, id.clone(), question, false);
         self.hide(window, cx);
@@ -1146,10 +1173,7 @@ impl Launcher {
     /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let mut setup = ai::Setup::from(&Store::get(cx).config);
-        if let Some(model) = item.model() {
-            setup.model = Some(model.to_string());
-        }
+        let setup = ai::Setup::for_item(&Store::get(cx).config, Some(&item));
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());
@@ -1353,6 +1377,14 @@ impl Launcher {
         }
         let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
+        // An assistant answers what's typed as soon as Tab lands on it, in the same panel.
+        let query = self.query(cx);
+        if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
+            && !query.is_empty()
+        {
+            log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
+            self.ask(item, query, window, cx);
+        }
     }
 
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
@@ -1482,7 +1514,7 @@ impl Launcher {
         }
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "memory" | "answer") {
+        if config.ai_load() == "show" || config.ai_as_you_type() == "answer" {
             ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
@@ -1935,6 +1967,7 @@ impl Launcher {
             busy,
             done_at,
             answering: false,
+            model: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             _task: Task::ready(()),
         };

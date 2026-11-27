@@ -212,6 +212,53 @@ fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'stati
     .description(description.to_string())
 }
 
+/// When and how the launcher answers while a question is typed.
+fn as_you_type_items() -> Vec<SettingItem> {
+    let mode = SettingItem::new(
+        "Answers as you type",
+        SettingField::dropdown(
+            options([
+                ("answer", "A short answer from the model"),
+                ("sources", "Passages from your sources only"),
+                ("off", "Off: only on request"),
+            ]),
+            |cx: &App| Store::get(cx).config.ai_as_you_type().to_string().into(),
+            |value: SharedString, cx: &mut App| {
+                save(cx, |config| config.set_text("aiAsYouType", if value == "answer" { "" } else { &value }))
+            },
+        ),
+    )
+    .description(
+        "A panel under the launcher when typing pauses. Tab to an Ask item to have it answer there instead; Ctrl+Return opens the answer page.",
+    );
+    let words = SettingItem::new(
+        "Answer from",
+        SettingField::dropdown(
+            options([
+                ("1", "1 word"),
+                ("2", "2 words"),
+                ("3", "3 words"),
+                ("4", "4 words"),
+                ("5", "5 words"),
+                ("6", "6 words"),
+            ]),
+            |cx: &App| Store::get(cx).config.ai_min_words().to_string().into(),
+            |value: SharedString, cx: &mut App| {
+                let words = value.parse().unwrap_or(2);
+                save(cx, |config| config.set_ai_min_words(words))
+            },
+        ),
+    )
+    .description("Shorter text isn't answered, unless it ends with a question mark.");
+    let no_matches = switch(
+        "Only when no program matches",
+        "Text that finds a program, like \"visual studio\", opens it instead of being answered.",
+        Config::ai_only_without_matches,
+        "aiOnlyWithoutMatches",
+    );
+    vec![mode, words, no_matches]
+}
+
 fn button_item(id: &'static str, label: &'static str, on_click: fn(&mut App)) -> Button {
     Button::new(id).label(label).small().outline().on_click(move |_, _, cx| on_click(cx))
 }
@@ -599,6 +646,7 @@ impl SettingsWindow {
                     .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
                     .items(downloads),
             )
+            .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items()))
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
@@ -634,29 +682,27 @@ impl SettingsWindow {
             }),
         )
         .description(SharedString::from(format!("{folder}\nDownloads go here.")));
-        let memory = switch(
-            "Answer from memory",
-            "When the sources don't have it, the model answers from what it knows, marked as unchecked. Off says the sources don't cover it.",
-            Config::ai_from_memory,
-            "aiFromMemory",
+        let use_sources = switch(
+            "Use sources for answers",
+            "Ask items search the sources that are on and cite them. Off: the model answers alone. Each Ask item can change this.",
+            Config::ai_use_sources,
+            "aiUseSources",
         );
-        let as_you_type = SettingItem::new(
-            "Answers as you type",
-            SettingField::dropdown(
-                options([
-                    ("memory", "A short answer from the model's own knowledge"),
-                    ("answer", "Passages from your sources, then a short answer"),
-                    ("sources", "Passages from your sources only"),
-                    ("off", "Off: only on request"),
-                ]),
-                |cx: &App| Store::get(cx).config.ai_as_you_type().to_string().into(),
-                |value: SharedString, cx: &mut App| {
-                    save(cx, |config| config.set_text("aiAsYouType", if value == "memory" { "" } else { &value }))
-                },
+        let only_sources = SettingItem::new(
+            "Only answer from sources",
+            SettingField::switch(
+                |cx: &App| !Store::get(cx).config.ai_from_memory(),
+                |on, cx: &mut App| save(cx, |config| config.set_flag("aiFromMemory", !on)),
             ),
         )
         .description(
-            "A card above the launcher's results when you type a question. Ctrl+Return asks it on the answer page.",
+            "Off: when the sources don't have it, the model answers from what it knows, marked as unchecked. On: it says the sources don't cover it.",
+        );
+        let quick_sources = switch(
+            "Answers as you type use sources",
+            "Off: they come straight from the model, which is quicker.",
+            Config::ai_quick_sources,
+            "aiQuickSources",
         );
 
         let sources = config.sources();
@@ -859,9 +905,9 @@ impl SettingsWindow {
         let mut first = SettingGroup::new()
             .description(
                 "Answers search these offline books first and cite them like [1]; clicking a source opens the article. \
-                 The books come from the Kiwix library: Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.",
+                 Without sources the model answers from what it knows. The books come from the Kiwix library: Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.",
             )
-            .items([tools, dir, memory, as_you_type]);
+            .items([tools, dir, use_sources, only_sources, quick_sources]);
         if let Some(problem) = state.problem.clone() {
             first = first.description(problem);
         }
@@ -1050,6 +1096,19 @@ impl SettingsWindow {
                     models,
                     |item| item.model().unwrap_or_default().to_string(),
                     |item, value| item.set_model(&value),
+                ));
+                items.push(pick(
+                    view,
+                    "Sources",
+                    "Whether this item searches your sources before it answers.",
+                    options([
+                        ("", "As in Settings → Sources"),
+                        ("on", "Use sources, else answer from the model"),
+                        ("only", "Only answer from sources"),
+                        ("off", "The model alone, no sources"),
+                    ]),
+                    |item| item.sources().to_string(),
+                    |item, value| item.set_sources(&value),
                 ));
             }
             Some(ItemKind::Settings) => {

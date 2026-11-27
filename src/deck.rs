@@ -143,6 +143,25 @@ impl DeckItem {
             self.extra.insert("model".into(), Value::from(model.trim()));
         }
     }
+
+    /// Ask items: how this item uses the sources. "on" searches them and may still answer from
+    /// the model's own knowledge, "only" answers only from them, "off" asks the model alone, and
+    /// "" follows Settings → Sources.
+    pub fn sources(&self) -> &str {
+        match self.extra.get("sources").and_then(Value::as_str) {
+            Some("on") => "on",
+            Some("only") => "only",
+            Some("off") => "off",
+            _ => "",
+        }
+    }
+
+    pub fn set_sources(&mut self, sources: &str) {
+        match sources {
+            "on" | "only" | "off" => _ = self.extra.insert("sources".into(), Value::from(sources)),
+            _ => _ = self.extra.remove("sources"),
+        }
+    }
 }
 
 /// A fresh item id: the label made safe, plus the time, so ids stay readable in the config file.

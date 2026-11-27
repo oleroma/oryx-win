@@ -282,22 +282,47 @@ impl Config {
         (!dir.is_empty()).then(|| dir.to_string())
     }
 
-    /// What shows above the results while a question is typed: "memory" (a short answer from
-    /// the model's own knowledge, no sources needed; the default), "answer" (passages from the
-    /// sources, then the model's answer), "sources" (passages only) or "off".
+    /// What shows above the results while a question is typed: "answer" (a short answer from
+    /// the model; the default), "sources" (passages from the sources only) or "off". The old
+    /// "memory" is an answer too.
     pub fn ai_as_you_type(&self) -> &str {
         match self.root.get("aiAsYouType").and_then(Value::as_str) {
             Some("off") => "off",
-            Some("answer") => "answer",
             Some("sources") => "sources",
-            _ => "memory",
+            _ => "answer",
         }
     }
 
+    /// Whether answers search the sources first and cite them. On unless turned off; it only
+    /// matters once there are sources. Each Ask item can change it.
+    pub fn ai_use_sources(&self) -> bool {
+        self.root.get("aiUseSources").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether the answers as you type search the sources too. Off unless turned on: a quick
+    /// answer comes straight from the model.
+    pub fn ai_quick_sources(&self) -> bool {
+        self.root.get("aiQuickSources").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// Whether the model may answer from its own knowledge when the sources don't have it.
-    /// On unless turned off.
+    /// On unless turned off ("Only answer from sources").
     pub fn ai_from_memory(&self) -> bool {
         self.root.get("aiFromMemory").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How many words typed text needs before it's answered as you type: 2 unless set, 1 to 8.
+    pub fn ai_min_words(&self) -> usize {
+        self.root.get("aiMinWords").and_then(Value::as_u64).map_or(2, |n| n.clamp(1, 8) as usize)
+    }
+
+    pub fn set_ai_min_words(&mut self, words: usize) {
+        self.root.insert("aiMinWords".into(), Value::from(words.clamp(1, 8) as u64));
+    }
+
+    /// Whether answers as you type wait for text that matches no program. On unless turned off.
+    pub fn ai_only_without_matches(&self) -> bool {
+        self.root.get("aiOnlyWithoutMatches").and_then(Value::as_bool).unwrap_or(true)
     }
 
     /// Whether an Ask item's chip names the model's version too ("Ask Alibaba Qwen 3.5"). On
@@ -458,6 +483,11 @@ mod tests {
         let mut config = Config::default();
         assert!(config.sources().is_empty());
         assert!(config.ai_from_memory());
+        assert!(config.ai_use_sources() && !config.ai_quick_sources());
+        assert_eq!(config.ai_as_you_type(), "answer");
+        assert_eq!(config.ai_min_words(), 2);
+        config.set_ai_min_words(30);
+        assert_eq!(config.ai_min_words(), 8);
         let sources = vec![
             crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true, url: "https://x/a.zim".into(), size: 5 },
             crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false, url: String::new(), size: 0 },

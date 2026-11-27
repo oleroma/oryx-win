@@ -157,22 +157,15 @@ impl History {
     }
 }
 
-/// Whether typed text reads like a question worth answering as you type: a question mark,
-/// a question word first, or at least four words.
-pub fn looks_like_question(text: &str) -> bool {
+/// Whether typed text is worth answering as you type: at least `min_words` words, or a
+/// question mark after a real word. Very short text never is.
+pub fn worth_answering(text: &str, min_words: usize) -> bool {
     let text = text.trim();
-    if text.chars().count() < 8 {
+    if text.chars().count() < 4 {
         return false;
     }
-    if text.ends_with('?') {
-        return true;
-    }
-    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-    const STARTS: &[&str] = &[
-        "what", "who", "whom", "which", "when", "where", "why", "how", "is", "are", "was", "were", "does", "do", "did",
-        "can", "could", "should", "would", "define", "explain",
-    ];
-    (words.len() >= 2 && STARTS.contains(&words[0].as_str())) || words.len() >= 4
+    let words = text.split_whitespace().count();
+    words >= min_words.max(1) || (text.ends_with('?') && text.chars().filter(|c| c.is_alphanumeric()).count() >= 3)
 }
 
 #[cfg(test)]
@@ -245,11 +238,13 @@ mod tests {
 
     #[test]
     fn spots_questions() {
-        assert!(looks_like_question("capital of australia?"));
-        assert!(looks_like_question("how tall is everest"));
-        assert!(looks_like_question("ray charles blind age when"));
-        assert!(!looks_like_question("notepad"));
-        assert!(!looks_like_question("visual studio"));
-        assert!(!looks_like_question("why"));
+        assert!(worth_answering("capital of australia?", 2));
+        assert!(worth_answering("why rain?", 3));
+        assert!(worth_answering("rust lifetimes", 2));
+        assert!(!worth_answering("rust lifetimes", 3));
+        assert!(!worth_answering("notepad", 2));
+        assert!(worth_answering("notepad", 1));
+        assert!(!worth_answering("why", 1));
+        assert!(!worth_answering("a?", 1));
     }
 }
