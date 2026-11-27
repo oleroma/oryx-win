@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 /// The panel's width in DIPs, and how far down the work area the window's top sits.
-const WIDTH: f32 = 680.0;
+pub const WIDTH: f32 = 680.0;
 /// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
 /// below. The window is that much bigger than the panel.
 pub const MARGIN: f32 = 32.0;

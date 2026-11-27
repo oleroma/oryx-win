@@ -2019,14 +2019,12 @@ const GLOW_SHIFT: Duration = Duration::from_millis(450);
 /// The glow's light at this frame, `secs` since it began.
 fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
+    let light = |light, strength| layers(light, secs, strength, reveal::WIDTH, PANEL_RADIUS);
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => layers(Light::Waiting, secs, 1.0),
-        Glow::Writing => layers(Light::Writing, secs, 1.0),
-        Glow::Ending(at) => {
-            let gone = at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32();
-            layers(Light::Writing, secs, fading(gone))
-        }
+        Glow::Waiting => light(Light::Waiting, 1.0),
+        Glow::Writing => light(Light::Writing, 1.0),
+        Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
     }
 }
 
@@ -2040,24 +2038,54 @@ struct GlowFrame {
 }
 
 impl GlowFrame {
-    fn shadows(self) -> Vec<gpui::BoxShadow> {
+    fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = self.since.elapsed().as_secs_f32();
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
-        let layers = if mix >= 1.0 {
+        if mix >= 1.0 {
             glow_layers(self.now, secs)
         } else {
             oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
-        };
-        layers
+        }
+    }
+
+    /// The light as shapes to draw behind the panel, each blurred, with fine grain over them so
+    /// their gradients show no bands.
+    fn lights(self) -> Vec<gpui::AnyElement> {
+        use oryx_win::glow::Place;
+        let layers = self.layers();
+        if layers.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<gpui::AnyElement> = layers
             .into_iter()
-            .map(|l| gpui::BoxShadow {
-                color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
-                offset: gpui::point(px(l.dx), px(l.dy)),
-                blur_radius: px(l.blur),
-                spread_radius: px(l.spread),
-                inset: false,
+            .map(|l| {
+                let light = div().absolute().rounded(px(l.radius)).shadow(vec![gpui::BoxShadow {
+                    color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(l.blur),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }]);
+                match l.place {
+                    Place::Around { drop } => light.left_0().right_0().top(px(drop)).bottom(px(-drop)),
+                    Place::Bottom { left, width, height, lift } => {
+                        light.left(px(left)).w(px(width)).h(px(height)).bottom(px(lift))
+                    }
+                }
+                .into_any_element()
             })
-            .collect()
+            .collect();
+        out.push(
+            div()
+                .absolute()
+                .left(px(-reveal::MARGIN))
+                .right(px(-reveal::MARGIN))
+                .top(px(-reveal::MARGIN_TOP))
+                .bottom(px(-reveal::MARGIN_BOTTOM))
+                .child(img(dither_image()).size_full().object_fit(gpui::ObjectFit::Fill))
+                .into_any_element(),
+        );
+        out
     }
 
     fn off(self) -> GlowFrame {
@@ -2065,17 +2093,25 @@ impl GlowFrame {
     }
 }
 
-/// The main panel with its glow drawn below it, as it is at this frame.
+/// The grain laid over the glow, made once.
+fn dither_image() -> Arc<RenderImage> {
+    static IMAGE: std::sync::OnceLock<Arc<RenderImage>> = std::sync::OnceLock::new();
+    IMAGE
+        .get_or_init(|| {
+            const SIZE: u32 = 1024;
+            let buffer = image::RgbaImage::from_raw(SIZE, SIZE, oryx_win::glow::dither(SIZE)).unwrap_or_default();
+            Arc::new(RenderImage::new([image::Frame::new(buffer)]))
+        })
+        .clone()
+}
+
+/// The main panel with its glow drawn behind it, as it is at this frame.
 fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
-    let shadows = glow.shadows();
-    if shadows.is_empty() {
-        return panel.into_any_element();
-    }
-    panel.shadow(shadows).into_any_element()
+    div().flex_none().relative().children(glow.lights()).child(panel).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
-/// the glow shines below this panel instead of the main one.
+/// the glow shines around this panel instead of the main one.
 fn answer_panel(
     content: gpui::AnyElement,
     glow: GlowFrame,
@@ -2083,18 +2119,26 @@ fn answer_panel(
     border: gpui::Hsla,
 ) -> gpui::AnyElement {
     div()
-        .id("answer-panel")
         .mt(px(ANSWER_GAP))
         .flex_1()
         .min_h_0()
         .relative()
-        .overflow_hidden()
-        .rounded(px(PANEL_RADIUS))
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .shadow(glow.shadows())
-        .child(content)
+        .flex()
+        .flex_col()
+        .children(glow.lights())
+        .child(
+            div()
+                .id("answer-panel")
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .overflow_hidden()
+                .rounded(px(PANEL_RADIUS))
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .child(content),
+        )
         .into_any_element()
 }
 
