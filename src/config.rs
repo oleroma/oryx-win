@@ -315,6 +315,68 @@ impl Config {
         self.root.insert("aiMinWords".into(), Value::from(words.clamp(1, 8) as u64));
     }
 
+    /// How many models the server keeps loaded at once: 2 unless set, 1 to 4.
+    pub fn ai_models_max(&self) -> u64 {
+        self.root.get("aiModelsMax").and_then(Value::as_u64).map_or(2, |n| n.clamp(1, 4))
+    }
+
+    /// MiB of graphics memory kept free when a model loads, for the desktop and games: models
+    /// used least lately are unloaded to keep it. 2048 unless set, 512 to 6144.
+    pub fn ai_memory_margin(&self) -> u64 {
+        self.root.get("aiMemoryMargin").and_then(Value::as_u64).map_or(2048, |n| n.clamp(512, 6144))
+    }
+
+    /// Minutes unused after which a model is put to sleep, giving back its memory: 15 unless
+    /// set, 0 for never.
+    pub fn ai_sleep_minutes(&self) -> u64 {
+        self.root.get("aiSleepMinutes").and_then(Value::as_u64).map_or(15, |n| n.min(24 * 60))
+    }
+
+    pub fn set_number(&mut self, key: &str, value: u64) {
+        self.root.insert(key.into(), Value::from(value));
+    }
+
+    /// Where each model runs, for those not on the graphics card.
+    pub fn ai_places(&self) -> Vec<(String, crate::ai::Place)> {
+        let Some(places) = self.root.get("aiPlaces").and_then(Value::as_object) else { return Vec::new() };
+        let mut list: Vec<_> = places
+            .iter()
+            .filter_map(|(model, place)| Some((model.clone(), crate::ai::Place::parse(place.as_str()?))))
+            .filter(|(_, place)| *place != crate::ai::Place::Card)
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    pub fn ai_place(&self, model: &str) -> crate::ai::Place {
+        self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
+    }
+
+    pub fn set_ai_place(&mut self, model: &str, place: crate::ai::Place) {
+        let places = self.root.entry("aiPlaces").or_insert_with(|| Value::Object(Default::default()));
+        if !places.is_object() {
+            *places = Value::Object(Default::default());
+        }
+        let places = places.as_object_mut().expect("an object");
+        if place == crate::ai::Place::Card {
+            places.remove(model);
+        } else {
+            places.insert(model.into(), Value::from(place.key()));
+        }
+    }
+
+    /// The model that answers as you type, when it isn't the one picked for questions.
+    pub fn ai_quick_model(&self) -> Option<String> {
+        let name = self.root.get("aiQuickModel").and_then(Value::as_str)?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// Whether asking another model the same thing passes on what the first one answered, for
+    /// it to check and build on. On unless turned off.
+    pub fn ai_pass_answer(&self) -> bool {
+        self.root.get("aiPassAnswer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// Whether answers as you type wait for text that matches no program. On unless turned off.
     pub fn ai_only_without_matches(&self) -> bool {
         self.root.get("aiOnlyWithoutMatches").and_then(Value::as_bool).unwrap_or(true)
@@ -483,6 +545,13 @@ mod tests {
         assert_eq!(config.ai_min_words(), 2);
         config.set_ai_min_words(30);
         assert_eq!(config.ai_min_words(), 8);
+        assert_eq!((config.ai_models_max(), config.ai_memory_margin(), config.ai_sleep_minutes()), (2, 2048, 15));
+        config.set_ai_place("b/Two", crate::ai::Place::Processor);
+        config.set_ai_place("a/One", crate::ai::Place::Chip);
+        assert_eq!(config.ai_place("a/One"), crate::ai::Place::Chip);
+        config.set_ai_place("b/Two", crate::ai::Place::Card);
+        assert_eq!(config.ai_places(), [("a/One".to_string(), crate::ai::Place::Chip)]);
+        assert!(config.ai_pass_answer());
         let sources = vec![
             crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true, url: "https://x/a.zim".into(), size: 5 },
             crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false, url: String::new(), size: 0 },

@@ -1224,10 +1224,21 @@ impl Launcher {
     /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = ai::Setup::for_item(&Store::get(cx).config, Some(&item));
+        let config = &Store::get(cx).config;
+        let setup = ai::Setup::for_item(config, Some(&item));
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-        let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());
+        let mut extra = item.template.clone();
+        let next_model = ai::ask_model(&item, config).map(|id| ai::short_name(&id));
+        if config.ai_pass_answer()
+            && let Some((model, text)) = self.answer_so_far(&question)
+            && next_model.as_deref() != Some(model.as_str())
+        {
+            log::info!("ask: passing on {model}'s answer");
+            let passed = oryx_win::answers::passed_answer(&model, &text);
+            extra = if extra.trim().is_empty() { passed } else { format!("{}\n\n{passed}", extra.trim()) };
+        }
+        let (thread_stop, asked) = (stop.clone(), question.clone());
         std::thread::spawn(move || {
             ai::ask(&setup, &asked, &extra, thread_stop, |event| _ = events_tx.unbounded_send(event));
         });
@@ -1264,6 +1275,21 @@ impl Launcher {
         self.status = None;
         self.fit(window);
         cx.notify();
+    }
+
+    /// The answer already given to this question, by an Ask item or as it was typed, with the
+    /// model that gave it: what the next model asked gets to build on.
+    fn answer_so_far(&self, question: &str) -> Option<(String, String)> {
+        if let Some(reply) = &self.reply
+            && reply.question.trim() == question.trim()
+            && reply.error.is_none()
+            && !reply.text.trim().is_empty()
+        {
+            return Some((reply.model.clone().unwrap_or_default(), reply.text.clone()));
+        }
+        let card = self.card.as_ref()?;
+        (card.query.trim() == question.trim() && !card.stale && !card.text.trim().is_empty())
+            .then(|| (ai::short_name(&card.model), card.text.clone()))
     }
 
     fn reply_event(&mut self, event: ai::Event, cx: &mut Context<Self>) {

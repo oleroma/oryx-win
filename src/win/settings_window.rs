@@ -213,7 +213,7 @@ fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'stati
 }
 
 /// When and how the launcher answers while a question is typed.
-fn as_you_type_items() -> Vec<SettingItem> {
+fn as_you_type_items(info: &ai::Info) -> Vec<SettingItem> {
     let mode = SettingItem::new(
         "Answers as you type",
         SettingField::dropdown(
@@ -257,7 +257,98 @@ fn as_you_type_items() -> Vec<SettingItem> {
         Config::ai_only_without_matches,
         "aiOnlyWithoutMatches",
     );
-    vec![mode, words, no_matches]
+    let mut models = vec![("".to_string(), "The one that answers questions".to_string())];
+    models.extend(info.models.iter().map(|m| (m.id.clone(), ai::short_name(&m.id))));
+    let model = SettingItem::new(
+        "Model",
+        SettingField::dropdown(
+            models.into_iter().map(|(id, label)| (SharedString::from(id), SharedString::from(label))).collect(),
+            |cx: &App| Store::get(cx).config.ai_quick_model().unwrap_or_default().into(),
+            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("aiQuickModel", &value)),
+        ),
+    )
+    .description(
+        "A small, quick model here keeps the bigger one free for Ask items. On the integrated graphics, it leaves the graphics card alone.",
+    );
+    vec![mode, words, no_matches, model]
+}
+
+/// How many models stay loaded, how much graphics memory stays free, when an unused model
+/// sleeps, and what passes from one model to the next.
+fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
+    let number = |title: &'static str,
+                  key: &'static str,
+                  pairs: &'static [(&'static str, &'static str)],
+                  get: fn(&Config) -> u64| {
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                options(pairs.iter().copied()),
+                move |cx: &App| get(&Store::get(cx).config).to_string().into(),
+                move |value: SharedString, cx: &mut App| {
+                    if let Ok(value) = value.parse() {
+                        save(cx, |config| config.set_number(key, value));
+                    }
+                },
+            ),
+        )
+    };
+    let max = number(
+        "Models loaded at once",
+        "aiModelsMax",
+        &[("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")],
+        Config::ai_models_max,
+    )
+    .description("Loading one more unloads the one used least lately.");
+    let margin = number(
+        "Keep free on the graphics card",
+        "aiMemoryMargin",
+        &[("1024", "1 GB"), ("2048", "2 GB"), ("3072", "3 GB"), ("4096", "4 GB"), ("6144", "6 GB")],
+        Config::ai_memory_margin,
+    )
+    .description("Before a model loads, models used least lately are unloaded until this much stays free for the desktop and games.");
+    let sleep = number(
+        "Put an unused model to sleep after",
+        "aiSleepMinutes",
+        &[("5", "5 minutes"), ("15", "15 minutes"), ("60", "1 hour"), ("0", "Never")],
+        Config::ai_sleep_minutes,
+    )
+    .description("Sleeping gives back its memory; the next question wakes it. A full-screen game unloads every model either way.");
+    let pass = switch(
+        "Pass the answer on",
+        "Tab from one Ask item to another, or from the answer as you type to an Ask item, and the next model gets the answer so far to check and build on.",
+        Config::ai_pass_answer,
+        "aiPassAnswer",
+    );
+    let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
+    let found = match (card, chip) {
+        _ if info.devices.is_empty() => "Shows once llama.cpp is here.".to_string(),
+        (Some(card), Some(chip)) => {
+            format!("Graphics card: {}\nIntegrated graphics: {}", card.description, chip.description)
+        }
+        (Some(card), None) if info.vulkan => {
+            format!("Graphics card: {}\nNo integrated graphics found.", card.description)
+        }
+        (Some(card), None) => format!(
+            "Graphics card: {}\nUpdate llama.cpp to run models on the integrated graphics too.",
+            card.description
+        ),
+        (None, Some(chip)) => format!("Integrated graphics: {}", chip.description),
+        (None, None) => "No graphics found: models run on the processor.".to_string(),
+    };
+    let devices = SettingItem::render(move |_, _, cx| {
+        div().text_sm().text_color(cx.theme().muted_foreground).child(found.clone())
+    });
+    vec![devices, max, margin, sleep, pass]
+}
+
+/// What a model's "Runs on" button says, and where the next click puts it.
+fn place_label(place: oryx_win::ai::Place) -> &'static str {
+    match place {
+        oryx_win::ai::Place::Card => "Graphics card",
+        oryx_win::ai::Place::Chip => "Integrated graphics",
+        oryx_win::ai::Place::Processor => "Processor",
+    }
 }
 
 fn button_item(id: &'static str, label: &'static str, on_click: fn(&mut App)) -> Button {
@@ -527,6 +618,7 @@ impl SettingsWindow {
                 div().text_sm().text_color(cx.theme().muted_foreground).child(text)
             }));
         }
+        let has_chip = oryx_win::ai::pick_gpus(&info.devices).1.is_some() || !info.vulkan;
         for (index, model) in info.models.iter().enumerate() {
             let id = model.id.clone();
             let usable = model.status.usable();
@@ -535,9 +627,25 @@ impl SettingsWindow {
                     ai::short_name(&model.id),
                     SettingField::render(move |_, _, cx| {
                         let picked = Store::get(cx).config.ai_model();
+                        let place = Store::get(cx).config.ai_place(&id);
+                        let next = match place {
+                            oryx_win::ai::Place::Card if has_chip => oryx_win::ai::Place::Chip,
+                            oryx_win::ai::Place::Card | oryx_win::ai::Place::Chip => oryx_win::ai::Place::Processor,
+                            oryx_win::ai::Place::Processor => oryx_win::ai::Place::Card,
+                        };
+                        let place_id = id.clone();
+                        let runs_on = Button::new(("ai-place", index))
+                            .label(format!("On: {}", place_label(place)))
+                            .small()
+                            .ghost()
+                            .tooltip("Where it runs. Click for the next place; the server starts again with the next question.")
+                            .on_click(move |_, _, cx| {
+                                let id = place_id.clone();
+                                save(cx, |config| config.set_ai_place(&id, next));
+                            });
                         let id = id.clone();
                         let current = picked.as_deref() == Some(id.as_str());
-                        Button::new(("ai-use", index))
+                        let use_button = Button::new(("ai-use", index))
                             .label(if current { "Answers questions" } else { "Use" })
                             .small()
                             .when(current, |b| b.primary())
@@ -546,7 +654,8 @@ impl SettingsWindow {
                             .on_click(move |_, _, cx| {
                                 let id = id.clone();
                                 save(cx, |config| config.set_text("aiModel", &id));
-                            })
+                            });
+                        h_flex().gap_2().child(runs_on).child(use_button)
                     }),
                 )
                 .description(SharedString::from(match model.memory() {
@@ -647,7 +756,8 @@ impl SettingsWindow {
                     .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
                     .items(downloads),
             )
-            .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items()))
+            .group(SettingGroup::new().title("Memory").items(memory_items(&info)))
+            .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items(&info)))
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
