@@ -18,13 +18,12 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WM_APP, WNDCLASSW,
     WS_OVERLAPPED,
 };
 use windows::core::w;
-use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
 
@@ -38,8 +37,8 @@ pub enum PageEvent {
     Failed(String),
 }
 
-/// Where the page sits in the launcher window, in DIPs from its top-left corner, and how round
-/// its corners are.
+/// Where the page sits in the launcher window, in physical pixels from its client area's
+/// top-left corner, as GPUI laid out the panel it goes in, and how round its corners are.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Bounds {
     pub x: f32,
@@ -52,8 +51,8 @@ pub struct Bounds {
 impl Bounds {
     fn rect(self) -> Rect {
         Rect {
-            position: LogicalPosition::new(self.x as f64, self.y as f64).into(),
-            size: LogicalSize::new(self.width.max(1.0) as f64, self.height.max(1.0) as f64).into(),
+            position: PhysicalPosition::new(self.x.round() as i32, self.y.round() as i32).into(),
+            size: PhysicalSize::new(self.width.round().max(1.0) as u32, self.height.round().max(1.0) as u32).into(),
         }
     }
 }
@@ -283,9 +282,8 @@ fn round(view: &WebView, bounds: Bounds) {
     let hwnd = view.hwnd();
     // SAFETY: plain calls on the page's own window; the region then belongs to the window.
     unsafe {
-        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let (w, h) = ((bounds.width * scale).round() as i32, (bounds.height * scale).round() as i32);
-        let d = (2.0 * bounds.radius * scale).round() as i32;
+        let (w, h) = (bounds.width.round() as i32, bounds.height.round() as i32);
+        let d = (2.0 * bounds.radius).round() as i32;
         let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
         SetWindowRgn(hwnd, Some(region), true);
     }

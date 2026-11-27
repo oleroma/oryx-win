@@ -1669,7 +1669,9 @@ impl Launcher {
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-        super::page::show(self.hwnd, &url, local, self.page_bounds(), move |event| {
+        // It's put in place once the panel is laid out (see the canvas in render).
+        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+        super::page::show(self.hwnd, &url, local, unplaced, move |event| {
             _ = events_tx.unbounded_send(event);
         });
         self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1700,20 +1702,6 @@ impl Launcher {
             super::page::close();
         }
         self.page_task = None;
-    }
-
-    /// Where the page view goes: inside the answer panel under the main one, in DIPs.
-    fn page_bounds(&self) -> super::page::Bounds {
-        let panel = self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM);
-        let top = reveal::MARGIN_TOP + panel + ANSWER_GAP + PAGE_INSET;
-        let bottom = self.desired_height() - reveal::MARGIN_BOTTOM - PAGE_INSET;
-        super::page::Bounds {
-            x: reveal::MARGIN + PAGE_INSET,
-            y: top,
-            width: reveal::WIDTH - 2.0 * PAGE_INSET,
-            height: (bottom - top).max(1.0),
-            radius: PANEL_RADIUS - PAGE_INSET,
-        }
     }
 
     /// Esc takes the chip away first, then hides.
@@ -1867,10 +1855,25 @@ impl Render for Launcher {
         self.tick_glow(glow, cx);
         let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
-        if self.page.is_some() {
-            super::page::place(self.page_bounds());
-        }
-        let page = self.page.as_ref().map(|_| div().size_full().into_any_element());
+        // The page view's window goes exactly where GPUI lays out the answer panel's inside.
+        let page = self.page.as_ref().map(|_| {
+            gpui::canvas(
+                |bounds, window, _| {
+                    let scale = window.scale_factor();
+                    let inset = PAGE_INSET;
+                    super::page::place(super::page::Bounds {
+                        x: f32::from(bounds.origin.x) * scale,
+                        y: f32::from(bounds.origin.y) * scale,
+                        width: f32::from(bounds.size.width) * scale,
+                        height: f32::from(bounds.size.height) * scale,
+                        radius: (PANEL_RADIUS - inset) * scale,
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+            .into_any_element()
+        });
         let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
