@@ -377,6 +377,12 @@ impl Config {
         self.root.get("aiPassAnswer").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Search by meaning: apps, Settings pages and offline articles found by what's meant, by
+    /// a small embedding model. On unless turned off; it works once its model is downloaded.
+    pub fn meaning(&self) -> bool {
+        self.root.get("meaning").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// Whether answers as you type wait for text that matches no program. On unless turned off.
     pub fn ai_only_without_matches(&self) -> bool {
         self.root.get("aiOnlyWithoutMatches").and_then(Value::as_bool).unwrap_or(true)

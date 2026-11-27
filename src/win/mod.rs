@@ -15,6 +15,7 @@ mod kiwix;
 mod launch;
 mod launcher;
 mod logger;
+mod meaning;
 mod open_app;
 mod page;
 mod paths;

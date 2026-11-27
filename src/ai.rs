@@ -307,7 +307,8 @@ fn parse_status(status: Option<&Value>) -> Status {
 /// The model a question goes to: the picked one when the server has it, else one already
 /// loaded, else the first that can be used.
 pub fn pick_model<'a>(models: &'a [Model], picked: Option<&str>) -> Option<&'a Model> {
-    let usable = || models.iter().filter(|m| m.status.usable());
+    // The embedding model for search by meaning doesn't chat.
+    let usable = || models.iter().filter(|m| m.status.usable() && m.id != crate::meaning::MODEL);
     picked
         .and_then(|name| usable().find(|m| m.id == name))
         .or_else(|| usable().find(|m| m.status == Status::Loaded))
@@ -536,20 +537,35 @@ impl Place {
 
 /// llama-server's model presets: every model on the graphics card unless placed elsewhere.
 /// Without a card or integrated graphics found, a model placed there runs where llama.cpp
-/// picks. Section names are the model names the server lists.
-pub fn presets(devices: &[Device], places: &[(String, Place)]) -> String {
+/// picks. The `embedder` makes embeddings for search by meaning, on the integrated graphics
+/// unless placed elsewhere. Section names are the model names the server lists.
+pub fn presets(devices: &[Device], places: &[(String, Place)], embedder: Option<&str>) -> String {
     let (card, chip) = pick_gpus(devices);
-    let mut text = String::from("version = 1\n\n");
+    // Room for long prompts such as a code editor's agent (Zed sends about 18k). Set here, not
+    // on the command line, so the embedder can have its own.
+    let mut text = String::from("version = 1\n\n[*]\nctx-size = 32768\n");
     if let Some(card) = card {
-        text.push_str(&format!("[*]\ndevice = {}\n", card.name));
+        text.push_str(&format!("device = {}\n", card.name));
     }
-    for (model, place) in places {
-        let lines = match (place, chip) {
+    let mut sections: Vec<(String, Place, bool)> = places.iter().map(|(m, p)| (m.clone(), *p, false)).collect();
+    if let Some(embedder) = embedder {
+        match sections.iter_mut().find(|(m, _, _)| m == embedder) {
+            Some(section) => section.2 = true,
+            None => sections.push((embedder.to_string(), Place::Chip, true)),
+        }
+    }
+    for (model, place, embeds) in sections {
+        let mut lines = match (place, chip) {
             (Place::Chip, Some(chip)) => format!("device = {}\n", chip.name),
             (Place::Processor, _) => "device = none\nn-gpu-layers = 0\n".to_string(),
-            _ => continue,
+            _ => String::new(),
         };
-        text.push_str(&format!("\n[{model}]\n{lines}"));
+        if embeds {
+            lines.push_str("embeddings = true\nctx-size = 2048\n");
+        }
+        if !lines.is_empty() {
+            text.push_str(&format!("\n[{model}]\n{lines}"));
+        }
     }
     text
 }
@@ -752,9 +768,13 @@ mod tests {
             ("c/Cpu:Q4_K_M".to_string(), Place::Processor),
         ];
         assert_eq!(
-            presets(&devices, &places),
-            "version = 1\n\n[*]\ndevice = CUDA0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan1\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
+            presets(&devices, &places, None),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan1\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
         );
-        assert_eq!(presets(&[], &places[..2]), "version = 1\n\n");
+        assert_eq!(presets(&[], &places[..2], None), "version = 1\n\n[*]\nctx-size = 32768\n");
+        assert_eq!(
+            presets(&devices, &[], Some("e/Embed:Q8_0")),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\ndevice = Vulkan1\nembeddings = true\nctx-size = 2048\n"
+        );
     }
 }

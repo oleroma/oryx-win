@@ -258,7 +258,9 @@ fn as_you_type_items(info: &ai::Info) -> Vec<SettingItem> {
         "aiOnlyWithoutMatches",
     );
     let mut models = vec![("".to_string(), "The one that answers questions".to_string())];
-    models.extend(info.models.iter().map(|m| (m.id.clone(), ai::short_name(&m.id))));
+    models.extend(
+        info.models.iter().filter(|m| m.id != oryx_win::meaning::MODEL).map(|m| (m.id.clone(), ai::short_name(&m.id))),
+    );
     let model = SettingItem::new(
         "Model",
         SettingField::dropdown(
@@ -437,7 +439,44 @@ impl SettingsWindow {
             }),
         )
         .description("Oryx looks for new apps by itself; this looks now.");
+        let info = ai::info();
+        let model = info.models.iter().find(|m| m.id == oryx_win::meaning::MODEL);
+        let meaning_text = match model.map(|m| &m.status) {
+            Some(oryx_win::ai::Status::Downloading { .. }) => format!("Downloading its model: {}.", model.map(|m| m.status.label()).unwrap_or_default()),
+            Some(status) if status.usable() => {
+                "Finds apps, Settings pages and offline articles by what you mean, like \"change my wallpaper\" for Background. A small model on the integrated graphics does it; nothing leaves this PC.".to_string()
+            }
+            _ if info.running == Some(true) => format!(
+                "Finds apps, Settings pages and offline articles by what you mean. It needs a small model ({}); it runs on the integrated graphics.",
+                oryx_win::meaning::SIZE
+            ),
+            _ => "Finds apps, Settings pages and offline articles by what you mean. Its model downloads once the model server runs (Settings → AI).".to_string(),
+        };
+        let needs_model = model.is_none() && info.running == Some(true);
+        let meaning = SettingItem::new(
+            "Search by meaning",
+            SettingField::render(move |_, _, cx| {
+                let on = Store::get(cx).config.meaning();
+                h_flex()
+                    .gap_2()
+                    .when(needs_model, |row| {
+                        row.child(button_item("meaning-get", "Download model", |cx| {
+                            ai::download_model(
+                                ai::Setup::from(&Store::get(cx).config),
+                                oryx_win::meaning::MODEL.to_string(),
+                            )
+                        }))
+                    })
+                    .child(
+                        gpui_component::switch::Switch::new("meaning-on")
+                            .checked(on)
+                            .on_click(|on, _, cx| save(cx, |config| config.set_flag("meaning", *on))),
+                    )
+            }),
+        )
+        .description(SharedString::from(meaning_text));
         SettingPage::new("Search").group(SettingGroup::new().items([
+            meaning,
             switch(
                 "Shortcuts",
                 "Lock, Sleep, Play/Pause, volume and other Windows buttons as matches.",
@@ -621,7 +660,7 @@ impl SettingsWindow {
         let has_chip = oryx_win::ai::pick_gpus(&info.devices).1.is_some() || !info.vulkan;
         for (index, model) in info.models.iter().enumerate() {
             let id = model.id.clone();
-            let usable = model.status.usable();
+            let usable = model.status.usable() && model.id != oryx_win::meaning::MODEL;
             models.push(
                 SettingItem::new(
                     ai::short_name(&model.id),

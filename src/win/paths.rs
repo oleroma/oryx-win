@@ -44,6 +44,11 @@ pub fn rates_cache() -> PathBuf {
     local_dir().join("cache").join("rates.json")
 }
 
+/// The vectors of apps and Settings pages for search by meaning.
+pub fn meaning_cache() -> PathBuf {
+    local_dir().join("cache").join("meaning.json")
+}
+
 /// Where Oryx keeps the llama.cpp it downloads, one folder per release.
 pub fn llama_dir() -> PathBuf {
     local_dir().join("llama")

@@ -158,6 +158,9 @@ enum Row {
     SearchSettings,
     /// One of Google's suggestions, by index.
     Suggestion(usize),
+    /// An app or Settings page found by meaning, by its catalog index. Shown after the
+    /// matches by name, and only opened when picked.
+    Meaning(usize),
 }
 
 pub struct Launcher {
@@ -190,6 +193,9 @@ pub struct Launcher {
     /// The text a request is out for.
     suggesting: String,
     suggest_task: Option<Task<()>>,
+    /// Apps and Settings pages found by meaning, and the text they're for.
+    meaning: (String, Vec<usize>),
+    meaning_task: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
     submit_when_loaded: bool,
@@ -347,6 +353,8 @@ impl Launcher {
             suggested_for: String::new(),
             suggesting: String::new(),
             suggest_task: None,
+            meaning: (String::new(), Vec::new()),
+            meaning_task: None,
             selected: None,
             submit_when_loaded: false,
             status: None,
@@ -660,6 +668,7 @@ impl Launcher {
         self.hint = None;
         let mut rows = Vec::new();
         let mut wants_suggestions = false;
+        let mut wants_meaning = false;
         if self.chip.is_some() {
             // The text belongs to the chip's item.
         } else if shellcmd::bang(&query).is_some() {
@@ -683,8 +692,25 @@ impl Launcher {
                     rows.extend((0..self.suggestions.len()).map(Row::Suggestion));
                 }
             }
+            wants_meaning = oryx_win::answers::worth_answering(&query, 2) || query.chars().count() >= 5;
+            if wants_meaning && self.meaning.0 == query {
+                let at = rows.iter().take_while(|row| matches!(row, Row::Entry(_))).count();
+                let found: Vec<Row> = self
+                    .meaning
+                    .1
+                    .iter()
+                    .filter(|&&i| !rows.iter().any(|row| matches!(row, Row::Entry(e) if *e == i)))
+                    .map(|&i| Row::Meaning(i))
+                    .collect();
+                rows.splice(at..at, found);
+            }
         }
         self.rows = rows;
+        if !wants_meaning || !super::meaning::ready(&ai::Setup::from(config)) {
+            self.meaning_task = None;
+        } else if self.meaning.0 != query {
+            self.find_by_meaning(query.clone(), window, cx);
+        }
         if !wants_suggestions {
             self.suggest_task = None;
             self.suggesting.clear();
@@ -776,7 +802,12 @@ impl Launcher {
                         _ => {}
                     });
                 } else {
-                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ) {
+                    match kiwix::find(
+                        &asked,
+                        &setup.sources,
+                        kiwix::CARD_READ,
+                        super::meaning::ready(&setup).then_some(&setup),
+                    ) {
                         Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         Err(err) => log::warn!("kiwix: card: {err}"),
                     }
@@ -990,6 +1021,45 @@ impl Launcher {
     }
 
     /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
+    /// What search by meaning compares the query with: each catalog entry, by index.
+    fn meaning_documents(&self) -> Vec<String> {
+        (0..self.catalog.searchable.len())
+            .map(|i| {
+                let name = self.catalog.entry(i).map(|e| e.name.as_str()).unwrap_or_default();
+                let kind = if self.catalog.is_setting(i) { "Windows setting or tool" } else { "App" };
+                oryx_win::meaning::document_text(name, &format!("{kind}: {name}"))
+            })
+            .collect()
+    }
+
+    fn find_by_meaning(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        let documents = self.meaning_documents();
+        self.meaning_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let text = query.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { super::meaning::nearest(&setup, &text, &documents, 4) })
+                .await;
+            let found = match found {
+                Ok(found) => found.into_iter().map(|(i, _)| i).collect(),
+                Err(err) => {
+                    log::warn!("meaning: {err}");
+                    Vec::new()
+                }
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.query(cx) == query {
+                    this.meaning = (query, found);
+                    let selected = this.selected;
+                    this.refresh_results(window, cx);
+                    this.selected = selected;
+                }
+            });
+        }));
+    }
+
     fn request_suggestions(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.suggesting = query.clone();
         self.suggest_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1438,7 +1508,7 @@ impl Launcher {
     /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
     fn toggle_deck(&mut self, _: &ToggleDeck, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.highlighted(cx) else { return };
-        let Some(Row::Entry(index)) = self.rows.get(row).copied() else { return };
+        let Some(Row::Entry(index) | Row::Meaning(index)) = self.rows.get(row).copied() else { return };
         let Some(app) = self.catalog.apps.get(index).cloned() else { return };
         let on_deck = |item: &DeckItem| item.kind() == Some(ItemKind::App) && item.app == app.id;
         let message = if let Some(at) = self.deck.items.iter().position(on_deck) {
@@ -1498,7 +1568,7 @@ impl Launcher {
 
     fn open_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(row).copied() {
-            Some(Row::Entry(index)) => {
+            Some(Row::Entry(index) | Row::Meaning(index)) => {
                 let Some(entry) = self.catalog.entry(index).cloned() else { return };
                 if entry.open == settings::ORYX_SETTINGS {
                     self.hide(window, cx);
@@ -1533,7 +1603,7 @@ impl Launcher {
 
     fn toggle_pin_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let index = match self.rows.get(row).copied() {
-            Some(Row::Entry(index)) => index,
+            Some(Row::Entry(index) | Row::Meaning(index)) => index,
             // On a suggestion it puts the text in the input instead, to edit it.
             Some(Row::Suggestion(i)) => {
                 let Some(text) = self.suggestions.get(i).cloned() else { return };
@@ -1609,10 +1679,16 @@ impl Launcher {
             rates::refresh_if_stale();
         }
         // Ask items show their model's maker and version, so keep the model list fresh.
-        if self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask)) {
-            ai::look(ai::Setup::from(&Store::get(cx).config));
+        let config = &Store::get(cx).config;
+        let asks = self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
+        if asks || config.meaning() {
+            ai::look(ai::Setup::from(config));
+        }
+        if asks {
             self.load_site_icons(cx);
         }
+        // New apps get their meaning in the background.
+        super::meaning::prepare(ai::Setup::from(&Store::get(cx).config), self.meaning_documents());
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
         if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
@@ -1925,7 +2001,7 @@ impl Render for Launcher {
         let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
             let (icon, label, pinned) = match kind {
-                Row::Entry(index) => {
+                Row::Entry(index) | Row::Meaning(index) => {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
                     let icon = match self.icons.get(&entry.id) {
                         Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
@@ -1952,6 +2028,9 @@ impl Render for Launcher {
                 .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
                 .child(icon)
                 .child(div().flex_1().truncate().child(label))
+                .when(matches!(kind, Row::Meaning(_)), |row| {
+                    row.child(div().text_xs().opacity(0.6).child("by meaning"))
+                })
                 .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
                 .on_mouse_down(
                     MouseButton::Left,

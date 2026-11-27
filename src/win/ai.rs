@@ -40,6 +40,8 @@ pub struct Keep {
     pub memory_margin: u64,
     pub sleep_minutes: u64,
     pub places: Vec<(String, ai::Place)>,
+    /// Whether search by meaning is on, which keeps its embedding model too.
+    pub meaning: bool,
 }
 
 impl Keep {
@@ -49,6 +51,7 @@ impl Keep {
             memory_margin: config.ai_memory_margin(),
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
+            meaning: config.meaning(),
         }
     }
 
@@ -56,11 +59,10 @@ impl Keep {
     fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
             "--models-max",
-            &self.models_max.to_string(),
+            // The embedding model for search by meaning is small and doesn't count.
+            &(self.models_max + u64::from(self.meaning)).to_string(),
             "--models-memory-margin",
             &self.memory_margin.to_string(),
-            "--ctx-size",
-            CONTEXT,
             "--cache-type-k",
             "q8_0",
             "--no-mmproj",
@@ -73,10 +75,19 @@ impl Keep {
         args
     }
 
-    /// What tells one way of keeping models from another, to notice a change.
-    fn summary(&self) -> String {
-        let places: Vec<String> = self.places.iter().map(|(model, place)| format!("{model}={}", place.key())).collect();
-        format!("{} | {}", self.args().join(" "), places.join(" "))
+    /// The presets for llama-server: for the models it has (a preset for one it doesn't have
+    /// would stop it starting), with the devices this llama.cpp finds.
+    fn presets(&self, exe: &Path) -> String {
+        let known = known_models();
+        let places: Vec<(String, ai::Place)> = self.places.iter().filter(|(m, _)| known.contains(m)).cloned().collect();
+        let embedder =
+            (self.meaning && known.iter().any(|m| m == oryx_win::meaning::MODEL)).then_some(oryx_win::meaning::MODEL);
+        ai::presets(&devices(exe), &places, embedder)
+    }
+
+    /// What tells one way of starting the server from another, to notice a change.
+    fn summary(&self, exe: &Path) -> String {
+        format!("{}\n{}", self.args().join(" "), self.presets(exe))
     }
 }
 
@@ -228,7 +239,13 @@ fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
         let body = http::get(endpoint, &endpoint.path(path), QUICK, 8 << 20)?;
         ai::parse_models(&body).ok_or_else(|| "the server's model list doesn't read".to_string())
     };
-    read("/models").or_else(|_| read("/v1/models"))
+    let list = read("/models").or_else(|_| read("/v1/models"));
+    if let Ok(list) = &list
+        && endpoint.is_local()
+    {
+        remember_models(list);
+    }
+    list
 }
 
 /// The server's address once it answers, starting llama-server first when it's local, not
@@ -255,7 +272,8 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
         return Ok(endpoint);
     }
     let exe = llama_server_exe().ok_or("Get llama.cpp in Settings → AI first")?;
-    start_server(&exe, &endpoint, setup)?;
+    start_server(&exe, &endpoint, setup, false)?;
+    let mut bare = false;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(400));
@@ -264,17 +282,20 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
             change(|info| info.running = Some(true));
             return Ok(endpoint);
         }
-        if let Some(child) = SERVER.lock().unwrap().as_mut()
-            && let Ok(Some(code)) = child.try_wait()
-        {
-            return Err(format!("llama-server stopped ({code}); see llama-server.log in the logs folder"));
+        let stopped = SERVER.lock().unwrap().as_mut().and_then(|child| child.try_wait().ok().flatten());
+        if let Some(code) = stopped {
+            if bare {
+                return Err(format!("llama-server stopped ({code}); see llama-server.log in the logs folder"));
+            }
+            // Maybe a preset it didn't take: once more with none.
+            log::warn!("ai: llama-server stopped ({code}) with the presets; starting it without them");
+            bare = true;
+            start_server(&exe, &endpoint, setup, true)?;
         }
     }
     Err("llama-server didn't start in a minute; see llama-server.log in the logs folder".into())
 }
 
-/// Context per model: room for long prompts such as a code editor's agent (Zed sends about 18k).
-const CONTEXT: &str = "32768";
 // What Oryx starts llama-server with (see `Keep::args`): the K cache in 8 bits halves its
 // memory. Loading a model unloads the least used one when less than the margin of a GPU would
 // stay free, so the desktop always has room, and an unused model is put to sleep, giving its
@@ -286,7 +307,29 @@ fn options_file() -> std::path::PathBuf {
 }
 
 fn started_with_old_options(setup: &Setup) -> bool {
-    std::fs::read_to_string(options_file()).ok().as_deref() != Some(&setup.keep.summary())
+    let Some(exe) = llama_server_exe() else { return false };
+    std::fs::read_to_string(options_file()).ok().as_deref() != Some(&setup.keep.summary(&exe))
+}
+
+/// The models the server listed last, kept for the next start's presets.
+fn known_models() -> Vec<String> {
+    std::fs::read_to_string(paths::llama_dir().join("known-models.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn remember_models(list: &[Model]) {
+    let text: Vec<&str> = list.iter().filter(|m| m.status.usable()).map(|m| m.id.as_str()).collect();
+    let text = text.join("\n");
+    let file = paths::llama_dir().join("known-models.txt");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
+        _ = std::fs::create_dir_all(paths::llama_dir());
+        _ = std::fs::write(file, text);
+    }
 }
 
 /// Whether the server Oryx started runs with other options than the settings now say, so the
@@ -338,7 +381,7 @@ fn has_vulkan() -> bool {
     llama_server_exe().is_some_and(|exe| exe.with_file_name("ggml-vulkan.dll").is_file())
 }
 
-fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), String> {
+fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup, bare: bool) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     _ = std::fs::create_dir_all(&setup.models_dir);
@@ -347,7 +390,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), St
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
     let host = if endpoint.host == "localhost" { "127.0.0.1" } else { endpoint.host.as_str() };
     log::info!("ai: starting {} on port {}, models in {}", exe.display(), endpoint.port, setup.models_dir.display());
-    let presets = ai::presets(&devices(exe), &setup.keep.places);
+    let presets = if bare { ai::presets(&[], &[], None) } else { setup.keep.presets(exe) };
     std::fs::write(presets_file(), &presets).map_err(|e| format!("couldn't write the model presets: {e}"))?;
     let child = Command::new(exe)
         .args(["--host", host, "--port", &endpoint.port.to_string()])
@@ -364,7 +407,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup) -> Result<(), St
         .spawn()
         .map_err(|e| format!("couldn't start llama-server: {e}"))?;
     *SERVER.lock().unwrap() = Some(child);
-    _ = std::fs::write(options_file(), setup.keep.summary());
+    _ = std::fs::write(options_file(), setup.keep.summary(exe));
     Ok(())
 }
 
@@ -557,6 +600,22 @@ pub struct Request {
     pub quick: bool,
 }
 
+/// The server's address, starting it first (or again, for new options) when it's Oryx's own;
+/// `starting` is told when that happens.
+pub fn server(setup: &Setup, starting: impl FnOnce()) -> Result<Endpoint, String> {
+    let endpoint = setup.endpoint()?;
+    if models(&endpoint).is_ok() && !needs_restart(setup) {
+        return Ok(endpoint);
+    }
+    starting();
+    ensure_server(setup)
+}
+
+/// Whether the server has this model, ready or downloading done.
+pub fn has_model(id: &str) -> bool {
+    info().models.iter().any(|m| m.id == id && m.status.usable())
+}
+
 /// `ask` for a follow-up or a Deep answer.
 pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: impl Fn(Event)) {
     match try_ask(setup, request, &stop, &send) {
@@ -570,13 +629,7 @@ pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: i
 
 fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
     let (question, extra) = (request.question.as_str(), request.extra.as_str());
-    let endpoint = setup.endpoint()?;
-    let endpoint = if models(&endpoint).is_ok() && !needs_restart(setup) {
-        endpoint
-    } else {
-        send(Event::Waiting("Starting the model server…".into()));
-        ensure_server(setup)?
-    };
+    let endpoint = server(setup, || send(Event::Waiting("Starting the model server…".into())))?;
     let list = models(&endpoint)?;
     let model =
         ai::pick_model(&list, setup.model.as_deref()).ok_or("No model yet: download one in Settings → AI")?.clone();
@@ -597,7 +650,12 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     }
     if !super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Waiting("Searching your sources…".into()));
-        let passages = match super::kiwix::find(question, &setup.sources, request.reading) {
+        let passages = match super::kiwix::find(
+            question,
+            &setup.sources,
+            request.reading,
+            super::meaning::ready(setup).then_some(setup),
+        ) {
             Ok(passages) => passages,
             Err(err) => {
                 log::warn!("kiwix: {err}");

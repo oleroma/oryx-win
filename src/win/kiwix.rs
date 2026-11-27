@@ -223,7 +223,14 @@ fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
 
 /// Passages for a question from the sources that are on: a few articles, the best of them
 /// first, taken from the books in their order. Blocks.
-pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<Passage>, String> {
+/// With `meaning`, search by meaning picks the articles: each book's hits, by how near their
+/// title and snippet come to what's asked.
+pub fn find(
+    question: &str,
+    sources: &[Source],
+    reading: Reading,
+    meaning: Option<&super::ai::Setup>,
+) -> Result<Vec<Passage>, String> {
     let sources = usable(sources);
     if sources.is_empty() {
         return Ok(Vec::new());
@@ -236,14 +243,29 @@ pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<
     let mut lists: Vec<(Source, Vec<kiwix::Hit>)> = Vec::new();
     for source in &sources {
         let book = source.book();
-        let per_book = reading.articles.clamp(3, 8);
+        let per_book = if meaning.is_some() { 12 } else { reading.articles.clamp(3, 8) };
         match http::get(&endpoint, &kiwix::search_path(&book, &query, per_book), SLOW, 4 << 20) {
             Ok(xml) => lists.push((source.clone(), kiwix::parse_search(&String::from_utf8_lossy(&xml), &book))),
             Err(err) => log::warn!("kiwix: searching {book}: {err}"),
         }
     }
     let mut picked = Vec::new();
-    for round in 0..8 {
+    if let Some(setup) = meaning {
+        let all: Vec<(Source, kiwix::Hit)> =
+            lists.iter().flat_map(|(source, hits)| hits.iter().map(move |hit| (source.clone(), hit.clone()))).collect();
+        let texts: Vec<String> =
+            all.iter().map(|(_, hit)| oryx_win::meaning::document_text(&hit.title, &hit.snippet)).collect();
+        match super::meaning::scores(setup, question, &texts) {
+            Ok(scores) => {
+                let mut ranked: Vec<(f32, (Source, kiwix::Hit))> = scores.into_iter().zip(all).collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                picked = ranked.into_iter().take(reading.articles).map(|(_, hit)| hit).collect();
+            }
+            Err(err) => log::warn!("kiwix: no search by meaning: {err}"),
+        }
+    }
+    let ranked = !picked.is_empty();
+    for round in (0..8).filter(|_| !ranked) {
         for (source, hits) in &lists {
             if let Some(hit) = hits.get(round)
                 && picked.len() < reading.articles
