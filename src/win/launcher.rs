@@ -396,6 +396,15 @@ impl Launcher {
         height
     }
 
+    /// One to three dots, stepping every 400 ms while the answer is on its way.
+    fn dots(&self) -> &'static str {
+        match (self.glow_since.elapsed().as_millis() / 400) % 3 {
+            0 => ".",
+            1 => "..",
+            _ => "...",
+        }
+    }
+
     /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
     fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
         if glow == Glow::Off {
@@ -648,7 +657,7 @@ impl Launcher {
     fn card_height(&self) -> f32 {
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
-        let answer = if !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
             CARD_ANSWER_HEIGHT
         } else {
             0.0
@@ -842,10 +851,10 @@ impl Launcher {
                         this.hide(window, cx);
                     }))
             });
-        let answer = (card.answering || !card.text.is_empty()).then(|| {
+        let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
             let passages = card.passages.as_slice();
             let body = if card.text.is_empty() {
-                div().text_sm().text_color(theme.muted_foreground).child("Answering…").into_any_element()
+                div().text_sm().text_color(theme.muted_foreground).child(self.dots()).into_any_element()
             } else {
                 let text = oryx_win::kiwix::link_citations(&card.text, passages);
                 TextView::markdown("card-text", text).selectable(true).into_any_element()
@@ -1223,7 +1232,10 @@ impl Launcher {
         let body = if let Some(error) = &reply.error {
             div().text_color(theme.danger).child(error.clone()).into_any_element()
         } else if reply.text.is_empty() {
-            div().text_color(theme.muted_foreground).child(reply.waiting.clone().unwrap_or_default()).into_any_element()
+            div()
+                .text_color(theme.muted_foreground)
+                .child(reply.waiting.clone().unwrap_or_else(|| self.dots().into()))
+                .into_any_element()
         } else {
             let passages = reply.sources.as_deref().unwrap_or_default();
             let mut text = oryx_win::kiwix::link_citations(&reply.text, passages);
@@ -1663,6 +1675,9 @@ impl Render for Launcher {
         let glow = self.glow();
         self.tick_glow(glow, cx);
         let since = self.glow_since;
+        // The glow lights the bottom panel: the answer's when one shows.
+        let answer_below = reply.is_some() || self.card_height() > 0.0;
+        let panel_glow = if answer_below { Glow::Off } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -1854,7 +1869,7 @@ impl Render for Launcher {
                                 .child(status),
                         )
                     }),
-                glow,
+                panel_glow,
                 since,
             ))
             .when_some(card.or(reply), |this, answer| {
@@ -2006,6 +2021,11 @@ fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
     }
 }
 
+/// How long one loop of the glow takes, in seconds.
+fn glow_period(glow: Glow) -> f32 {
+    if glow == Glow::Waiting { 2.4 } else { 9.0 }
+}
+
 /// How far along a loop of `period` the glow is, 0 → 1, counted from when it started.
 fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
     (since.elapsed().as_secs_f32() / period).fract()
@@ -2013,16 +2033,15 @@ fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
 
 /// The main panel with its glow drawn below it, as it is at this frame.
 fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow, since: std::time::Instant) -> gpui::AnyElement {
-    let period = match glow {
-        Glow::Off => return panel.into_any_element(),
-        Glow::Waiting => 2.4,
-        Glow::Writing | Glow::Ending(_) => 9.0,
-    };
+    if glow == Glow::Off {
+        return panel.into_any_element();
+    }
+    let period = glow_period(glow);
     panel.shadow(glow_shadows(glow, glow_phase(since, period))).into_any_element()
 }
 
-/// The answer, in its own panel under the main one. While the model writes, light from the top
-/// edge plays over it in the glow's colours.
+/// The answer, in its own panel under the main one. While it's on its way and being written,
+/// the glow shines below this panel instead of the main one.
 fn answer_panel(
     content: gpui::AnyElement,
     glow: Glow,
@@ -2030,28 +2049,6 @@ fn answer_panel(
     background: gpui::Hsla,
     border: gpui::Hsla,
 ) -> gpui::AnyElement {
-    use gpui::{hsla, linear_color_stop, linear_gradient};
-    let lit = matches!(glow, Glow::Writing | Glow::Ending(_));
-    let light = lit.then(|| {
-        let t = glow_phase(since, 9.0);
-        let strength = match glow {
-            Glow::Ending(at) => {
-                let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
-                if gone < 0.3 { 1.0 } else { (1.0 - (gone - 0.3) / 0.7).max(0.0) }
-            }
-            _ => 1.0,
-        };
-        let color = hsla(t, 0.95, 0.6, 0.22 * strength);
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(46.0))
-            .bg(linear_gradient(180.0, linear_color_stop(color, 0.0), linear_color_stop(color.opacity(0.0), 1.0)))
-            .border_t_2()
-            .border_color(hsla(t, 0.95, 0.65, 0.9 * strength))
-    });
     div()
         .id("answer-panel")
         .mt(px(ANSWER_GAP))
@@ -2063,8 +2060,8 @@ fn answer_panel(
         .border_1()
         .border_color(border)
         .bg(background)
+        .shadow(glow_shadows(glow, glow_phase(since, glow_period(glow))))
         .child(content)
-        .children(light)
         .into_any_element()
 }
 
