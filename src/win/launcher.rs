@@ -1782,6 +1782,7 @@ impl Render for Launcher {
             .flex()
             .flex_col()
             .pt(px(reveal::MARGIN_TOP))
+            .pb(px(reveal::MARGIN_BOTTOM))
             .px(px(reveal::MARGIN))
             .text_color(theme.foreground)
             .child(panel_with_glow(
@@ -1945,28 +1946,43 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     .detach();
 }
 
+/// The glow's size, in DIPs. GPUI's blur reaches three times its radius, so the glow's farthest
+/// edge is `drift + drop - shrink + 3 × blur` from the panel, which must stay inside the window's
+/// see-through margin on every side, or the glow is cut off.
+const GLOW_BLUR: f32 = 6.0;
+const GLOW_SHRINK: f32 = 2.0;
+const GLOW_DROP: f32 = 6.0;
+const GLOW_DRIFT: f32 = 10.0;
+const _: () = {
+    let reach = 3.0 * GLOW_BLUR - GLOW_SHRINK;
+    assert!(GLOW_DRIFT + reach <= reveal::MARGIN);
+    assert!(GLOW_DROP + reach <= reveal::MARGIN_BOTTOM);
+    assert!(reach - GLOW_DROP <= reveal::MARGIN_TOP);
+};
+
 /// The glow's light at a moment: shadows spreading below the panel. `t` runs 0 → 1 per loop.
+/// Every shadow stays within the sizes above.
 fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
     use gpui::{BoxShadow, hsla, point};
     use std::f32::consts::TAU;
-    let shadow = |color: gpui::Hsla, x: f32, y: f32, blur: f32, spread: f32| BoxShadow {
+    // `side` from -1 to 1 shifts the light sideways, at most GLOW_DRIFT.
+    let shadow = |color: gpui::Hsla, side: f32| BoxShadow {
         color,
-        offset: point(px(x), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
+        offset: point(px(GLOW_DRIFT * side.clamp(-1.0, 1.0)), px(GLOW_DROP)),
+        blur_radius: px(GLOW_BLUR),
+        spread_radius: px(-GLOW_SHRINK),
         inset: false,
     };
-    // Neon: three hues drifting around the wheel, each flickering a little on its own beat.
+    // Neon: three hues drifting around the wheel, each flickering a little on its own beat. Every
+    // term is a whole number of waves per loop, so the loop's end meets its start with no jump.
     let neon = |t: f32, strength: f32| {
         (0..3)
             .map(|i| {
                 let i = i as f32;
-                // Slow, smooth drift: every term is a whole number of waves per loop, so the
-                // loop's end meets its start with no jump.
                 let hue = (t + i / 3.0).fract();
-                let shimmer = 0.88 + 0.12 * ((t * 3.0 + i / 3.0) * TAU).sin();
-                let x = (i - 1.0) * 150.0 + 18.0 * ((t + i / 3.0) * TAU).sin();
-                shadow(hsla(hue, 0.95, 0.6, 0.6 * shimmer * strength), x, 16.0, 34.0, -14.0)
+                let shimmer = 0.85 + 0.15 * ((t * 3.0 + i / 3.0) * TAU).sin();
+                let side = (i - 1.0) * 0.6 + 0.4 * ((t * 2.0 + i / 3.0) * TAU).sin();
+                shadow(hsla(hue, 0.95, 0.6, 0.55 * shimmer * strength), side)
             })
             .collect::<Vec<_>>()
     };
@@ -1975,10 +1991,9 @@ fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
         Glow::Waiting => {
             // White light breathing, with a cooler grey under it sweeping side to side.
             let breath = 0.5 - 0.5 * (t * TAU).cos();
-            let sweep = 120.0 * (t * TAU).sin();
             vec![
-                shadow(hsla(0.0, 0.0, 0.95, 0.18 + 0.3 * breath), 0.0, 12.0, 30.0, -10.0),
-                shadow(hsla(0.6, 0.1, 0.7, 0.12 + 0.18 * breath), sweep, 16.0, 26.0, -12.0),
+                shadow(hsla(0.0, 0.0, 0.95, 0.15 + 0.3 * breath), 0.0),
+                shadow(hsla(0.6, 0.1, 0.7, 0.1 + 0.2 * breath), (t * TAU).sin()),
             ]
         }
         Glow::Writing => neon(t, 1.0),

@@ -26,9 +26,9 @@ use windows::core::BOOL;
 const WIDTH: f32 = 680.0;
 /// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
 /// below. The window is that much bigger than the panel.
-pub const MARGIN: f32 = 40.0;
-pub const MARGIN_TOP: f32 = 8.0;
-pub const MARGIN_BOTTOM: f32 = 72.0;
+pub const MARGIN: f32 = 32.0;
+pub const MARGIN_TOP: f32 = 24.0;
+pub const MARGIN_BOTTOM: f32 = 32.0;
 const TOP: f32 = 0.25;
 /// The tallest the window may grow, as a share of the work area.
 pub const MAX_HEIGHT: f32 = 0.70;
