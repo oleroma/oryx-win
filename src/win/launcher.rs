@@ -199,7 +199,7 @@ pub struct Launcher {
     max_height: f32,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
-    page: Option<(super::page::Page, String)>,
+    page: Option<(String, String)>,
     page_task: Option<Task<()>>,
     /// Asks from the answer's source links to show an article in the page view.
     page_requests: futures::channel::mpsc::UnboundedSender<String>,
@@ -1144,7 +1144,7 @@ impl Launcher {
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
                 // Shown in the answer popup first; Return on the page shown opens it in the browser.
-                Some(url) if item.popup() && self.page.as_ref().is_none_or(|(page, _)| page.url != url) => {
+                Some(url) if item.popup() && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) => {
                     log::info!("deck: {} in the page view with {typed} characters", item.label);
                     return self.show_page(url, Some(text), false, window, cx);
                 }
@@ -1667,52 +1667,37 @@ impl Launcher {
         self.answer = None;
         self.status = None;
         // The page goes where the answer panel will be, once the window has grown for it.
+        self.page = Some((url.clone(), typed));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-        let shown = super::page::Page::open(
-            window,
-            &url,
-            local,
-            super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 },
-            move |event| {
-                _ = events_tx.unbounded_send(event);
-            },
-        );
-        match shown {
-            Ok(page) => {
-                self.page = Some((page, typed));
-                self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
-                    while let Some(event) = events.next().await {
-                        let done = this.update_in(cx, |this, window, cx| match event {
-                            super::page::PageEvent::Open(url) => {
-                                handoff::run(Job::Open(url), this.hwnd());
-                                this.hide(window, cx);
-                            }
-                            super::page::PageEvent::Close => {
-                                this.close_page();
-                                this.input.update(cx, |input, cx| input.focus(window, cx));
-                                this.fit(window);
-                                cx.notify();
-                            }
-                        });
-                        if done.is_err() {
-                            break;
-                        }
+        super::page::show(self.hwnd, &url, local, self.page_bounds(), move |event| {
+            _ = events_tx.unbounded_send(event);
+        });
+        self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let done = this.update_in(cx, |this, window, cx| match event {
+                    super::page::PageEvent::Open(url) | super::page::PageEvent::Failed(url) => {
+                        handoff::run(Job::Open(url), this.hwnd());
+                        this.hide(window, cx);
                     }
-                }));
+                    super::page::PageEvent::Close => {
+                        this.close_page();
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                        this.fit(window);
+                        cx.notify();
+                    }
+                });
+                if done.is_err() {
+                    break;
+                }
             }
-            Err(err) => {
-                log::warn!("page: {err}");
-                handoff::run(Job::Open(url), self.hwnd());
-                return self.hide(window, cx);
-            }
-        }
+        }));
         self.fit(window);
         cx.notify();
     }
 
     fn close_page(&mut self) {
-        if let Some((page, _)) = self.page.take() {
-            page.unfocus();
+        if self.page.take().is_some() {
+            super::page::close();
         }
         self.page_task = None;
     }
@@ -1882,8 +1867,8 @@ impl Render for Launcher {
         self.tick_glow(glow, cx);
         let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
-        if let Some((page, _)) = &self.page {
-            page.place(self.page_bounds());
+        if self.page.is_some() {
+            super::page::place(self.page_bounds());
         }
         let page = self.page.as_ref().map(|_| div().size_full().into_any_element());
         let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
