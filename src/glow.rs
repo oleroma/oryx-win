@@ -37,6 +37,9 @@ pub enum Place {
     Bottom { left: f32, width: f32, height: f32, lift: f32 },
 }
 
+/// A hot spot: where along the bottom edge (0 → 1), its linear colour and its strength.
+type Spot = (f32, [f32; 3], f32);
+
 /// What the glow shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Light {
@@ -80,7 +83,7 @@ pub fn layers(light: Light, secs: f32, strength: f32, width: f32, radius: f32) -
     if strength <= 0.0 {
         return Vec::new();
     }
-    let (tube_color, tube_alpha, spots): ([f32; 3], f32, Vec<(f32, [f32; 3], f32)>) = match light {
+    let (tube_color, tube_alpha, spots): ([f32; 3], f32, Vec<Spot>) = match light {
         Light::Waiting => {
             // Breathes between a third and full brightness, while one soft spot sweeps along.
             let breath = 0.5 - 0.5 * (secs / BREATH * TAU).cos();
