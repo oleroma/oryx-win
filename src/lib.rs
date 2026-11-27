@@ -7,6 +7,7 @@ pub mod calc;
 pub mod config;
 pub mod deck;
 pub mod duration;
+pub mod glow;
 pub mod hotkey;
 pub mod icons;
 pub mod kiwix;

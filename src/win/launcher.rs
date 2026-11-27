@@ -207,6 +207,10 @@ pub struct Launcher {
     card_dismissed: Option<String>,
     /// When the glow's loops began, so each frame knows how far along they are.
     glow_since: std::time::Instant,
+    /// The glow shown now and the one before it, and when it changed, so one eases into the other.
+    glow_now: Glow,
+    glow_was: Glow,
+    glow_changed: std::time::Instant,
     /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
     glow_ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -337,6 +341,9 @@ impl Launcher {
             card: None,
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
+            glow_now: Glow::Off,
+            glow_was: Glow::Off,
+            glow_changed: std::time::Instant::now(),
             glow_ticker: None,
             _subscriptions: subscriptions,
         };
@@ -407,6 +414,12 @@ impl Launcher {
 
     /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
     fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+        if std::mem::discriminant(&glow) != std::mem::discriminant(&self.glow_now) {
+            // Ending to Off needs no easing: the fade has already gone to nothing.
+            self.glow_was = if matches!(glow, Glow::Off) { Glow::Off } else { self.glow_now };
+            self.glow_changed = std::time::Instant::now();
+        }
+        self.glow_now = glow;
         if glow == Glow::Off {
             self.glow_ticker = None;
             return;
@@ -1674,10 +1687,10 @@ impl Render for Launcher {
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
         self.tick_glow(glow, cx);
-        let since = self.glow_since;
+        let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
         let answer_below = reply.is_some() || self.card_height() > 0.0;
-        let panel_glow = if answer_below { Glow::Off } else { glow };
+        let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -1870,10 +1883,9 @@ impl Render for Launcher {
                         )
                     }),
                 panel_glow,
-                since,
             ))
             .when_some(card.or(reply), |this, answer| {
-                this.child(answer_panel(answer, glow, since, theme.background, theme.border))
+                this.child(answer_panel(answer, glow, theme.background, theme.border))
             })
     }
 }
@@ -1961,91 +1973,79 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     .detach();
 }
 
-/// The glow's size, in DIPs. GPUI's blur reaches three times its radius, so the glow's farthest
-/// edge is `drift + drop - shrink + 3 × blur` from the panel, which must stay inside the window's
-/// see-through margin on every side, or the glow is cut off.
-const GLOW_BLUR: f32 = 6.0;
-const GLOW_SHRINK: f32 = 2.0;
-const GLOW_DROP: f32 = 6.0;
-const GLOW_DRIFT: f32 = 10.0;
+// The glow must fit inside the window's see-through margin on every side, or it's cut off.
 const _: () = {
-    let reach = 3.0 * GLOW_BLUR - GLOW_SHRINK;
-    assert!(GLOW_DRIFT + reach <= reveal::MARGIN);
-    assert!(GLOW_DROP + reach <= reveal::MARGIN_BOTTOM);
-    assert!(reach - GLOW_DROP <= reveal::MARGIN_TOP);
+    assert!(oryx_win::glow::REACH_SIDE <= reveal::MARGIN);
+    assert!(oryx_win::glow::REACH_BELOW <= reveal::MARGIN_BOTTOM);
+    assert!(oryx_win::glow::REACH_ABOVE <= reveal::MARGIN_TOP);
 };
 
-/// The glow's light at a moment: shadows spreading below the panel. `t` runs 0 → 1 per loop.
-/// Every shadow stays within the sizes above.
-fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
-    use gpui::{BoxShadow, hsla, point};
-    use std::f32::consts::TAU;
-    // `side` from -1 to 1 shifts the light sideways, at most GLOW_DRIFT.
-    let shadow = |color: gpui::Hsla, side: f32| BoxShadow {
-        color,
-        offset: point(px(GLOW_DRIFT * side.clamp(-1.0, 1.0)), px(GLOW_DROP)),
-        blur_radius: px(GLOW_BLUR),
-        spread_radius: px(-GLOW_SHRINK),
-        inset: false,
-    };
-    // Neon: three hues drifting around the wheel, each flickering a little on its own beat. Every
-    // term is a whole number of waves per loop, so the loop's end meets its start with no jump.
-    let neon = |t: f32, strength: f32| {
-        (0..3)
-            .map(|i| {
-                let i = i as f32;
-                let hue = (t + i / 3.0).fract();
-                let shimmer = 0.85 + 0.15 * ((t * 3.0 + i / 3.0) * TAU).sin();
-                let side = (i - 1.0) * 0.6 + 0.4 * ((t * 2.0 + i / 3.0) * TAU).sin();
-                shadow(hsla(hue, 0.95, 0.6, 0.55 * shimmer * strength), side)
-            })
-            .collect::<Vec<_>>()
-    };
+/// How long one glow takes to give way to the next, such as the waiting light to the neon.
+const GLOW_SHIFT: Duration = Duration::from_millis(450);
+
+/// The glow's light at this frame, `secs` since it began.
+fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
+    use oryx_win::glow::{Light, fading, layers};
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => {
-            // White light breathing, with a cooler grey under it sweeping side to side.
-            let breath = 0.5 - 0.5 * (t * TAU).cos();
-            vec![
-                shadow(hsla(0.0, 0.0, 0.95, 0.15 + 0.3 * breath), 0.0),
-                shadow(hsla(0.6, 0.1, 0.7, 0.1 + 0.2 * breath), (t * TAU).sin()),
-            ]
-        }
-        Glow::Writing => neon(t, 1.0),
+        Glow::Waiting => layers(Light::Waiting, secs, 1.0),
+        Glow::Writing => layers(Light::Writing, secs, 1.0),
         Glow::Ending(at) => {
-            // Holds a moment, then fades out.
-            let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
-            let strength = if gone < 0.3 { 1.0 } else { 1.0 - (gone - 0.3) / 0.7 };
-            neon(t, strength.max(0.0))
+            let gone = at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32();
+            layers(Light::Writing, secs, fading(gone))
         }
     }
 }
 
-/// How long one loop of the glow takes, in seconds.
-fn glow_period(glow: Glow) -> f32 {
-    if glow == Glow::Waiting { 2.4 } else { 9.0 }
+/// What the glow looks like now: while it changes, the old light eases into the new one.
+#[derive(Clone, Copy)]
+struct GlowFrame {
+    now: Glow,
+    was: Glow,
+    changed: std::time::Instant,
+    since: std::time::Instant,
 }
 
-/// How far along a loop of `period` the glow is, 0 → 1, counted from when it started.
-fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
-    (since.elapsed().as_secs_f32() / period).fract()
+impl GlowFrame {
+    fn shadows(self) -> Vec<gpui::BoxShadow> {
+        let secs = self.since.elapsed().as_secs_f32();
+        let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
+        let layers = if mix >= 1.0 {
+            glow_layers(self.now, secs)
+        } else {
+            oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
+        };
+        layers
+            .into_iter()
+            .map(|l| gpui::BoxShadow {
+                color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
+                offset: gpui::point(px(l.dx), px(l.dy)),
+                blur_radius: px(l.blur),
+                spread_radius: px(l.spread),
+                inset: false,
+            })
+            .collect()
+    }
+
+    fn off(self) -> GlowFrame {
+        GlowFrame { now: Glow::Off, was: Glow::Off, ..self }
+    }
 }
 
 /// The main panel with its glow drawn below it, as it is at this frame.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow, since: std::time::Instant) -> gpui::AnyElement {
-    if glow == Glow::Off {
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
+    let shadows = glow.shadows();
+    if shadows.is_empty() {
         return panel.into_any_element();
     }
-    let period = glow_period(glow);
-    panel.shadow(glow_shadows(glow, glow_phase(since, period))).into_any_element()
+    panel.shadow(shadows).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
 /// the glow shines below this panel instead of the main one.
 fn answer_panel(
     content: gpui::AnyElement,
-    glow: Glow,
-    since: std::time::Instant,
+    glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
 ) -> gpui::AnyElement {
@@ -2060,7 +2060,7 @@ fn answer_panel(
         .border_1()
         .border_color(border)
         .bg(background)
-        .shadow(glow_shadows(glow, glow_phase(since, glow_period(glow))))
+        .shadow(glow.shadows())
         .child(content)
         .into_any_element()
 }
