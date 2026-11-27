@@ -69,11 +69,14 @@ impl Setup {
         setup
     }
 
-    /// For the answers as you type: straight from the model unless they're set to use the
-    /// sources too.
+    /// For the answers as you type: straight from the model, or in "cited" mode only from
+    /// what the sources that are on say.
     pub fn quick(config: &Config) -> Setup {
         let mut setup = Setup::from(config);
-        if !config.ai_quick_sources() {
+        if config.ai_as_you_type() == "cited" {
+            setup.sources = config.sources();
+            setup.from_memory = false;
+        } else {
             setup.sources.clear();
             setup.from_memory = true;
         }

@@ -219,6 +219,7 @@ fn as_you_type_items() -> Vec<SettingItem> {
         SettingField::dropdown(
             options([
                 ("answer", "A short answer from the model"),
+                ("cited", "Passages from your sources, then a short answer only from them"),
                 ("sources", "Passages from your sources only"),
                 ("off", "Off: only on request"),
             ]),
@@ -698,12 +699,6 @@ impl SettingsWindow {
         .description(
             "Off: when the sources don't have it, the model answers from what it knows, marked as unchecked. On: it says the sources don't cover it.",
         );
-        let quick_sources = switch(
-            "Answers as you type use sources",
-            "Off: they come straight from the model, which is quicker.",
-            Config::ai_quick_sources,
-            "aiQuickSources",
-        );
 
         let sources = config.sources();
         let count = sources.len();
@@ -907,7 +902,7 @@ impl SettingsWindow {
                 "Answers search these offline books first and cite them like [1]; clicking a source opens the article. \
                  Without sources the model answers from what it knows. The books come from the Kiwix library: Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.",
             )
-            .items([tools, dir, use_sources, only_sources, quick_sources]);
+            .items([tools, dir, use_sources, only_sources]);
         if let Some(problem) = state.problem.clone() {
             first = first.description(problem);
         }

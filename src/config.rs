@@ -282,13 +282,14 @@ impl Config {
         (!dir.is_empty()).then(|| dir.to_string())
     }
 
-    /// What shows above the results while a question is typed: "answer" (a short answer from
-    /// the model; the default), "sources" (passages from the sources only) or "off". The old
-    /// "memory" is an answer too.
+    /// What shows under the launcher while a question is typed: "answer" (a short answer from
+    /// the model; the default), "cited" (passages from the sources, then a short answer only
+    /// from them), "sources" (passages only) or "off". The old "memory" is an answer too.
     pub fn ai_as_you_type(&self) -> &str {
         match self.root.get("aiAsYouType").and_then(Value::as_str) {
             Some("off") => "off",
             Some("sources") => "sources",
+            Some("cited") => "cited",
             _ => "answer",
         }
     }
@@ -297,12 +298,6 @@ impl Config {
     /// matters once there are sources. Each Ask item can change it.
     pub fn ai_use_sources(&self) -> bool {
         self.root.get("aiUseSources").and_then(Value::as_bool).unwrap_or(true)
-    }
-
-    /// Whether the answers as you type search the sources too. Off unless turned on: a quick
-    /// answer comes straight from the model.
-    pub fn ai_quick_sources(&self) -> bool {
-        self.root.get("aiQuickSources").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Whether the model may answer from its own knowledge when the sources don't have it.
@@ -483,7 +478,7 @@ mod tests {
         let mut config = Config::default();
         assert!(config.sources().is_empty());
         assert!(config.ai_from_memory());
-        assert!(config.ai_use_sources() && !config.ai_quick_sources());
+        assert!(config.ai_use_sources());
         assert_eq!(config.ai_as_you_type(), "answer");
         assert_eq!(config.ai_min_words(), 2);
         config.set_ai_min_words(30);

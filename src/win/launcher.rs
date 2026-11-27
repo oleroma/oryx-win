@@ -719,7 +719,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer";
+        let answer = mode == "answer" || mode == "cited";
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -787,7 +787,7 @@ impl Launcher {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer";
+                card.answering = mode == "answer" || mode == "cited";
             }
             CardEvent::Text(text) => {
                 card.busy = false;
@@ -1514,7 +1514,7 @@ impl Launcher {
         }
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || config.ai_as_you_type() == "answer" {
+        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
             ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
