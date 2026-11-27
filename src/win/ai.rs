@@ -38,9 +38,46 @@ impl Setup {
             models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             run_server: config.ai_run_server(),
             instruction: config.ai_instruction(),
-            sources: config.sources(),
+            sources: if config.ai_use_sources() { config.sources() } else { Vec::new() },
             from_memory: config.ai_from_memory(),
         }
+    }
+
+    /// For an Ask item, or the default answers when there's none: the item's own model and its
+    /// way with the sources.
+    pub fn for_item(config: &Config, item: Option<&oryx_win::deck::DeckItem>) -> Setup {
+        let mut setup = Setup::from(config);
+        let Some(item) = item else { return setup };
+        if let Some(model) = item.model() {
+            setup.model = Some(model.to_string());
+        }
+        match item.sources() {
+            "off" => {
+                setup.sources.clear();
+                setup.from_memory = true;
+            }
+            "on" => {
+                setup.sources = config.sources();
+                setup.from_memory = true;
+            }
+            "only" => {
+                setup.sources = config.sources();
+                setup.from_memory = false;
+            }
+            _ => {}
+        }
+        setup
+    }
+
+    /// For the answers as you type: straight from the model unless they're set to use the
+    /// sources too.
+    pub fn quick(config: &Config) -> Setup {
+        let mut setup = Setup::from(config);
+        if !config.ai_quick_sources() {
+            setup.sources.clear();
+            setup.from_memory = true;
+        }
+        setup
     }
 
     fn endpoint(&self) -> Result<Endpoint, String> {
@@ -446,6 +483,13 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let instruction = instruction.join("\n\n");
     let mut messages = oryx_win::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
+    if !setup.from_memory && super::kiwix::usable(&setup.sources).is_empty() {
+        send(Event::Sources(Vec::new()));
+        send(Event::Piece(Piece::Text(
+            "This answers only from your sources, and none is on: add or turn one on in Settings → Sources.".into(),
+        )));
+        return Ok(());
+    }
     if !super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Waiting("Searching your sources…".into()));
         let passages = match super::kiwix::find(question, &setup.sources, request.reading) {

@@ -95,6 +95,8 @@ struct Card {
     /// When it finished, for the glow's fade.
     done_at: Option<std::time::Instant>,
     answering: bool,
+    /// The model that answered, for the answer page.
+    model: String,
     stop: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -109,6 +111,7 @@ impl Drop for Card {
 enum CardEvent {
     /// The question went out.
     Started,
+    Model(String),
     Passages(Vec<oryx_win::kiwix::Passage>),
     Text(String),
     Done,
@@ -207,6 +210,10 @@ pub struct Launcher {
     card_dismissed: Option<String>,
     /// When the glow's loops began, so each frame knows how far along they are.
     glow_since: std::time::Instant,
+    /// The glow shown now and the one before it, and when it changed, so one eases into the other.
+    glow_now: Glow,
+    glow_was: Glow,
+    glow_changed: std::time::Instant,
     /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
     glow_ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -337,6 +344,9 @@ impl Launcher {
             card: None,
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
+            glow_now: Glow::Off,
+            glow_was: Glow::Off,
+            glow_changed: std::time::Instant::now(),
             glow_ticker: None,
             _subscriptions: subscriptions,
         };
@@ -407,6 +417,12 @@ impl Launcher {
 
     /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
     fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+        if std::mem::discriminant(&glow) != std::mem::discriminant(&self.glow_now) {
+            // Ending to Off needs no easing: the fade has already gone to nothing.
+            self.glow_was = if matches!(glow, Glow::Off) { Glow::Off } else { self.glow_now };
+            self.glow_changed = std::time::Instant::now();
+        }
+        self.glow_now = glow;
         if glow == Glow::Off {
             self.glow_ticker = None;
             return;
@@ -675,10 +691,11 @@ impl Launcher {
             && self.reply.is_none()
             && self.answer.is_none()
             && self.hint.is_none()
-            && oryx_win::answers::looks_like_question(query);
+            && oryx_win::answers::worth_answering(query, config.ai_min_words())
+            && !(config.ai_only_without_matches() && self.rows.iter().any(|row| matches!(row, Row::Entry(_))));
         if !wanted {
             if self.card.take().is_some() {
-                log::info!("card: gone (a chip, a calculation, or not a question)");
+                log::info!("card: gone (a chip, a calculation, a program match, or too short)");
             }
             return;
         }
@@ -686,11 +703,9 @@ impl Launcher {
             return;
         }
         self.card_dismissed = None;
-        let mut setup = ai::Setup::from(config);
-        if mode == "memory" {
-            // The model's own knowledge only: no sources needed or searched.
-            setup.sources.clear();
-            setup.from_memory = true;
+        let mut setup = ai::Setup::quick(config);
+        if mode == "sources" {
+            setup.sources = config.sources();
         }
         if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
             self.card = None;
@@ -704,7 +719,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer" || mode == "memory";
+        let answer = mode == "answer";
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -724,6 +739,7 @@ impl Launcher {
                     log::info!("card: asking the model ({} characters)", request.question.chars().count());
                     ai::ask_with(&setup, &request, thread_stop, |event| match event {
                         ai::Event::Sources(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
+                        ai::Event::Model(id) => _ = events_tx.unbounded_send(CardEvent::Model(id)),
                         ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => {
                             _ = events_tx.unbounded_send(CardEvent::Text(text))
                         }
@@ -755,6 +771,7 @@ impl Launcher {
             busy: true,
             done_at: None,
             answering,
+            model: String::new(),
             stop,
             _task: task,
         });
@@ -765,6 +782,7 @@ impl Launcher {
         let Some(card) = self.card.as_mut() else { return };
         match event {
             CardEvent::Started => card.busy = true,
+            CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
@@ -816,10 +834,32 @@ impl Launcher {
             answer_window::open(None, cx);
             return;
         }
-        let mut setup = ai::Setup::from(&Store::get(cx).config);
-        if let Some(model) = self.chip_item().and_then(|item| item.model()) {
-            setup.model = Some(model.to_string());
+        // A finished quick answer to this question goes on the answer page as it is, so its
+        // follow-ups build on it instead of asking again.
+        if let Some(card) = &self.card
+            && self.chip.is_none()
+            && card.query == question
+            && card.done_at.is_some()
+            && !card.stale
+            && !card.text.trim().is_empty()
+        {
+            let id = answers::new_id();
+            answers::keep(
+                &id,
+                oryx_win::answers::Turn {
+                    question: question.clone(),
+                    answer: card.text.clone(),
+                    unchecked: card.passages.is_empty(),
+                    sources: card.passages.clone(),
+                    model: ai::short_name(&card.model),
+                    deep: false,
+                },
+            );
+            self.hide(window, cx);
+            answer_window::open(Some(id), cx);
+            return;
         }
+        let setup = ai::Setup::for_item(&Store::get(cx).config, self.chip_item());
         let id = answers::new_id();
         answers::ask(setup, id.clone(), question, false);
         self.hide(window, cx);
@@ -1133,10 +1173,7 @@ impl Launcher {
     /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let mut setup = ai::Setup::from(&Store::get(cx).config);
-        if let Some(model) = item.model() {
-            setup.model = Some(model.to_string());
-        }
+        let setup = ai::Setup::for_item(&Store::get(cx).config, Some(&item));
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());
@@ -1340,6 +1377,14 @@ impl Launcher {
         }
         let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
+        // An assistant answers what's typed as soon as Tab lands on it, in the same panel.
+        let query = self.query(cx);
+        if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
+            && !query.is_empty()
+        {
+            log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
+            self.ask(item, query, window, cx);
+        }
     }
 
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
@@ -1469,7 +1514,7 @@ impl Launcher {
         }
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "memory" | "answer") {
+        if config.ai_load() == "show" || config.ai_as_you_type() == "answer" {
             ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
@@ -1674,10 +1719,10 @@ impl Render for Launcher {
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
         self.tick_glow(glow, cx);
-        let since = self.glow_since;
+        let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
         let answer_below = reply.is_some() || self.card_height() > 0.0;
-        let panel_glow = if answer_below { Glow::Off } else { glow };
+        let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -1870,10 +1915,9 @@ impl Render for Launcher {
                         )
                     }),
                 panel_glow,
-                since,
             ))
             .when_some(card.or(reply), |this, answer| {
-                this.child(answer_panel(answer, glow, since, theme.background, theme.border))
+                this.child(answer_panel(answer, glow, theme.background, theme.border))
             })
     }
 }
@@ -1923,6 +1967,7 @@ impl Launcher {
             busy,
             done_at,
             answering: false,
+            model: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             _task: Task::ready(()),
         };
@@ -1961,107 +2006,115 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     .detach();
 }
 
-/// The glow's size, in DIPs. GPUI's blur reaches three times its radius, so the glow's farthest
-/// edge is `drift + drop - shrink + 3 × blur` from the panel, which must stay inside the window's
-/// see-through margin on every side, or the glow is cut off.
-const GLOW_BLUR: f32 = 6.0;
-const GLOW_SHRINK: f32 = 2.0;
-const GLOW_DROP: f32 = 6.0;
-const GLOW_DRIFT: f32 = 10.0;
+// The glow must fit inside the window's see-through margin on every side, or it's cut off.
 const _: () = {
-    let reach = 3.0 * GLOW_BLUR - GLOW_SHRINK;
-    assert!(GLOW_DRIFT + reach <= reveal::MARGIN);
-    assert!(GLOW_DROP + reach <= reveal::MARGIN_BOTTOM);
-    assert!(reach - GLOW_DROP <= reveal::MARGIN_TOP);
+    assert!(oryx_win::glow::REACH_SIDE <= reveal::MARGIN);
+    assert!(oryx_win::glow::REACH_BELOW <= reveal::MARGIN_BOTTOM);
+    assert!(oryx_win::glow::REACH_ABOVE <= reveal::MARGIN_TOP);
 };
 
-/// The glow's light at a moment: shadows spreading below the panel. `t` runs 0 → 1 per loop.
-/// Every shadow stays within the sizes above.
-fn glow_shadows(glow: Glow, t: f32) -> Vec<gpui::BoxShadow> {
-    use gpui::{BoxShadow, hsla, point};
-    use std::f32::consts::TAU;
-    // `side` from -1 to 1 shifts the light sideways, at most GLOW_DRIFT.
-    let shadow = |color: gpui::Hsla, side: f32| BoxShadow {
-        color,
-        offset: point(px(GLOW_DRIFT * side.clamp(-1.0, 1.0)), px(GLOW_DROP)),
-        blur_radius: px(GLOW_BLUR),
-        spread_radius: px(-GLOW_SHRINK),
-        inset: false,
-    };
-    // Neon: three hues drifting around the wheel, each flickering a little on its own beat. Every
-    // term is a whole number of waves per loop, so the loop's end meets its start with no jump.
-    let neon = |t: f32, strength: f32| {
-        (0..3)
-            .map(|i| {
-                let i = i as f32;
-                let hue = (t + i / 3.0).fract();
-                let shimmer = 0.85 + 0.15 * ((t * 3.0 + i / 3.0) * TAU).sin();
-                let side = (i - 1.0) * 0.6 + 0.4 * ((t * 2.0 + i / 3.0) * TAU).sin();
-                shadow(hsla(hue, 0.95, 0.6, 0.55 * shimmer * strength), side)
-            })
-            .collect::<Vec<_>>()
-    };
+/// How long one glow takes to give way to the next, such as the waiting light to the neon.
+const GLOW_SHIFT: Duration = Duration::from_millis(450);
+
+/// The glow's light at this frame, `secs` since it began.
+fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
+    use oryx_win::glow::{Light, fading, layers};
+    let light = |light, strength| layers(light, secs, strength, reveal::WIDTH, PANEL_RADIUS);
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => {
-            // White light breathing, with a cooler grey under it sweeping side to side.
-            let breath = 0.5 - 0.5 * (t * TAU).cos();
-            vec![
-                shadow(hsla(0.0, 0.0, 0.95, 0.15 + 0.3 * breath), 0.0),
-                shadow(hsla(0.6, 0.1, 0.7, 0.1 + 0.2 * breath), (t * TAU).sin()),
-            ]
-        }
-        Glow::Writing => neon(t, 1.0),
-        Glow::Ending(at) => {
-            // Holds a moment, then fades out.
-            let gone = (at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32()).clamp(0.0, 1.0);
-            let strength = if gone < 0.3 { 1.0 } else { 1.0 - (gone - 0.3) / 0.7 };
-            neon(t, strength.max(0.0))
-        }
+        Glow::Waiting => light(Light::Waiting, 1.0),
+        Glow::Writing => light(Light::Writing, 1.0),
+        Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
     }
 }
 
-/// How long one loop of the glow takes, in seconds.
-fn glow_period(glow: Glow) -> f32 {
-    if glow == Glow::Waiting { 2.4 } else { 9.0 }
+/// What the glow looks like now: while it changes, the old light eases into the new one.
+#[derive(Clone, Copy)]
+struct GlowFrame {
+    now: Glow,
+    was: Glow,
+    changed: std::time::Instant,
+    since: std::time::Instant,
 }
 
-/// How far along a loop of `period` the glow is, 0 → 1, counted from when it started.
-fn glow_phase(since: std::time::Instant, period: f32) -> f32 {
-    (since.elapsed().as_secs_f32() / period).fract()
-}
-
-/// The main panel with its glow drawn below it, as it is at this frame.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: Glow, since: std::time::Instant) -> gpui::AnyElement {
-    if glow == Glow::Off {
-        return panel.into_any_element();
+impl GlowFrame {
+    fn layers(self) -> Vec<oryx_win::glow::Layer> {
+        let secs = self.since.elapsed().as_secs_f32();
+        let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
+        if mix >= 1.0 {
+            glow_layers(self.now, secs)
+        } else {
+            oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
+        }
     }
-    let period = glow_period(glow);
-    panel.shadow(glow_shadows(glow, glow_phase(since, period))).into_any_element()
+
+    /// The light as shapes to draw behind the panel, each blurred.
+    fn lights(self) -> Vec<gpui::AnyElement> {
+        use oryx_win::glow::Place;
+        let layers = self.layers();
+        if layers.is_empty() {
+            return Vec::new();
+        }
+        layers
+            .into_iter()
+            .map(|l| {
+                let light = div().absolute().rounded(px(l.radius)).shadow(vec![gpui::BoxShadow {
+                    color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(l.blur),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }]);
+                match l.place {
+                    Place::Around { drop } => light.left_0().right_0().top(px(drop)).bottom(px(-drop)),
+                    Place::Bottom { left, width, height, lift } => {
+                        light.left(px(left)).w(px(width)).h(px(height)).bottom(px(lift))
+                    }
+                }
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    fn off(self) -> GlowFrame {
+        GlowFrame { now: Glow::Off, was: Glow::Off, ..self }
+    }
+}
+
+/// The main panel with its glow drawn behind it, as it is at this frame.
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
+    div().flex_none().relative().children(glow.lights()).child(panel).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
-/// the glow shines below this panel instead of the main one.
+/// the glow shines around this panel instead of the main one.
 fn answer_panel(
     content: gpui::AnyElement,
-    glow: Glow,
-    since: std::time::Instant,
+    glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
 ) -> gpui::AnyElement {
     div()
-        .id("answer-panel")
         .mt(px(ANSWER_GAP))
         .flex_1()
         .min_h_0()
         .relative()
-        .overflow_hidden()
-        .rounded(px(PANEL_RADIUS))
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .shadow(glow_shadows(glow, glow_phase(since, glow_period(glow))))
-        .child(content)
+        .flex()
+        .flex_col()
+        .children(glow.lights())
+        .child(
+            div()
+                .id("answer-panel")
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .overflow_hidden()
+                .rounded(px(PANEL_RADIUS))
+                .border_1()
+                .border_color(border)
+                .bg(background)
+                .child(content),
+        )
         .into_any_element()
 }
 
