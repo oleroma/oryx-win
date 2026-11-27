@@ -59,6 +59,17 @@ pub fn round_corners(hwnd: HWND) {
     // corners or border of its own.
     let preference = DWMWCP_DONOTROUND;
     let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+    // Windows also draws its frame's shadow around the whole see-through window, a grey haze
+    // where only the glow should be. Turning off frame drawing takes the shadow away.
+    let no_frame: u32 = 1; // DWMNCRP_DISABLED
+    unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
+            (&no_frame as *const u32).cast(),
+            size_of_val(&no_frame) as u32,
+        );
+    }
     unsafe {
         _ = DwmSetWindowAttribute(
             hwnd,
