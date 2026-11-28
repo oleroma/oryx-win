@@ -866,7 +866,9 @@ impl Launcher {
     fn update_card(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         let config = &Store::get(cx).config;
         let mode = config.ai_as_you_type().to_string();
+        // After "Stop AI server", the card doesn't start it again; an asked question does.
         let wanted = mode != "off"
+            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
             && self.chip.is_none()
             && self.reply.is_none()
             && self.answer.is_none()

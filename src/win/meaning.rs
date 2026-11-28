@@ -37,7 +37,8 @@ pub fn for_sources(setup: &Setup) -> Option<&Setup> {
 
 /// The model, when apps and Settings pages are to be found by meaning.
 pub fn for_apps(setup: &Setup) -> Option<String> {
-    model(setup).filter(|_| setup.keep.meaning.as_ref().is_some_and(|m| m.apps)).map(String::from)
+    // Not after "Stop AI server": typing a search shouldn't start it again.
+    model(setup).filter(|_| !ai::stopped() && setup.keep.meaning.as_ref().is_some_and(|m| m.apps)).map(String::from)
 }
 
 /// How a thing to find is put to the setup's model.

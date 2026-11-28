@@ -247,6 +247,7 @@ impl AppState {
                 }
             }
             ShellEvent::UnloadModels => ai::unload_now(ai::Setup::from(&Store::get(cx).config)),
+            ShellEvent::StopServer => ai::stop_now(ai::Setup::from(&Store::get(cx).config), true),
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();
                 self.scanner.rescan();

@@ -391,6 +391,15 @@ impl Config {
         list
     }
 
+    /// Where every model runs: "" each where it's placed, "gpu" all on the graphics card
+    /// (the processor's stay), "igpu" all on the integrated graphics.
+    pub fn ai_gpus(&self) -> &str {
+        match self.root.get("aiGpus").and_then(Value::as_str) {
+            Some(mode @ ("gpu" | "igpu")) => mode,
+            _ => "",
+        }
+    }
+
     pub fn ai_place(&self, model: &str) -> crate::ai::Place {
         self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
     }

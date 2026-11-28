@@ -431,18 +431,40 @@ fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
             "Graphics card: {}\nUpdate llama.cpp to run models on the integrated graphics too.",
             card.description
         ),
-        (None, Some(chip)) => format!("Integrated graphics: {}", chip.description),
+        (None, Some(chip)) => format!(
+            "Integrated graphics: {}\nNo graphics card now (off, as in eco mode): models run on the integrated graphics, except those set to the graphics card only.",
+            chip.description
+        ),
         (None, None) => "No graphics found: models run on the processor.".to_string(),
     };
     let devices = SettingItem::render(move |_, _, cx| {
         div().text_sm().text_color(cx.theme().muted_foreground).child(found.clone())
     });
-    vec![devices, max, margin, sleep, pass]
+    let gpus = SettingItem::new(
+        "Run models on",
+        SettingField::dropdown(
+            options([
+                ("", "Where each model is set"),
+                ("gpu", "Graphics card for all"),
+                ("igpu", "Integrated graphics for all"),
+            ]),
+            |cx: &App| Store::get(cx).config.ai_gpus().to_string().into(),
+            |value: SharedString, cx: &mut App| {
+                save(cx, |config| config.set_text("aiGpus", &value));
+                ai::apply_places(ai::Setup::from(&Store::get(cx).config));
+            },
+        ),
+    )
+    .description(
+        "Integrated graphics for all keeps the graphics card free, even models set to it only; models set to the processor stay there. \
+         Changing it closes llama-server at once, freeing the graphics it used; the next question starts it again.",
+    );
+    vec![devices, gpus, max, margin, sleep, pass]
 }
 
 /// The two models that answer, the popup's and the answer window's, each with the graphics
 /// it runs on.
-fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
+fn main_model_items(info: &ai::Info, config: &Config) -> Vec<SettingItem> {
     use oryx_win::ai::Place;
     let models: Vec<(SharedString, SharedString)> = info
         .models
@@ -452,18 +474,20 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
         .collect();
     let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
     let mut places = vec![
-        ("", "Graphics card".to_string()),
+        ("", "Graphics card, else integrated graphics".to_string()),
+        ("gpu-only", "Graphics card only".to_string()),
         ("igpu", "Integrated graphics".to_string()),
         ("cpu", "Processor".to_string()),
     ];
     if let Some(card) = card {
-        places[0].1 = format!("Graphics card ({})", card.description);
+        places[1].1 = format!("Graphics card only ({})", card.description);
     }
     if let Some(chip) = chip {
-        places[1].1 = format!("Integrated graphics ({})", chip.description);
+        places[2].1 = format!("Integrated graphics ({})", chip.description);
     } else if !info.vulkan {
-        places[1].1 = "Integrated graphics (needs Update llama.cpp)".into();
+        places[2].1 = "Integrated graphics (needs Update llama.cpp)".into();
     }
+    let devices = info.devices.clone();
     let places: Vec<(SharedString, SharedString)> =
         places.into_iter().map(|(k, l)| (SharedString::from(k), SharedString::from(l))).collect();
     let popup_model = |config: &Config| config.ai_quick_model().or_else(|| config.ai_model()).unwrap_or_default();
@@ -479,7 +503,23 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
         )
         .description(description)
     };
-    let place_pick = |title: &'static str, get: fn(&Config) -> String| {
+    let place_pick = |title: &'static str, get: fn(&Config) -> String, config: &Config| {
+        use oryx_win::ai::Place;
+        let setup = ai::Setup::from(config);
+        let model = get(config);
+        let card_off = !devices.is_empty() && oryx_win::ai::pick_gpus(&devices).0.is_none();
+        let now = match setup.keep.runs_on(&model, &devices) {
+            _ if devices.is_empty() || model.is_empty() => String::new(),
+            None => "Won't answer now: the graphics card is off. ".into(),
+            Some(Place::Chip) if card_off => "Runs on the integrated graphics now: the graphics card is off. ".into(),
+            Some(Place::Chip) if config.ai_gpus() == "igpu" => {
+                "Runs on the integrated graphics now, as Run models on says. ".into()
+            }
+            Some(Place::Card) if config.ai_gpus() == "gpu" && config.ai_place(&model) == Place::Chip => {
+                "Runs on the graphics card now, as Run models on says. ".into()
+            }
+            _ => String::new(),
+        };
         SettingItem::new(
             title,
             SettingField::dropdown(
@@ -492,11 +532,14 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
                     let model = get(&Store::get(cx).config);
                     if !model.is_empty() {
                         save(cx, |config| config.set_ai_place(&model, Place::parse(&value)));
+                        ai::apply_places(ai::Setup::from(&Store::get(cx).config));
                     }
                 },
             ),
         )
-        .description("The model server starts again with the next question. A model picked for both uses one place.")
+        .description(SharedString::from(format!(
+            "{now}Graphics card only never falls back to the integrated graphics, for a big model that would crawl there. A model picked for both uses one place."
+        )))
     };
     vec![
         model_pick(
@@ -505,14 +548,14 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
             popup_model,
             "aiQuickModel",
         ),
-        place_pick("Popup runs on", popup_model),
+        place_pick("Popup runs on", popup_model, config),
         model_pick(
             "Answer window",
             "Answers in the answer window (Ctrl+Return), with follow-ups and Deep answers.",
             window_model,
             "aiModel",
         ),
-        place_pick("Answer window runs on", window_model),
+        place_pick("Answer window runs on", window_model, config),
     ]
 }
 
@@ -560,7 +603,10 @@ fn meaning_items(info: &ai::Info) -> Vec<SettingItem> {
                 }
                 .into()
             },
-            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("meaningPlace", &value)),
+            |value: SharedString, cx: &mut App| {
+                save(cx, |config| config.set_text("meaningPlace", &value));
+                ai::apply_places(ai::Setup::from(&Store::get(cx).config));
+            },
         ),
     )
     .description("The model server starts again with the next question.");
@@ -822,7 +868,10 @@ impl SettingsWindow {
              Other apps can use the same server: in Zed, add an OpenAI-compatible provider with this address and /v1 after it.",
         );
         let running = match info.running {
-            Some(true) => "Running: models load when a question needs them.",
+            Some(true) => {
+                "Running: models load when a question needs them. Stop closes llama-server and frees every GPU; it starts again with the next question."
+            }
+            Some(false) if ai::stopped() => "Stopped. It starts again with the next question you ask, or Start now.",
             Some(false) => "Not running. Oryx starts llama-server with the first question.",
             None => "Looking…",
         };
@@ -838,7 +887,16 @@ impl SettingsWindow {
                         ai::look(setup);
                     });
                 });
-                h_flex().gap_2().when(ai::info().running == Some(false), |row| row.child(start))
+                let stop = Button::new("ai-stop")
+                    .label("Stop")
+                    .small()
+                    .outline()
+                    .on_click(|_, _, cx| ai::stop_now(ai::Setup::from(&Store::get(cx).config), false));
+                let running = ai::info().running;
+                h_flex()
+                    .gap_2()
+                    .when(running == Some(false), |row| row.child(start))
+                    .when(running == Some(true), |row| row.child(stop))
             }),
         )
         .description(running);
@@ -904,7 +962,7 @@ impl SettingsWindow {
             "aiShowVersion",
         );
 
-        let mut models = main_model_items(&info);
+        let mut models = main_model_items(&info, &Store::get(cx).config);
         if info.models.is_empty() {
             let text = if info.running == Some(true) {
                 "The server has no models yet: download one with +."
@@ -915,12 +973,34 @@ impl SettingsWindow {
                 div().text_sm().text_color(cx.theme().muted_foreground).child(text)
             }));
         }
-        for model in info.models.iter().filter(|m| !oryx_win::meaning::is_embedder(&m.id)) {
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        for (index, model) in info.models.iter().filter(|m| !oryx_win::meaning::is_embedder(&m.id)).enumerate() {
+            use oryx_win::ai::{Place, Status};
             let memory = model.memory().map(|m| format!("needs {m} · ")).unwrap_or_default();
-            let text = format!("{memory}{}\n{}", model.status.label(), model.id);
+            let held = matches!(model.status, Status::Loaded | Status::Loading | Status::Sleeping);
+            // Where it runs, while it holds memory there.
+            let on = match setup.keep.runs_on(&model.id, &info.devices) {
+                _ if !held || info.devices.is_empty() => "",
+                Some(Place::Card | Place::CardOnly) => " on the graphics card",
+                Some(Place::Chip) => " on the integrated graphics",
+                Some(Place::Processor) => " on the processor",
+                None => "",
+            };
+            let text = format!("{memory}{}{on}\n{}", model.status.label(), model.id);
+            let id = model.id.clone();
             models.push(
-                SettingItem::new(ai::short_name(&model.id), SettingField::render(|_, _, _| div()))
-                    .description(SharedString::from(text)),
+                SettingItem::new(
+                    ai::short_name(&model.id),
+                    SettingField::render(move |_, _, _| {
+                        let id = id.clone();
+                        h_flex().when(held, |row| {
+                            row.child(Button::new(("ai-unload", index)).label("Unload").small().outline().on_click(
+                                move |_, _, cx| ai::unload_model(ai::Setup::from(&Store::get(cx).config), id.clone()),
+                            ))
+                        })
+                    }),
+                )
+                .description(SharedString::from(text)),
             );
         }
         let toggle = view.clone();

@@ -508,9 +508,13 @@ pub fn pick_gpus(devices: &[Device]) -> (Option<&Device>, Option<&Device>) {
 /// Where a model runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Place {
-    /// The graphics card, or what llama.cpp picks when there's none.
+    /// The graphics card, else the integrated graphics when the card is off (such as a
+    /// laptop's eco mode), else what llama.cpp picks.
     #[default]
     Card,
+    /// The graphics card only: while it's off the model doesn't answer, for a big model that
+    /// would crawl on the integrated graphics.
+    CardOnly,
     /// The graphics built into the processor: slower, but keeps the card free.
     Chip,
     /// The processor alone.
@@ -520,6 +524,7 @@ pub enum Place {
 impl Place {
     pub fn parse(text: &str) -> Place {
         match text {
+            "gpu-only" => Place::CardOnly,
             "igpu" => Place::Chip,
             "cpu" => Place::Processor,
             _ => Place::Card,
@@ -529,23 +534,57 @@ impl Place {
     pub fn key(self) -> &'static str {
         match self {
             Place::Card => "",
+            Place::CardOnly => "gpu-only",
             Place::Chip => "igpu",
             Place::Processor => "cpu",
         }
     }
+
+    /// The place once the setting for every model ("gpu", "igpu", or "" for each its own) has
+    /// its say. The processor stays the processor.
+    pub fn with_mode(self, mode: &str) -> Place {
+        match (mode, self) {
+            (_, Place::Processor) => Place::Processor,
+            ("igpu", _) => Place::Chip,
+            ("gpu", Place::Chip) => Place::Card,
+            _ => self,
+        }
+    }
 }
 
-/// llama-server's model presets: every model on the graphics card unless placed elsewhere.
-/// Without a card or integrated graphics found, a model placed there runs where llama.cpp
-/// picks. The `embedder` makes embeddings for search by meaning, where it's placed. Section
-/// names are the model names the server lists.
+/// The devices models may use with the setting for every model: "igpu" leaves out the
+/// graphics card, so it stays free as if it were off.
+pub fn for_mode(devices: &[Device], mode: &str) -> Vec<Device> {
+    let card = pick_gpus(devices).0.map(|d| d.name.clone());
+    devices.iter().filter(|d| mode != "igpu" || Some(&d.name) != card.as_ref()).cloned().collect()
+}
+
+/// Where a model placed at `place` runs with these devices: on the card, the integrated
+/// graphics or the processor, or nowhere (None) when it's card-only and the card is off.
+/// Without a card or integrated graphics found at all, a model runs where llama.cpp picks,
+/// told here as the place it asked for.
+pub fn runs_on(place: Place, devices: &[Device]) -> Option<Place> {
+    let (card, chip) = pick_gpus(devices);
+    match place {
+        Place::Processor => Some(Place::Processor),
+        Place::CardOnly if card.is_some() || devices.is_empty() => Some(Place::Card),
+        Place::CardOnly => None,
+        Place::Card if card.is_none() && chip.is_some() => Some(Place::Chip),
+        Place::Chip if chip.is_none() && card.is_some() => Some(Place::Card),
+        other => Some(other),
+    }
+}
+
+/// llama-server's model presets: every model on the graphics card unless placed elsewhere,
+/// and on the integrated graphics while the card is off. The `embedder` makes embeddings for
+/// search by meaning, where it's placed. Section names are the model names the server lists.
 pub fn presets(devices: &[Device], places: &[(String, Place)], embedder: Option<(&str, Place)>) -> String {
     let (card, chip) = pick_gpus(devices);
     // Room for long prompts such as a code editor's agent (Zed sends about 18k). Set here, not
     // on the command line, so the embedder can have its own.
     let mut text = String::from("version = 1\n\n[*]\nctx-size = 32768\n");
-    if let Some(card) = card {
-        text.push_str(&format!("device = {}\n", card.name));
+    if let Some(default) = card.or(chip) {
+        text.push_str(&format!("device = {}\n", default.name));
     }
     let mut sections: Vec<(String, Place, bool)> = places.iter().map(|(m, p)| (m.clone(), *p, false)).collect();
     if let Some((embedder, place)) = embedder {
@@ -778,5 +817,40 @@ mod tests {
             presets(&devices, &[("e/Embed:Q8_0".into(), Place::Processor)], Some(("e/Embed:Q8_0", Place::Card))),
             "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\nembeddings = true\nctx-size = 2048\n"
         );
+        // The card switched off (eco mode): everything that isn't on the processor goes to
+        // the integrated graphics.
+        let chip_only = parse_devices("  Vulkan0: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)");
+        assert_eq!(
+            presets(&chip_only, &places, None),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = Vulkan0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan0\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
+        );
+    }
+
+    #[test]
+    fn falls_back_while_the_card_is_off() {
+        let both = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let chip_only = parse_devices("  Vulkan0: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)");
+        let card_only = parse_devices("  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)");
+        assert_eq!(runs_on(Place::Card, &both), Some(Place::Card));
+        assert_eq!(runs_on(Place::Card, &chip_only), Some(Place::Chip));
+        assert_eq!(runs_on(Place::CardOnly, &both), Some(Place::Card));
+        assert_eq!(runs_on(Place::CardOnly, &chip_only), None);
+        assert_eq!(runs_on(Place::Chip, &card_only), Some(Place::Card));
+        assert_eq!(runs_on(Place::Processor, &chip_only), Some(Place::Processor));
+        assert_eq!(runs_on(Place::CardOnly, &[]), Some(Place::Card));
+        assert_eq!(Place::Card.with_mode("igpu"), Place::Chip);
+        assert_eq!(Place::CardOnly.with_mode("igpu"), Place::Chip);
+        assert_eq!(Place::Chip.with_mode("gpu"), Place::Card);
+        assert_eq!(Place::CardOnly.with_mode("gpu"), Place::CardOnly);
+        assert_eq!(Place::Processor.with_mode("igpu"), Place::Processor);
+        assert_eq!(Place::Chip.with_mode(""), Place::Chip);
+        assert_eq!(Place::parse(Place::CardOnly.key()), Place::CardOnly);
+        assert_eq!(
+            for_mode(&both, "igpu"),
+            chip_only.iter().map(|d| Device { name: "Vulkan1".into(), ..d.clone() }).collect::<Vec<_>>()
+        );
+        assert_eq!(for_mode(&both, ""), both);
     }
 }
