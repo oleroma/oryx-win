@@ -1714,6 +1714,11 @@ impl Launcher {
         if asks {
             self.load_site_icons(cx);
         }
+        // The page view made ahead, so a website's page shows quicker.
+        let every = Store::get(cx).config.page_popup();
+        if self.deck.items.iter().any(|item| item.opens_in_popup(every)) {
+            super::page::warm(self.hwnd);
+        }
         // New apps get their meaning in the background.
         super::meaning::prepare(ai::Setup::from(&Store::get(cx).config), self.meaning_documents());
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
@@ -2002,6 +2007,21 @@ impl Render for Launcher {
             )
             .size_full()
             .into_any_element()
+        });
+        // The wheel comes to the launcher, which keeps the keyboard; it goes on to the page.
+        let page = page.map(|canvas| {
+            div()
+                .size_full()
+                .on_scroll(|event, window, _| {
+                    let delta = event.delta.pixel_delta(px(40.0));
+                    super::page::scroll(
+                        (f32::from(event.position.x), f32::from(event.position.y)),
+                        (-f32::from(delta.x), -f32::from(delta.y)),
+                        window.scale_factor(),
+                    );
+                })
+                .child(canvas)
+                .into_any_element()
         });
         let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
