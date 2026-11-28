@@ -1,4 +1,4 @@
-//! The launcher window: the input, the deck and results under it, and showing and hiding.
+//! The launcher window: the deck, the input and results under it, and showing and hiding.
 
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
@@ -1966,7 +1966,7 @@ impl Launcher {
                 .w_full()
                 .px(px(DECK_PADDING))
                 .py(px(DECK_PADDING))
-                .border_t_1()
+                .border_b_1()
                 .border_color(theme.border)
                 .child(div().w_full().flex().flex_col().children(rows))
                 .into_any_element(),
@@ -2176,6 +2176,8 @@ impl Render for Launcher {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    // The deck sits above the input; results and the answer come right under it.
+                    .children(deck)
                     .child(
                         div()
                             .h(px(INPUT_HEIGHT))
@@ -2187,8 +2189,6 @@ impl Render for Launcher {
                             .children(chip)
                             .child(div().flex_1().min_w_0().child(input)),
                     )
-                    // The deck stays right under the input; results come after it.
-                    .children(deck)
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
