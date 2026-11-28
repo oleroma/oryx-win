@@ -305,7 +305,8 @@ pub fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // An entity is short and plain: look in the next 12 bytes, whatever characters they hold.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -654,6 +655,13 @@ mod tests {
   </entry>
   <entry><title>No file</title></entry>
 </feed>"#;
+
+    #[test]
+    fn decodes_entities_before_wide_characters() {
+        // The 12-byte look ahead may end inside a character.
+        assert_eq!(decode_entities("a &『東京物語』 b"), "a &『東京物語』 b");
+        assert_eq!(decode_entities("&amp;『東京』"), "&『東京』");
+    }
 
     #[test]
     fn looks_up_names_as_titles() {
