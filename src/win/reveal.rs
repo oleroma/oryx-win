@@ -17,8 +17,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync,
+    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 
@@ -187,6 +187,23 @@ pub struct Spot {
     pub top: f32,
     pub cursor: f32,
     pub work_height: f32,
+    /// Physical pixels per DIP.
+    pub scale: f32,
+}
+
+/// Puts the cursor `y` DIPs from the top of the window's work area, keeping it where it is
+/// sideways.
+pub fn set_cursor_y(hwnd: HWND, y: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut cursor = POINT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetCursorPos(&mut cursor).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        _ = SetCursorPos(cursor.x, info.rcWork.top + (y * scale).round() as i32);
+    }
 }
 
 pub fn spot(hwnd: HWND) -> Option<Spot> {
@@ -206,6 +223,7 @@ pub fn spot(hwnd: HWND) -> Option<Spot> {
             top: (window.top - work.top) as f32 / scale,
             cursor: (cursor.y - work.top) as f32 / scale,
             work_height: (work.bottom - work.top) as f32 / scale,
+            scale,
         })
     }
 }

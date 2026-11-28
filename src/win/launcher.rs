@@ -429,18 +429,37 @@ impl Launcher {
     }
 
     /// Follows a drag of the answer's handle: the answer's bottom stays under the cursor, down to
-    /// the screen's bottom. Within the push zone near the bottom (Settings → Look), the whole
-    /// launcher also moves up, growing the answer, until it reaches the top of the screen as the
-    /// cursor reaches the bottom. It goes back to its place the next time it opens.
-    fn drag_answer(&mut self, drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
+    /// a line near the screen's bottom (the push zone, Settings → Look). There the edge and the
+    /// cursor stop, and the same mouse movement lifts the whole launcher instead, growing the
+    /// answer upward, until the panel's top is as near the screen's top as the line is to its
+    /// bottom. Moving back up lowers it again first. It's back in its place the next time it opens.
+    fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
         let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-        let into = spot.cursor - (spot.work_height - zone);
-        let lift = if zone > 0.0 && into > 0.0 { (into / zone).min(1.0) * drag.top.max(0.0) } else { 0.0 };
-        let top = drag.top - lift;
-        self.max_height = if lift > 0.0 { (spot.work_height - top).max(drag.max_height) } else { drag.max_height };
-        self.answer_size = (drag.height + spot.cursor - drag.from + lift).max(ANSWER_MIN);
-        if (top - spot.top).abs() > 0.5 {
+        // On a whole pixel, so putting the cursor back there doesn't add up to a drift.
+        // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
+        // on from there either.
+        let room = (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
+            .max(ANSWER_MIN)
+            - HANDLE_HEIGHT;
+        let limit = (spot.work_height - zone).min(drag.from + room - drag.height);
+        let limit = (limit * spot.scale).round() / spot.scale;
+        let push = if zone > 0.0 {
+            // The panel's top is MARGIN_TOP below the window's.
+            let max_lift = drag.top + reveal::MARGIN_TOP - zone;
+            oryx_win::drag::push(spot.cursor, limit, drag.lift, max_lift)
+        } else {
+            oryx_win::drag::Push { lift: 0.0, cursor: spot.cursor, pin: false }
+        };
+        if push.pin && (push.cursor - spot.cursor).abs() > 0.01 {
+            reveal::set_cursor_y(self.hwnd(), push.cursor);
+        }
+        drag.lift = push.lift;
+        self.resizing = Some(drag);
+        let top = drag.top - push.lift;
+        self.max_height = drag.max_height + push.lift;
+        self.answer_size = (drag.height + push.cursor - drag.from + push.lift).max(ANSWER_MIN);
+        if (top - spot.top).abs() > 0.01 {
             reveal::set_top_and_height(self.hwnd(), top, self.desired_height());
         } else {
             self.fit(window);
@@ -2491,6 +2510,7 @@ impl Render for Launcher {
                                     height: this.answer_height() - HANDLE_HEIGHT,
                                     top: spot.top,
                                     max_height: this.max_height,
+                                    lift: 0.0,
                                 });
                             }
                         }),
@@ -2779,13 +2799,15 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
 }
 
 /// A drag of the answer's handle, in DIPs from the top of the screen's work area: where the
-/// cursor started, the answer's height then, the window's top, and its height limit.
+/// cursor started, the answer's height then, the window's top and its height limit then, and
+/// how far the launcher has been lifted since.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     from: f32,
     height: f32,
     top: f32,
     max_height: f32,
+    lift: f32,
 }
 
 fn hwnd_of(window: &Window) -> isize {

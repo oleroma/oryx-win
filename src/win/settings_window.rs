@@ -1431,10 +1431,10 @@ impl SettingsWindow {
             SettingField::dropdown(
                 options([
                     ("0", "Never"),
-                    ("3", "3% from the bottom"),
-                    ("6", "6% from the bottom (about 2 cm on 27\")"),
-                    ("10", "10% from the bottom"),
-                    ("15", "15% from the bottom"),
+                    ("3", "3% from the edge"),
+                    ("6", "6% from the edge (about 2 cm on 27\")"),
+                    ("10", "10% from the edge"),
+                    ("15", "15% from the edge"),
                 ]),
                 |cx: &App| Store::get(cx).config.push_zone().to_string().into(),
                 |value: SharedString, cx: &mut App| {
@@ -1445,8 +1445,9 @@ impl SettingsWindow {
             ),
         )
         .description(
-            "Dragging the handle under the answer this near the screen's bottom also moves the whole launcher up, \
-             so the answer can grow up to the top of the screen. It's back in its place the next time it opens.",
+            "Dragging the handle under the answer down to this line stops its bottom edge and the cursor there; \
+             dragging on lifts the whole launcher instead, so the answer grows upward, until its top is as near the \
+             screen's top as the line is to the bottom. It's back in its place the next time it opens.",
         );
         let stay = SettingItem::new(
             "When you click elsewhere",
