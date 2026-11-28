@@ -106,6 +106,28 @@ impl Config {
         }
     }
 
+    /// What tapping the hotkey quickly a few times does, its modifier held (Alt, tapping Space
+    /// for Alt+Space): "settings" (the default) or "off".
+    pub fn space_taps(&self) -> &str {
+        match self.root.get("spaceTaps").and_then(Value::as_str) {
+            Some("off") => "off",
+            _ => "settings",
+        }
+    }
+
+    /// How many taps it takes, from 3 to 6; 4 unless set.
+    pub fn space_tap_count(&self) -> u32 {
+        self.root
+            .get("spaceTapCount")
+            .and_then(Value::as_u64)
+            .map_or(4, |n| (n as u32).clamp(crate::taps::FEWEST, crate::taps::MOST))
+    }
+
+    /// How soon each tap must follow the one before, in milliseconds; 250 unless set.
+    pub fn space_tap_gap(&self) -> u32 {
+        self.root.get("spaceTapGap").and_then(Value::as_u64).map_or(250, |n| (n as u32).clamp(100, 800))
+    }
+
     /// What double-clicking the tray icon opens: "settings" (the default) or "launcher".
     pub fn tray_double_click(&self) -> &str {
         match self.root.get("trayDoubleClick").and_then(Value::as_str) {

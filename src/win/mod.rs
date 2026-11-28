@@ -90,6 +90,7 @@ pub fn run() {
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
     remapper::start(config.active_remaps());
+    apply_taps(&config);
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
@@ -144,7 +145,26 @@ pub fn run() {
                 ai::preload(ai::Setup::from(&Store::get(cx).config));
             }
             cx.spawn(async move |cx| {
+                // The hotkey's last press: presses that follow within the taps' gap are taps
+                // toward the taps shortcut, so they don't hide the launcher again.
+                let mut last_toggle: Option<Instant> = None;
                 while let Some(event) = events.next().await {
+                    if let ShellEvent::Toggle(heard) = event {
+                        let (taps, gap) = cx.update(|cx| {
+                            let config = &Store::get(cx).config;
+                            (config.space_taps() != "off", config.space_tap_gap())
+                        });
+                        let tapping = taps
+                            && last_toggle
+                                .is_some_and(|last| heard.duration_since(last).as_millis() <= u128::from(gap));
+                        last_toggle = Some(heard);
+                        if tapping {
+                            continue;
+                        }
+                    }
+                    if let ShellEvent::SpaceTaps = event {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
+                    }
                     // Showing is done here, between GPUI updates: the Win32 calls make Windows send
                     // GPUI's window messages synchronously, which must find GPUI's state free.
                     let shown = match event {
@@ -193,6 +213,11 @@ impl AppState {
             // Handled by the event loop.
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::SpaceTaps => {
+                if Store::get(cx).config.space_taps() != "off" {
+                    open_settings(cx);
+                }
+            }
             ShellEvent::TrayDoubleClick => match Store::get(cx).config.tray_double_click() {
                 "launcher" => shell::send(ShellEvent::Show(Instant::now())),
                 _ => open_settings(cx),
@@ -285,4 +310,10 @@ pub fn open_path(path: &std::path::Path) {
             ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL)
         };
     });
+}
+
+/// Turns the shortcut of rapid Space taps on, off or to new counts, as the config says.
+pub fn apply_taps(config: &oryx_win::config::Config) {
+    let needed = if config.space_taps() == "off" { 0 } else { config.space_tap_count() };
+    remapper::set_taps(needed, config.space_tap_gap(), config.hotkey());
 }

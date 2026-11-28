@@ -19,5 +19,6 @@ pub mod search;
 pub mod settings;
 pub mod shellcmd;
 pub mod system;
+pub mod taps;
 pub mod units;
 pub mod update;

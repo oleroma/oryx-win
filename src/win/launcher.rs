@@ -1779,7 +1779,10 @@ impl Launcher {
         self.answer_size = Store::get(cx).config.answer_height() as f32;
         self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
-            Ok(true) => super::remapper::set(Store::get(cx).config.active_remaps()),
+            Ok(true) => {
+                super::remapper::set(Store::get(cx).config.active_remaps());
+                super::apply_taps(&Store::get(cx).config);
+            }
             Ok(false) => {}
             Err(error) => {
                 log::warn!("config: the edited file doesn't parse: {error}");

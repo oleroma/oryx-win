@@ -21,6 +21,8 @@ use windows::core::{PCWSTR, w};
 /// What the shell thread tells the launcher.
 #[derive(Debug)]
 pub enum ShellEvent {
+    /// Space was tapped quickly the set number of times.
+    SpaceTaps,
     /// The hotkey: show the launcher, or hide it when it's in front. Carries when it was heard.
     Toggle(Instant),
     /// Tray click, tray "Open", or a second instance started by the user.

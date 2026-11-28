@@ -648,7 +648,53 @@ impl SettingsWindow {
         if let Some(note) = self.remap_note {
             remaps = remaps.title(note);
         }
-        SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(remaps)
+        let taps_do = SettingItem::new(
+            "Tapping the hotkey quickly",
+            SettingField::dropdown(
+                options([("settings", "Opens settings"), ("off", "Does nothing")]),
+                |cx: &App| Store::get(cx).config.space_taps().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("spaceTaps", if value == "settings" { "" } else { &value }));
+                    super::apply_taps(&Store::get(cx).config);
+                },
+            ),
+        )
+        .description("Hold the hotkey's modifier and tap its key, like Alt held and Space tapped for Alt+Space.");
+        let taps_count = SettingItem::new(
+            "Taps",
+            SettingField::dropdown(
+                options([("3", "3"), ("4", "4"), ("5", "5"), ("6", "6")]),
+                |cx: &App| Store::get(cx).config.space_tap_count().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    let count = value.parse().unwrap_or(4);
+                    save(cx, |config| config.set_number("spaceTapCount", count));
+                    super::apply_taps(&Store::get(cx).config);
+                },
+            ),
+        )
+        .description("How many taps in a row it takes.");
+        let taps_gap = SettingItem::new(
+            "Time between taps",
+            SettingField::dropdown(
+                options([
+                    ("150", "150 ms"),
+                    ("200", "200 ms"),
+                    ("250", "250 ms"),
+                    ("300", "300 ms"),
+                    ("400", "400 ms"),
+                    ("500", "500 ms"),
+                ]),
+                |cx: &App| Store::get(cx).config.space_tap_gap().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    let gap = value.parse().unwrap_or(250);
+                    save(cx, |config| config.set_number("spaceTapGap", gap));
+                    super::apply_taps(&Store::get(cx).config);
+                },
+            ),
+        )
+        .description("Each tap must come at most this soon after the one before.");
+        let taps = SettingGroup::new().title("Hotkey taps").items([taps_do, taps_count, taps_gap]);
+        SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(taps).group(remaps)
     }
 
     fn ai_page(&self, view: &View, cx: &App) -> SettingPage {
