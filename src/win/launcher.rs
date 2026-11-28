@@ -1305,7 +1305,13 @@ impl Launcher {
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
         let config = &Store::get(cx).config;
-        let setup = ai::Setup::for_item(config, Some(&item));
+        let mut setup = ai::Setup::for_item(config, Some(&item));
+        // In the popup, an item without a model of its own asks the popup's.
+        if item.model().is_none()
+            && let Some(model) = config.ai_quick_model()
+        {
+            setup.model = Some(model);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         let mut extra = item.template.clone();

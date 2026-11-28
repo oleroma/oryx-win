@@ -89,6 +89,8 @@ pub struct SettingsWindow {
     app_search: gpui::Entity<InputState>,
     /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
     model_draft: String,
+    /// The AI page's list of models to download, opened with its + button.
+    show_downloads: bool,
     /// What's typed to search the Kiwix catalog, and the language to search in ("" for all).
     source_query: String,
     source_lang: String,
@@ -129,6 +131,7 @@ impl SettingsWindow {
         .detach();
         SettingsWindow {
             model_draft: String::new(),
+            show_downloads: false,
             source_query: String::new(),
             source_lang: "eng".into(),
             selected,
@@ -213,7 +216,7 @@ fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'stati
 }
 
 /// When and how the launcher answers while a question is typed.
-fn as_you_type_items(info: &ai::Info) -> Vec<SettingItem> {
+fn as_you_type_items() -> Vec<SettingItem> {
     let mode = SettingItem::new(
         "Answers as you type",
         SettingField::dropdown(
@@ -257,22 +260,7 @@ fn as_you_type_items(info: &ai::Info) -> Vec<SettingItem> {
         Config::ai_only_without_matches,
         "aiOnlyWithoutMatches",
     );
-    let mut models = vec![("".to_string(), "The one that answers questions".to_string())];
-    models.extend(
-        info.models.iter().filter(|m| m.id != oryx_win::meaning::MODEL).map(|m| (m.id.clone(), ai::short_name(&m.id))),
-    );
-    let model = SettingItem::new(
-        "Model",
-        SettingField::dropdown(
-            models.into_iter().map(|(id, label)| (SharedString::from(id), SharedString::from(label))).collect(),
-            |cx: &App| Store::get(cx).config.ai_quick_model().unwrap_or_default().into(),
-            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("aiQuickModel", &value)),
-        ),
-    )
-    .description(
-        "A small, quick model here keeps the bigger one free for Ask items. On the integrated graphics, it leaves the graphics card alone.",
-    );
-    vec![mode, words, no_matches, model]
+    vec![mode, words, no_matches]
 }
 
 /// How many models stay loaded, how much graphics memory stays free, when an unused model
@@ -344,13 +332,80 @@ fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
     vec![devices, max, margin, sleep, pass]
 }
 
-/// What a model's "Runs on" button says, and where the next click puts it.
-fn place_label(place: oryx_win::ai::Place) -> &'static str {
-    match place {
-        oryx_win::ai::Place::Card => "Graphics card",
-        oryx_win::ai::Place::Chip => "Integrated graphics",
-        oryx_win::ai::Place::Processor => "Processor",
+/// The two models that answer, the popup's and the answer window's, each with the graphics
+/// it runs on.
+fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
+    use oryx_win::ai::Place;
+    let models: Vec<(SharedString, SharedString)> = info
+        .models
+        .iter()
+        .filter(|m| m.status.usable() && m.id != oryx_win::meaning::MODEL)
+        .map(|m| (m.id.clone().into(), ai::short_name(&m.id).into()))
+        .collect();
+    let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
+    let mut places = vec![
+        ("", "Graphics card".to_string()),
+        ("igpu", "Integrated graphics".to_string()),
+        ("cpu", "Processor".to_string()),
+    ];
+    if let Some(card) = card {
+        places[0].1 = format!("Graphics card ({})", card.description);
     }
+    if let Some(chip) = chip {
+        places[1].1 = format!("Integrated graphics ({})", chip.description);
+    } else if !info.vulkan {
+        places[1].1 = "Integrated graphics (needs Update llama.cpp)".into();
+    }
+    let places: Vec<(SharedString, SharedString)> =
+        places.into_iter().map(|(k, l)| (SharedString::from(k), SharedString::from(l))).collect();
+    let popup_model = |config: &Config| config.ai_quick_model().or_else(|| config.ai_model()).unwrap_or_default();
+    let window_model = |config: &Config| config.ai_model().unwrap_or_default();
+    let model_pick = |title: &'static str, description: &'static str, get: fn(&Config) -> String, key: &'static str| {
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                models.clone(),
+                move |cx: &App| get(&Store::get(cx).config).into(),
+                move |value: SharedString, cx: &mut App| save(cx, |config| config.set_text(key, &value)),
+            ),
+        )
+        .description(description)
+    };
+    let place_pick = |title: &'static str, get: fn(&Config) -> String| {
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                places.clone(),
+                move |cx: &App| {
+                    let config = &Store::get(cx).config;
+                    config.ai_place(&get(config)).key().into()
+                },
+                move |value: SharedString, cx: &mut App| {
+                    let model = get(&Store::get(cx).config);
+                    if !model.is_empty() {
+                        save(cx, |config| config.set_ai_place(&model, Place::parse(&value)));
+                    }
+                },
+            ),
+        )
+        .description("The model server starts again with the next question. A model picked for both uses one place.")
+    };
+    vec![
+        model_pick(
+            "Popup",
+            "Answers under the launcher: as you type, and Ask items when you Tab to them, unless an item picks its own.",
+            popup_model,
+            "aiQuickModel",
+        ),
+        place_pick("Popup runs on", popup_model),
+        model_pick(
+            "Answer window",
+            "Answers in the answer window (Ctrl+Return), with follow-ups and Deep answers.",
+            window_model,
+            "aiModel",
+        ),
+        place_pick("Answer window runs on", window_model),
+    ]
 }
 
 fn button_item(id: &'static str, label: &'static str, on_click: fn(&mut App)) -> Button {
@@ -646,10 +701,10 @@ impl SettingsWindow {
             "aiShowVersion",
         );
 
-        let mut models = Vec::new();
+        let mut models = main_model_items(&info);
         if info.models.is_empty() {
             let text = if info.running == Some(true) {
-                "The server has no models yet: download one below."
+                "The server has no models yet: download one with +."
             } else {
                 "Models show here while the server runs."
             };
@@ -657,52 +712,31 @@ impl SettingsWindow {
                 div().text_sm().text_color(cx.theme().muted_foreground).child(text)
             }));
         }
-        let has_chip = oryx_win::ai::pick_gpus(&info.devices).1.is_some() || !info.vulkan;
-        for (index, model) in info.models.iter().enumerate() {
-            let id = model.id.clone();
-            let usable = model.status.usable() && model.id != oryx_win::meaning::MODEL;
+        for model in info.models.iter().filter(|m| m.id != oryx_win::meaning::MODEL) {
+            let memory = model.memory().map(|m| format!("needs {m} · ")).unwrap_or_default();
+            let text = format!("{memory}{}\n{}", model.status.label(), model.id);
             models.push(
-                SettingItem::new(
-                    ai::short_name(&model.id),
-                    SettingField::render(move |_, _, cx| {
-                        let picked = Store::get(cx).config.ai_model();
-                        let place = Store::get(cx).config.ai_place(&id);
-                        let next = match place {
-                            oryx_win::ai::Place::Card if has_chip => oryx_win::ai::Place::Chip,
-                            oryx_win::ai::Place::Card | oryx_win::ai::Place::Chip => oryx_win::ai::Place::Processor,
-                            oryx_win::ai::Place::Processor => oryx_win::ai::Place::Card,
-                        };
-                        let place_id = id.clone();
-                        let runs_on = Button::new(("ai-place", index))
-                            .label(format!("On: {}", place_label(place)))
-                            .small()
-                            .ghost()
-                            .tooltip("Where it runs. Click for the next place; the server starts again with the next question.")
-                            .on_click(move |_, _, cx| {
-                                let id = place_id.clone();
-                                save(cx, |config| config.set_ai_place(&id, next));
-                            });
-                        let id = id.clone();
-                        let current = picked.as_deref() == Some(id.as_str());
-                        let use_button = Button::new(("ai-use", index))
-                            .label(if current { "Answers questions" } else { "Use" })
-                            .small()
-                            .when(current, |b| b.primary())
-                            .when(!current, |b| b.outline())
-                            .disabled(!usable)
-                            .on_click(move |_, _, cx| {
-                                let id = id.clone();
-                                save(cx, |config| config.set_text("aiModel", &id));
-                            });
-                        h_flex().gap_2().child(runs_on).child(use_button)
-                    }),
-                )
-                .description(SharedString::from(match model.memory() {
-                    Some(memory) => format!("Needs {memory} of GPU memory · {}\n{}", model.status.label(), model.id),
-                    None => format!("{}\n{}", model.status.label(), model.id),
-                })),
+                SettingItem::new(ai::short_name(&model.id), SettingField::render(|_, _, _| div()))
+                    .description(SharedString::from(text)),
             );
         }
+        let toggle = view.clone();
+        let open = self.show_downloads || info.models.is_empty();
+        models.push(SettingItem::render(move |_, _, _| {
+            let toggle = toggle.clone();
+            Button::new("ai-more")
+                .label(if open { "− Hide models to download" } else { "+ Download more models" })
+                .small()
+                .outline()
+                .on_click(move |_, _, cx| {
+                    if let Some(view) = toggle.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.show_downloads = !view.show_downloads;
+                            cx.notify();
+                        });
+                    }
+                })
+        }));
         let mut downloads = Vec::new();
         for (index, starter) in oryx_win::ai::STARTERS.iter().enumerate() {
             if info.models.iter().any(|m| m.id == starter.name) {
@@ -780,7 +814,11 @@ impl SettingsWindow {
             })
             .disabled(on_deck)
         });
-        SettingPage::new("AI")
+        let downloads = SettingGroup::new()
+            .title("Download a model")
+            .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
+            .items(downloads);
+        let page = SettingPage::new("AI")
             .group(
                 SettingGroup::new()
                     .description(
@@ -788,15 +826,10 @@ impl SettingsWindow {
                     )
                     .items([state, llama, server, run, models_dir, load, show_version, add]),
             )
-            .group(models_group)
-            .group(
-                SettingGroup::new()
-                    .title("Download a model")
-                    .description("Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.")
-                    .items(downloads),
-            )
-            .group(SettingGroup::new().title("Memory").items(memory_items(&info)))
-            .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items(&info)))
+            .group(models_group);
+        let page = if open { page.group(downloads) } else { page };
+        page.group(SettingGroup::new().title("Memory").items(memory_items(&info)))
+            .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items()))
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
@@ -1273,16 +1306,22 @@ impl SettingsWindow {
             }
             Some(ItemKind::Ask) => {
                 let models: Vec<(SharedString, SharedString)> =
-                    std::iter::once((SharedString::default(), "The one from Settings → AI".into()))
-                        .chain(ai::info().models.iter().filter(|m| m.status.usable()).map(|m| {
-                            let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
-                            (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())
-                        }))
+                    std::iter::once((SharedString::default(), "The popup's model, from Settings → AI".into()))
+                        .chain(
+                            ai::info()
+                                .models
+                                .iter()
+                                .filter(|m| m.status.usable() && m.id != oryx_win::meaning::MODEL)
+                                .map(|m| {
+                                    let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
+                                    (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())
+                                }),
+                        )
                         .collect();
                 items.push(pick(
                     view,
                     "Model",
-                    "Which downloaded model this item asks.",
+                    "Which downloaded model this item asks. It keeps the graphics that model runs on in Settings → AI.",
                     models,
                     |item| item.model().unwrap_or_default().to_string(),
                     |item, value| item.set_model(&value),

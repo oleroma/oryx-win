@@ -554,11 +554,12 @@ pub fn unload_now(setup: Setup) {
     });
 }
 
-/// The model an Ask item uses: its own, else the one picked in settings, else the one the
-/// server would take.
+/// The model an Ask item uses in the popup: its own, else the popup's, else the answer
+/// window's, else the one the server would take.
 pub fn ask_model(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<String> {
     item.model()
         .map(String::from)
+        .or_else(|| config.ai_quick_model())
         .or_else(|| config.ai_model())
         .or_else(|| ai::pick_model(&info().models, None).map(|m| m.id.clone()))
 }
