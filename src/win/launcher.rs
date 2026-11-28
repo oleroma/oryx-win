@@ -219,8 +219,6 @@ pub struct Launcher {
     deck: Deck,
     /// One per deck row that has items, so each row scrolls sideways on its own.
     deck_scrolls: Vec<ScrollHandle>,
-    /// Whether this round of Tab includes the first deck item, because Return opens a program.
-    tab_with_primary: bool,
     /// Website icons for Link items by host; a host is asked for once per run.
     site_icons: HashMap<String, Arc<gpui::Image>>,
     site_icons_asked: std::collections::HashSet<String>,
@@ -375,7 +373,6 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scrolls: Vec::new(),
-            tab_with_primary: false,
             site_icons: HashMap::new(),
             site_icons_asked: Default::default(),
             chip: None,
@@ -1226,24 +1223,30 @@ impl Launcher {
         let Some(item) = self.deck.items.get(index).cloned() else { return };
         let text = self.query(cx);
         let same = self.chip.as_ref() == Some(&item.id);
-        if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
-            if !self.loaded {
-                // Rare: clicked in the first seconds after the very first start.
-                self.show_status("Still reading the app list, try again in a moment", window, cx);
-                return;
+        if !self.loaded {
+            // Rare: clicked in the first seconds after the very first start.
+            self.show_status("Still reading the app list, try again in a moment", window, cx);
+            return;
+        }
+        // A website shown in the popup, or an assistant, becomes the chip and shows its page or
+        // answer at once, like Tab landing on it; a second click on a page shown opens it in
+        // the browser.
+        let popup = item.opens_in_popup(Store::get(cx).config.page_popup());
+        let ask = item.kind() == Some(ItemKind::Ask);
+        if !text.is_empty() && (popup || ask) && !(same && (self.page.is_some() || self.reply.is_some())) {
+            if !same {
+                self.set_chip(Some(item.id.clone()), window, cx);
             }
+            self.page_wait = None;
+            if ask {
+                self.ask(item, text, window, cx);
+            } else {
+                self.run_item(item, text, window, cx);
+            }
+        } else if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
             self.run_item(item, text, window, cx);
         } else {
-            self.set_chip(Some(item.id.clone()), window, cx);
-            // Like Tab landing on it, at once: a website shown in the popup shows its page and
-            // an assistant answers.
-            if !text.is_empty() {
-                if item.opens_in_popup(Store::get(cx).config.page_popup()) {
-                    self.run_item(item, text, window, cx);
-                } else if item.kind() == Some(ItemKind::Ask) {
-                    self.ask(item, text, window, cx);
-                }
-            }
+            self.set_chip(Some(item.id), window, cx);
         }
     }
 
@@ -1608,12 +1611,8 @@ impl Launcher {
     /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
     fn cycle_target(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
-        // Decided when Tab starts from no chip: if Return would open a matching program, the
-        // first item isn't Return's target, so Tab goes there too.
-        if current.is_none() {
-            self.tab_with_primary = self.highlighted(cx).is_some();
-        }
-        let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
+        // Tab goes through every item, the first too, so its page shows like the others'.
+        let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
         // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
         // website shown in the popup shows its page.
