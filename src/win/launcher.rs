@@ -73,15 +73,15 @@ fn deck_cell_height(labels: bool) -> f32 {
 const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
-/// The most room an answer takes under the deck, in DIPs.
-const REPLY_HEIGHT: f32 = 420.0;
-/// The page view's panel height, in DIPs, when the window has room.
-const PAGE_HEIGHT: f32 = 560.0;
+/// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
+const ANSWER_MIN: f32 = 90.0;
+/// The handle under the answer that drags its height.
+const HANDLE_HEIGHT: f32 = 8.0;
 /// Room between the page view and its panel's edge: its border.
 const PAGE_INSET: f32 = 1.0;
 /// The room the answer card's passages take, and its answer, in DIPs.
 const CARD_SOURCES_HEIGHT: f32 = 132.0;
-const CARD_ANSWER_HEIGHT: f32 = 150.0;
+const CARD_ANSWER_HEIGHT: f32 = 60.0;
 /// How long typing pauses before the answer card looks in the sources.
 const CARD_DELAY: Duration = Duration::from_millis(600);
 
@@ -205,6 +205,10 @@ pub struct Launcher {
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
+    /// A drag of the answer's handle: where it started and the height then.
+    resizing: Option<(f32, f32)>,
+    /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
+    answer_size: f32,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
     page: Option<(String, String)>,
@@ -363,6 +367,8 @@ impl Launcher {
             status: None,
             status_timer: None,
             max_height: 600.0,
+            resizing: None,
+            answer_size: 0.0,
             page: None,
             page_task: None,
             page_requests,
@@ -406,17 +412,40 @@ impl Launcher {
         (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
     }
 
+    /// Ends a drag of the answer's handle, keeping the height it was dragged to.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
+            self.answer_size = height as f32;
+            Store::update_config(cx, |config| config.set_number("answerHeight", height));
+        }
+    }
+
     /// The detached answer panel's height: an Ask item's reply, or the card once it has
-    /// something to show; nothing while the answer is only on its way.
+    /// something to show; nothing while the answer is only on its way. It fits the text, up to
+    /// the screen's bottom, or takes the height its handle was dragged to; a page takes it all.
     fn answer_height(&self) -> f32 {
-        if self.page.is_some() {
-            return PAGE_HEIGHT;
+        let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
+            .max(ANSWER_MIN);
+        let natural = if self.page.is_some() {
+            room
+        } else {
+            match &self.reply {
+                Some(reply) if !reply.text.is_empty() || reply.error.is_some() => {
+                    let text = reply.error.as_deref().unwrap_or(&reply.text);
+                    let sources = reply.sources.as_ref().map_or(0, |s| s.len()) as f32;
+                    let sources = if reply.done && sources > 0.0 { 30.0 + sources * 22.0 } else { 0.0 };
+                    text_height(text) + sources + 24.0 + STATUS_HEIGHT
+                }
+                Some(_) => return 0.0,
+                None => self.card_height(),
+            }
+        };
+        if natural <= 0.0 {
+            return 0.0;
         }
-        match &self.reply {
-            Some(reply) if !reply.text.is_empty() || reply.error.is_some() => REPLY_HEIGHT,
-            Some(_) => 0.0,
-            None => self.card_height(),
-        }
+        let wanted = if self.answer_size > 0.0 { self.answer_size } else { natural };
+        wanted.clamp(ANSWER_MIN, room) + HANDLE_HEIGHT
     }
 
     /// The main panel's height: the input, the deck, and the results.
@@ -732,7 +761,7 @@ impl Launcher {
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
         let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
-            CARD_ANSWER_HEIGHT
+            text_height(&card.text).max(CARD_ANSWER_HEIGHT)
         } else {
             0.0
         };
@@ -976,8 +1005,8 @@ impl Launcher {
             };
             div()
                 .id("card-answer")
-                .h(px(CARD_ANSWER_HEIGHT))
-                .flex_none()
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .px_2()
                 .py_1()
@@ -1683,6 +1712,7 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
+        self.answer_size = Store::get(cx).config.answer_height() as f32;
         match Store::reload_if_changed(cx) {
             Ok(true) => super::remapper::set(Store::get(cx).config.active_remaps()),
             Ok(false) => {}
@@ -2153,6 +2183,16 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::open_settings))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                let Some((from, height)) = this.resizing else { return };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return this.end_resize(cx);
+                }
+                this.answer_size = (height + f32::from(event.position.y) - from).max(ANSWER_MIN);
+                this.fit(window);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
             .children(answer_after_text)
             .size_full()
             .flex()
@@ -2235,7 +2275,34 @@ impl Render for Launcher {
             .when_some(page.or(card).or(reply), |this, answer| {
                 // The launcher draws over the page view's window, so its panel stays see-through.
                 let background = if self.page.is_some() { gpui::transparent_black() } else { theme.background };
-                this.child(answer_panel(answer, glow, background, theme.border))
+                // Dragging the handle under the answer sets its height; a double click fits it
+                // to the text again.
+                let handle = div()
+                    .id("answer-handle")
+                    .h(px(HANDLE_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .cursor(gpui::CursorStyle::ResizeUpDown)
+                    .child(div().w(px(36.0)).h(px(3.0)).rounded(px(2.0)).bg(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                this.resizing = None;
+                                this.answer_size = 0.0;
+                                Store::update_config(cx, |config| config.set_number("answerHeight", 0));
+                                this.fit(window);
+                                cx.notify();
+                            } else {
+                                let height = this.answer_height() - HANDLE_HEIGHT;
+                                this.resizing = Some((f32::from(event.position.y), height));
+                            }
+                        }),
+                    )
+                    .into_any_element();
+                this.child(answer_panel(answer, glow, background, theme.border, handle))
             })
     }
 }
@@ -2401,11 +2468,26 @@ fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::A
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
 /// the glow shines around this panel instead of the main one.
+/// About how tall `text` shows in the answer, in DIPs: lines wrapped at the panel's width.
+fn text_height(text: &str) -> f32 {
+    const PER_LINE: usize = 84;
+    const LINE: f32 = 21.0;
+    let lines: f32 = text
+        .lines()
+        .map(|line| {
+            let chars = line.trim().chars().count();
+            if chars == 0 { 0.5 } else { chars.div_ceil(PER_LINE) as f32 }
+        })
+        .sum();
+    lines * LINE + 16.0
+}
+
 fn answer_panel(
     content: gpui::AnyElement,
     glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
+    handle: gpui::AnyElement,
 ) -> gpui::AnyElement {
     div()
         .mt(px(ANSWER_GAP))
@@ -2428,6 +2510,7 @@ fn answer_panel(
                 .bg(background)
                 .child(content),
         )
+        .child(handle)
         .into_any_element()
 }
 

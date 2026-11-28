@@ -354,6 +354,33 @@ pub fn raw_path(book: &str, article: &str) -> String {
     format!("/raw/{}/content/{}", book, article.trim_start_matches('/'))
 }
 
+/// Articles whose titles start like `term`, `count` of them: catches what a full-text search
+/// misses, such as "WW2", which leads to World War II.
+pub fn suggest_path(book: &str, term: &str, count: usize) -> String {
+    format!("/suggest?books.name={}&term={}&count={count}", encode(book), encode(term))
+}
+
+/// The articles of a title suggestion answer, without the "containing …" search it ends with.
+pub fn parse_suggest(json: &str) -> Vec<Hit> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some("path"))
+        .filter_map(|item| {
+            let path = item.get("path")?.as_str()?.trim_start_matches('/').to_string();
+            let title = item.get("value").and_then(|v| v.as_str()).unwrap_or(&path);
+            Some(Hit {
+                title: decode_entities(&strip_tags(title)).trim().to_string(),
+                path,
+                snippet: String::new(),
+                book: String::new(),
+            })
+        })
+        .collect()
+}
+
 /// A search hit: the article's title and its path in the book.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
@@ -610,6 +637,17 @@ mod tests {
   </entry>
   <entry><title>No file</title></entry>
 </feed>"#;
+
+    #[test]
+    fn reads_title_suggestions() {
+        let json = r#"[{"value":"WW2","label":"<b>WW2</b>","kind":"path","path":"WW2"},
+            {"value":"ww2 ","label":"containing 'ww2'...","kind":"pattern"}]"#;
+        let hits = parse_suggest(json);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].title.as_str(), hits[0].path.as_str()), ("WW2", "WW2"));
+        assert!(parse_suggest("not json").is_empty());
+        assert_eq!(suggest_path("wikipedia_en", "ww 2", 3), "/suggest?books.name=wikipedia_en&term=ww+2&count=3");
+    }
 
     #[test]
     fn reads_the_catalog() {

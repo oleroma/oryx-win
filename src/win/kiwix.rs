@@ -221,6 +221,45 @@ fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
     Ok(endpoint())
 }
 
+/// Articles whose titles match the question or its words, first: a full-text search finds
+/// pages that use a word, such as "WW2" in small articles, while the title "WW2" leads to World
+/// War II. Each comes with its page's title and first paragraph, read through redirects.
+fn title_hits(endpoint: &Endpoint, book: &str, question: &str) -> Vec<kiwix::Hit> {
+    let words = kiwix::key_words(question);
+    let mut terms = vec![question.trim().to_string()];
+    terms.extend(words.iter().filter(|w| w.chars().count() >= 2).take(4).cloned());
+    let mut found: Vec<kiwix::Hit> = Vec::new();
+    for term in terms {
+        let Ok(json) = http::get(endpoint, &kiwix::suggest_path(book, &term, 2), SLOW, 1 << 20) else { continue };
+        for hit in kiwix::parse_suggest(&String::from_utf8_lossy(&json)) {
+            // Only titles that are the term itself or begin with it, not every title it starts.
+            if !hit.title.to_lowercase().starts_with(&term.to_lowercase()) || found.iter().any(|h| h.path == hit.path) {
+                continue;
+            }
+            found.push(hit);
+        }
+    }
+    let mut hits: Vec<kiwix::Hit> = Vec::new();
+    for mut hit in found.into_iter().take(4) {
+        let Ok(page) = http::get(endpoint, &kiwix::raw_path(book, &hit.path), SLOW, 8 << 20) else { continue };
+        let html = String::from_utf8_lossy(&page);
+        if let Some(title) = kiwix::page_title(&html) {
+            hit.title = title;
+        }
+        if hits.iter().any(|h| h.title == hit.title) {
+            continue;
+        }
+        hit.snippet = kiwix::html_text(&html).into_iter().find(|p| p.len() > 80).unwrap_or_default();
+        hit.snippet = hit.snippet.chars().take(400).collect();
+        hits.push(hit);
+    }
+    if !hits.is_empty() {
+        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+        log::info!("kiwix: titles for {question:?}: {}", titles.join(", "));
+    }
+    hits
+}
+
 /// Passages for a question from the sources that are on: a few articles, the best of them
 /// first, taken from the books in their order. Blocks.
 /// With `meaning`, search by meaning picks the articles: each book's hits, by how near their
@@ -244,10 +283,18 @@ pub fn find(
     for source in &sources {
         let book = source.book();
         let per_book = if meaning.is_some() { 12 } else { reading.articles.clamp(3, 8) };
+        let mut hits = title_hits(&endpoint, &book, question);
         match http::get(&endpoint, &kiwix::search_path(&book, &query, per_book), SLOW, 4 << 20) {
-            Ok(xml) => lists.push((source.clone(), kiwix::parse_search(&String::from_utf8_lossy(&xml), &book))),
+            Ok(xml) => {
+                for hit in kiwix::parse_search(&String::from_utf8_lossy(&xml), &book) {
+                    if !hits.iter().any(|h| h.title.eq_ignore_ascii_case(&hit.title)) {
+                        hits.push(hit);
+                    }
+                }
+            }
             Err(err) => log::warn!("kiwix: searching {book}: {err}"),
         }
+        lists.push((source.clone(), hits));
     }
     let mut picked = Vec::new();
     if let Some(setup) = meaning {

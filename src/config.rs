@@ -389,6 +389,11 @@ impl Config {
         self.root.get("pageDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
     }
 
+    /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
+    pub fn answer_height(&self) -> u64 {
+        self.root.get("answerHeight").and_then(Value::as_u64).unwrap_or(0).min(4000)
+    }
+
     /// Search by meaning's embedding model, which finds by what's meant rather than the words.
     pub fn meaning_model(&self) -> String {
         self.root
