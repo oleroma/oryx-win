@@ -345,6 +345,7 @@ fn work() {
                     shown.bounds = bounds;
                     _ = shown.view.set_bounds(bounds.rect());
                     round(&shown.view, bounds);
+                    mute(&shown.view, false);
                     _ = shown.view.set_visible(true);
                     shown.visible = true;
                     log::info!("page: showing {}{}", origin(&url), if again && loaded { " again" } else { "" });
@@ -432,6 +433,8 @@ fn hide() {
         if let Some(shown) = shown.borrow_mut().as_mut()
             && shown.visible
         {
+            // Silent at once, even if the page holds on to its sound while it unloads.
+            mute(&shown.view, true);
             _ = shown.view.set_visible(false);
             _ = shown.view.focus_parent();
             _ = shown.view.load_url("about:blank");
@@ -607,7 +610,10 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 NewWindowResponse::Deny
             })
             .build_as_child(&Parent(parent))
-            .map(|view| (view, id))
+            .map(|view| {
+                quiet_dialogs(&view);
+                (view, id)
+            })
             .map_err(|err| format!("Couldn't show the page: {err}"))
     })
 }
@@ -628,6 +634,8 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
     BACK.with(|back| {
         let mut back = back.borrow_mut();
         let Some(back) = back.as_mut() else { return };
+        // A page loading out of sight makes no sound until it's shown.
+        mute(&back.view, true);
         _ = back.view.set_background_color(background);
         _ = back.view.set_bounds(bounds.rect());
         round(&back.view, bounds);
@@ -649,6 +657,7 @@ fn cancel_behind() {
         if let Some(back) = back.borrow_mut().as_mut()
             && back.loading.take().is_some()
         {
+            mute(&back.view, true);
             _ = back.view.load_url("about:blank");
         }
     });
@@ -666,7 +675,9 @@ fn swap() {
         let Some(front) = shown.as_mut() else { return };
         _ = back.view.set_bounds(front.bounds.rect());
         round(&back.view, front.bounds);
+        mute(&front.view, true);
         if front.visible {
+            mute(&back.view, false);
             _ = back.view.set_visible(true);
             // The keyboard doesn't stay in the page going out of sight.
             _ = front.view.focus_parent();
@@ -681,6 +692,48 @@ fn swap() {
     CURRENT.with(|c| c.borrow_mut().loaded = true);
     BACK.with(|b| *b.borrow_mut() = Some(back));
     log::info!("page: showing {}", origin(&url));
+}
+
+/// Pages can't open their own dialogs (alerts, confirms, "leave this site?"): such a dialog
+/// is modal to the launcher, so it blocked every click with an error sound while it waited,
+/// unseen, and a page asking before it unloads kept playing after the popup closed. Leaving a
+/// page always goes ahead; other dialogs are dismissed.
+fn quiet_dialogs(view: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD;
+    use webview2_com::ScriptDialogOpeningEventHandler;
+    let core = view.webview();
+    // SAFETY: plain WebView2 calls on the page's own view, on the thread that made it.
+    unsafe {
+        if let Ok(settings) = core.Settings() {
+            _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+        }
+        let handler = ScriptDialogOpeningEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                let mut kind = Default::default();
+                args.Kind(&mut kind)?;
+                if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD {
+                    args.Accept()?;
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(err) = core.add_ScriptDialogOpening(&handler, &mut token) {
+            log::warn!("page: page dialogs stay on: {err}");
+        }
+    }
+}
+
+/// Mutes or unmutes a page, so only the page shown makes sound.
+fn mute(view: &WebView, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    if let Ok(core) = view.webview().cast::<ICoreWebView2_8>() {
+        // SAFETY: a plain WebView2 call on the page's own view.
+        unsafe {
+            _ = core.SetIsMuted(muted);
+        }
+    }
 }
 
 /// Clips the page's window to round corners, like the panel around it. The launcher draws over

@@ -720,25 +720,30 @@ impl Launcher {
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if self.page.as_ref().is_some_and(|(_, typed)| *typed != query) {
-            // A website's page follows what's typed, once typing pauses; others close.
-            let every = Store::get(cx).config.page_popup();
-            let delay = Store::get(cx).config.page_delay().max(300);
-            match self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
-                Some(item) if !query.trim().is_empty() => {
-                    let typed = query.clone();
-                    self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_millis(delay)).await;
-                        _ = this.update_in(cx, |this, window, cx| {
-                            if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && this.page.is_some() {
-                                this.run_item(item, typed, window, cx);
-                            }
-                        });
-                    }));
+        // A website item's page follows what's typed, once typing pauses: shown again after Esc
+        // closed it, or when the text changed. Other pages close when the text changes.
+        let every = Store::get(cx).config.page_popup();
+        let delay = Store::get(cx).config.page_delay().max(300);
+        let website = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned();
+        let stale = self.page.as_ref().is_some_and(|(_, typed)| *typed != query);
+        match website {
+            Some(item) if !query.trim().is_empty() && (stale || self.page.is_none()) => {
+                let typed = query.clone();
+                self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(delay)).await;
+                    _ = this.update_in(cx, |this, window, cx| {
+                        let shown = this.page.as_ref().is_some_and(|(_, shown)| *shown == typed);
+                        if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && !shown {
+                            this.run_item(item, typed, window, cx);
+                        }
+                    });
+                }));
+                if self.page.is_some() {
                     return;
                 }
-                _ => self.close_page(),
             }
+            _ if stale => self.close_page(),
+            _ => {}
         }
         let store = Store::get(cx);
         let config = &store.config;
