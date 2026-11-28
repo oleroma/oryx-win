@@ -37,6 +37,8 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBu
 pub enum PageEvent {
     /// Open this address in the browser.
     Open(String),
+    /// Open it in a new browser tab behind the popup, which stays (a middle click).
+    OpenBehind(String),
     /// Esc was pressed in the page.
     Close,
     /// The page view couldn't be made; the address goes to the browser instead.
@@ -370,6 +372,21 @@ const SCRIPT: &str = r#"
     }
     window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
   };
+  // A middle click on a link opens it in a new browser tab, and the popup stays.
+  document.addEventListener('auxclick', function (e) {
+    if (e.button !== 1) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var raw = a.getAttribute('href') || '';
+    if (raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.ipc.postMessage('tab ' + a.href);
+  }, true);
+  document.addEventListener('mousedown', function (e) {
+    // No autoscroll circle on a middle click over a link.
+    if (e.button === 1 && e.target && e.target.closest && e.target.closest('a[href]')) e.preventDefault();
+  }, true);
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') { e.preventDefault(); window.ipc.postMessage('close'); }
   }, true);
@@ -402,6 +419,8 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
                 let body = request.body();
                 if body == "close" {
                     tell(PageEvent::Close);
+                } else if let Some(href) = body.strip_prefix("tab ") {
+                    tell(PageEvent::OpenBehind(href.to_string()));
                 } else if let Some(href) = body.strip_prefix("link ") {
                     // A link within an offline book goes there; anything else to the browser.
                     let stay = CURRENT.with(|c| {
@@ -437,6 +456,8 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
                 }
             })
             .with_new_window_req_handler(|to, _| {
+                // Pages that open links in a new window themselves; a middle click comes
+                // through the script instead.
                 tell(PageEvent::Open(to));
                 NewWindowResponse::Deny
             })

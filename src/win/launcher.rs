@@ -1818,6 +1818,10 @@ impl Launcher {
                         handoff::run(Job::Open(url), this.hwnd());
                         this.hide(window, cx);
                     }
+                    super::page::PageEvent::OpenBehind(url) => {
+                        log::info!("page: a link opened in a browser tab behind");
+                        super::launch::open_behind(&url);
+                    }
                     super::page::PageEvent::Close => {
                         this.close_page();
                         this.input.update(cx, |input, cx| input.focus(window, cx));
