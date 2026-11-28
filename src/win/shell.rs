@@ -33,6 +33,8 @@ pub enum ShellEvent {
     Rescan,
     /// Tray "Unload AI models": frees the memory the models hold.
     UnloadModels,
+    /// Tray "Stop AI server": closes llama-server, freeing the GPUs.
+    StopServer,
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
     HotkeyTaken(Hotkey),
@@ -70,6 +72,7 @@ const MENU_RESCAN: usize = 3;
 const MENU_AUTOSTART: usize = 4;
 const MENU_QUIT: usize = 5;
 const MENU_UNLOAD: usize = 6;
+const MENU_STOP_AI: usize = 7;
 /// Running timers take the ids from here up.
 const MENU_TIMERS: usize = 100;
 
@@ -336,6 +339,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Rescan apps"));
         _ = AppendMenuW(menu, MF_STRING, MENU_UNLOAD, w!("Unload AI models"));
+        _ = AppendMenuW(menu, MF_STRING, MENU_STOP_AI, w!("Stop AI server"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let timers = super::timers::running();
         for (i, (_, text)) in timers.iter().enumerate() {
@@ -360,6 +364,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             MENU_SETTINGS => send(ShellEvent::OpenSettings),
             MENU_RESCAN => send(ShellEvent::Rescan),
             MENU_UNLOAD => send(ShellEvent::UnloadModels),
+            MENU_STOP_AI => send(ShellEvent::StopServer),
             MENU_AUTOSTART => send(ShellEvent::SetAutostart(!autostart)),
             MENU_QUIT => send(ShellEvent::Quit),
             n if n >= MENU_TIMERS => {

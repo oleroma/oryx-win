@@ -40,6 +40,13 @@ pub struct Keep {
     pub memory_margin: u64,
     pub sleep_minutes: u64,
     pub places: Vec<(String, ai::Place)>,
+    /// Where every model runs, over each one's place: see `Config::ai_gpus`.
+    pub gpus: String,
+    /// How much another app must load the graphics card for it to count as busy, in percent;
+    /// 0 never. While busy, answers come from a model's twin on the integrated graphics.
+    pub busy_load: u64,
+    /// Where the models' files are, for the twins.
+    pub models_dir: PathBuf,
     /// Search by meaning, when any of it is on, which keeps its embedding model too.
     pub meaning: Option<Meaning>,
 }
@@ -62,6 +69,9 @@ impl Keep {
             memory_margin: config.ai_memory_margin(),
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
+            gpus: config.ai_gpus().to_string(),
+            busy_load: config.ai_busy_load(),
+            models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             meaning: (config.meaning_sources() || config.meaning_apps()).then(|| Meaning {
                 model: config.meaning_model(),
                 place: config.meaning_place(),
@@ -95,9 +105,38 @@ impl Keep {
     /// would stop it starting), with the devices this llama.cpp finds.
     fn presets(&self, exe: &Path) -> String {
         let known = known_models();
-        let places: Vec<(String, ai::Place)> = self.places.iter().filter(|(m, _)| known.contains(m)).cloned().collect();
-        let embedder = self.meaning.as_ref().filter(|m| known.contains(&m.model)).map(|m| (m.model.as_str(), m.place));
-        ai::presets(&devices(exe), &places, embedder)
+        let places: Vec<(String, ai::Place)> = self
+            .places
+            .iter()
+            .filter(|(m, _)| known.contains(m))
+            .map(|(m, p)| (m.clone(), p.with_mode(&self.gpus)))
+            .collect();
+        let embedder = self
+            .meaning
+            .as_ref()
+            .filter(|m| known.contains(&m.model))
+            .map(|m| (m.model.as_str(), m.place.with_mode(&self.gpus)));
+        // A twin on the integrated graphics for each model that runs on the card with a
+        // fallback, to answer while a game has the card.
+        let twins: Vec<(String, String)> = known
+            .iter()
+            .filter(|m| self.busy_load > 0 && !oryx_win::meaning::is_embedder(m))
+            .filter(|m| self.place(m) == ai::Place::Card)
+            .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
+            .collect();
+        ai::presets(&ai::for_mode(&devices(exe), &self.gpus), &places, embedder, &twins)
+    }
+
+    /// Where a model is placed, with the setting for every model.
+    fn place(&self, model: &str) -> ai::Place {
+        let place = self.places.iter().find(|(m, _)| m == model).map(|(_, p)| *p).unwrap_or_default();
+        place.with_mode(&self.gpus)
+    }
+
+    /// Where a model runs now, with the devices there are and the setting for every model;
+    /// None when it's card-only and the card is off.
+    pub fn runs_on(&self, model: &str, devices: &[ai::Device]) -> Option<ai::Place> {
+        ai::runs_on(self.place(model), &ai::for_mode(devices, &self.gpus))
     }
 
     /// What tells one way of starting the server from another, to notice a change.
@@ -108,6 +147,13 @@ impl Keep {
 
 impl Setup {
     pub fn from(config: &Config) -> Setup {
+        let setup = Setup::read(config);
+        // Kept for the watcher, which has no settings of its own.
+        *LATEST.lock().unwrap() = Some(setup.clone());
+        setup
+    }
+
+    fn read(config: &Config) -> Setup {
         Setup {
             server: config.ai_server(),
             model: config.ai_model(),
@@ -187,6 +233,8 @@ pub struct Info {
 }
 
 static INFO: Mutex<Option<Info>> = Mutex::new(None);
+/// The setup as the settings last said.
+static LATEST: Mutex<Option<Setup>> = Mutex::new(None);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 static LOOKING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -194,6 +242,14 @@ static INSTALLING: AtomicBool = AtomicBool::new(false);
 static SERVER: Mutex<Option<Child>> = Mutex::new(None);
 /// Held while a server is being started, so two questions don't start two.
 static STARTING: Mutex<()> = Mutex::new(());
+/// Set by "Stop AI server": nothing starts the server again on its own (loading ahead, answers
+/// as you type, search by meaning) until a question or "Start now" asks for it.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the AI server was stopped and nothing has asked for it since.
+pub fn stopped() -> bool {
+    STOPPED.load(Ordering::SeqCst)
+}
 
 pub fn info() -> Info {
     let mut info = INFO.lock().unwrap();
@@ -248,8 +304,47 @@ pub fn look(setup: Setup) {
     });
 }
 
-/// The models the server has: the router's list with their status, else the OpenAI-style one.
+/// The models the server has, without the twins on the integrated graphics Oryx adds.
 fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
+    all_models(endpoint).map(|list| list.into_iter().filter(|m| !ai::is_twin(&m.id)).collect())
+}
+
+/// A model's twin on the integrated graphics, when it has one: placed on the card with a
+/// fallback, and the server lists the twin.
+fn twin_of<'a>(setup: &Setup, model: &Model, list: &'a [Model]) -> Option<&'a Model> {
+    if setup.keep.busy_load == 0 || setup.keep.place(&model.id) != ai::Place::Card {
+        return None;
+    }
+    let twin = ai::twin_name(&model.id);
+    list.iter().find(|m| m.id == twin && m.status.usable())
+}
+
+/// What a twin's preset says for its file: the file in the models folder (a Hugging Face
+/// cache), else the name to get it by.
+fn twin_source(models_dir: &Path, model: &str) -> String {
+    let file = ai::cache_place(model).and_then(|(folder, quant)| {
+        let snapshots = std::fs::read_dir(models_dir.join(folder).join("snapshots")).ok()?;
+        let mut files: Vec<PathBuf> = snapshots
+            .flatten()
+            .filter_map(|snapshot| std::fs::read_dir(snapshot.path()).ok())
+            .flat_map(|files| files.flatten().map(|f| f.path()))
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                name.ends_with(".gguf") && name.contains(&quant) && !name.starts_with("mmproj")
+            })
+            .collect();
+        // A model in parts is named by its first part.
+        files.sort();
+        files.into_iter().next()
+    });
+    match file {
+        Some(file) => format!("model = {}", file.display()),
+        None => format!("hf-repo = {model}"),
+    }
+}
+
+/// The models the server has: the router's list with their status, else the OpenAI-style one.
+fn all_models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
     let read = |path: &str| {
         let body = http::get(endpoint, &endpoint.path(path), QUICK, 8 << 20)?;
         ai::parse_models(&body).ok_or_else(|| "the server's model list doesn't read".to_string())
@@ -266,6 +361,7 @@ fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
 /// The server's address once it answers, starting llama-server first when it's local, not
 /// running, and Oryx may start it.
 pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
+    STOPPED.store(false, Ordering::SeqCst);
     let endpoint = setup.endpoint()?;
     if models(&endpoint).is_ok() {
         // Started by an earlier Oryx with other options: start it again with these. A server
@@ -338,7 +434,8 @@ fn known_models() -> Vec<String> {
 }
 
 fn remember_models(list: &[Model]) {
-    let text: Vec<&str> = list.iter().filter(|m| m.status.usable()).map(|m| m.id.as_str()).collect();
+    let text: Vec<&str> =
+        list.iter().filter(|m| m.status.usable() && !ai::is_twin(&m.id)).map(|m| m.id.as_str()).collect();
     let text = text.join("\n");
     let file = paths::llama_dir().join("known-models.txt");
     if std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
@@ -358,14 +455,28 @@ fn presets_file() -> PathBuf {
     paths::llama_dir().join("oryx-models.ini")
 }
 
-/// The devices llama.cpp finds, asked once per llama-server.
+/// The devices llama.cpp finds, asked once per llama-server and again when Windows' graphics
+/// adapters change, as when the graphics card is switched off for an iGPU-only mode or back on.
+/// A changed device list changes the presets, so the next question restarts Oryx's server
+/// with models placed on what's there now.
 fn devices(exe: &Path) -> Vec<ai::Device> {
-    static FOUND: Mutex<Option<(PathBuf, Vec<ai::Device>)>> = Mutex::new(None);
+    /// The devices found last: for which llama-server, and with which graphics adapters.
+    struct Found {
+        exe: PathBuf,
+        adapters: Vec<String>,
+        devices: Vec<ai::Device>,
+    }
+    static FOUND: Mutex<Option<Found>> = Mutex::new(None);
+    let adapters = adapters();
     let mut found = FOUND.lock().unwrap();
-    if let Some((was, devices)) = found.as_ref()
-        && was == exe
+    if let Some(found) = found.as_ref()
+        && found.exe == exe
+        && found.adapters == adapters
     {
-        return devices.clone();
+        return found.devices.clone();
+    }
+    if found.is_some() {
+        log::info!("ai: graphics adapters now: {}", adapters.join(", "));
     }
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new(exe)
@@ -387,8 +498,15 @@ fn devices(exe: &Path) -> Vec<ai::Device> {
     };
     let names: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.name, d.description)).collect();
     log::info!("ai: devices: {}", names.join(", "));
-    *found = Some((exe.to_path_buf(), devices.clone()));
+    *found = Some(Found { exe: exe.to_path_buf(), adapters, devices: devices.clone() });
     devices
+}
+
+/// The graphics adapters Windows has now, by name.
+fn adapters() -> Vec<String> {
+    let mut names: Vec<String> = super::gpu_load::adapters().into_iter().map(|a| a.name).collect();
+    names.sort();
+    names
 }
 
 /// Whether Oryx's llama.cpp has its Vulkan part, which runs models on integrated graphics.
@@ -405,7 +523,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup, bare: bool) -> R
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
     let host = if endpoint.host == "localhost" { "127.0.0.1" } else { endpoint.host.as_str() };
     log::info!("ai: starting {} on port {}, models in {}", exe.display(), endpoint.port, setup.models_dir.display());
-    let presets = if bare { ai::presets(&[], &[], None) } else { setup.keep.presets(exe) };
+    let presets = if bare { ai::presets(&[], &[], None, &[]) } else { setup.keep.presets(exe) };
     std::fs::write(presets_file(), &presets).map_err(|e| format!("couldn't write the model presets: {e}"))?;
     let child = Command::new(exe)
         .args(["--host", host, "--port", &endpoint.port.to_string()])
@@ -433,15 +551,21 @@ pub fn preload(setup: Setup) {
     if PRELOADING.swap(true, Ordering::SeqCst) {
         return;
     }
-    if game_running() {
-        // Loaded only when asked while a game plays.
+    if stopped() {
+        // Loaded only when asked after the server was stopped.
         PRELOADING.store(false, Ordering::SeqCst);
         return;
     }
     std::thread::spawn(move || {
         let loaded = ensure_server(&setup).and_then(|endpoint| {
-            let list = models(&endpoint)?;
+            let list = all_models(&endpoint)?;
             let model = ai::pick_model(&list, setup.model.as_deref()).ok_or("no model")?;
+            // While a game has the card: the twin on the integrated graphics, or nothing.
+            let model = if card_busy().is_some() || game_running() {
+                twin_of(&setup, model, &list).ok_or("the graphics card is busy")?
+            } else {
+                model
+            };
             if model.status == Status::Unloaded {
                 let body = serde_json::json!({ "model": model.id }).to_string();
                 http::post(&endpoint, &endpoint.path("/models/load"), &body, QUICK)?;
@@ -520,28 +644,116 @@ fn borderless_in_front() -> bool {
 }
 
 /// Watches for a full-screen game starting and unloads the server's models when one does, so the
-/// game gets the GPU's memory. They load again on the next question.
+/// game gets the GPU's memory. They load again on the next question. Also watches the graphics
+/// adapters: when the card is switched off (eco mode) or on again, Oryx's llama-server is closed,
+/// so it doesn't hold a card that's going away, and the next question starts it on what's there.
 pub fn watch_games(setup: Setup) {
+    use super::gpu_load;
     std::thread::spawn(move || {
         let mut playing = false;
+        let mut had = adapters();
+        let sampler = gpu_load::Sampler::new();
+        if sampler.is_none() {
+            log::warn!("ai: can't read the GPU load counters; only full-screen games are noticed");
+        }
+        let mut busy = ai::Busy::default();
         loop {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(5));
+            // The settings as they are now.
+            let setup = LATEST.lock().unwrap().clone().unwrap_or_else(|| setup.clone());
             let now = game_running();
-            if now && !playing {
-                log::info!("ai: a game is on: unloading the models");
-                unload_all(&setup);
+            if now && !playing && !busy.on {
+                log::info!("ai: a full-screen game is on: unloading the models on the graphics card");
+                unload_card(&setup);
             }
             playing = now;
+            let adapters = adapters();
+            if adapters != had {
+                log::info!("ai: graphics changed from {} to {}", had.join(", "), adapters.join(", "));
+                had = adapters;
+                restart_for_gpus(&setup);
+            }
+            // Another app loading the card, in a window or full screen: answers move to the
+            // integrated graphics until it lets go.
+            let list = gpu_load::adapters();
+            let top = match (&sampler, gpu_load::card(&list)) {
+                (Some(sampler), Some(card)) if setup.keep.busy_load > 0 && list.len() > 1 => {
+                    gpu_load::top_app(&sampler.sample(), card)
+                }
+                _ => None,
+            };
+            let over = top.as_ref().is_some_and(|(_, load)| *load >= setup.keep.busy_load as f64);
+            if busy.sample(over) {
+                if busy.on {
+                    let (name, load) = top.clone().unwrap_or_default();
+                    log::info!("ai: the graphics card is busy with {name} ({load:.0}%): unloading its models");
+                    gpu_load::set_busy(Some(name));
+                    unload_card(&setup);
+                } else {
+                    log::info!("ai: the graphics card is free again");
+                    gpu_load::set_busy(None);
+                }
+            } else if busy.on
+                && over
+                && let Some((name, _)) = top
+            {
+                gpu_load::set_busy(Some(name));
+            }
         }
     });
 }
 
+/// The app keeping the graphics card busy, when answers should stay off the card.
+pub fn card_busy() -> Option<String> {
+    super::gpu_load::busy()
+}
+
+/// For a change of where models run: frees the graphics at once, in the background.
+pub fn apply_places(setup: Setup) {
+    std::thread::spawn(move || restart_for_gpus(&setup));
+}
+
+/// Closes Oryx's llama-server so the next question starts it with the graphics there are now
+/// and the places the settings say. Unlike "Stop AI server", loading ahead may start it again.
+pub fn restart_for_gpus(setup: &Setup) {
+    let starting = STARTING.lock().unwrap();
+    let stopped = stop_old_servers();
+    drop(starting);
+    if stopped > 0 {
+        log::info!("ai: closed llama-server for the new graphics; it starts again with the next question");
+        change(|info| {
+            info.running = Some(false);
+            info.models.clear();
+        });
+    }
+    look(setup.clone());
+}
+
 /// Unloads every model the server holds, asleep or awake; how many went.
 fn unload_all(setup: &Setup) -> usize {
+    unload_where(setup, |_| true)
+}
+
+/// Unloads the models on the graphics card, leaving those on the integrated graphics and the
+/// processor (the twins too) to go on answering.
+fn unload_card(setup: &Setup) -> usize {
+    let devices = llama_server_exe().map(|exe| devices(&exe)).unwrap_or_default();
+    unload_where(setup, |id| {
+        let place = if oryx_win::meaning::is_embedder(id) {
+            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(&setup.keep.gpus), &devices))
+        } else {
+            Some(setup.keep.runs_on(id, &devices))
+        };
+        !ai::is_twin(id) && place.flatten() == Some(ai::Place::Card)
+    })
+}
+
+fn unload_where(setup: &Setup, which: impl Fn(&str) -> bool) -> usize {
     let Ok(endpoint) = setup.endpoint() else { return 0 };
-    let Ok(list) = models(&endpoint) else { return 0 };
+    let Ok(list) = all_models(&endpoint) else { return 0 };
     let mut gone = 0;
-    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping)) {
+    let held = |m: &&Model| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping);
+    for model in list.iter().filter(held).filter(|m| which(&m.id)) {
         let body = serde_json::json!({ "model": model.id }).to_string();
         match http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK) {
             Ok(_) => {
@@ -565,6 +777,59 @@ pub fn unload_now(setup: Setup) {
             n => format!("{n} models unloaded; their memory is free. They load again with the next question."),
         };
         super::shell::notify_titled("Oryx", &text, false);
+        look(setup);
+    });
+}
+
+/// The tray's and Settings' "Stop AI server": unloads the models and closes every llama-server
+/// Oryx started (this Oryx or an earlier one), so nothing holds the graphics card or the
+/// integrated graphics. Nothing starts it again until a question asks for it.
+pub fn stop_now(setup: Setup, tell: bool) {
+    std::thread::spawn(move || {
+        STOPPED.store(true, Ordering::SeqCst);
+        let starting = STARTING.lock().unwrap();
+        let stopped = stop_old_servers();
+        log::info!("ai: stopped {stopped} llama-server processes");
+        // Still answering once the stopped ones are gone: not Oryx's own, such as Ollama or a
+        // llama-server started by hand.
+        let answers = || setup.endpoint().is_ok_and(|endpoint| models(&endpoint).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while answers() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let other = answers();
+        change(|info| {
+            info.running = Some(other);
+            if !other {
+                info.models.clear();
+            }
+        });
+        drop(starting);
+        if tell {
+            let text = match (stopped, other) {
+                (_, true) => {
+                    "Oryx stopped its llama-server, but another server still answers at the AI address; stop it in its own app."
+                }
+                (0, false) => "The AI server wasn't running.",
+                _ => "AI server stopped; the GPUs are free. It starts again with the next question.",
+            };
+            super::shell::notify_titled("Oryx", text, false);
+        }
+        look(setup);
+    });
+}
+
+/// Unloads one model, from its row in Settings.
+pub fn unload_model(setup: Setup, id: String) {
+    std::thread::spawn(move || {
+        let result = setup.endpoint().and_then(|endpoint| {
+            let body = serde_json::json!({ "model": id }).to_string();
+            http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK).map(|_| ())
+        });
+        match result {
+            Ok(()) => log::info!("ai: unloaded {id}"),
+            Err(err) => log::warn!("ai: couldn't unload {id}: {err}"),
+        }
         look(setup);
     });
 }
@@ -668,12 +933,39 @@ pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: i
 fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
     let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = server(setup, || send(Event::Waiting("Starting the model server…".into())))?;
-    let list = models(&endpoint)?;
+    let list = all_models(&endpoint)?;
     let model =
         ai::pick_model(&list, setup.model.as_deref()).ok_or("No model yet: download one in Settings → AI")?.clone();
+    let shown = short_name(&model.id);
     send(Event::Model(model.id.clone()));
+    let on = llama_server_exe().filter(|_| endpoint.is_local()).map(|exe| {
+        let devices = devices(&exe);
+        let (card, _) = ai::pick_gpus(&devices);
+        (setup.keep.runs_on(&model.id, &devices), card.is_none() && !devices.is_empty())
+    });
+    if let Some((None, _)) = on {
+        return Err(format!(
+            "{} runs on the graphics card only, and the card is off now. Let it use the integrated graphics in Settings → AI, or pick another model.",
+            short_name(&model.id)
+        ));
+    }
+    // While another app has the card, the model's twin on the integrated graphics answers.
+    let busy = card_busy().filter(|_| endpoint.is_local());
+    let twin = busy.as_ref().and_then(|_| twin_of(setup, &model, &list)).cloned();
+    let moved = twin.is_some();
+    let model = twin.unwrap_or(model);
+    if moved {
+        log::info!("ai: the graphics card is busy: {} answers", model.id);
+    }
     if model.status != Status::Loaded && model.status != Status::Unknown {
-        send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
+        let where_ = match (on, &busy) {
+            (_, Some(app)) if moved => format!(" on the integrated graphics: the graphics card is busy with {app}"),
+            (Some((Some(ai::Place::Chip), true)), _) => {
+                " on the integrated graphics: the graphics card is off".to_string()
+            }
+            _ => String::new(),
+        };
+        send(Event::Waiting(format!("Loading {shown}{where_}…")));
     }
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
@@ -714,7 +1006,7 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
             );
         }
         if model.status != Status::Loaded && model.status != Status::Unknown {
-            send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
+            send(Event::Waiting(format!("Loading {shown}…")));
         }
     }
     if stop.load(Ordering::SeqCst) {
@@ -887,8 +1179,9 @@ pub fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("couldn't unpack it".into()) }
 }
 
-/// Stops the llama-servers that run from Oryx's own llama.cpp folder, started by this Oryx or
-/// an earlier one, so the next question starts the new build. Servers from elsewhere stay.
+/// Stops the llama-servers that run from Oryx's own llama.cpp folder (or the one on the PATH
+/// Oryx uses), started by this Oryx or an earlier one, with the model processes a router
+/// server runs. Servers from elsewhere stay.
 fn stop_old_servers() -> usize {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -902,7 +1195,10 @@ fn stop_old_servers() -> usize {
     if let Some(mut child) = SERVER.lock().unwrap().take() {
         stopped += usize::from(child.kill().is_ok());
     }
-    let ours = paths::llama_dir().to_string_lossy().to_lowercase();
+    let mut ours = vec![paths::llama_dir().to_string_lossy().to_lowercase()];
+    if let Some(dir) = llama_server_exe().as_deref().and_then(Path::parent) {
+        ours.push(dir.to_string_lossy().to_lowercase());
+    }
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return stopped };
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -925,7 +1221,7 @@ fn stop_old_servers() -> usize {
                 .is_ok()
                 {
                     let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
-                    if path.starts_with(&ours) {
+                    if ours.iter().any(|dir| path.starts_with(dir.as_str())) {
                         log::info!("ai: stopping the old llama-server {}", entry.th32ProcessID);
                         stopped += usize::from(TerminateProcess(process, 0).is_ok());
                     }
