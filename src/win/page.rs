@@ -331,7 +331,9 @@ fn work() {
     }
 }
 
-/// Hides the page view and gives the keyboard back, keeping it and its page for next time.
+/// Hides the page view and gives the keyboard back. The view stays for next time, but its page
+/// goes, so nothing plays or runs behind; what it loaded stays in the browser's disk cache, so
+/// it shows again quickly.
 fn hide() {
     CURRENT.with(|c| c.borrow_mut().send = None);
     SHOWN.with(|shown| {
@@ -340,6 +342,8 @@ fn hide() {
         {
             _ = shown.view.set_visible(false);
             _ = shown.view.focus_parent();
+            _ = shown.view.load_url("about:blank");
+            shown.url.clear();
             shown.visible = false;
         }
     });
