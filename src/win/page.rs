@@ -129,10 +129,12 @@ struct Back {
     view: WebView,
     id: u32,
     loading: Option<String>,
+    /// Whether that page has finished loading; until then, it may still be redirecting.
+    finished: bool,
 }
 
 /// How long a page loading behind may take before it's shown anyway, in milliseconds.
-const SWAP_WAIT: u32 = 2500;
+const SWAP_WAIT: u32 = 1500;
 const SWAP_TIMER: usize = 1;
 
 fn tell(event: PageEvent) {
@@ -465,6 +467,22 @@ const SCRIPT: &str = r#"
     root.appendChild(style);
   }
   hideBars();
+  // Tells Oryx once the page has drawn its first content, so a page loading out of sight
+  // shows as soon as there's something to see.
+  if (location.protocol !== 'about:') {
+    var told = false;
+    var painted = function () {
+      if (told) return;
+      told = true;
+      window.ipc.postMessage('painted');
+    };
+    try {
+      new PerformanceObserver(function (list) {
+        if (list.getEntriesByName('first-contentful-paint').length) painted();
+      }).observe({ type: 'paint', buffered: true });
+    } catch (e) {}
+    document.addEventListener('DOMContentLoaded', function () { setTimeout(painted, 400); });
+  }
   // The popup's glow, shining in from the page's edge over everything on it, taking no clicks.
   // On a dark page it adds light; on a light one, which light can't brighten, it tints like
   // coloured glass. Whether the page is light is looked at now and then, not every frame.
@@ -581,10 +599,20 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
             .with_focused(false)
             .with_initialization_script(SCRIPT)
             .with_ipc_handler(move |request| {
+                let body = request.body();
+                // A page loading behind has drawn its first content: it shows now, without
+                // waiting for the rest of it (pictures, ads, scripts) to finish loading.
+                if body == "painted" {
+                    if !is_front(id)
+                        && BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some()))
+                    {
+                        ask(Ask::Swap);
+                    }
+                    return;
+                }
                 if !is_front(id) {
                     return;
                 }
-                let body = request.body();
                 if body == "close" {
                     tell(PageEvent::Close);
                 } else if let Some(href) = body.strip_prefix("tab ") {
@@ -628,7 +656,13 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                         CURRENT.with(|c| c.borrow_mut().loaded = true);
                         // A new page has no glow of its own yet.
                         ask(Ask::Glow);
-                    } else if BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
+                    } else if BACK.with(|b| match b.borrow_mut().as_mut() {
+                        Some(back) if back.id == id && back.loading.is_some() => {
+                            back.finished = true;
+                            true
+                        }
+                        _ => false,
+                    }) {
                         ask(Ask::Swap);
                     }
                 }
@@ -657,7 +691,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
     let bounds = SHOWN.with(|s| s.borrow().as_ref().map_or(bounds, |s| s.bounds));
     if BACK.with(|b| b.borrow().is_none()) {
         match make(parent, "about:blank", bounds) {
-            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None })),
+            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None, finished: false })),
             Err(err) => {
                 log::warn!("page: {err}");
                 return;
@@ -676,6 +710,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
             log::warn!("page: {err}");
         }
         back.loading = Some(url.to_string());
+        back.finished = false;
     });
     log::info!("page: loading {} behind", origin(url));
     // SAFETY: a timer on Oryx's own hidden window.
@@ -699,6 +734,8 @@ fn cancel_behind() {
 /// Puts the page loaded behind in front, and the one shown behind, emptied.
 fn swap() {
     let Some(mut back) = BACK.with(|b| b.borrow_mut().take()) else { return };
+    // Shown on its first paint, it may still redirect within its site until it has loaded.
+    let finished = back.finished;
     let Some(url) = back.loading.take() else {
         BACK.with(|b| *b.borrow_mut() = Some(back));
         return;
@@ -722,7 +759,7 @@ fn swap() {
         front.url = url.clone();
         FRONT.with(|f| f.set(front.id));
     });
-    CURRENT.with(|c| c.borrow_mut().loaded = true);
+    CURRENT.with(|c| c.borrow_mut().loaded = finished);
     BACK.with(|b| *b.borrow_mut() = Some(back));
     log::info!("page: showing {}", origin(&url));
 }
