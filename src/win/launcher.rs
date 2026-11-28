@@ -692,7 +692,24 @@ impl Launcher {
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
         if self.page.as_ref().is_some_and(|(_, typed)| *typed != query) {
-            self.close_page();
+            // A website's page follows what's typed, once typing pauses; others close.
+            let every = Store::get(cx).config.page_popup();
+            let delay = Store::get(cx).config.page_delay().max(300);
+            match self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
+                Some(item) if !query.trim().is_empty() => {
+                    let typed = query.clone();
+                    self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(delay)).await;
+                        _ = this.update_in(cx, |this, window, cx| {
+                            if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && this.page.is_some() {
+                                this.run_item(item, typed, window, cx);
+                            }
+                        });
+                    }));
+                    return;
+                }
+                _ => self.close_page(),
+            }
         }
         let store = Store::get(cx);
         let config = &store.config;
@@ -2183,6 +2200,16 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::open_settings))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // A click in the launcher takes the keyboard back from the page.
+                    if this.page.is_some() {
+                        super::page::focus_launcher();
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 let Some((from, height)) = this.resizing else { return };
                 if event.pressed_button != Some(MouseButton::Left) {

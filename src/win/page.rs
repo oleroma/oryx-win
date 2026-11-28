@@ -91,6 +91,8 @@ enum Ask {
         dy: f32,
     },
     Close,
+    /// Gives the keyboard back to the launcher, keeping the page.
+    FocusParent,
 }
 
 struct Shown {
@@ -160,6 +162,11 @@ pub fn scroll(position: (f32, f32), delta: (f32, f32), scale: f32) {
     let (dx, dy) = delta;
     ask(Ask::Scroll { x: x * scale, y: y * scale, dx, dy });
     SCALE.with(|s| s.set(scale));
+}
+
+/// Gives the keyboard back to the launcher after a click in the page, keeping the page.
+pub fn focus_launcher() {
+    ask(Ask::FocusParent);
 }
 
 /// Closes the page, giving the keyboard back to the launcher.
@@ -315,6 +322,11 @@ fn work() {
                 }
             }),
             Ask::Close => hide(),
+            Ask::FocusParent => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow().as_ref() {
+                    _ = shown.view.focus_parent();
+                }
+            }),
         }
     }
 }
