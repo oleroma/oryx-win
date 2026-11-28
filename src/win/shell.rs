@@ -21,6 +21,8 @@ use windows::core::{PCWSTR, w};
 /// What the shell thread tells the launcher.
 #[derive(Debug)]
 pub enum ShellEvent {
+    /// Space was tapped quickly the set number of times.
+    SpaceTaps,
     /// The hotkey: show the launcher, or hide it when it's in front. Carries when it was heard.
     Toggle(Instant),
     /// Tray click, tray "Open", or a second instance started by the user.
@@ -29,6 +31,8 @@ pub enum ShellEvent {
     /// The tray icon was double-clicked: open what the settings say.
     TrayDoubleClick,
     Rescan,
+    /// Tray "Unload AI models": frees the memory the models hold.
+    UnloadModels,
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
     HotkeyTaken(Hotkey),
@@ -65,6 +69,7 @@ const MENU_SETTINGS: usize = 2;
 const MENU_RESCAN: usize = 3;
 const MENU_AUTOSTART: usize = 4;
 const MENU_QUIT: usize = 5;
+const MENU_UNLOAD: usize = 6;
 /// Running timers take the ids from here up.
 const MENU_TIMERS: usize = 100;
 
@@ -330,6 +335,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open"));
         _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Rescan apps"));
+        _ = AppendMenuW(menu, MF_STRING, MENU_UNLOAD, w!("Unload AI models"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let timers = super::timers::running();
         for (i, (_, text)) in timers.iter().enumerate() {
@@ -353,6 +359,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             MENU_OPEN => send(ShellEvent::Show(Instant::now())),
             MENU_SETTINGS => send(ShellEvent::OpenSettings),
             MENU_RESCAN => send(ShellEvent::Rescan),
+            MENU_UNLOAD => send(ShellEvent::UnloadModels),
             MENU_AUTOSTART => send(ShellEvent::SetAutostart(!autostart)),
             MENU_QUIT => send(ShellEvent::Quit),
             n if n >= MENU_TIMERS => {

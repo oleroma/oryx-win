@@ -307,7 +307,8 @@ fn parse_status(status: Option<&Value>) -> Status {
 /// The model a question goes to: the picked one when the server has it, else one already
 /// loaded, else the first that can be used.
 pub fn pick_model<'a>(models: &'a [Model], picked: Option<&str>) -> Option<&'a Model> {
-    let usable = || models.iter().filter(|m| m.status.usable());
+    // The embedding model for search by meaning doesn't chat.
+    let usable = || models.iter().filter(|m| m.status.usable() && !crate::meaning::is_embedder(&m.id));
     picked
         .and_then(|name| usable().find(|m| m.id == name))
         .or_else(|| usable().find(|m| m.status == Status::Loaded))
@@ -372,7 +373,7 @@ pub fn error_message(body: &[u8]) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlamaBuild {
     pub tag: String,
-    /// "cuda" or "vulkan".
+    /// "cuda", "cuda-vulkan" (both, for a PC with integrated graphics too) or "vulkan".
     pub kind: &'static str,
     /// (file name, download URL) of each zip, unpacked into one folder.
     pub files: Vec<(String, String)>,
@@ -387,8 +388,10 @@ impl LlamaBuild {
 
 /// The llama.cpp build to install on this PC. With an NVIDIA card, the CUDA 13 build with
 /// its CUDA runtime, the fastest there (and the one that knows the newest cards); otherwise
-/// the Vulkan build, which uses any GPU (AMD, Intel) and falls back to the CPU. Releases with
-/// no Windows builds are skipped.
+/// the Vulkan build, which uses any GPU (AMD, Intel) and falls back to the CPU. The CUDA build
+/// comes with the Vulkan one under it, so a model can also run on the integrated graphics:
+/// each zip is the same llama.cpp with one more GPU library. Releases with no Windows builds
+/// are skipped.
 pub fn llama_build(releases: &[u8], nvidia: bool) -> Option<LlamaBuild> {
     let releases: Value = serde_json::from_slice(releases).ok()?;
     let releases = releases.as_array()?;
@@ -415,7 +418,17 @@ pub fn llama_build(releases: &[u8], nvidia: bool) -> Option<LlamaBuild> {
                 })?;
                 let cuda = main.0.split("-bin-win-").nth(1)?;
                 let runtime = assets.iter().find(|(name, _)| name == &format!("cudart-llama-bin-win-{cuda}"))?;
-                Some(LlamaBuild { tag, kind: "cuda", files: vec![main.clone(), runtime.clone()] })
+                let vulkan = assets
+                    .iter()
+                    .find(|(name, _)| name.starts_with("llama-") && name.ends_with("-bin-win-vulkan-x64.zip"));
+                Some(match vulkan {
+                    Some(vulkan) => LlamaBuild {
+                        tag,
+                        kind: "cuda-vulkan",
+                        files: vec![vulkan.clone(), main.clone(), runtime.clone()],
+                    },
+                    None => LlamaBuild { tag, kind: "cuda", files: vec![main.clone(), runtime.clone()] },
+                })
             } else {
                 let main = assets
                     .iter()
@@ -425,6 +438,134 @@ pub fn llama_build(releases: &[u8], nvidia: bool) -> Option<LlamaBuild> {
         })
     };
     if nvidia { find(true).or_else(|| find(false)) } else { find(false) }
+}
+
+/// A device llama.cpp can run a model on, as `llama-server --list-devices` lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    /// The name llama.cpp takes, like "CUDA0" or "Vulkan1".
+    pub name: String,
+    /// What it is, like "NVIDIA GeForce RTX 5060".
+    pub description: String,
+    /// Its memory in MiB, when listed.
+    pub memory: u64,
+}
+
+/// Reads `llama-server --list-devices`: lines like
+/// "  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 15000 MiB free)".
+pub fn parse_devices(text: &str) -> Vec<Device> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(": ")?;
+            if name.is_empty() || name.contains(' ') || !name.ends_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let (description, memory) = match rest.rsplit_once(" (") {
+                Some((description, memory)) => {
+                    (description, memory.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0))
+                }
+                None => (rest, 0),
+            };
+            Some(Device { name: name.to_string(), description: description.trim().to_string(), memory })
+        })
+        .collect()
+}
+
+/// Whether a device is a graphics chip built into the processor, by its name: AMD's Radeon
+/// "Graphics" or "xxxM" chips and Intel's (U)HD, Iris and Arc ones that come with the CPU.
+fn integrated(device: &Device) -> bool {
+    let name = device.description.to_ascii_lowercase();
+    if name.contains("nvidia") {
+        return false;
+    }
+    let amd = name.contains("radeon")
+        && (name.ends_with("radeon(tm) graphics")
+            || name.split_whitespace().any(|word| {
+                word.len() >= 3 && word.ends_with('m') && word[..word.len() - 1].chars().all(|c| c.is_ascii_digit())
+            }));
+    let intel = name.contains("intel")
+        && (name.contains("uhd")
+            || name.contains("hd graphics")
+            || name.contains("iris")
+            || name == "intel(r) arc(tm) graphics");
+    amd || intel
+}
+
+/// The graphics card and the integrated graphics among the devices, by name. The card is
+/// the first CUDA device, else the first Vulkan one that isn't integrated; the integrated
+/// graphics is a Vulkan device built into the processor.
+pub fn pick_gpus(devices: &[Device]) -> (Option<&Device>, Option<&Device>) {
+    let vulkan = || devices.iter().filter(|d| d.name.starts_with("Vulkan"));
+    let card = devices
+        .iter()
+        .find(|d| d.name.starts_with("CUDA"))
+        .or_else(|| vulkan().find(|d| !integrated(d)))
+        .or_else(|| devices.iter().find(|d| !d.name.starts_with("Vulkan") && !integrated(d)));
+    let chip = vulkan().find(|d| integrated(d));
+    (card, chip)
+}
+
+/// Where a model runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Place {
+    /// The graphics card, or what llama.cpp picks when there's none.
+    #[default]
+    Card,
+    /// The graphics built into the processor: slower, but keeps the card free.
+    Chip,
+    /// The processor alone.
+    Processor,
+}
+
+impl Place {
+    pub fn parse(text: &str) -> Place {
+        match text {
+            "igpu" => Place::Chip,
+            "cpu" => Place::Processor,
+            _ => Place::Card,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Place::Card => "",
+            Place::Chip => "igpu",
+            Place::Processor => "cpu",
+        }
+    }
+}
+
+/// llama-server's model presets: every model on the graphics card unless placed elsewhere.
+/// Without a card or integrated graphics found, a model placed there runs where llama.cpp
+/// picks. The `embedder` makes embeddings for search by meaning, where it's placed. Section
+/// names are the model names the server lists.
+pub fn presets(devices: &[Device], places: &[(String, Place)], embedder: Option<(&str, Place)>) -> String {
+    let (card, chip) = pick_gpus(devices);
+    // Room for long prompts such as a code editor's agent (Zed sends about 18k). Set here, not
+    // on the command line, so the embedder can have its own.
+    let mut text = String::from("version = 1\n\n[*]\nctx-size = 32768\n");
+    if let Some(card) = card {
+        text.push_str(&format!("device = {}\n", card.name));
+    }
+    let mut sections: Vec<(String, Place, bool)> = places.iter().map(|(m, p)| (m.clone(), *p, false)).collect();
+    if let Some((embedder, place)) = embedder {
+        sections.retain(|(m, _, _)| m != embedder);
+        sections.push((embedder.to_string(), place, true));
+    }
+    for (model, place, embeds) in sections {
+        let mut lines = match (place, chip) {
+            (Place::Chip, Some(chip)) => format!("device = {}\n", chip.name),
+            (Place::Processor, _) => "device = none\nn-gpu-layers = 0\n".to_string(),
+            _ => String::new(),
+        };
+        if embeds {
+            lines.push_str("embeddings = true\nctx-size = 2048\n");
+        }
+        if !lines.is_empty() {
+            text.push_str(&format!("\n[{model}]\n{lines}"));
+        }
+    }
+    text
 }
 
 /// Splits an https URL into host and path, for the HTTP client.
@@ -586,10 +727,56 @@ mod tests {
             {"name":"llama-b11670-bin-win-vulkan-x64.zip","browser_download_url":"https://x/v"}
         ]}]"#;
         let cuda = llama_build(with_cuda, true).unwrap();
-        assert_eq!(cuda.version(), "b11670-cuda");
+        assert_eq!(cuda.version(), "b11670-cuda-vulkan");
         let urls: Vec<&str> = cuda.files.iter().map(|(_, url)| url.as_str()).collect();
-        assert_eq!(urls, ["https://x/c13", "https://x/r13"]);
+        assert_eq!(urls, ["https://x/v", "https://x/c13", "https://x/r13"]);
         assert_eq!(llama_build(with_cuda, false).unwrap().files[0].1, "https://x/v");
         assert_eq!(llama_build(b"[]", true), None);
+    }
+
+    #[test]
+    fn reads_devices_and_picks_gpus() {
+        let text = "ggml_cuda_init: found 1 CUDA devices:\nAvailable devices:\n  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 15800 MiB free)\n";
+        let devices = parse_devices(text);
+        assert_eq!(devices.len(), 3);
+        assert_eq!(
+            devices[2],
+            Device { name: "Vulkan1".into(), description: "AMD Radeon(TM) 780M Graphics".into(), memory: 16384 }
+        );
+        let (card, chip) = pick_gpus(&devices);
+        assert_eq!(card.map(|d| d.name.as_str()), Some("CUDA0"));
+        assert_eq!(chip.map(|d| d.name.as_str()), Some("Vulkan1"));
+        let vulkan_only = parse_devices(
+            "  Vulkan0: AMD Radeon(TM) Graphics (512 MiB, 400 MiB free)\n  Vulkan1: AMD Radeon RX 7600 (8176 MiB, 8000 MiB free)",
+        );
+        let (card, chip) = pick_gpus(&vulkan_only);
+        assert_eq!(card.map(|d| d.name.as_str()), Some("Vulkan1"));
+        assert_eq!(chip.map(|d| d.name.as_str()), Some("Vulkan0"));
+        assert_eq!(pick_gpus(&parse_devices("  Vulkan0: Intel(R) UHD Graphics 770 (1 MiB, 1 MiB free)")).0, None);
+    }
+
+    #[test]
+    fn writes_presets() {
+        let devices = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let places = vec![
+            ("a/Small:Q4_K_M".to_string(), Place::Chip),
+            ("b/Big:Q4_K_M".to_string(), Place::Card),
+            ("c/Cpu:Q4_K_M".to_string(), Place::Processor),
+        ];
+        assert_eq!(
+            presets(&devices, &places, None),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan1\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
+        );
+        assert_eq!(presets(&[], &places[..2], None), "version = 1\n\n[*]\nctx-size = 32768\n");
+        assert_eq!(
+            presets(&devices, &[], Some(("e/Embed:Q8_0", Place::Chip))),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\ndevice = Vulkan1\nembeddings = true\nctx-size = 2048\n"
+        );
+        assert_eq!(
+            presets(&devices, &[("e/Embed:Q8_0".into(), Place::Processor)], Some(("e/Embed:Q8_0", Place::Card))),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\nembeddings = true\nctx-size = 2048\n"
+        );
     }
 }

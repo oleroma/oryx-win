@@ -119,6 +119,17 @@ pub fn follow_up_messages(
     messages
 }
 
+/// What a model is told along with a question another model already answered: that answer,
+/// to check and build on rather than start over.
+pub fn passed_answer(model: &str, answer: &str) -> String {
+    let who =
+        if model.trim().is_empty() { "Another model".to_string() } else { format!("Another model ({})", model.trim()) };
+    format!(
+        "{who} already answered this question:\n\n<answer>\n{}\n</answer>\n\nCheck that answer: keep what's right, fix what's wrong and add what it missed, in your own words. Don't mention the other model.",
+        answer.trim()
+    )
+}
+
 /// The kept conversations, newest first.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
@@ -212,6 +223,7 @@ mod tests {
             title: "Ray Charles".into(),
             url: "https://en.wikipedia.org/wiki/Ray_Charles".into(),
             text: String::new(),
+            local: String::new(),
         }];
         let c = Conversation {
             id: "1".into(),
@@ -246,5 +258,13 @@ mod tests {
         assert!(worth_answering("notepad", 1));
         assert!(!worth_answering("why", 1));
         assert!(!worth_answering("a?", 1));
+    }
+
+    #[test]
+    fn passes_an_answer_on() {
+        let text = passed_answer("Qwen3-4B", " Paris. ");
+        assert!(text.starts_with("Another model (Qwen3-4B) already answered"));
+        assert!(text.contains("<answer>\nParis.\n</answer>"));
+        assert!(passed_answer("", "x").starts_with("Another model already"));
     }
 }

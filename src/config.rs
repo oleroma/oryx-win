@@ -106,6 +106,28 @@ impl Config {
         }
     }
 
+    /// What tapping the hotkey quickly a few times does, its modifier held (Alt, tapping Space
+    /// for Alt+Space): "settings" (the default) or "off".
+    pub fn space_taps(&self) -> &str {
+        match self.root.get("spaceTaps").and_then(Value::as_str) {
+            Some("off") => "off",
+            _ => "settings",
+        }
+    }
+
+    /// How many taps it takes, from 3 to 6; 4 unless set.
+    pub fn space_tap_count(&self) -> u32 {
+        self.root
+            .get("spaceTapCount")
+            .and_then(Value::as_u64)
+            .map_or(4, |n| (n as u32).clamp(crate::taps::FEWEST, crate::taps::MOST))
+    }
+
+    /// How soon each tap must follow the one before, in milliseconds; 250 unless set.
+    pub fn space_tap_gap(&self) -> u32 {
+        self.root.get("spaceTapGap").and_then(Value::as_u64).map_or(250, |n| (n as u32).clamp(100, 800))
+    }
+
     /// What double-clicking the tray icon opens: "settings" (the default) or "launcher".
     pub fn tray_double_click(&self) -> &str {
         match self.root.get("trayDoubleClick").and_then(Value::as_str) {
@@ -282,13 +304,14 @@ impl Config {
         (!dir.is_empty()).then(|| dir.to_string())
     }
 
-    /// What shows above the results while a question is typed: "answer" (a short answer from
-    /// the model; the default), "sources" (passages from the sources only) or "off". The old
-    /// "memory" is an answer too.
+    /// What shows under the launcher while a question is typed: "answer" (a short answer from
+    /// the model; the default), "cited" (passages from the sources, then a short answer only
+    /// from them), "sources" (passages only) or "off". The old "memory" is an answer too.
     pub fn ai_as_you_type(&self) -> &str {
         match self.root.get("aiAsYouType").and_then(Value::as_str) {
             Some("off") => "off",
             Some("sources") => "sources",
+            Some("cited") => "cited",
             _ => "answer",
         }
     }
@@ -297,12 +320,6 @@ impl Config {
     /// matters once there are sources. Each Ask item can change it.
     pub fn ai_use_sources(&self) -> bool {
         self.root.get("aiUseSources").and_then(Value::as_bool).unwrap_or(true)
-    }
-
-    /// Whether the answers as you type search the sources too. Off unless turned on: a quick
-    /// answer comes straight from the model.
-    pub fn ai_quick_sources(&self) -> bool {
-        self.root.get("aiQuickSources").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Whether the model may answer from its own knowledge when the sources don't have it.
@@ -318,6 +335,115 @@ impl Config {
 
     pub fn set_ai_min_words(&mut self, words: usize) {
         self.root.insert("aiMinWords".into(), Value::from(words.clamp(1, 8) as u64));
+    }
+
+    /// How many models the server keeps loaded at once: 2 unless set, 1 to 4.
+    pub fn ai_models_max(&self) -> u64 {
+        self.root.get("aiModelsMax").and_then(Value::as_u64).map_or(2, |n| n.clamp(1, 4))
+    }
+
+    /// MiB of graphics memory kept free when a model loads, for the desktop and games: models
+    /// used least lately are unloaded to keep it. 2048 unless set, 512 to 6144.
+    pub fn ai_memory_margin(&self) -> u64 {
+        self.root.get("aiMemoryMargin").and_then(Value::as_u64).map_or(2048, |n| n.clamp(512, 6144))
+    }
+
+    /// Minutes unused after which a model is put to sleep, giving back its memory: 15 unless
+    /// set, 0 for never.
+    pub fn ai_sleep_minutes(&self) -> u64 {
+        self.root.get("aiSleepMinutes").and_then(Value::as_u64).map_or(15, |n| n.min(24 * 60))
+    }
+
+    pub fn set_number(&mut self, key: &str, value: u64) {
+        self.root.insert(key.into(), Value::from(value));
+    }
+
+    /// Where each model runs, for those not on the graphics card.
+    pub fn ai_places(&self) -> Vec<(String, crate::ai::Place)> {
+        let Some(places) = self.root.get("aiPlaces").and_then(Value::as_object) else { return Vec::new() };
+        let mut list: Vec<_> = places
+            .iter()
+            .filter_map(|(model, place)| Some((model.clone(), crate::ai::Place::parse(place.as_str()?))))
+            .filter(|(_, place)| *place != crate::ai::Place::Card)
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    pub fn ai_place(&self, model: &str) -> crate::ai::Place {
+        self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
+    }
+
+    pub fn set_ai_place(&mut self, model: &str, place: crate::ai::Place) {
+        let places = self.root.entry("aiPlaces").or_insert_with(|| Value::Object(Default::default()));
+        if !places.is_object() {
+            *places = Value::Object(Default::default());
+        }
+        let places = places.as_object_mut().expect("an object");
+        if place == crate::ai::Place::Card {
+            places.remove(model);
+        } else {
+            places.insert(model.into(), Value::from(place.key()));
+        }
+    }
+
+    /// The model that answers as you type, when it isn't the one picked for questions.
+    pub fn ai_quick_model(&self) -> Option<String> {
+        let name = self.root.get("aiQuickModel").and_then(Value::as_str)?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// Whether asking another model the same thing passes on what the first one answered, for
+    /// it to check and build on. On unless turned off.
+    pub fn ai_pass_answer(&self) -> bool {
+        self.root.get("aiPassAnswer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether website items open in the answer popup first, unless an item says otherwise.
+    /// Off unless turned on.
+    pub fn page_popup(&self) -> bool {
+        self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// How long Tab waits on a website item before its page opens in the popup, in
+    /// milliseconds, so passing through the deck doesn't open every page. 400 unless set.
+    pub fn page_delay(&self) -> u64 {
+        self.root.get("pageDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
+    }
+
+    /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
+    pub fn answer_height(&self) -> u64 {
+        self.root.get("answerHeight").and_then(Value::as_u64).unwrap_or(0).min(4000)
+    }
+
+    /// Search by meaning's embedding model, which finds by what's meant rather than the words.
+    pub fn meaning_model(&self) -> String {
+        self.root
+            .get("meaningModel")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(crate::meaning::MODEL)
+            .to_string()
+    }
+
+    /// Where the embedding model runs: the integrated graphics unless placed elsewhere.
+    pub fn meaning_place(&self) -> crate::ai::Place {
+        match self.root.get("meaningPlace").and_then(Value::as_str) {
+            Some("gpu") => crate::ai::Place::Card,
+            Some("cpu") => crate::ai::Place::Processor,
+            _ => crate::ai::Place::Chip,
+        }
+    }
+
+    /// Whether the passages from the offline sources are picked by meaning. On unless turned
+    /// off; it works once the model is downloaded.
+    pub fn meaning_sources(&self) -> bool {
+        self.root.get("meaningSources").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether apps and Settings pages are found by meaning too. Off unless turned on.
+    pub fn meaning_apps(&self) -> bool {
+        self.root.get("meaningApps").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Whether answers as you type wait for text that matches no program. On unless turned off.
@@ -483,11 +609,18 @@ mod tests {
         let mut config = Config::default();
         assert!(config.sources().is_empty());
         assert!(config.ai_from_memory());
-        assert!(config.ai_use_sources() && !config.ai_quick_sources());
+        assert!(config.ai_use_sources());
         assert_eq!(config.ai_as_you_type(), "answer");
         assert_eq!(config.ai_min_words(), 2);
         config.set_ai_min_words(30);
         assert_eq!(config.ai_min_words(), 8);
+        assert_eq!((config.ai_models_max(), config.ai_memory_margin(), config.ai_sleep_minutes()), (2, 2048, 15));
+        config.set_ai_place("b/Two", crate::ai::Place::Processor);
+        config.set_ai_place("a/One", crate::ai::Place::Chip);
+        assert_eq!(config.ai_place("a/One"), crate::ai::Place::Chip);
+        config.set_ai_place("b/Two", crate::ai::Place::Card);
+        assert_eq!(config.ai_places(), [("a/One".to_string(), crate::ai::Place::Chip)]);
+        assert!(config.ai_pass_answer());
         let sources = vec![
             crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true, url: "https://x/a.zim".into(), size: 5 },
             crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false, url: String::new(), size: 0 },

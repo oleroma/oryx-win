@@ -1,4 +1,4 @@
-//! The launcher window: the input, the deck and results under it, and showing and hiding.
+//! The launcher window: the deck, the input and results under it, and showing and hiding.
 
 use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
@@ -73,11 +73,15 @@ fn deck_cell_height(labels: bool) -> f32 {
 const DECK_ICON: f32 = 30.0;
 const DECK_PADDING: f32 = 6.0;
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
-/// The most room an answer takes under the deck, in DIPs.
-const REPLY_HEIGHT: f32 = 420.0;
+/// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
+const ANSWER_MIN: f32 = 90.0;
+/// The handle under the answer that drags its height.
+const HANDLE_HEIGHT: f32 = 8.0;
+/// Room between the page view and its panel's edge: its border.
+const PAGE_INSET: f32 = 1.0;
 /// The room the answer card's passages take, and its answer, in DIPs.
 const CARD_SOURCES_HEIGHT: f32 = 132.0;
-const CARD_ANSWER_HEIGHT: f32 = 150.0;
+const CARD_ANSWER_HEIGHT: f32 = 60.0;
 /// How long typing pauses before the answer card looks in the sources.
 const CARD_DELAY: Duration = Duration::from_millis(600);
 
@@ -154,6 +158,9 @@ enum Row {
     SearchSettings,
     /// One of Google's suggestions, by index.
     Suggestion(usize),
+    /// An app or Settings page found by meaning, by its catalog index. Shown after the
+    /// matches by name, and only opened when picked.
+    Meaning(usize),
 }
 
 pub struct Launcher {
@@ -186,6 +193,11 @@ pub struct Launcher {
     /// The text a request is out for.
     suggesting: String,
     suggest_task: Option<Task<()>>,
+    /// Apps and Settings pages found by meaning, and the text they're for.
+    meaning: (String, Vec<usize>),
+    meaning_task: Option<Task<()>>,
+    /// Tab's wait on a website item before its page shows.
+    page_wait: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
     submit_when_loaded: bool,
@@ -193,12 +205,25 @@ pub struct Launcher {
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
+    /// A drag of the answer's handle: where it started and the height then.
+    resizing: Option<(f32, f32)>,
+    /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
+    answer_size: f32,
+    /// While Tab or a click moves between items that each show a popup, the popup keeps its
+    /// height until the next one has something to show, so it doesn't close and open again.
+    answer_hold: f32,
+    /// When a deck item was last chosen, for the glow's pulse.
+    pulse_at: Option<std::time::Instant>,
+    /// A page shown in the answer popup, and the text it was opened for: typing something else
+    /// closes it.
+    page: Option<(String, String)>,
+    page_task: Option<Task<()>>,
+    /// Asks from the answer's source links to show an article in the page view.
+    page_requests: futures::channel::mpsc::UnboundedSender<String>,
     scroll: ScrollHandle,
     deck: Deck,
     /// One per deck row that has items, so each row scrolls sideways on its own.
     deck_scrolls: Vec<ScrollHandle>,
-    /// Whether this round of Tab includes the first deck item, because Return opens a program.
-    tab_with_primary: bool,
     /// Website icons for Link items by host; a host is asked for once per run.
     site_icons: HashMap<String, Arc<gpui::Image>>,
     site_icons_asked: std::collections::HashSet<String>,
@@ -304,6 +329,15 @@ impl Launcher {
             }),
             cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
         ];
+        let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = page_asked.next().await {
+                if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let loaded = cached_apps.is_some();
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
         let mut this = Launcher {
@@ -328,15 +362,24 @@ impl Launcher {
             suggested_for: String::new(),
             suggesting: String::new(),
             suggest_task: None,
+            meaning: (String::new(), Vec::new()),
+            meaning_task: None,
+            page_wait: None,
             selected: None,
             submit_when_loaded: false,
             status: None,
             status_timer: None,
             max_height: 600.0,
+            resizing: None,
+            answer_size: 0.0,
+            answer_hold: 0.0,
+            pulse_at: None,
+            page: None,
+            page_task: None,
+            page_requests,
             scroll: ScrollHandle::new(),
             deck: Deck::default(),
             deck_scrolls: Vec::new(),
-            tab_with_primary: false,
             site_icons: HashMap::new(),
             site_icons_asked: Default::default(),
             chip: None,
@@ -373,20 +416,47 @@ impl Launcher {
         (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
     }
 
-    /// The detached answer panel's height: an Ask item's reply, or the card once it has
-    /// something to show; nothing while the answer is only on its way.
-    fn answer_height(&self) -> f32 {
-        match &self.reply {
-            Some(reply) if !reply.text.is_empty() || reply.error.is_some() => REPLY_HEIGHT,
-            Some(_) => 0.0,
-            None => self.card_height(),
+    /// Ends a drag of the answer's handle, keeping the height it was dragged to.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
+            self.answer_size = height as f32;
+            Store::update_config(cx, |config| config.set_number("answerHeight", height));
         }
+    }
+
+    /// The detached answer panel's height: an Ask item's reply, or the card once it has
+    /// something to show; nothing while the answer is only on its way. It fits the text, up to
+    /// the screen's bottom, or takes the height its handle was dragged to; a page takes it all.
+    fn answer_height(&self) -> f32 {
+        let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
+            .max(ANSWER_MIN);
+        let natural = if self.page.is_some() {
+            room
+        } else {
+            match &self.reply {
+                Some(reply) if !reply.text.is_empty() || reply.error.is_some() => {
+                    let text = reply.error.as_deref().unwrap_or(&reply.text);
+                    let sources = reply.sources.as_ref().map_or(0, |s| s.len()) as f32;
+                    let sources = if reply.done && sources > 0.0 { 30.0 + sources * 22.0 } else { 0.0 };
+                    text_height(text) + sources + 24.0 + STATUS_HEIGHT
+                }
+                Some(_) => 0.0,
+                None => self.card_height(),
+            }
+        };
+        let natural = natural.max(self.answer_hold);
+        if natural <= 0.0 {
+            return 0.0;
+        }
+        let wanted = if self.answer_size > 0.0 { self.answer_size } else { natural };
+        wanted.clamp(ANSWER_MIN, room) + HANDLE_HEIGHT
     }
 
     /// The main panel's height: the input, the deck, and the results.
     fn panel_height(&self) -> f32 {
         let mut height = INPUT_HEIGHT;
-        let lines = if self.reply.is_some() {
+        let lines = if self.reply.is_some() || self.page.is_some() {
             0
         } else if self.hint.is_some() {
             1
@@ -443,6 +513,15 @@ impl Launcher {
 
     /// What the glow under the panel shows now.
     fn glow(&self) -> Glow {
+        let glow = self.answer_glow();
+        match self.pulse_at {
+            Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_)) => Glow::Pulse(at),
+            _ => glow,
+        }
+    }
+
+    /// The glow of the answer, under the pulse.
+    fn answer_glow(&self) -> Glow {
         let ending = |at: Option<std::time::Instant>| match at {
             Some(at) if at.elapsed() < GLOW_END => Glow::Ending(at),
             _ => Glow::Off,
@@ -586,8 +665,24 @@ impl Launcher {
     }
 
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if chip != self.chip && chip.is_some() {
+            self.pulse_at = Some(std::time::Instant::now());
+        }
         if chip != self.chip {
-            self.reply = None;
+            // The popup stays when the new item shows one too: its page or answer replaces
+            // what's shown once it comes. Otherwise it closes.
+            let every = Store::get(cx).config.page_popup();
+            let typed = !self.query(cx).is_empty();
+            let next = chip.as_ref().and_then(|id| self.deck.items.iter().find(|item| &item.id == id));
+            let pops = next.is_some_and(|item| item.opens_in_popup(every) || item.kind() == Some(ItemKind::Ask));
+            let shown = self.answer_height();
+            if typed && pops && shown > 0.0 {
+                self.answer_hold = shown - HANDLE_HEIGHT;
+            } else {
+                self.answer_hold = 0.0;
+                self.reply = None;
+                self.close_page();
+            }
         }
         self.chip = chip;
         self.scroll_to_chip();
@@ -625,12 +720,33 @@ impl Launcher {
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
+        if self.page.as_ref().is_some_and(|(_, typed)| *typed != query) {
+            // A website's page follows what's typed, once typing pauses; others close.
+            let every = Store::get(cx).config.page_popup();
+            let delay = Store::get(cx).config.page_delay().max(300);
+            match self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
+                Some(item) if !query.trim().is_empty() => {
+                    let typed = query.clone();
+                    self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(delay)).await;
+                        _ = this.update_in(cx, |this, window, cx| {
+                            if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && this.page.is_some() {
+                                this.run_item(item, typed, window, cx);
+                            }
+                        });
+                    }));
+                    return;
+                }
+                _ => self.close_page(),
+            }
+        }
         let store = Store::get(cx);
         let config = &store.config;
         self.answer = None;
         self.hint = None;
         let mut rows = Vec::new();
         let mut wants_suggestions = false;
+        let mut wants_meaning = false;
         if self.chip.is_some() {
             // The text belongs to the chip's item.
         } else if shellcmd::bang(&query).is_some() {
@@ -654,8 +770,25 @@ impl Launcher {
                     rows.extend((0..self.suggestions.len()).map(Row::Suggestion));
                 }
             }
+            wants_meaning = oryx_win::answers::worth_answering(&query, 2) || query.chars().count() >= 5;
+            if wants_meaning && self.meaning.0 == query {
+                let at = rows.iter().take_while(|row| matches!(row, Row::Entry(_))).count();
+                let found: Vec<Row> = self
+                    .meaning
+                    .1
+                    .iter()
+                    .filter(|&&i| !rows.iter().any(|row| matches!(row, Row::Entry(e) if *e == i)))
+                    .map(|&i| Row::Meaning(i))
+                    .collect();
+                rows.splice(at..at, found);
+            }
         }
         self.rows = rows;
+        if !wants_meaning || super::meaning::for_apps(&ai::Setup::from(config)).is_none() {
+            self.meaning_task = None;
+        } else if self.meaning.0 != query {
+            self.find_by_meaning(query.clone(), window, cx);
+        }
         if !wants_suggestions {
             self.suggest_task = None;
             self.suggesting.clear();
@@ -674,7 +807,7 @@ impl Launcher {
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
         let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
-            CARD_ANSWER_HEIGHT
+            text_height(&card.text).max(CARD_ANSWER_HEIGHT)
         } else {
             0.0
         };
@@ -719,7 +852,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer";
+        let answer = mode == "answer" || mode == "cited";
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -747,7 +880,7 @@ impl Launcher {
                         _ => {}
                     });
                 } else {
-                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ) {
+                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ, super::meaning::for_sources(&setup)) {
                         Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         Err(err) => log::warn!("kiwix: card: {err}"),
                     }
@@ -787,7 +920,7 @@ impl Launcher {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer";
+                card.answering = mode == "answer" || mode == "cited";
             }
             CardEvent::Text(text) => {
                 card.busy = false;
@@ -870,7 +1003,8 @@ impl Launcher {
         let theme = cx.theme().clone();
         let rows =
             card.passages.iter().enumerate().map(|(n, passage)| {
-                let url = passage.url.clone();
+                let (url, local) = (passage.url.clone(), passage.local.clone());
+                let web = url.clone();
                 let snippet: String = passage.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 div()
                     .id(("card-source", n))
@@ -886,10 +1020,26 @@ impl Launcher {
                         div().flex_none().text_xs().text_color(theme.muted_foreground).child(passage.book.clone()),
                     ))
                     .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(snippet))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        handoff::run(Job::Open(url.clone()), this.hwnd());
-                        this.hide(window, cx);
+                    // Click shows the article from the offline book in the popup, with its pictures;
+                    // right click opens it in the browser.
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            return;
+                        }
+                        if local.is_empty() {
+                            handoff::run(Job::Open(url.clone()), this.hwnd());
+                            this.hide(window, cx);
+                        } else {
+                            this.show_page(local.clone(), None, true, window, cx);
+                        }
                     }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            handoff::run(Job::Open(web.clone()), this.hwnd());
+                            this.hide(window, cx);
+                        }),
+                    )
             });
         let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
             let passages = card.passages.as_slice();
@@ -901,8 +1051,8 @@ impl Launcher {
             };
             div()
                 .id("card-answer")
-                .h(px(CARD_ANSWER_HEIGHT))
-                .flex_none()
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .px_2()
                 .py_1()
@@ -944,6 +1094,56 @@ impl Launcher {
     }
 
     /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
+    /// What search by meaning compares the query with: each catalog entry, by index.
+    fn meaning_documents(&self, setup: &ai::Setup) -> Vec<String> {
+        (0..self.catalog.searchable.len())
+            .map(|i| {
+                let name = self.catalog.entry(i).map(|e| e.name.as_str()).unwrap_or_default();
+                let text = if self.catalog.is_setting(i) {
+                    match settings::hints(name) {
+                        "" => format!("Windows setting: {name}"),
+                        hints => format!("Windows setting: {name}. For {hints}."),
+                    }
+                } else {
+                    format!("App: {name}")
+                };
+                super::meaning::document_text(setup, name, &text)
+            })
+            .collect()
+    }
+
+    fn find_by_meaning(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        let documents = self.meaning_documents(&setup);
+        self.meaning_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let text = query.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { super::meaning::nearest(&setup, &text, &documents, 4) })
+                .await;
+            let found = match found {
+                Ok(found) => {
+                    let scores: Vec<String> = found.iter().map(|(i, score)| format!("{i}:{score:.2}")).collect();
+                    log::info!("meaning: {} found ({})", found.len(), scores.join(" "));
+                    found.into_iter().map(|(i, _)| i).collect()
+                }
+                Err(err) => {
+                    log::warn!("meaning: {err}");
+                    Vec::new()
+                }
+            };
+            _ = this.update_in(cx, |this, window, cx| {
+                if this.query(cx) == query {
+                    this.meaning = (query, found);
+                    let selected = this.selected;
+                    this.refresh_results(window, cx);
+                    this.selected = selected;
+                }
+            });
+        }));
+    }
+
     fn request_suggestions(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.suggesting = query.clone();
         self.suggest_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1055,12 +1255,27 @@ impl Launcher {
         let Some(item) = self.deck.items.get(index).cloned() else { return };
         let text = self.query(cx);
         let same = self.chip.as_ref() == Some(&item.id);
-        if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
-            if !self.loaded {
-                // Rare: clicked in the first seconds after the very first start.
-                self.show_status("Still reading the app list, try again in a moment", window, cx);
-                return;
+        if !self.loaded {
+            // Rare: clicked in the first seconds after the very first start.
+            self.show_status("Still reading the app list, try again in a moment", window, cx);
+            return;
+        }
+        // A website shown in the popup, or an assistant, becomes the chip and shows its page or
+        // answer at once, like Tab landing on it; a second click on a page shown opens it in
+        // the browser.
+        let popup = item.opens_in_popup(Store::get(cx).config.page_popup());
+        let ask = item.kind() == Some(ItemKind::Ask);
+        if !text.is_empty() && (popup || ask) && !(same && (self.page.is_some() || self.reply.is_some())) {
+            if !same {
+                self.set_chip(Some(item.id.clone()), window, cx);
             }
+            self.page_wait = None;
+            if ask {
+                self.ask(item, text, window, cx);
+            } else {
+                self.run_item(item, text, window, cx);
+            }
+        } else if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
             self.run_item(item, text, window, cx);
         } else {
             self.set_chip(Some(item.id), window, cx);
@@ -1097,6 +1312,14 @@ impl Launcher {
                 }
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
+                // Shown in the answer popup first; Return on the page shown opens it in the browser.
+                Some(url)
+                    if item.opens_in_popup(Store::get(cx).config.page_popup())
+                        && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
+                {
+                    log::info!("deck: {} in the page view with {typed} characters", item.label);
+                    return self.show_page(url, Some(text), false, window, cx);
+                }
                 Some(url) => Job::Open(url),
                 None => return self.show_status(format!("Type something for {}", item.label), window, cx),
             },
@@ -1173,10 +1396,32 @@ impl Launcher {
     /// An Ask item: the answer streams in under the deck, and the item stays as the chip, so
     /// changing the text and pressing Return asks again.
     fn ask(&mut self, item: DeckItem, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = ai::Setup::for_item(&Store::get(cx).config, Some(&item));
+        let config = &Store::get(cx).config;
+        let mut setup = ai::Setup::for_item(config, Some(&item));
+        // In the popup, an item without a model of its own asks the popup's.
+        if item.model().is_none()
+            && let Some(model) = config.ai_quick_model()
+        {
+            setup.model = Some(model);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-        let (thread_stop, asked, extra) = (stop.clone(), question.clone(), item.template.clone());
+        let mut extra = item.template.clone();
+        // The answer takes the popup's place; it keeps its height until the answer comes.
+        if self.page.is_some() {
+            self.answer_hold = self.answer_hold.max(self.answer_height() - HANDLE_HEIGHT);
+            self.close_page();
+        }
+        let next_model = ai::ask_model(&item, config).map(|id| ai::short_name(&id));
+        if config.ai_pass_answer()
+            && let Some((model, text)) = self.answer_so_far(&question)
+            && next_model.as_deref() != Some(model.as_str())
+        {
+            log::info!("ask: passing on {model}'s answer");
+            let passed = oryx_win::answers::passed_answer(&model, &text);
+            extra = if extra.trim().is_empty() { passed } else { format!("{}\n\n{passed}", extra.trim()) };
+        }
+        let (thread_stop, asked) = (stop.clone(), question.clone());
         std::thread::spawn(move || {
             ai::ask(&setup, &asked, &extra, thread_stop, |event| _ = events_tx.unbounded_send(event));
         });
@@ -1215,6 +1460,21 @@ impl Launcher {
         cx.notify();
     }
 
+    /// The answer already given to this question, by an Ask item or as it was typed, with the
+    /// model that gave it: what the next model asked gets to build on.
+    fn answer_so_far(&self, question: &str) -> Option<(String, String)> {
+        if let Some(reply) = &self.reply
+            && reply.question.trim() == question.trim()
+            && reply.error.is_none()
+            && !reply.text.trim().is_empty()
+        {
+            return Some((reply.model.clone().unwrap_or_default(), reply.text.clone()));
+        }
+        let card = self.card.as_ref()?;
+        (card.query.trim() == question.trim() && !card.stale && !card.text.trim().is_empty())
+            .then(|| (ai::short_name(&card.model), card.text.clone()))
+    }
+
     fn reply_event(&mut self, event: ai::Event, cx: &mut Context<Self>) {
         let Some(reply) = self.reply.as_mut() else { return };
         match event {
@@ -1223,6 +1483,7 @@ impl Launcher {
             ai::Event::Sources(passages) => reply.sources = Some(passages),
             ai::Event::Piece(ai_piece) => match ai_piece {
                 oryx_win::ai::Piece::Text(text) => {
+                    self.answer_hold = 0.0;
                     reply.waiting = None;
                     reply.text.push_str(&text);
                     reply.scroll.scroll_to_bottom();
@@ -1233,6 +1494,7 @@ impl Launcher {
                     }
                 }
                 oryx_win::ai::Piece::Error(error) => {
+                    self.answer_hold = 0.0;
                     reply.waiting = None;
                     reply.error = Some(error);
                     reply.done = true;
@@ -1291,7 +1553,25 @@ impl Launcher {
                     text.push_str(&format!("\n\\[{n}\\] [{}]({url}) · {}  ", passage.title, passage.book));
                 }
             }
-            TextView::markdown("reply-text", text).selectable(true).stream_fade(true).into_any_element()
+            // A source link shows the article from the offline book in the popup; Ctrl+click
+            // opens it in the browser.
+            let locals: Vec<(String, String)> = passages
+                .iter()
+                .filter(|p| !p.local.is_empty())
+                .map(|p| (p.url.replace(' ', "%20").replace(')', "%29"), p.local.clone()))
+                .collect();
+            let asks = self.page_requests.clone();
+            TextView::markdown("reply-text", text)
+                .selectable(true)
+                .stream_fade(true)
+                .on_link_click(move |link, event, _, cx| {
+                    let local = locals.iter().find(|(url, _)| url.as_str() == link.as_ref()).map(|(_, l)| l.clone());
+                    match local {
+                        Some(local) if !event.modifiers().control => _ = asks.unbounded_send(local),
+                        _ => cx.open_url(link),
+                    }
+                })
+                .into_any_element()
         };
         let mut footer = Vec::new();
         if let Some(model) = &reply.model {
@@ -1343,7 +1623,7 @@ impl Launcher {
     /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
     fn toggle_deck(&mut self, _: &ToggleDeck, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.highlighted(cx) else { return };
-        let Some(Row::Entry(index)) = self.rows.get(row).copied() else { return };
+        let Some(Row::Entry(index) | Row::Meaning(index)) = self.rows.get(row).copied() else { return };
         let Some(app) = self.catalog.apps.get(index).cloned() else { return };
         let on_deck = |item: &DeckItem| item.kind() == Some(ItemKind::App) && item.app == app.id;
         let message = if let Some(at) = self.deck.items.iter().position(on_deck) {
@@ -1370,15 +1650,28 @@ impl Launcher {
     /// Tab and Shift+Tab aim the text at the next or previous deck item, shown as the chip.
     fn cycle_target(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
-        // Decided when Tab starts from no chip: if Return would open a matching program, the
-        // first item isn't Return's target, so Tab goes there too.
-        if current.is_none() {
-            self.tab_with_primary = self.highlighted(cx).is_some();
-        }
-        let next = self.deck.cycle(current, forward, self.tab_with_primary).map(|i| self.deck.items[i].id.clone());
+        // Tab goes through every item, the first too, so its page shows like the others'.
+        let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
-        // An assistant answers what's typed as soon as Tab lands on it, in the same panel.
+        // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
+        // website shown in the popup shows its page.
         let query = self.query(cx);
+        let config = &Store::get(cx).config;
+        let (every, delay) = (config.page_popup(), config.page_delay());
+        if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
+            && !query.is_empty()
+        {
+            // Only once Tab stays on it a moment, so passing through doesn't open the page.
+            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
+                        this.run_item(item, query, window, cx);
+                    }
+                });
+            }));
+            return;
+        }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
             && !query.is_empty()
         {
@@ -1397,7 +1690,7 @@ impl Launcher {
 
     fn open_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(row).copied() {
-            Some(Row::Entry(index)) => {
+            Some(Row::Entry(index) | Row::Meaning(index)) => {
                 let Some(entry) = self.catalog.entry(index).cloned() else { return };
                 if entry.open == settings::ORYX_SETTINGS {
                     self.hide(window, cx);
@@ -1432,7 +1725,7 @@ impl Launcher {
 
     fn toggle_pin_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let index = match self.rows.get(row).copied() {
-            Some(Row::Entry(index)) => index,
+            Some(Row::Entry(index) | Row::Meaning(index)) => index,
             // On a suggestion it puts the text in the input instead, to edit it.
             Some(Row::Suggestion(i)) => {
                 let Some(text) = self.suggestions.get(i).cloned() else { return };
@@ -1483,8 +1776,13 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
+        self.answer_size = Store::get(cx).config.answer_height() as f32;
+        self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
-            Ok(true) => super::remapper::set(Store::get(cx).config.active_remaps()),
+            Ok(true) => {
+                super::remapper::set(Store::get(cx).config.active_remaps());
+                super::apply_taps(&Store::get(cx).config);
+            }
             Ok(false) => {}
             Err(error) => {
                 log::warn!("config: the edited file doesn't parse: {error}");
@@ -1508,13 +1806,26 @@ impl Launcher {
             rates::refresh_if_stale();
         }
         // Ask items show their model's maker and version, so keep the model list fresh.
-        if self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask)) {
-            ai::look(ai::Setup::from(&Store::get(cx).config));
+        let config = &Store::get(cx).config;
+        let asks = self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
+        if asks || config.meaning_sources() || config.meaning_apps() {
+            ai::look(ai::Setup::from(config));
+        }
+        if asks {
             self.load_site_icons(cx);
         }
+        // The page view made ahead, so a website's page shows quicker.
+        let every = Store::get(cx).config.page_popup();
+        if self.deck.items.iter().any(|item| item.opens_in_popup(every)) {
+            super::page::warm(self.hwnd);
+        }
+        // New apps get their meaning in the background.
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        let documents = self.meaning_documents(&setup);
+        super::meaning::prepare(setup, documents);
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || config.ai_as_you_type() == "answer" {
+        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
             ai::preload(ai::Setup::from(config));
         }
         self.fit(window);
@@ -1567,6 +1878,7 @@ impl Launcher {
         }
         self.reply = None;
         self.card = None;
+        self.close_page();
         self.status = None;
         self.status_timer = None;
         self.submit_when_loaded = false;
@@ -1574,10 +1886,81 @@ impl Launcher {
         self.refresh_results(window, cx);
     }
 
+    /// Shows `url` in the answer popup's page view, for the text `typed` (what's typed now when
+    /// None). `local` pages are articles from the offline sources.
+    fn show_page(
+        &mut self,
+        url: String,
+        typed: Option<String>,
+        local: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = typed.unwrap_or_else(|| self.query(cx));
+        // The page view stays up and loads the new page, so the popup doesn't close and open
+        // again. An offline article's answer stays under it and shows again once it closes;
+        // another item's answer goes.
+        self.page_task = None;
+        self.answer_hold = 0.0;
+        if !local {
+            self.reply = None;
+        }
+        self.rows.clear();
+        self.answer = None;
+        self.status = None;
+        // The page goes where the answer panel will be, once the window has grown for it.
+        self.page = Some((url.clone(), typed));
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
+        // It's put in place once the panel is laid out (see the canvas in render).
+        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+        let rgba = gpui::Rgba::from(cx.theme().background);
+        let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
+        super::page::show(self.hwnd, &url, local, unplaced, background, move |event| {
+            _ = events_tx.unbounded_send(event);
+        });
+        self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let done = this.update_in(cx, |this, window, cx| match event {
+                    super::page::PageEvent::Open(url) | super::page::PageEvent::Failed(url) => {
+                        handoff::run(Job::Open(url), this.hwnd());
+                        this.hide(window, cx);
+                    }
+                    super::page::PageEvent::OpenBehind(url) => {
+                        log::info!("page: a link opened in a browser tab behind");
+                        super::launch::open_behind(&url);
+                    }
+                    super::page::PageEvent::Close => {
+                        this.close_page();
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                        this.fit(window);
+                        cx.notify();
+                    }
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        }));
+        self.fit(window);
+        cx.notify();
+    }
+
+    fn close_page(&mut self) {
+        if self.page.take().is_some() {
+            super::page::close();
+        }
+        self.page_task = None;
+    }
+
     /// Esc takes the chip away first, then hides.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        // An answer on its way or being written stops first.
-        if let Some(card) = &self.card
+        // A page in the answer popup closes first, then an answer on its way or being written stops.
+        if self.page.is_some() {
+            self.close_page();
+            self.fit(window);
+            cx.notify();
+        } else if let Some(card) = &self.card
             && card.done_at.is_none()
         {
             self.card_dismissed = Some(card.query.clone());
@@ -1684,7 +2067,7 @@ impl Launcher {
                 .w_full()
                 .px(px(DECK_PADDING))
                 .py(px(DECK_PADDING))
-                .border_t_1()
+                .border_b_1()
                 .border_color(theme.border)
                 .child(div().w_full().flex().flex_col().children(rows))
                 .into_any_element(),
@@ -1721,7 +2104,41 @@ impl Render for Launcher {
         self.tick_glow(glow, cx);
         let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
         // The glow lights the bottom panel: the answer's when one shows.
-        let answer_below = reply.is_some() || self.card_height() > 0.0;
+        // The page view's window goes exactly where GPUI lays out the answer panel's inside.
+        let page = self.page.as_ref().map(|_| {
+            gpui::canvas(
+                |bounds, window, _| {
+                    let scale = window.scale_factor();
+                    let inset = PAGE_INSET;
+                    super::page::place(super::page::Bounds {
+                        x: f32::from(bounds.origin.x) * scale,
+                        y: f32::from(bounds.origin.y) * scale,
+                        width: f32::from(bounds.size.width) * scale,
+                        height: f32::from(bounds.size.height) * scale,
+                        radius: (PANEL_RADIUS - inset) * scale,
+                    });
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+            .into_any_element()
+        });
+        // The wheel comes to the launcher, which keeps the keyboard; it goes on to the page.
+        let page = page.map(|canvas| {
+            div()
+                .size_full()
+                .on_scroll(|event, window, _| {
+                    let delta = event.delta.pixel_delta(px(40.0));
+                    super::page::scroll(
+                        (f32::from(event.position.x), f32::from(event.position.y)),
+                        (-f32::from(delta.x), -f32::from(delta.y)),
+                        window.scale_factor(),
+                    );
+                })
+                .child(canvas)
+                .into_any_element()
+        });
+        let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
@@ -1746,7 +2163,7 @@ impl Render for Launcher {
         let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
             let (icon, label, pinned) = match kind {
-                Row::Entry(index) => {
+                Row::Entry(index) | Row::Meaning(index) => {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
                     let icon = match self.icons.get(&entry.id) {
                         Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
@@ -1773,6 +2190,9 @@ impl Render for Launcher {
                 .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
                 .child(icon)
                 .child(div().flex_1().truncate().child(label))
+                .when(matches!(kind, Row::Meaning(_)), |row| {
+                    row.child(div().text_xs().opacity(0.6).child("by meaning"))
+                })
                 .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1837,6 +2257,26 @@ impl Render for Launcher {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::toggle_pin))
             .on_action(cx.listener(Self::open_settings))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // A click in the launcher takes the keyboard back from the page.
+                    if this.page.is_some() {
+                        super::page::focus_launcher();
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                let Some((from, height)) = this.resizing else { return };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return this.end_resize(cx);
+                }
+                this.answer_size = (height + f32::from(event.position.y) - from).max(ANSWER_MIN);
+                this.fit(window);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
             .children(answer_after_text)
             .size_full()
             .flex()
@@ -1857,6 +2297,8 @@ impl Render for Launcher {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    // The deck sits above the input; results and the answer come right under it.
+                    .children(deck)
                     .child(
                         div()
                             .h(px(INPUT_HEIGHT))
@@ -1868,8 +2310,6 @@ impl Render for Launcher {
                             .children(chip)
                             .child(div().flex_1().min_w_0().child(input)),
                     )
-                    // The deck stays right under the input; results come after it.
-                    .children(deck)
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
@@ -1916,8 +2356,37 @@ impl Render for Launcher {
                     }),
                 panel_glow,
             ))
-            .when_some(card.or(reply), |this, answer| {
-                this.child(answer_panel(answer, glow, theme.background, theme.border))
+            .when_some(page.or(card).or(reply), |this, answer| {
+                // The launcher draws over the page view's window, so its panel stays see-through.
+                let background = if self.page.is_some() { gpui::transparent_black() } else { theme.background };
+                // Dragging the handle under the answer sets its height; a double click fits it
+                // to the text again.
+                let handle = div()
+                    .id("answer-handle")
+                    .h(px(HANDLE_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .cursor(gpui::CursorStyle::ResizeUpDown)
+                    .child(div().w(px(36.0)).h(px(3.0)).rounded(px(2.0)).bg(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                this.resizing = None;
+                                this.answer_size = 0.0;
+                                Store::update_config(cx, |config| config.set_number("answerHeight", 0));
+                                this.fit(window);
+                                cx.notify();
+                            } else {
+                                let height = this.answer_height() - HANDLE_HEIGHT;
+                                this.resizing = Some((f32::from(event.position.y), height));
+                            }
+                        }),
+                    )
+                    .into_any_element();
+                this.child(answer_panel(answer, glow, background, theme.border, handle))
             })
     }
 }
@@ -1936,7 +2405,12 @@ enum Glow {
     Waiting,
     Writing,
     Ending(std::time::Instant),
+    /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
+    Pulse(std::time::Instant),
 }
+
+/// How long the pulse on choosing a deck item lasts.
+const PULSE: Duration = Duration::from_millis(650);
 
 /// The states the snapshot build draws, to check the launcher's look without showing it.
 #[cfg(feature = "snapshot")]
@@ -2019,12 +2493,18 @@ const GLOW_SHIFT: Duration = Duration::from_millis(450);
 /// The glow's light at this frame, `secs` since it began.
 fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
-    let light = |light, strength| layers(light, secs, strength, reveal::WIDTH, PANEL_RADIUS);
+    let light = |light, strength| layers(light, secs, strength, PANEL_RADIUS);
     match glow {
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting, 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
+        Glow::Pulse(at) => {
+            // Up quickly, then dies away.
+            let t = (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).clamp(0.0, 1.0);
+            let strength = if t < 0.15 { t / 0.15 } else { 1.0 - (t - 0.15) / 0.85 };
+            light(Light::Waiting, strength * strength.max(0.0))
+        }
     }
 }
 
@@ -2041,7 +2521,8 @@ impl GlowFrame {
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = self.since.elapsed().as_secs_f32();
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
-        if mix >= 1.0 {
+        // A pulse starts at once; easing it in would swallow it.
+        if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
             glow_layers(self.now, secs)
         } else {
             oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
@@ -2065,13 +2546,8 @@ impl GlowFrame {
                     spread_radius: px(0.0),
                     inset: false,
                 }]);
-                match l.place {
-                    Place::Around { drop } => light.left_0().right_0().top(px(drop)).bottom(px(-drop)),
-                    Place::Bottom { left, width, height, lift } => {
-                        light.left(px(left)).w(px(width)).h(px(height)).bottom(px(lift))
-                    }
-                }
-                .into_any_element()
+                let Place::Around { drop } = l.place;
+                light.left_0().right_0().top(px(drop)).bottom(px(-drop)).into_any_element()
             })
             .collect()
     }
@@ -2088,11 +2564,26 @@ fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::A
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
 /// the glow shines around this panel instead of the main one.
+/// About how tall `text` shows in the answer, in DIPs: lines wrapped at the panel's width.
+fn text_height(text: &str) -> f32 {
+    const PER_LINE: usize = 84;
+    const LINE: f32 = 21.0;
+    let lines: f32 = text
+        .lines()
+        .map(|line| {
+            let chars = line.trim().chars().count();
+            if chars == 0 { 0.5 } else { chars.div_ceil(PER_LINE) as f32 }
+        })
+        .sum();
+    lines * LINE + 16.0
+}
+
 fn answer_panel(
     content: gpui::AnyElement,
     glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
+    handle: gpui::AnyElement,
 ) -> gpui::AnyElement {
     div()
         .mt(px(ANSWER_GAP))
@@ -2115,6 +2606,7 @@ fn answer_panel(
                 .bg(background)
                 .child(content),
         )
+        .child(handle)
         .into_any_element()
 }
 

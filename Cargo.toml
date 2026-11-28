@@ -28,6 +28,8 @@ gpui-component = "=0.8.1"
 gpui-kit-assets = "=0.8.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
+# The page view in the answer popup: a WebView2 child window.
+wry = { version = "=0.58.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

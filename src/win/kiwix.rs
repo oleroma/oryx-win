@@ -221,9 +221,52 @@ fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
     Ok(endpoint())
 }
 
+/// Articles whose titles match the question or its words, first: a full-text search finds
+/// pages that use a word, such as "WW2" in small articles, while the title "WW2" leads to World
+/// War II. Each comes with its page's title and first paragraph, read through redirects.
+fn title_hits(endpoint: &Endpoint, book: &str, question: &str) -> Vec<kiwix::Hit> {
+    let mut found: Vec<kiwix::Hit> = Vec::new();
+    for term in kiwix::title_terms(question) {
+        let Ok(json) = http::get(endpoint, &kiwix::suggest_path(book, &term, 2), SLOW, 1 << 20) else { continue };
+        for hit in kiwix::parse_suggest(&String::from_utf8_lossy(&json)) {
+            // Only the title that is the term itself, not every title it starts.
+            if !hit.title.eq_ignore_ascii_case(term.trim()) || found.iter().any(|h| h.path == hit.path) {
+                continue;
+            }
+            found.push(hit);
+        }
+    }
+    let mut hits: Vec<kiwix::Hit> = Vec::new();
+    for mut hit in found.into_iter().take(4) {
+        let Ok(page) = http::get(endpoint, &kiwix::raw_path(book, &hit.path), SLOW, 8 << 20) else { continue };
+        let html = String::from_utf8_lossy(&page);
+        if let Some(title) = kiwix::page_title(&html) {
+            hit.title = title;
+        }
+        if hits.iter().any(|h| h.title == hit.title) {
+            continue;
+        }
+        hit.snippet = kiwix::html_text(&html).into_iter().find(|p| p.len() > 80).unwrap_or_default();
+        hit.snippet = hit.snippet.chars().take(400).collect();
+        hits.push(hit);
+    }
+    if !hits.is_empty() {
+        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+        log::info!("kiwix: titles for {question:?}: {}", titles.join(", "));
+    }
+    hits
+}
+
 /// Passages for a question from the sources that are on: a few articles, the best of them
 /// first, taken from the books in their order. Blocks.
-pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<Passage>, String> {
+/// With `meaning`, search by meaning picks the articles: each book's hits, by how near their
+/// title and snippet come to what's asked.
+pub fn find(
+    question: &str,
+    sources: &[Source],
+    reading: Reading,
+    meaning: Option<&super::ai::Setup>,
+) -> Result<Vec<Passage>, String> {
     let sources = usable(sources);
     if sources.is_empty() {
         return Ok(Vec::new());
@@ -236,14 +279,37 @@ pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<
     let mut lists: Vec<(Source, Vec<kiwix::Hit>)> = Vec::new();
     for source in &sources {
         let book = source.book();
-        let per_book = reading.articles.clamp(3, 8);
+        let per_book = if meaning.is_some() { 12 } else { reading.articles.clamp(3, 8) };
+        let mut hits = title_hits(&endpoint, &book, question);
         match http::get(&endpoint, &kiwix::search_path(&book, &query, per_book), SLOW, 4 << 20) {
-            Ok(xml) => lists.push((source.clone(), kiwix::parse_search(&String::from_utf8_lossy(&xml), &book))),
+            Ok(xml) => {
+                for hit in kiwix::parse_search(&String::from_utf8_lossy(&xml), &book) {
+                    if !hits.iter().any(|h| h.title.eq_ignore_ascii_case(&hit.title)) {
+                        hits.push(hit);
+                    }
+                }
+            }
             Err(err) => log::warn!("kiwix: searching {book}: {err}"),
         }
+        lists.push((source.clone(), hits));
     }
     let mut picked = Vec::new();
-    for round in 0..8 {
+    if let Some(setup) = meaning {
+        let all: Vec<(Source, kiwix::Hit)> =
+            lists.iter().flat_map(|(source, hits)| hits.iter().map(move |hit| (source.clone(), hit.clone()))).collect();
+        let texts: Vec<String> =
+            all.iter().map(|(_, hit)| super::meaning::document_text(setup, &hit.title, &hit.snippet)).collect();
+        match super::meaning::scores(setup, question, &texts) {
+            Ok(scores) => {
+                let mut ranked: Vec<(f32, (Source, kiwix::Hit))> = scores.into_iter().zip(all).collect();
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+                picked = ranked.into_iter().take(reading.articles).map(|(_, hit)| hit).collect();
+            }
+            Err(err) => log::warn!("kiwix: no search by meaning: {err}"),
+        }
+    }
+    let ranked = !picked.is_empty();
+    for round in (0..8).filter(|_| !ranked) {
         for (source, hits) in &lists {
             if let Some(hit) = hits.get(round)
                 && picked.len() < reading.articles
@@ -262,11 +328,11 @@ pub fn find(question: &str, sources: &[Source], reading: Reading) -> Result<Vec<
         if text.is_empty() {
             continue;
         }
-        let url = kiwix::canonical_url(&html)
-            .or_else(|| kiwix::web_url(&source.name(), &hit.path))
-            .unwrap_or_else(|| format!("http://127.0.0.1:{}/content/{book}/{}", kiwix::PORT, hit.path));
+        let local = format!("http://127.0.0.1:{}/content/{book}/{}", kiwix::PORT, hit.path).replace(' ', "%20");
+        let url =
+            kiwix::canonical_url(&html).or_else(|| kiwix::web_url(&source.name(), &hit.path)).unwrap_or(local.clone());
         let book_title = if hit.book.is_empty() { source.name() } else { hit.book.clone() };
-        passages.push(Passage { book: book_title, title: hit.title.clone(), url, text });
+        passages.push(Passage { book: book_title, title: hit.title.clone(), url, text, local });
     }
     log::info!("kiwix: {} passages in {:.1}s", passages.len(), started.elapsed().as_secs_f32());
     Ok(passages)

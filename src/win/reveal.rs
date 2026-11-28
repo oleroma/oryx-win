@@ -31,7 +31,7 @@ pub const MARGIN_TOP: f32 = 24.0;
 pub const MARGIN_BOTTOM: f32 = 32.0;
 const TOP: f32 = 0.25;
 /// The tallest the window may grow, as a share of the work area.
-pub const MAX_HEIGHT: f32 = 0.70;
+pub const MAX_HEIGHT: f32 = 0.74;
 
 /// Windows 11 throttles background processes (EcoQoS), which can slow the first frame after
 /// the hotkey. Oryx is idle while hidden anyway, so it opts out.
@@ -199,6 +199,10 @@ pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
 pub fn bring_to_front(hwnd: HWND) -> bool {
     unsafe {
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            // The keyboard goes to the launcher itself: Windows would give it back to the
+            // child window that had it last, such as the page view, hidden by now, and typing
+            // would only beep.
+            _ = SetFocus(Some(hwnd));
             return true;
         }
         let foreground = GetForegroundWindow();

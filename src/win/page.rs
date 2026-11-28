@@ -1,0 +1,665 @@
+//! The page view in the answer popup: a WebView2 window inside the launcher, under its panel.
+//! It shows a website item's search, or an article from the offline sources with its pictures,
+//! with no address bar, tabs or buttons: only the page, to look at and scroll.
+//!
+//! What's clicked on a web page opens in the browser. Moves the page makes by itself within
+//! its own site stay in place, such as Google's cookie consent page and its answer. On an
+//! offline article, links to other articles open in place, and links out of the book open in
+//! the browser.
+//!
+//! The page view is made once and kept, hidden, when the popup closes, so the next page shows
+//! without starting WebView2 again, and the same page shows again at once, where it was left.
+//! WebView2 keeps each site's files in Oryx's own browser cache as well.
+//!
+//! While a page shows, the next one loads in a second view behind it and the two swap once it
+//! has loaded, so moving between website items never shows a blank page.
+//!
+//! Making, moving and closing a WebView2 window runs Windows' message loop or sends messages to
+//! the launcher window, which GPUI can't take while it's in the middle of an update. So the
+//! launcher only asks for these, and a hidden window of Oryx's own does them on a later turn of
+//! the message loop, outside any update.
+
+use super::paths;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::num::NonZeroIsize;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
+    WM_APP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+};
+use windows::core::w;
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+
+/// What the page asks of the launcher.
+pub enum PageEvent {
+    /// Open this address in the browser.
+    Open(String),
+    /// Open it in a new browser tab behind the popup, which stays (a middle click).
+    OpenBehind(String),
+    /// Esc was pressed in the page.
+    Close,
+    /// The page view couldn't be made; the address goes to the browser instead.
+    Failed(String),
+}
+
+/// Where the page sits in the launcher window, in physical pixels from its client area's
+/// top-left corner, as GPUI laid out the panel it goes in, and how round its corners are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Bounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+}
+
+impl Bounds {
+    fn rect(self) -> Rect {
+        Rect {
+            position: PhysicalPosition::new(self.x.round() as i32, self.y.round() as i32).into(),
+            size: PhysicalSize::new(self.width.round().max(1.0) as u32, self.height.round().max(1.0) as u32).into(),
+        }
+    }
+}
+
+/// What the launcher asks for, done later by the hidden window.
+enum Ask {
+    Show {
+        parent: isize,
+        url: String,
+        local: bool,
+        bounds: Bounds,
+        background: (u8, u8, u8, u8),
+        send: Rc<dyn Fn(PageEvent)>,
+    },
+    /// Makes the page view ahead, hidden, so the first page shows quicker.
+    Warm {
+        parent: isize,
+    },
+    /// Goes to a link within an offline book.
+    Load(String),
+    Place(Bounds),
+    /// The mouse wheel over the page, which goes to the launcher while it has the keyboard:
+    /// where, in DIPs from the page's corner, and by how much.
+    Scroll {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    Close,
+    /// Gives the keyboard back to the launcher, keeping the page.
+    FocusParent,
+    /// The page loading behind has loaded, or took too long: show it.
+    Swap,
+}
+
+struct Shown {
+    view: WebView,
+    /// Which view this is, for its handlers: see `FRONT`.
+    id: u32,
+    bounds: Bounds,
+    /// What it shows or showed last, and whether that finished loading.
+    url: String,
+    visible: bool,
+}
+
+/// The page shown now, which the page view's handlers go by.
+#[derive(Default)]
+struct Current {
+    send: Option<Rc<dyn Fn(PageEvent)>>,
+    local: bool,
+    home: String,
+    /// Until it has loaded, its redirects go through.
+    loaded: bool,
+}
+
+/// A second page view, where the next page loads out of sight while one is shown, and the
+/// address it's loading; once that page has loaded the two swap, so the popup never shows a
+/// blank page between two sites.
+struct Back {
+    view: WebView,
+    id: u32,
+    loading: Option<String>,
+}
+
+/// How long a page loading behind may take before it's shown anyway, in milliseconds.
+const SWAP_WAIT: u32 = 2500;
+const SWAP_TIMER: usize = 1;
+
+fn tell(event: PageEvent) {
+    if let Some(send) = CURRENT.with(|c| c.borrow().send.clone()) {
+        send(event);
+    }
+}
+
+thread_local! {
+    /// One WebView2 environment for every page Oryx shows, with its data in Oryx's own folder.
+    static CONTEXT: RefCell<WebContext> = RefCell::new(WebContext::new(Some(paths::webview_dir())));
+    static ASKS: RefCell<VecDeque<Ask>> = const { RefCell::new(VecDeque::new()) };
+    static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+    static HOST: Cell<isize> = const { Cell::new(0) };
+    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static CURRENT: RefCell<Current> = RefCell::new(Current::default());
+    static BACK: RefCell<Option<Back>> = const { RefCell::new(None) };
+    /// The id of the view in front, whose page the launcher hears from.
+    static FRONT: Cell<u32> = const { Cell::new(0) };
+    static NEXT_ID: Cell<u32> = const { Cell::new(1) };
+}
+
+fn is_front(id: u32) -> bool {
+    FRONT.with(Cell::get) == id
+}
+
+/// Shows `url` in a page view at `bounds` in the launcher window `parent`, replacing any page
+/// shown. `local` pages (offline articles) keep their own links in place. `send` gets what the
+/// page asks of the launcher.
+/// `background` is the panel's colour, shown until the page draws its own, so it doesn't flash
+/// white.
+pub fn show(
+    parent: isize,
+    url: &str,
+    local: bool,
+    bounds: Bounds,
+    background: (u8, u8, u8, u8),
+    send: impl Fn(PageEvent) + 'static,
+) {
+    ask(Ask::Show { parent, url: url.to_string(), local, bounds, background, send: Rc::new(send) });
+}
+
+/// Makes the page view ahead, hidden, in the launcher window `parent`.
+pub fn warm(parent: isize) {
+    ask(Ask::Warm { parent });
+}
+
+/// Moves the page when the launcher's layout changes.
+pub fn place(bounds: Bounds) {
+    ask(Ask::Place(bounds));
+}
+
+/// Scrolls the page by the mouse wheel turned at `position` in the launcher window, both in
+/// DIPs, with the window's `scale`.
+pub fn scroll(position: (f32, f32), delta: (f32, f32), scale: f32) {
+    let (x, y) = position;
+    let (dx, dy) = delta;
+    ask(Ask::Scroll { x: x * scale, y: y * scale, dx, dy });
+    SCALE.with(|s| s.set(scale));
+}
+
+/// Gives the keyboard back to the launcher after a click in the page, keeping the page.
+pub fn focus_launcher() {
+    ask(Ask::FocusParent);
+}
+
+/// Closes the page, giving the keyboard back to the launcher.
+pub fn close() {
+    ask(Ask::Close);
+}
+
+fn ask(what: Ask) {
+    ASKS.with(|asks| {
+        let mut asks = asks.borrow_mut();
+        // Only the latest place counts.
+        if let Ask::Place(_) = what {
+            asks.retain(|a| !matches!(a, Ask::Place(_)));
+        }
+        asks.push_back(what);
+    });
+    let host = host();
+    if host != 0 {
+        // SAFETY: posting to Oryx's own hidden window.
+        unsafe {
+            _ = PostMessageW(Some(HWND(host as _)), WM_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The hidden window that does the work, made the first time.
+fn host() -> isize {
+    HOST.with(|host| {
+        if host.get() == 0 {
+            // SAFETY: registering and making a message-only window of Oryx's own.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap_or_default();
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(host_proc),
+                    hInstance: instance.into(),
+                    lpszClassName: w!("OryxPageHost"),
+                    ..Default::default()
+                };
+                RegisterClassW(&class);
+                match CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("OryxPageHost"),
+                    w!(""),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(instance.into()),
+                    None,
+                ) {
+                    Ok(hwnd) => host.set(hwnd.0 as isize),
+                    Err(err) => log::error!("page: no host window: {err}"),
+                }
+            }
+        }
+        host.get()
+    })
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP {
+        work();
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == SWAP_TIMER {
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(hwnd), SWAP_TIMER);
+        }
+        ask(Ask::Swap);
+        return LRESULT(0);
+    }
+    // SAFETY: the default handling of every other message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Does what was asked, in order.
+fn work() {
+    while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
+        match what {
+            Ask::Show { parent, url, local, bounds, background, send } => {
+                // A page shown already, of a website: the new one loads behind it and swaps in
+                // once it's drawn.
+                let front_shown = SHOWN.with(|shown| {
+                    shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && !s.url.is_empty())
+                });
+                if front_shown && !local {
+                    CURRENT.with(|c| {
+                        *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded: false }
+                    });
+                    load_behind(parent, &url, bounds, background);
+                    continue;
+                }
+                cancel_behind();
+                let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
+                let loaded = again && CURRENT.with(|c| c.borrow().loaded);
+                CURRENT.with(|c| {
+                    *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded }
+                });
+                if !SHOWN.with(|shown| shown.borrow().is_some()) {
+                    match make(parent, "about:blank", bounds) {
+                        Ok((view, id)) => {
+                            FRONT.with(|f| f.set(id));
+                            SHOWN.with(|shown| {
+                                *shown.borrow_mut() =
+                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
+                            });
+                        }
+                        Err(err) => {
+                            log::warn!("page: {err}");
+                            send(PageEvent::Failed(url));
+                            continue;
+                        }
+                    }
+                }
+                SHOWN.with(|shown| {
+                    let mut shown = shown.borrow_mut();
+                    let Some(shown) = shown.as_mut() else { return };
+                    _ = shown.view.set_background_color(background);
+                    if !(again && loaded) {
+                        if let Err(err) = shown.view.load_url(&url) {
+                            log::warn!("page: {err}");
+                        }
+                        shown.url = url.clone();
+                    }
+                    shown.bounds = bounds;
+                    _ = shown.view.set_bounds(bounds.rect());
+                    round(&shown.view, bounds);
+                    _ = shown.view.set_visible(true);
+                    shown.visible = true;
+                    log::info!("page: showing {}{}", origin(&url), if again && loaded { " again" } else { "" });
+                });
+            }
+            Ask::Warm { parent } => {
+                if !SHOWN.with(|shown| shown.borrow().is_some()) {
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+                    match make(parent, "about:blank", bounds) {
+                        Ok((view, id)) => {
+                            log::info!("page: page view made ahead");
+                            FRONT.with(|f| f.set(id));
+                            SHOWN.with(|shown| {
+                                *shown.borrow_mut() =
+                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
+                            });
+                        }
+                        Err(err) => log::warn!("page: {err}"),
+                    }
+                }
+            }
+            Ask::Load(url) => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow_mut().as_mut() {
+                    _ = shown.view.load_url(&url);
+                    shown.url = url;
+                }
+            }),
+            Ask::Place(bounds) => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow_mut().as_mut()
+                    && shown.bounds != bounds
+                {
+                    shown.bounds = bounds;
+                    if let Err(err) = shown.view.set_bounds(bounds.rect()) {
+                        log::warn!("page: couldn't move: {err}");
+                    }
+                    round(&shown.view, bounds);
+                }
+            }),
+            Ask::Scroll { x, y, dx, dy } => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow().as_ref() {
+                    let scale = SCALE.with(Cell::get).max(0.5);
+                    // From the window's physical pixels to the page's own CSS pixels.
+                    let (x, y) = ((x - shown.bounds.x) / scale, (y - shown.bounds.y) / scale);
+                    let script =
+                        format!("window.__oryxScroll && window.__oryxScroll({x:.0}, {y:.0}, {dx:.1}, {dy:.1})");
+                    _ = shown.view.evaluate_script(&script);
+                }
+            }),
+            Ask::Close => {
+                cancel_behind();
+                hide();
+            }
+            Ask::Swap => swap(),
+            Ask::FocusParent => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow().as_ref() {
+                    _ = shown.view.focus_parent();
+                }
+            }),
+        }
+    }
+}
+
+/// Hides the page view and gives the keyboard back. The view stays for next time, but its page
+/// goes, so nothing plays or runs behind; what it loaded stays in the browser's disk cache, so
+/// it shows again quickly.
+fn hide() {
+    CURRENT.with(|c| c.borrow_mut().send = None);
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow_mut().as_mut()
+            && shown.visible
+        {
+            _ = shown.view.set_visible(false);
+            _ = shown.view.focus_parent();
+            _ = shown.view.load_url("about:blank");
+            shown.url.clear();
+            shown.visible = false;
+        }
+    });
+}
+
+/// Clicks on links go to Oryx instead of navigating, and Esc closes the page. On an offline
+/// article, links within the same book still navigate there.
+const SCRIPT: &str = r#"
+(function () {
+  // No scrollbars: the page scrolls by the wheel, the keys or touch, and looks like part of
+  // the popup.
+  var css = 'html, body, * { scrollbar-width: none !important; } ' +
+    '*::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }';
+  function hideBars() {
+    var root = document.head || document.documentElement;
+    if (!root) { setTimeout(hideBars, 0); return; }
+    var style = document.createElement('style');
+    style.textContent = css;
+    root.appendChild(style);
+  }
+  hideBars();
+  document.addEventListener('click', function (e) {
+    if (e.button !== 0 || e.defaultPrevented) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var raw = a.getAttribute('href') || '';
+    if (raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.ipc.postMessage('link ' + a.href);
+  }, true);
+  // The wheel turned over the page while the launcher has the keyboard: scroll what's under
+  // the pointer that can scroll, else the page.
+  window.__oryxScroll = function (x, y, dx, dy) {
+    var el = document.elementFromPoint(x, y);
+    while (el && el !== document.body && el !== document.documentElement) {
+      var style = getComputedStyle(el);
+      var canY = /(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight;
+      var canX = /(auto|scroll|overlay)/.test(style.overflowX) && el.scrollWidth > el.clientWidth;
+      if ((dy && canY) || (dx && canX)) { el.scrollBy({ left: dx, top: dy, behavior: 'instant' }); return; }
+      el = el.parentElement;
+    }
+    window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+  };
+  // A middle click on a link opens it in a new browser tab, and the popup stays.
+  document.addEventListener('auxclick', function (e) {
+    if (e.button !== 1) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var raw = a.getAttribute('href') || '';
+    if (raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    window.ipc.postMessage('tab ' + a.href);
+  }, true);
+  document.addEventListener('mousedown', function (e) {
+    // No autoscroll circle on a middle click over a link.
+    if (e.button === 1 && e.target && e.target.closest && e.target.closest('a[href]')) e.preventDefault();
+  }, true);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { e.preventDefault(); window.ipc.postMessage('close'); }
+  }, true);
+})();
+"#;
+
+/// The launcher window, as the page view's parent.
+struct Parent(isize);
+
+impl HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+        // SAFETY: the launcher window lives as long as Oryx runs.
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+}
+
+/// Makes the page view, its handlers going by the page shown now.
+fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), String> {
+    let id = NEXT_ID.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    });
+    CONTEXT.with(|context| {
+        let mut context = context.borrow_mut();
+        WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(url)
+            .with_bounds(bounds.rect())
+            .with_visible(false)
+            .with_focused(false)
+            .with_initialization_script(SCRIPT)
+            .with_ipc_handler(move |request| {
+                if !is_front(id) {
+                    return;
+                }
+                let body = request.body();
+                if body == "close" {
+                    tell(PageEvent::Close);
+                } else if let Some(href) = body.strip_prefix("tab ") {
+                    tell(PageEvent::OpenBehind(href.to_string()));
+                } else if let Some(href) = body.strip_prefix("link ") {
+                    // A link within an offline book goes there; anything else to the browser.
+                    let stay = CURRENT.with(|c| {
+                        let c = c.borrow();
+                        c.local && origin(href) == c.home
+                    });
+                    if stay {
+                        ask(Ask::Load(href.to_string()));
+                    } else {
+                        tell(PageEvent::Open(href.to_string()));
+                    }
+                }
+            })
+            .with_navigation_handler(move |to| {
+                // A page loading behind goes where it leads; it's checked once it's in front.
+                if !is_front(id) {
+                    return true;
+                }
+                // Links clicked go through the script; what's left are moves the page makes
+                // itself, which stay when they're on its own site.
+                let (stays, loaded, shown) = CURRENT.with(|c| {
+                    let c = c.borrow();
+                    let stays = if c.local { origin(&to) == c.home } else { site(&to) == site(&c.home) };
+                    (stays, c.loaded, c.send.is_some())
+                });
+                if !shown || !loaded || stays || to.starts_with("about:") {
+                    return true;
+                }
+                tell(PageEvent::Open(to));
+                false
+            })
+            .with_on_page_load_handler(move |event, url| {
+                if let PageLoadEvent::Finished = event
+                    && !url.starts_with("about:")
+                {
+                    if is_front(id) {
+                        CURRENT.with(|c| c.borrow_mut().loaded = true);
+                    } else if BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
+                        ask(Ask::Swap);
+                    }
+                }
+            })
+            .with_new_window_req_handler(move |to, _| {
+                if !is_front(id) {
+                    return NewWindowResponse::Deny;
+                }
+                // Pages that open links in a new window themselves; a middle click comes
+                // through the script instead.
+                tell(PageEvent::Open(to));
+                NewWindowResponse::Deny
+            })
+            .build_as_child(&Parent(parent))
+            .map(|view| (view, id))
+            .map_err(|err| format!("Couldn't show the page: {err}"))
+    })
+}
+
+/// Loads `url` in the view behind, made the first time, and swaps it in once it has loaded or
+/// `SWAP_WAIT` has passed.
+fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8, u8)) {
+    let bounds = SHOWN.with(|s| s.borrow().as_ref().map_or(bounds, |s| s.bounds));
+    if BACK.with(|b| b.borrow().is_none()) {
+        match make(parent, "about:blank", bounds) {
+            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None })),
+            Err(err) => {
+                log::warn!("page: {err}");
+                return;
+            }
+        }
+    }
+    BACK.with(|back| {
+        let mut back = back.borrow_mut();
+        let Some(back) = back.as_mut() else { return };
+        _ = back.view.set_background_color(background);
+        _ = back.view.set_bounds(bounds.rect());
+        round(&back.view, bounds);
+        if let Err(err) = back.view.load_url(url) {
+            log::warn!("page: {err}");
+        }
+        back.loading = Some(url.to_string());
+    });
+    log::info!("page: loading {} behind", origin(url));
+    // SAFETY: a timer on Oryx's own hidden window.
+    unsafe {
+        SetTimer(Some(HWND(host() as _)), SWAP_TIMER, SWAP_WAIT, None);
+    }
+}
+
+/// Stops a page loading behind.
+fn cancel_behind() {
+    BACK.with(|back| {
+        if let Some(back) = back.borrow_mut().as_mut()
+            && back.loading.take().is_some()
+        {
+            _ = back.view.load_url("about:blank");
+        }
+    });
+}
+
+/// Puts the page loaded behind in front, and the one shown behind, emptied.
+fn swap() {
+    let Some(mut back) = BACK.with(|b| b.borrow_mut().take()) else { return };
+    let Some(url) = back.loading.take() else {
+        BACK.with(|b| *b.borrow_mut() = Some(back));
+        return;
+    };
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        let Some(front) = shown.as_mut() else { return };
+        _ = back.view.set_bounds(front.bounds.rect());
+        round(&back.view, front.bounds);
+        if front.visible {
+            _ = back.view.set_visible(true);
+            // The keyboard doesn't stay in the page going out of sight.
+            _ = front.view.focus_parent();
+            _ = front.view.set_visible(false);
+        }
+        _ = front.view.load_url("about:blank");
+        std::mem::swap(&mut front.view, &mut back.view);
+        std::mem::swap(&mut front.id, &mut back.id);
+        front.url = url.clone();
+        FRONT.with(|f| f.set(front.id));
+    });
+    CURRENT.with(|c| c.borrow_mut().loaded = true);
+    BACK.with(|b| *b.borrow_mut() = Some(back));
+    log::info!("page: showing {}", origin(&url));
+}
+
+/// Clips the page's window to round corners, like the panel around it. The launcher draws over
+/// its child windows, so the panel can't cover the page's square corners itself.
+fn round(view: &WebView, bounds: Bounds) {
+    let hwnd = view.hwnd();
+    // SAFETY: plain calls on the page's own window; the region then belongs to the window.
+    unsafe {
+        let (w, h) = (bounds.width.round() as i32, bounds.height.round() as i32);
+        let d = (2.0 * bounds.radius).round() as i32;
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        SetWindowRgn(hwnd, Some(region), true);
+    }
+}
+
+/// The site an address is on: the host's last two labels, or three for names like
+/// "bbc.co.uk", so "consent.google.com" and "maps.google.com" are one site.
+fn site(url: &str) -> String {
+    let host = origin(url).split_once("://").map(|(_, h)| h.to_string()).unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').collect();
+    let take = match labels.as_slice() {
+        [.., second, last] if last.len() == 2 && second.len() <= 3 && labels.len() >= 3 => 3,
+        _ => 2,
+    };
+    labels[labels.len().saturating_sub(take)..].join(".")
+}
+
+/// The scheme, host and port of an address, to tell one site from another (and for the log,
+/// without what was searched).
+fn origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+}

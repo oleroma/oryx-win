@@ -185,7 +185,7 @@ pub fn flavour_label(flavour: &str) -> &'static str {
 }
 
 /// A passage from a source article, numbered in the answer as [n].
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Passage {
     /// The book's title, such as "Wikipedia".
     pub book: String,
@@ -193,6 +193,9 @@ pub struct Passage {
     /// Where the article opens: the real site when known, else the local server.
     pub url: String,
     pub text: String,
+    /// The article on the local server, with its pictures, for the page view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local: String,
 }
 
 /// The real web page for an article of a known site, so a source opens the live article.
@@ -349,6 +352,50 @@ pub fn search_path(book: &str, query: &str, count: usize) -> String {
 /// An article's page without kiwix-serve's top bar.
 pub fn raw_path(book: &str, article: &str) -> String {
     format!("/raw/{}/content/{}", book, article.trim_start_matches('/'))
+}
+
+/// Articles whose titles start like `term`, `count` of them: catches what a full-text search
+/// misses, such as "WW2", which leads to World War II.
+pub fn suggest_path(book: &str, term: &str, count: usize) -> String {
+    // kiwix-serve's suggestions take the book by `content`, not `books.name`.
+    format!("/suggest?content={}&term={}&count={count}", encode(book), encode(term))
+}
+
+/// The articles of a title suggestion answer, without the "containing …" search it ends with.
+pub fn parse_suggest(json: &str) -> Vec<Hit> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item.get("kind").and_then(|k| k.as_str()) == Some("path"))
+        .filter_map(|item| {
+            let path = item.get("path")?.as_str()?.trim_start_matches('/').to_string();
+            let title = item.get("value").and_then(|v| v.as_str()).unwrap_or(&path);
+            Some(Hit {
+                title: decode_entities(&strip_tags(title)).trim().to_string(),
+                path,
+                snippet: String::new(),
+                book: String::new(),
+            })
+        })
+        .collect()
+}
+
+/// The terms worth looking up as article titles: the whole question, and its words that look
+/// like names or abbreviations (with a capital or a digit, such as "WW2" or "Rome"), not plain
+/// words such as "dates", whose titles are about something else.
+pub fn title_terms(question: &str) -> Vec<String> {
+    let mut terms = vec![question.trim().to_string()];
+    for word in question.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2) {
+        let lower = word.to_lowercase();
+        let named = word.chars().any(|c| c.is_ascii_digit() || c.is_uppercase());
+        if named && !STOP.contains(&lower.as_str()) && !terms.iter().any(|t| t.to_lowercase() == lower) {
+            terms.push(word.to_string());
+        }
+    }
+    terms.truncate(5);
+    terms
 }
 
 /// A search hit: the article's title and its path in the book.
@@ -609,6 +656,24 @@ mod tests {
 </feed>"#;
 
     #[test]
+    fn looks_up_names_as_titles() {
+        assert_eq!(title_terms(" ww2 dates "), ["ww2 dates", "ww2"]);
+        assert_eq!(title_terms("when did Rome fall"), ["when did Rome fall", "Rome"]);
+        assert_eq!(title_terms("I like it"), ["I like it"]);
+    }
+
+    #[test]
+    fn reads_title_suggestions() {
+        let json = r#"[{"value":"WW2","label":"<b>WW2</b>","kind":"path","path":"WW2"},
+            {"value":"ww2 ","label":"containing 'ww2'...","kind":"pattern"}]"#;
+        let hits = parse_suggest(json);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].title.as_str(), hits[0].path.as_str()), ("WW2", "WW2"));
+        assert!(parse_suggest("not json").is_empty());
+        assert_eq!(suggest_path("wikipedia_en", "ww 2", 3), "/suggest?content=wikipedia_en&term=ww+2&count=3");
+    }
+
+    #[test]
     fn reads_the_catalog() {
         let (books, total) = parse_catalog(SAMPLE).unwrap();
         assert_eq!(total, 65);
@@ -663,12 +728,14 @@ mod tests {
                 title: "Ray Charles".into(),
                 url: "https://en.wikipedia.org/wiki/Ray_Charles".into(),
                 text: String::new(),
+                local: String::new(),
             },
             Passage {
                 book: "Wikipedia".into(),
                 title: "Soul".into(),
                 url: "http://127.0.0.1:8095/content/x/Soul (music)".into(),
                 text: String::new(),
+                local: String::new(),
             },
         ];
         let answer = "He was blind by seven [1]. Soul music [2][1] came later [3]. See [note].";
