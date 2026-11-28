@@ -513,6 +513,7 @@ pub fn watch_games(setup: Setup) {
             std::thread::sleep(Duration::from_secs(10));
             let now = game_running();
             if now && !playing {
+                log::info!("ai: a game is on: unloading the models");
                 unload_all(&setup);
             }
             playing = now;
@@ -520,16 +521,37 @@ pub fn watch_games(setup: Setup) {
     });
 }
 
-fn unload_all(setup: &Setup) {
-    let Ok(endpoint) = setup.endpoint() else { return };
-    let Ok(list) = models(&endpoint) else { return };
-    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading)) {
+/// Unloads every model the server holds, asleep or awake; how many went.
+fn unload_all(setup: &Setup) -> usize {
+    let Ok(endpoint) = setup.endpoint() else { return 0 };
+    let Ok(list) = models(&endpoint) else { return 0 };
+    let mut gone = 0;
+    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping)) {
         let body = serde_json::json!({ "model": model.id }).to_string();
         match http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK) {
-            Ok(_) => log::info!("ai: a game is on: unloaded {}", model.id),
+            Ok(_) => {
+                gone += 1;
+                log::info!("ai: unloaded {}", model.id);
+            }
             Err(err) => log::warn!("ai: couldn't unload {}: {err}", model.id),
         }
     }
+    gone
+}
+
+/// The tray's "Unload AI models": frees their memory now, and says so. They load again with
+/// the next question.
+pub fn unload_now(setup: Setup) {
+    std::thread::spawn(move || {
+        let gone = unload_all(&setup);
+        let text = match gone {
+            0 => "No model was loaded.".to_string(),
+            1 => "1 model unloaded; its memory is free. It loads again with the next question.".to_string(),
+            n => format!("{n} models unloaded; their memory is free. They load again with the next question."),
+        };
+        super::shell::notify_titled("Oryx", &text, false);
+        look(setup);
+    });
 }
 
 /// The model an Ask item uses: its own, else the one picked in settings, else the one the
