@@ -2062,25 +2062,19 @@ impl Launcher {
         self.page_task = None;
     }
 
-    /// Esc takes the chip away first, then hides.
+    /// Esc closes the answer popup, whatever it shows (a page, an answer on its way or done),
+    /// and the next Esc hides the launcher. It never steps back through what was shown before.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        // A page in the answer popup closes first, then an answer on its way or being written stops.
-        if self.page.is_some() {
+        let page = self.page.is_some();
+        if page {
             self.close_page();
+        }
+        // A card stays away for what's typed, so it doesn't come straight back.
+        let card = self.card.take().inspect(|card| self.card_dismissed = Some(card.query.clone())).is_some();
+        let reply = self.reply.take().is_some();
+        if page || card || reply {
             self.fit(window);
             cx.notify();
-        } else if let Some(card) = &self.card
-            && card.done_at.is_none()
-        {
-            self.card_dismissed = Some(card.query.clone());
-            self.card = None;
-            self.fit(window);
-            cx.notify();
-        } else if self.reply.take().is_some() {
-            self.fit(window);
-            cx.notify();
-        } else if self.chip.is_some() {
-            self.set_chip(None, window, cx);
         } else {
             self.hide(window, cx);
         }
