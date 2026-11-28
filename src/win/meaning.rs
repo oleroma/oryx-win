@@ -79,6 +79,8 @@ pub fn nearest(setup: &Setup, query: &str, documents: &[String], count: usize) -
     let query = embed(setup, &[meaning::query_text(query)])?.pop().ok_or("no vector")?;
     Ok(with_store(|store| {
         let items = documents.iter().enumerate().filter_map(|(i, d)| Some((i, store.vectors.get(d)?.as_slice())));
+        let best = items.clone().map(|(_, v)| meaning::similarity(&query, v)).fold(f32::MIN, f32::max);
+        log::info!("meaning: best {best:.2} of {} kept", store.vectors.len());
         meaning::nearest(&query, items, count)
     }))
 }

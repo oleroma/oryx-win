@@ -59,8 +59,11 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// What a match needs to show: below this, the meaning is too far off.
-pub const SHOW_FROM: f32 = 0.45;
+/// What a match needs to show: below this, the meaning is too far off. EmbeddingGemma puts
+/// a short query and a fitting name at about 0.35 to 0.6, and unrelated ones lower.
+pub const SHOW_FROM: f32 = 0.3;
+/// How far below the best match others may be and still show.
+pub const NEAR_BEST: f32 = 0.08;
 
 /// The best `count` of `items` for the query vector, with how alike they are, best first,
 /// leaving out those below `SHOW_FROM`.
@@ -75,6 +78,9 @@ pub fn nearest<'a, K: Copy>(
         .filter(|(_, score)| *score >= SHOW_FROM)
         .collect();
     found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(best) = found.first().map(|f| f.1) {
+        found.retain(|f| f.1 >= best - NEAR_BEST);
+    }
     found.truncate(count);
     found
 }
@@ -136,8 +142,9 @@ mod tests {
     #[test]
     fn finds_the_nearest() {
         let query = [1.0, 0.0];
-        let (a, b, c) = ([0.9f32, 0.436], [0.0f32, 1.0], [0.6f32, 0.8]);
-        let found = nearest(&query, [(0, &a[..]), (1, &b[..]), (2, &c[..])], 5);
+        let (a, b, c, d) = ([0.9f32, 0.436], [0.0f32, 1.0], [0.85f32, 0.527], [0.6f32, 0.8]);
+        let found = nearest(&query, [(0, &a[..]), (1, &b[..]), (2, &c[..]), (3, &d[..])], 5);
+        // b is too far off, and d too far below the best.
         assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(nearest(&query, [(0, &a[..]), (2, &c[..])], 1).len(), 1);
     }

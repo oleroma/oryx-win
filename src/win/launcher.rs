@@ -1046,7 +1046,11 @@ impl Launcher {
                 .spawn(async move { super::meaning::nearest(&setup, &text, &documents, 4) })
                 .await;
             let found = match found {
-                Ok(found) => found.into_iter().map(|(i, _)| i).collect(),
+                Ok(found) => {
+                    let scores: Vec<String> = found.iter().map(|(i, score)| format!("{i}:{score:.2}")).collect();
+                    log::info!("meaning: {} found ({})", found.len(), scores.join(" "));
+                    found.into_iter().map(|(i, _)| i).collect()
+                }
                 Err(err) => {
                     log::warn!("meaning: {err}");
                     Vec::new()
