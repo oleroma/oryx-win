@@ -212,6 +212,8 @@ pub struct Launcher {
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
     /// height until the next one has something to show, so it doesn't close and open again.
     answer_hold: f32,
+    /// When a deck item was last chosen, for the glow's pulse.
+    pulse_at: Option<std::time::Instant>,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
     page: Option<(String, String)>,
@@ -371,6 +373,7 @@ impl Launcher {
             resizing: None,
             answer_size: 0.0,
             answer_hold: 0.0,
+            pulse_at: None,
             page: None,
             page_task: None,
             page_requests,
@@ -510,6 +513,15 @@ impl Launcher {
 
     /// What the glow under the panel shows now.
     fn glow(&self) -> Glow {
+        let glow = self.answer_glow();
+        match self.pulse_at {
+            Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_)) => Glow::Pulse(at),
+            _ => glow,
+        }
+    }
+
+    /// The glow of the answer, under the pulse.
+    fn answer_glow(&self) -> Glow {
         let ending = |at: Option<std::time::Instant>| match at {
             Some(at) if at.elapsed() < GLOW_END => Glow::Ending(at),
             _ => Glow::Off,
@@ -653,6 +665,9 @@ impl Launcher {
     }
 
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if chip != self.chip && chip.is_some() {
+            self.pulse_at = Some(std::time::Instant::now());
+        }
         if chip != self.chip {
             // The popup stays when the new item shows one too: its page or answer replaces
             // what's shown once it comes. Otherwise it closes.
@@ -2387,7 +2402,12 @@ enum Glow {
     Waiting,
     Writing,
     Ending(std::time::Instant),
+    /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
+    Pulse(std::time::Instant),
 }
+
+/// How long the pulse on choosing a deck item lasts.
+const PULSE: Duration = Duration::from_millis(650);
 
 /// The states the snapshot build draws, to check the launcher's look without showing it.
 #[cfg(feature = "snapshot")]
@@ -2476,6 +2496,12 @@ fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
         Glow::Waiting => light(Light::Waiting, 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
+        Glow::Pulse(at) => {
+            // Up quickly, then dies away.
+            let t = (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).clamp(0.0, 1.0);
+            let strength = if t < 0.15 { t / 0.15 } else { 1.0 - (t - 0.15) / 0.85 };
+            light(Light::Waiting, strength * strength.max(0.0))
+        }
     }
 }
 
@@ -2492,7 +2518,8 @@ impl GlowFrame {
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = self.since.elapsed().as_secs_f32();
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
-        if mix >= 1.0 {
+        // A pulse starts at once; easing it in would swallow it.
+        if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
             glow_layers(self.now, secs)
         } else {
             oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
