@@ -96,10 +96,8 @@ impl Config {
     /// Whether the launcher stays open when another window is clicked: "" closes it,
     /// "display" keeps it when the click is on another display, "always" keeps it until Esc.
     pub fn stay_open(&self) -> &str {
-        match self.root.get("stayOpen").and_then(Value::as_str) {
-            Some(mode @ ("display" | "always")) => mode,
-            _ => "",
-        }
+        let mode = self.root.get("stayOpen").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
     }
 
     pub fn deck_labels(&self) -> bool {
@@ -403,10 +401,8 @@ impl Config {
     /// Where every model runs: "" each where it's placed, "gpu" all on the graphics card
     /// (the processor's stay), "igpu" all on the integrated graphics.
     pub fn ai_gpus(&self) -> &str {
-        match self.root.get("aiGpus").and_then(Value::as_str) {
-            Some(mode @ ("gpu" | "igpu")) => mode,
-            _ => "",
-        }
+        let mode = self.root.get("aiGpus").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "gpu" | "igpu")).unwrap_or_default()
     }
 
     /// How much one other app must load the graphics card, in percent, for the card to count

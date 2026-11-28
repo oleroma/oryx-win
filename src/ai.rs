@@ -636,7 +636,7 @@ const TWIN: &str = "igpu--";
 /// The name of a model's second entry on the integrated graphics. Plain letters only, so the
 /// server doesn't take it for a model to download.
 pub fn twin_name(model: &str) -> String {
-    format!("{TWIN}{}", model.replace('/', "--").replace(':', "--"))
+    format!("{TWIN}{}", model.replace(['/', ':'], "--"))
 }
 
 pub fn is_twin(model: &str) -> bool {
