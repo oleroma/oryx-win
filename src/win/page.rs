@@ -324,6 +324,18 @@ fn hide() {
 /// article, links within the same book still navigate there.
 const SCRIPT: &str = r#"
 (function () {
+  // No scrollbars: the page scrolls by the wheel, the keys or touch, and looks like part of
+  // the popup.
+  var css = 'html, body, * { scrollbar-width: none !important; } ' +
+    '*::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }';
+  function hideBars() {
+    var root = document.head || document.documentElement;
+    if (!root) { setTimeout(hideBars, 0); return; }
+    var style = document.createElement('style');
+    style.textContent = css;
+    root.appendChild(style);
+  }
+  hideBars();
   document.addEventListener('click', function (e) {
     if (e.button !== 0 || e.defaultPrevented) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
