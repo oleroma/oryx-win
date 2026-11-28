@@ -16,9 +16,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, ShowWindowAsync,
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 
@@ -166,6 +166,101 @@ fn current_max_height(hwnd: HWND) -> f32 {
         }
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         (info.rcWork.bottom - info.rcWork.top) as f32 * MAX_HEIGHT / scale
+    }
+}
+
+/// Whether the cursor is on another monitor than the window.
+pub fn cursor_on_other_monitor(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return false;
+        }
+        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    }
+}
+
+/// Where the window is on its monitor, in DIPs from the work area's top: its top, the cursor,
+/// and the work area's height.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    pub top: f32,
+    pub cursor: f32,
+    pub work_height: f32,
+    /// Physical pixels per DIP.
+    pub scale: f32,
+}
+
+/// Whether the main mouse button is held now, wherever the cursor is.
+pub fn main_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain queries. With the buttons swapped, the main one is the physical right one.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(i32::from(button.0)) as u16 & 0x8000 != 0
+    }
+}
+
+/// Puts the cursor `y` DIPs from the top of the window's work area, keeping it where it is
+/// sideways.
+pub fn set_cursor_y(hwnd: HWND, y: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut cursor = POINT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetCursorPos(&mut cursor).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        _ = SetCursorPos(cursor.x, info.rcWork.top + (y * scale).round() as i32);
+    }
+}
+
+pub fn spot(hwnd: HWND) -> Option<Spot> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window).ok()?;
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).ok()?;
+        let work = info.rcWork;
+        Some(Spot {
+            top: (window.top - work.top) as f32 / scale,
+            cursor: (cursor.y - work.top) as f32 / scale,
+            work_height: (work.bottom - work.top) as f32 / scale,
+            scale,
+        })
+    }
+}
+
+/// Moves the window's top to `top` DIPs from its work area's top and makes it `height` DIPs
+/// tall, in one step, so its bottom doesn't jump.
+pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let y = info.rcWork.top + (top * scale).round() as i32;
+        let h = (height * scale).round() as i32;
+        _ = SetWindowPos(
+            hwnd,
+            None,
+            window.left,
+            y,
+            window.right - window.left,
+            h,
+            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
     }
 }
 

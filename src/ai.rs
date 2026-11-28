@@ -308,7 +308,8 @@ fn parse_status(status: Option<&Value>) -> Status {
 /// loaded, else the first that can be used.
 pub fn pick_model<'a>(models: &'a [Model], picked: Option<&str>) -> Option<&'a Model> {
     // The embedding model for search by meaning doesn't chat.
-    let usable = || models.iter().filter(|m| m.status.usable() && !crate::meaning::is_embedder(&m.id));
+    let usable =
+        || models.iter().filter(|m| m.status.usable() && !crate::meaning::is_embedder(&m.id) && !is_twin(&m.id));
     picked
         .and_then(|name| usable().find(|m| m.id == name))
         .or_else(|| usable().find(|m| m.status == Status::Loaded))
@@ -474,7 +475,12 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
 /// Whether a device is a graphics chip built into the processor, by its name: AMD's Radeon
 /// "Graphics" or "xxxM" chips and Intel's (U)HD, Iris and Arc ones that come with the CPU.
 fn integrated(device: &Device) -> bool {
-    let name = device.description.to_ascii_lowercase();
+    integrated_name(&device.description)
+}
+
+/// The same from a graphics adapter's name, as Windows or llama.cpp gives it.
+pub fn integrated_name(description: &str) -> bool {
+    let name = description.to_ascii_lowercase();
     if name.contains("nvidia") {
         return false;
     }
@@ -508,9 +514,13 @@ pub fn pick_gpus(devices: &[Device]) -> (Option<&Device>, Option<&Device>) {
 /// Where a model runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Place {
-    /// The graphics card, or what llama.cpp picks when there's none.
+    /// The graphics card, else the integrated graphics when the card is off (such as a
+    /// laptop's eco mode), else what llama.cpp picks.
     #[default]
     Card,
+    /// The graphics card only: while it's off the model doesn't answer, for a big model that
+    /// would crawl on the integrated graphics.
+    CardOnly,
     /// The graphics built into the processor: slower, but keeps the card free.
     Chip,
     /// The processor alone.
@@ -520,6 +530,7 @@ pub enum Place {
 impl Place {
     pub fn parse(text: &str) -> Place {
         match text {
+            "gpu-only" => Place::CardOnly,
             "igpu" => Place::Chip,
             "cpu" => Place::Processor,
             _ => Place::Card,
@@ -529,23 +540,70 @@ impl Place {
     pub fn key(self) -> &'static str {
         match self {
             Place::Card => "",
+            Place::CardOnly => "gpu-only",
             Place::Chip => "igpu",
             Place::Processor => "cpu",
         }
     }
+
+    /// The place once the setting for every model ("gpu", "igpu", or "" for each its own) has
+    /// its say. The processor stays the processor.
+    pub fn with_mode(self, mode: &str) -> Place {
+        match (mode, self) {
+            (_, Place::Processor) => Place::Processor,
+            ("igpu", _) => Place::Chip,
+            ("gpu", Place::Chip) => Place::Card,
+            _ => self,
+        }
+    }
 }
 
-/// llama-server's model presets: every model on the graphics card unless placed elsewhere.
-/// Without a card or integrated graphics found, a model placed there runs where llama.cpp
-/// picks. The `embedder` makes embeddings for search by meaning, where it's placed. Section
-/// names are the model names the server lists.
-pub fn presets(devices: &[Device], places: &[(String, Place)], embedder: Option<(&str, Place)>) -> String {
+/// The devices models may use with the setting for every model: "igpu" leaves only the
+/// integrated graphics, so the graphics card stays free as if it were off. The card can be
+/// listed twice, as CUDA0 and as a Vulkan device, and both go.
+pub fn for_mode(devices: &[Device], mode: &str) -> Vec<Device> {
+    let chip = pick_gpus(devices).1.map(|d| d.name.clone());
+    match (mode, chip) {
+        ("igpu", Some(chip)) => devices.iter().filter(|d| d.name == chip).cloned().collect(),
+        _ => devices.to_vec(),
+    }
+}
+
+/// Where a model placed at `place` runs with these devices: on the card, the integrated
+/// graphics or the processor, or nowhere (None) when it's card-only and the card is off.
+/// Without a card or integrated graphics found at all, a model runs where llama.cpp picks,
+/// told here as the place it asked for.
+pub fn runs_on(place: Place, devices: &[Device]) -> Option<Place> {
+    let (card, chip) = pick_gpus(devices);
+    match place {
+        Place::Processor => Some(Place::Processor),
+        Place::CardOnly if card.is_some() || devices.is_empty() => Some(Place::Card),
+        Place::CardOnly => None,
+        Place::Card if card.is_none() && chip.is_some() => Some(Place::Chip),
+        Place::Chip if chip.is_none() && card.is_some() => Some(Place::Card),
+        other => Some(other),
+    }
+}
+
+/// llama-server's model presets: every model on the graphics card unless placed elsewhere,
+/// and on the integrated graphics while the card is off. The `embedder` makes embeddings for
+/// search by meaning, where it's placed. Section names are the model names the server lists.
+///
+/// Each of `twins` (a model's name and its source line, like "model = D:\\…\\x.gguf") gets a
+/// second entry on the integrated graphics, named by `twin_name`, which answers while the
+/// card is busy with a game. Only with both a card and integrated graphics.
+pub fn presets(
+    devices: &[Device],
+    places: &[(String, Place)],
+    embedder: Option<(&str, Place)>,
+    twins: &[(String, String)],
+) -> String {
     let (card, chip) = pick_gpus(devices);
     // Room for long prompts such as a code editor's agent (Zed sends about 18k). Set here, not
     // on the command line, so the embedder can have its own.
     let mut text = String::from("version = 1\n\n[*]\nctx-size = 32768\n");
-    if let Some(card) = card {
-        text.push_str(&format!("device = {}\n", card.name));
+    if let Some(default) = card.or(chip) {
+        text.push_str(&format!("device = {}\n", default.name));
     }
     let mut sections: Vec<(String, Place, bool)> = places.iter().map(|(m, p)| (m.clone(), *p, false)).collect();
     if let Some((embedder, place)) = embedder {
@@ -565,7 +623,90 @@ pub fn presets(devices: &[Device], places: &[(String, Place)], embedder: Option<
             text.push_str(&format!("\n[{model}]\n{lines}"));
         }
     }
+    if let (Some(_), Some(chip)) = (card, chip) {
+        for (model, source) in twins {
+            text.push_str(&format!("\n[{}]\n{source}\ndevice = {}\n", twin_name(model), chip.name));
+        }
+    }
     text
+}
+
+const TWIN: &str = "igpu--";
+
+/// The name of a model's second entry on the integrated graphics. Plain letters only, so the
+/// server doesn't take it for a model to download.
+pub fn twin_name(model: &str) -> String {
+    format!("{TWIN}{}", model.replace(['/', ':'], "--"))
+}
+
+pub fn is_twin(model: &str) -> bool {
+    model.starts_with(TWIN)
+}
+
+/// Where a model's file is in a Hugging Face cache folder, as the pieces to look for: the
+/// model's folder name there, and the quantization its file name carries. From a name like
+/// "unsloth/gemma-4-E4B-it-GGUF:Q4_K_M".
+pub fn cache_place(model: &str) -> Option<(String, String)> {
+    let (repo, quant) = model.split_once(':')?;
+    let (org, name) = repo.split_once('/')?;
+    (!org.is_empty() && !name.is_empty() && !quant.is_empty())
+        .then(|| (format!("models--{org}--{name}"), quant.to_ascii_lowercase()))
+}
+
+/// One "GPU Engine" performance counter instance, as Windows names it:
+/// "pid_1234_luid_0x00000000_0x00017B80_phys_0_eng_0_engtype_3D". Gives the process, the
+/// adapter (high and low part of its id) and the engine type.
+pub fn parse_gpu_engine(instance: &str) -> Option<(u32, (u32, u32), &str)> {
+    let rest = instance.strip_prefix("pid_")?;
+    let (pid, rest) = rest.split_once("_luid_0x")?;
+    let (high, rest) = rest.split_once("_0x")?;
+    let (low, rest) = rest.split_once('_')?;
+    let kind = rest.split_once("engtype_")?.1;
+    Some((pid.parse().ok()?, (u32::from_str_radix(high, 16).ok()?, u32::from_str_radix(low, 16).ok()?), kind))
+}
+
+/// How much each process loads an adapter's 3D engines, in percent, busiest first, from the
+/// "GPU Engine" counters. Games draw there; a model computing through CUDA doesn't count.
+pub fn gpu_loads(samples: &[(String, f64)], adapter: (u32, u32)) -> Vec<(u32, f64)> {
+    let mut loads: Vec<(u32, f64)> = Vec::new();
+    for (instance, percent) in samples {
+        let Some((pid, luid, kind)) = parse_gpu_engine(instance) else { continue };
+        if luid != adapter || kind != "3D" {
+            continue;
+        }
+        match loads.iter_mut().find(|(p, _)| *p == pid) {
+            Some(load) => load.1 += percent,
+            None => loads.push((pid, *percent)),
+        }
+    }
+    loads.sort_by(|a, b| b.1.total_cmp(&a.1));
+    loads
+}
+
+/// Whether the graphics card is busy, from samples taken every few seconds: on after two
+/// in a row over the limit, off again after six in a row under it, so a short spike or a
+/// loading screen doesn't flip it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Busy {
+    pub on: bool,
+    run: u32,
+}
+
+impl Busy {
+    /// Takes one sample; true when `on` changed.
+    pub fn sample(&mut self, over: bool) -> bool {
+        if over == self.on {
+            self.run = 0;
+            return false;
+        }
+        self.run += 1;
+        if self.run >= if over { 2 } else { 6 } {
+            self.on = over;
+            self.run = 0;
+            return true;
+        }
+        false
+    }
 }
 
 /// Splits an https URL into host and path, for the HTTP client.
@@ -766,17 +907,107 @@ mod tests {
             ("c/Cpu:Q4_K_M".to_string(), Place::Processor),
         ];
         assert_eq!(
-            presets(&devices, &places, None),
+            presets(&devices, &places, None, &[]),
             "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan1\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
         );
-        assert_eq!(presets(&[], &places[..2], None), "version = 1\n\n[*]\nctx-size = 32768\n");
+        assert_eq!(presets(&[], &places[..2], None, &[]), "version = 1\n\n[*]\nctx-size = 32768\n");
         assert_eq!(
-            presets(&devices, &[], Some(("e/Embed:Q8_0", Place::Chip))),
+            presets(&devices, &[], Some(("e/Embed:Q8_0", Place::Chip)), &[]),
             "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\ndevice = Vulkan1\nembeddings = true\nctx-size = 2048\n"
         );
         assert_eq!(
-            presets(&devices, &[("e/Embed:Q8_0".into(), Place::Processor)], Some(("e/Embed:Q8_0", Place::Card))),
+            presets(&devices, &[("e/Embed:Q8_0".into(), Place::Processor)], Some(("e/Embed:Q8_0", Place::Card)), &[]),
             "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[e/Embed:Q8_0]\nembeddings = true\nctx-size = 2048\n"
         );
+        // The card switched off (eco mode): everything that isn't on the processor goes to
+        // the integrated graphics.
+        let chip_only = parse_devices("  Vulkan0: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)");
+        assert_eq!(
+            presets(&chip_only, &places, None, &[]),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = Vulkan0\n\n[a/Small:Q4_K_M]\ndevice = Vulkan0\n\n[c/Cpu:Q4_K_M]\ndevice = none\nn-gpu-layers = 0\n"
+        );
+    }
+
+    #[test]
+    fn falls_back_while_the_card_is_off() {
+        let both = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let chip_only = parse_devices("  Vulkan0: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)");
+        let card_only = parse_devices("  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)");
+        assert_eq!(runs_on(Place::Card, &both), Some(Place::Card));
+        assert_eq!(runs_on(Place::Card, &chip_only), Some(Place::Chip));
+        assert_eq!(runs_on(Place::CardOnly, &both), Some(Place::Card));
+        assert_eq!(runs_on(Place::CardOnly, &chip_only), None);
+        assert_eq!(runs_on(Place::Chip, &card_only), Some(Place::Card));
+        assert_eq!(runs_on(Place::Processor, &chip_only), Some(Place::Processor));
+        assert_eq!(runs_on(Place::CardOnly, &[]), Some(Place::Card));
+        assert_eq!(Place::Card.with_mode("igpu"), Place::Chip);
+        assert_eq!(Place::CardOnly.with_mode("igpu"), Place::Chip);
+        assert_eq!(Place::Chip.with_mode("gpu"), Place::Card);
+        assert_eq!(Place::CardOnly.with_mode("gpu"), Place::CardOnly);
+        assert_eq!(Place::Processor.with_mode("igpu"), Place::Processor);
+        assert_eq!(Place::Chip.with_mode(""), Place::Chip);
+        assert_eq!(Place::parse(Place::CardOnly.key()), Place::CardOnly);
+        assert_eq!(
+            for_mode(&both, "igpu"),
+            chip_only.iter().map(|d| Device { name: "Vulkan1".into(), ..d.clone() }).collect::<Vec<_>>()
+        );
+        assert_eq!(for_mode(&both, ""), both);
+        let listed_twice = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let only: Vec<String> = for_mode(&listed_twice, "igpu").into_iter().map(|d| d.name).collect();
+        assert_eq!(only, ["Vulkan1"]);
+        assert_eq!(for_mode(&card_only, "igpu"), card_only);
+    }
+
+    #[test]
+    fn gives_card_models_a_twin_on_the_integrated_graphics() {
+        let devices = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let twins = [("u/Gemma-GGUF:Q4_K_M".to_string(), "model = D:\\m\\g.gguf".to_string())];
+        assert_eq!(
+            presets(&devices, &[], None, &twins),
+            "version = 1\n\n[*]\nctx-size = 32768\ndevice = CUDA0\n\n[igpu--u--Gemma-GGUF--Q4_K_M]\nmodel = D:\\m\\g.gguf\ndevice = Vulkan1\n"
+        );
+        // No twin without both graphics.
+        let chip_only = parse_devices("  Vulkan0: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)");
+        assert!(!presets(&chip_only, &[], None, &twins).contains("igpu--"));
+        assert!(is_twin(&twin_name("u/Gemma-GGUF:Q4_K_M")));
+        assert!(!is_twin("u/Gemma-GGUF:Q4_K_M"));
+        assert_eq!(cache_place("u/Gemma-GGUF:Q4_K_M"), Some(("models--u--Gemma-GGUF".into(), "q4_k_m".into())));
+        assert_eq!(cache_place("local-model"), None);
+    }
+
+    #[test]
+    fn reads_gpu_load_and_settles_on_busy() {
+        let card = (0, 0x17B80);
+        assert_eq!(
+            parse_gpu_engine("pid_22116_luid_0x00000000_0x00017B80_phys_0_eng_0_engtype_3D"),
+            Some((22116, card, "3D"))
+        );
+        assert_eq!(parse_gpu_engine("total"), None);
+        let samples = [
+            ("pid_22116_luid_0x00000000_0x00017B80_phys_0_eng_0_engtype_3D".to_string(), 60.0),
+            ("pid_22116_luid_0x00000000_0x00017B80_phys_0_eng_5_engtype_3D".to_string(), 11.0),
+            ("pid_18928_luid_0x00000000_0x00017B80_phys_0_eng_0_engtype_3D".to_string(), 3.5),
+            ("pid_11804_luid_0x00000000_0x00017B80_phys_0_eng_9_engtype_Cuda".to_string(), 95.0),
+            ("pid_2240_luid_0x00000000_0x00015A23_phys_0_eng_0_engtype_3D".to_string(), 40.0),
+        ];
+        assert_eq!(gpu_loads(&samples, card), [(22116, 71.0), (18928, 3.5)]);
+        let mut busy = Busy::default();
+        assert!(!busy.sample(true));
+        assert!(busy.sample(true) && busy.on);
+        // A dip doesn't end it; six quiet samples in a row do.
+        for _ in 0..5 {
+            assert!(!busy.sample(false));
+        }
+        assert!(!busy.sample(true));
+        for _ in 0..5 {
+            assert!(!busy.sample(false));
+        }
+        assert!(busy.sample(false) && !busy.on);
     }
 }

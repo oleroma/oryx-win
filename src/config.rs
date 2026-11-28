@@ -93,6 +93,13 @@ impl Config {
     }
 
     /// Names under the deck's icons. On unless turned off.
+    /// Whether the launcher stays open when another window is clicked: "" closes it,
+    /// "display" keeps it when the click is on another display, "always" keeps it until Esc.
+    pub fn stay_open(&self) -> &str {
+        let mode = self.root.get("stayOpen").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
+    }
+
     pub fn deck_labels(&self) -> bool {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }
@@ -391,6 +398,19 @@ impl Config {
         list
     }
 
+    /// Where every model runs: "" each where it's placed, "gpu" all on the graphics card
+    /// (the processor's stay), "igpu" all on the integrated graphics.
+    pub fn ai_gpus(&self) -> &str {
+        let mode = self.root.get("aiGpus").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "gpu" | "igpu")).unwrap_or_default()
+    }
+
+    /// How much one other app must load the graphics card, in percent, for the card to count
+    /// as busy, so answers go to the integrated graphics; 0 never does.
+    pub fn ai_busy_load(&self) -> u64 {
+        self.root.get("aiBusyLoad").and_then(Value::as_u64).unwrap_or(30).min(100)
+    }
+
     pub fn ai_place(&self, model: &str) -> crate::ai::Place {
         self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
     }
@@ -434,6 +454,12 @@ impl Config {
     }
 
     /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
+    /// How near the screen's bottom, in percent of the screen's height, dragging the answer's
+    /// handle starts pushing the whole launcher up; 0 never does. About 2 cm on a 27" screen.
+    pub fn push_zone(&self) -> u64 {
+        self.root.get("pushZone").and_then(Value::as_u64).unwrap_or(6).min(30)
+    }
+
     pub fn answer_height(&self) -> u64 {
         self.root.get("answerHeight").and_then(Value::as_u64).unwrap_or(0).min(4000)
     }
