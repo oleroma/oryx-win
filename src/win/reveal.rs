@@ -169,6 +169,17 @@ fn current_max_height(hwnd: HWND) -> f32 {
     }
 }
 
+/// Whether the cursor is on another monitor than the window.
+pub fn cursor_on_other_monitor(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return false;
+        }
+        MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    }
+}
+
 /// Where the window is on its monitor, in DIPs from the work area's top: its top, the cursor,
 /// and the work area's height.
 #[derive(Clone, Copy, Debug)]

@@ -93,6 +93,15 @@ impl Config {
     }
 
     /// Names under the deck's icons. On unless turned off.
+    /// Whether the launcher stays open when another window is clicked: "" closes it,
+    /// "display" keeps it when the click is on another display, "always" keeps it until Esc.
+    pub fn stay_open(&self) -> &str {
+        match self.root.get("stayOpen").and_then(Value::as_str) {
+            Some(mode @ ("display" | "always")) => mode,
+            _ => "",
+        }
+    }
+
     pub fn deck_labels(&self) -> bool {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }

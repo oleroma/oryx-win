@@ -323,9 +323,18 @@ impl Launcher {
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
             }),
-            // Clicking anywhere else hides it.
+            // Clicking anywhere else hides it, unless the settings keep it open: always (Esc
+            // closes it), or when the click is on another display.
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    return;
+                }
+                let keep = match Store::get(cx).config.stay_open() {
+                    "always" => true,
+                    "display" => reveal::cursor_on_other_monitor(this.hwnd()),
+                    _ => false,
+                };
+                if !keep {
                     this.hide(window, cx);
                 }
             }),

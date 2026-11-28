@@ -1448,8 +1448,24 @@ impl SettingsWindow {
             "Dragging the handle under the answer this near the screen's bottom also moves the whole launcher up, \
              so the answer can grow up to the top of the screen. It's back in its place the next time it opens.",
         );
+        let stay = SettingItem::new(
+            "When you click elsewhere",
+            SettingField::dropdown(
+                options([
+                    ("", "The launcher closes"),
+                    ("display", "It stays open if the click is on another display"),
+                    ("always", "It stays open until Esc"),
+                ]),
+                |cx: &App| Store::get(cx).config.stay_open().to_string().into(),
+                |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("stayOpen", &value)),
+            ),
+        )
+        .description(
+            "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
+             Esc, or opening something from it, closes it.",
+        );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels]))
+            .group(SettingGroup::new().items([theme, labels, stay]))
             .group(SettingGroup::new().title("Answer popup").items([popup, push]))
             .group(self.glow_group())
     }
