@@ -1412,9 +1412,31 @@ impl SettingsWindow {
             Config::page_popup,
             "pagePopup",
         );
+        let push = SettingItem::new(
+            "Push the launcher up",
+            SettingField::dropdown(
+                options([
+                    ("0", "Never"),
+                    ("3", "3% from the bottom"),
+                    ("6", "6% from the bottom (about 2 cm on 27\")"),
+                    ("10", "10% from the bottom"),
+                    ("15", "15% from the bottom"),
+                ]),
+                |cx: &App| Store::get(cx).config.push_zone().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    if let Ok(value) = value.parse() {
+                        save(cx, |config| config.set_number("pushZone", value));
+                    }
+                },
+            ),
+        )
+        .description(
+            "Dragging the handle under the answer this near the screen's bottom also moves the whole launcher up, \
+             so the answer can grow up to the top of the screen. It's back in its place the next time it opens.",
+        );
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels]))
-            .group(SettingGroup::new().title("Answer popup").items([popup]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, push]))
             .group(self.glow_group())
     }
 

@@ -443,6 +443,12 @@ impl Config {
     }
 
     /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
+    /// How near the screen's bottom, in percent of the screen's height, dragging the answer's
+    /// handle starts pushing the whole launcher up; 0 never does. About 2 cm on a 27" screen.
+    pub fn push_zone(&self) -> u64 {
+        self.root.get("pushZone").and_then(Value::as_u64).unwrap_or(6).min(30)
+    }
+
     pub fn answer_height(&self) -> u64 {
         self.root.get("answerHeight").and_then(Value::as_u64).unwrap_or(0).min(4000)
     }

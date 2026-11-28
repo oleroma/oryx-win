@@ -205,8 +205,8 @@ pub struct Launcher {
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
-    /// A drag of the answer's handle: where it started and the height then.
-    resizing: Option<(f32, f32)>,
+    /// A drag of the answer's handle.
+    resizing: Option<Drag>,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
@@ -417,6 +417,26 @@ impl Launcher {
         let answer = self.answer_height();
         let gap = if answer > 0.0 { ANSWER_GAP + answer } else { 0.0 };
         (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
+    }
+
+    /// Follows a drag of the answer's handle: the answer's bottom stays under the cursor, down to
+    /// the screen's bottom. Within the push zone near the bottom (Settings → Look), the whole
+    /// launcher also moves up, growing the answer, until it reaches the top of the screen as the
+    /// cursor reaches the bottom. It goes back to its place the next time it opens.
+    fn drag_answer(&mut self, drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+        let into = spot.cursor - (spot.work_height - zone);
+        let lift = if zone > 0.0 && into > 0.0 { (into / zone).min(1.0) * drag.top.max(0.0) } else { 0.0 };
+        let top = drag.top - lift;
+        self.max_height = if lift > 0.0 { (spot.work_height - top).max(drag.max_height) } else { drag.max_height };
+        self.answer_size = (drag.height + spot.cursor - drag.from + lift).max(ANSWER_MIN);
+        if (top - spot.top).abs() > 0.5 {
+            reveal::set_top_and_height(self.hwnd(), top, self.desired_height());
+        } else {
+            self.fit(window);
+        }
+        cx.notify();
     }
 
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
@@ -2347,13 +2367,11 @@ impl Render for Launcher {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                let Some((from, height)) = this.resizing else { return };
+                let Some(drag) = this.resizing else { return };
                 if event.pressed_button != Some(MouseButton::Left) {
                     return this.end_resize(cx);
                 }
-                this.answer_size = (height + f32::from(event.position.y) - from).max(ANSWER_MIN);
-                this.fit(window);
-                cx.notify();
+                this.drag_answer(drag, window, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
             .children(answer_after_text)
@@ -2458,9 +2476,13 @@ impl Render for Launcher {
                                 Store::update_config(cx, |config| config.set_number("answerHeight", 0));
                                 this.fit(window);
                                 cx.notify();
-                            } else {
-                                let height = this.answer_height() - HANDLE_HEIGHT;
-                                this.resizing = Some((f32::from(event.position.y), height));
+                            } else if let Some(spot) = reveal::spot(this.hwnd()) {
+                                this.resizing = Some(Drag {
+                                    from: spot.cursor,
+                                    height: this.answer_height() - HANDLE_HEIGHT,
+                                    top: spot.top,
+                                    max_height: this.max_height,
+                                });
                             }
                         }),
                     )
@@ -2745,6 +2767,16 @@ fn render_image(icon: IconPixels) -> Arc<RenderImage> {
 /// The exchange rates when currency conversion is on and they have been fetched.
 fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::Rates>> {
     if config.currency_conversion() { rates::current() } else { None }
+}
+
+/// A drag of the answer's handle, in DIPs from the top of the screen's work area: where the
+/// cursor started, the answer's height then, the window's top, and its height limit.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    from: f32,
+    height: f32,
+    top: f32,
+    max_height: f32,
 }
 
 fn hwnd_of(window: &Window) -> isize {

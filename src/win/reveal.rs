@@ -16,9 +16,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, ShowWindowAsync,
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 
@@ -166,6 +166,61 @@ fn current_max_height(hwnd: HWND) -> f32 {
         }
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         (info.rcWork.bottom - info.rcWork.top) as f32 * MAX_HEIGHT / scale
+    }
+}
+
+/// Where the window is on its monitor, in DIPs from the work area's top: its top, the cursor,
+/// and the work area's height.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    pub top: f32,
+    pub cursor: f32,
+    pub work_height: f32,
+}
+
+pub fn spot(hwnd: HWND) -> Option<Spot> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window).ok()?;
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor).ok()?;
+        let work = info.rcWork;
+        Some(Spot {
+            top: (window.top - work.top) as f32 / scale,
+            cursor: (cursor.y - work.top) as f32 / scale,
+            work_height: (work.bottom - work.top) as f32 / scale,
+        })
+    }
+}
+
+/// Moves the window's top to `top` DIPs from its work area's top and makes it `height` DIPs
+/// tall, in one step, so its bottom doesn't jump.
+pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let y = info.rcWork.top + (top * scale).round() as i32;
+        let h = (height * scale).round() as i32;
+        _ = SetWindowPos(
+            hwnd,
+            None,
+            window.left,
+            y,
+            window.right - window.left,
+            h,
+            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
     }
 }
 
