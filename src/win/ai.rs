@@ -517,7 +517,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup, bare: bool) -> R
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
     let host = if endpoint.host == "localhost" { "127.0.0.1" } else { endpoint.host.as_str() };
     log::info!("ai: starting {} on port {}, models in {}", exe.display(), endpoint.port, setup.models_dir.display());
-    let presets = if bare { ai::presets(&[], &[], None) } else { setup.keep.presets(exe) };
+    let presets = if bare { ai::presets(&[], &[], None, &[]) } else { setup.keep.presets(exe) };
     std::fs::write(presets_file(), &presets).map_err(|e| format!("couldn't write the model presets: {e}"))?;
     let child = Command::new(exe)
         .args(["--host", host, "--port", &endpoint.port.to_string()])
