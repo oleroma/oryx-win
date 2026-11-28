@@ -100,6 +100,36 @@ impl Config {
         mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
     }
 
+    /// Which display the launcher opens on: the one with the cursor (""), the "main" one, or
+    /// the one with the "window" in use.
+    pub fn show_on(&self) -> &str {
+        let on = self.root.get("showOn").and_then(Value::as_str);
+        on.filter(|on| matches!(*on, "main" | "window")).unwrap_or_default()
+    }
+
+    /// Whether dragging the answer's handle sideways moves the launcher.
+    pub fn side_drag(&self) -> bool {
+        self.root.get("sideDrag").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether shaking the launcher left and right while dragging puts it back in the middle.
+    pub fn shake_centers(&self) -> bool {
+        self.root.get("shakeCenters").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How far the launcher was dragged sideways from the middle of its display, in DIPs.
+    pub fn side_shift(&self) -> f32 {
+        self.root.get("sideShift").and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
+    }
+
+    pub fn set_side_shift(&mut self, shift: f32) {
+        if shift.abs() < 0.5 {
+            self.root.remove("sideShift");
+        } else {
+            self.root.insert("sideShift".into(), Value::from(i64::from(shift.round() as i32)));
+        }
+    }
+
     pub fn deck_labels(&self) -> bool {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }

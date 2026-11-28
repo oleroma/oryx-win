@@ -10,6 +10,7 @@ mod command;
 mod file_icon;
 mod gpu_load;
 mod handoff;
+mod hold;
 mod http;
 mod instance;
 mod kiwix;
@@ -175,8 +176,15 @@ pub fn run() {
                         }
                         ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
                             let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
-                            let height = cx.update(|cx| launcher.read(cx).desired_height());
-                            let shown = reveal::begin_show(hwnd, height, heard, by);
+                            let (height, at) = cx.update(|cx| {
+                                let config = &Store::get(cx).config;
+                                let at = reveal::Place {
+                                    on: reveal::Screen::named(config.show_on()),
+                                    shift: if config.side_drag() { config.side_shift() } else { 0.0 },
+                                };
+                                (launcher.read(cx).desired_height(), at)
+                            });
+                            let shown = reveal::begin_show(hwnd, height, at, heard, by);
                             app.rescan_if_stale();
                             shown
                         }

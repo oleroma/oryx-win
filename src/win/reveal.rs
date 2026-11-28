@@ -6,7 +6,8 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -142,12 +143,59 @@ pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-/// The monitor under the cursor: its work area in physical pixels and its scale factor.
-fn monitor_under_cursor() -> Option<(RECT, f32, u32)> {
+/// Which display the launcher opens on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    /// The one with the cursor.
+    Cursor,
+    /// Windows' main display.
+    Main,
+    /// The one with the window in use.
+    Window,
+}
+
+impl Screen {
+    /// From the setting's text.
+    pub fn named(name: &str) -> Self {
+        match name {
+            "main" => Self::Main,
+            "window" => Self::Window,
+            _ => Self::Cursor,
+        }
+    }
+}
+
+/// Where the launcher opens: on which display, and how far sideways from its middle, in DIPs.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub on: Screen,
+    pub shift: f32,
+}
+
+fn monitor_at_cursor() -> Option<HMONITOR> {
+    let mut cursor = POINT::default();
     unsafe {
-        let mut cursor = POINT::default();
         GetCursorPos(&mut cursor).ok()?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        Some(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+/// The display to open on: its work area in physical pixels and its scale factor.
+fn monitor_for(on: Screen) -> Option<(RECT, f32, u32)> {
+    unsafe {
+        let monitor = match on {
+            Screen::Cursor => monitor_at_cursor()?,
+            Screen::Main => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            Screen::Window => {
+                let front = GetForegroundWindow();
+                // The desktop is on every display, so it says nothing: the cursor decides.
+                if front.is_invalid() || matches!(class_name(front).as_str(), "Progman" | "WorkerW") {
+                    monitor_at_cursor()?
+                } else {
+                    MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST)
+                }
+            }
+        };
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(monitor, &mut info).ok().ok()?;
         let (mut dpi_x, mut dpi_y) = (96, 96);
@@ -180,15 +228,28 @@ pub fn cursor_on_other_monitor(hwnd: HWND) -> bool {
     }
 }
 
-/// Where the window is on its monitor, in DIPs from the work area's top: its top, the cursor,
-/// and the work area's height.
+/// Where the window is on its monitor, in DIPs from the work area's top left corner: its top
+/// and left, its width, the cursor, and the work area's size.
 #[derive(Clone, Copy, Debug)]
 pub struct Spot {
     pub top: f32,
+    pub left: f32,
+    pub width: f32,
     pub cursor: f32,
+    pub cursor_x: f32,
     pub work_height: f32,
+    pub work_width: f32,
     /// Physical pixels per DIP.
     pub scale: f32,
+    /// The work area's top on the whole screen, in physical pixels.
+    pub origin: i32,
+}
+
+impl Spot {
+    /// The window's left when it's in the middle of its display.
+    pub fn middle(&self) -> f32 {
+        (self.work_width - self.width) / 2.0
+    }
 }
 
 /// Whether the main mouse button is held now, wherever the cursor is.
@@ -232,16 +293,21 @@ pub fn spot(hwnd: HWND) -> Option<Spot> {
         let work = info.rcWork;
         Some(Spot {
             top: (window.top - work.top) as f32 / scale,
+            left: (window.left - work.left) as f32 / scale,
+            width: (window.right - window.left) as f32 / scale,
             cursor: (cursor.y - work.top) as f32 / scale,
+            cursor_x: (cursor.x - work.left) as f32 / scale,
             work_height: (work.bottom - work.top) as f32 / scale,
+            work_width: (work.right - work.left) as f32 / scale,
             scale,
+            origin: work.top,
         })
     }
 }
 
-/// Moves the window's top to `top` DIPs from its work area's top and makes it `height` DIPs
-/// tall, in one step, so its bottom doesn't jump.
-pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
+/// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
+/// `height` DIPs tall, in one step, so its bottom doesn't jump.
+pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -250,12 +316,13 @@ pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
             return;
         }
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let x = info.rcWork.left + (left * scale).round() as i32;
         let y = info.rcWork.top + (top * scale).round() as i32;
         let h = (height * scale).round() as i32;
         _ = SetWindowPos(
             hwnd,
             None,
-            window.left,
+            x,
             y,
             window.right - window.left,
             h,
@@ -264,10 +331,10 @@ pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
     }
 }
 
-/// Places the window on the monitor under the cursor, `height` DIPs tall, and shows it without
-/// activating it. Returns the height limit for that monitor, in DIPs.
-pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
-    let Some((work, scale, dpi)) = monitor_under_cursor() else {
+/// Places the window on its display, `height` DIPs tall, and shows it without activating it.
+/// Returns the height limit for that display, in DIPs.
+pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
+    let Some((work, scale, dpi)) = monitor_for(at.on) else {
         unsafe { _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA) };
         return 600.0;
     };
@@ -276,7 +343,10 @@ pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
     let max_height = work_h * MAX_HEIGHT / scale;
     let w = ((WIDTH + MARGIN * 2.0) * scale).round().min(work_w) as i32;
     let h = (height.min(max_height) * scale).round() as i32;
-    let x = work.left + ((work_w - w as f32) / 2.0).round() as i32;
+    // In the middle, or as far from it as it was dragged, as far as this display has room.
+    let width = w as f32 / scale;
+    let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, MARGIN);
+    let x = work.left + (left * scale).round() as i32;
     let y = work.top + (work_h * TOP - MARGIN_TOP * scale).round() as i32;
     unsafe {
         // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
@@ -349,11 +419,11 @@ pub struct Shown {
 
 /// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
 /// update, because Windows delivers the resulting messages to GPUI's window synchronously.
-pub fn begin_show(hwnd: HWND, height: f32, heard: Instant, by: &'static str) -> Shown {
+pub fn begin_show(hwnd: HWND, height: f32, at: Place, heard: Instant, by: &'static str) -> Shown {
     let cloaked = !is_visible(hwnd);
     let max_height = if cloaked {
         set_cloaked(hwnd, true);
-        place_and_show(hwnd, height)
+        place_and_show(hwnd, height, at)
     } else {
         current_max_height(hwnd)
     };

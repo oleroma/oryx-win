@@ -4,7 +4,7 @@ use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
 use super::{ai, answer_window, answers, command, kiwix, rates, suggest, timers};
-use super::{launch, reveal};
+use super::{hold, launch, reveal};
 use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
@@ -439,13 +439,15 @@ impl Launcher {
     /// cursor stop, and the same mouse movement lifts the whole launcher instead, growing the
     /// answer upward, until the panel's top is as near the screen's top as the line is to its
     /// bottom. Moving back up lowers it again first. It's back in its place the next time it opens.
+    ///
+    /// Sideways the launcher follows the mouse and stays where it's left; a quick shake puts it
+    /// back in the middle.
     fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
-        if (spot.cursor - drag.last).abs() < 0.01 {
-            return;
-        }
-        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-        // On a whole pixel, so putting the cursor back there doesn't add up to a drift.
+        let config = &Store::get(cx).config;
+        let zone = spot.work_height * config.push_zone() as f32 / 100.0;
+        let (slides, shakes) = (config.side_drag(), config.shake_centers());
+        // On a whole pixel, where the cursor can stay.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
         // on from there either.
         let room = (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
@@ -456,25 +458,51 @@ impl Launcher {
         let limit = (limit * spot.scale).round() / spot.scale;
         // A drag that starts with the launcher lifted starts on the line: moving up lowers it.
         let limit = if drag.lift_from > 0.0 { drag.from } else { limit };
-        let push = if zone > 0.0 {
-            // The panel's top is MARGIN_TOP below the window's.
-            let max_lift = drag.top + reveal::MARGIN_TOP - zone;
-            oryx_win::drag::push(spot.cursor, limit, drag.lift, max_lift)
-        } else {
-            oryx_win::drag::Push { lift: 0.0, cursor: spot.cursor, pin: false }
-        };
-        if push.pin && (push.cursor - spot.cursor).abs() > 0.01 {
-            reveal::set_cursor_y(self.hwnd(), push.cursor);
+        // The panel's top is MARGIN_TOP below the window's.
+        let max_lift = (drag.top + reveal::MARGIN_TOP - zone).max(0.0);
+        let pushes = zone > 0.0;
+        let line = pushes.then(|| spot.origin + (limit * spot.scale).round() as i32);
+        hold::set_line(line, (max_lift * spot.scale).round() as i32);
+        // Where the mouse would be if the line didn't stop the cursor.
+        let pointer = if pushes { spot.cursor + hold::past() as f32 / spot.scale } else { spot.cursor };
+        if (pointer - drag.last).abs() < 0.01 && (spot.cursor_x - drag.last_x).abs() < 0.01 {
+            return;
         }
-        drag.lift = push.lift;
-        drag.last = push.cursor;
+        let push = if pushes {
+            oryx_win::drag::push(pointer, limit, max_lift)
+        } else {
+            oryx_win::drag::Push { lift: 0.0, cursor: pointer }
+        };
+        if pushes && !hold::on() {
+            // Nothing holds the cursor on the line, so it's put back there.
+            hold::set_past((push.lift * spot.scale).round() as i32);
+            if (spot.cursor - push.cursor).abs() > 0.01 {
+                reveal::set_cursor_y(self.hwnd(), push.cursor);
+            }
+        }
+        let mut left = spot.left;
+        if slides && !drag.centered {
+            let now = drag.began.elapsed().as_millis() as u64;
+            if shakes && drag.shake.moved(spot.cursor_x, now) {
+                // Back in the middle, where it stays until the button is let go.
+                drag.centered = true;
+                left = spot.middle();
+            } else {
+                let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
+                left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::MARGIN);
+            }
+        }
+        drag.last = pointer;
+        drag.last_x = spot.cursor_x;
         self.resizing = Some(drag);
         let top = drag.top - push.lift;
         self.max_height = drag.max_height + push.lift;
         self.lift = push.lift;
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
-        if (top - spot.top).abs() > 0.01 {
-            reveal::set_top_and_height(self.hwnd(), top, self.desired_height());
+        // Less than a pixel is nothing to move for.
+        let pixel = 0.5 / spot.scale;
+        if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
+            reveal::set_spot(self.hwnd(), left, top, self.desired_height());
         } else {
             self.fit(window);
         }
@@ -507,9 +535,17 @@ impl Launcher {
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
     fn end_resize(&mut self, cx: &mut Context<Self>) {
         if self.resizing.take().is_some() {
+            hold::stop();
             let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
             self.answer_size = height as f32;
-            Store::update_config(cx, |config| config.set_number("answerHeight", height));
+            // Where it was dragged sideways is where it opens next.
+            let shift = reveal::spot(self.hwnd()).map(|spot| spot.left - spot.middle());
+            Store::update_config(cx, |config| {
+                config.set_number("answerHeight", height);
+                if let Some(shift) = shift.filter(|_| config.side_drag()) {
+                    config.set_side_shift(shift);
+                }
+            });
         }
     }
 
@@ -1912,7 +1948,9 @@ impl Launcher {
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
         self.lift = 0.0;
-        self.resizing = None;
+        if self.resizing.take().is_some() {
+            hold::stop();
+        }
         self.answer_size = Store::get(cx).config.answer_height() as f32;
         self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
@@ -2524,30 +2562,47 @@ impl Render for Launcher {
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             if event.click_count >= 2 {
-                                this.resizing = None;
+                                if this.resizing.take().is_some() {
+                                    hold::stop();
+                                }
                                 this.answer_size = 0.0;
-                                Store::update_config(cx, |config| config.set_number("answerHeight", 0));
-                                // Back down to its place too, if dragging lifted it.
+                                Store::update_config(cx, |config| {
+                                    config.set_number("answerHeight", 0);
+                                    config.set_side_shift(0.0);
+                                });
+                                // Back to its place too, if dragging lifted or moved it.
                                 let lift = std::mem::take(&mut this.lift);
-                                if lift > 0.0
-                                    && let Some(spot) = reveal::spot(this.hwnd())
-                                {
-                                    this.max_height -= lift;
-                                    reveal::set_top_and_height(this.hwnd(), spot.top + lift, this.desired_height());
+                                this.max_height -= lift;
+                                if let Some(spot) = reveal::spot(this.hwnd()) {
+                                    reveal::set_spot(
+                                        this.hwnd(),
+                                        spot.middle(),
+                                        spot.top + lift,
+                                        this.desired_height(),
+                                    );
                                 } else {
                                     this.fit(window);
                                 }
                                 cx.notify();
                             } else if let Some(spot) = reveal::spot(this.hwnd()) {
-                                this.resizing = Some(Drag {
+                                let drag = Drag {
                                     from: spot.cursor,
                                     height: this.answer_height() - HANDLE_HEIGHT,
                                     top: spot.top + this.lift,
                                     max_height: this.max_height - this.lift,
-                                    lift: this.lift,
                                     lift_from: this.lift,
-                                    last: spot.cursor,
-                                });
+                                    // Not where the cursor is, so the first look sets the line.
+                                    last: f32::MIN,
+                                    from_x: spot.cursor_x,
+                                    left: spot.left,
+                                    last_x: spot.cursor_x,
+                                    shake: oryx_win::drag::Shake::from(spot.cursor_x),
+                                    centered: false,
+                                    began: std::time::Instant::now(),
+                                };
+                                hold::start((this.lift * spot.scale).round() as i32);
+                                this.resizing = Some(drag);
+                                this.drag_answer(drag, window, cx);
                                 this.follow_drag(window, cx);
                             }
                         }),
@@ -2835,20 +2890,32 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
     if config.currency_conversion() { rates::current() } else { None }
 }
 
-/// A drag of the answer's handle, in DIPs from the top of the screen's work area: where the
-/// cursor started, the answer's height then, the window's top and height limit in its own
-/// place (not lifted), and how far the launcher is lifted above it.
+/// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
+/// DIPs, so a drag meant up or down doesn't nudge it.
+const SIDE_SLACK: f32 = 16.0;
+
+/// A drag of the answer's handle, in DIPs from the top left of the screen's work area: where
+/// the cursor started, the answer's height then, and the window's top and height limit in its
+/// own place (not lifted).
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     from: f32,
     height: f32,
     top: f32,
     max_height: f32,
-    lift: f32,
     /// How far it was lifted when the drag started.
     lift_from: f32,
-    /// Where the cursor was when the drag was last followed.
+    /// Where the mouse was when the drag was last followed: down, counting what it moved past
+    /// the line that stops the cursor, and sideways.
     last: f32,
+    last_x: f32,
+    /// Where the cursor and the window's left started sideways.
+    from_x: f32,
+    left: f32,
+    /// Watches for a shake, which puts the launcher back in the middle for the rest of the drag.
+    shake: oryx_win::drag::Shake,
+    centered: bool,
+    began: std::time::Instant,
 }
 
 fn hwnd_of(window: &Window) -> isize {

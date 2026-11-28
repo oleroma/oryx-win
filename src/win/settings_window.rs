@@ -1465,9 +1465,35 @@ impl SettingsWindow {
             "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
              Esc, or opening something from it, closes it.",
         );
+        let show_on = SettingItem::new(
+            "Show the launcher on",
+            SettingField::dropdown(
+                options([
+                    ("", "The display with the cursor"),
+                    ("window", "The display with the window in use"),
+                    ("main", "The main display"),
+                ]),
+                |cx: &App| Store::get(cx).config.show_on().to_string().into(),
+                |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("showOn", &value)),
+            ),
+        )
+        .description("With the desktop in front and no window in use, the cursor decides.");
+        let side = switch(
+            "Drag the launcher sideways",
+            "Dragging the handle under the answer left or right moves the launcher, and it opens there from then on. \
+             Double-click the handle to put it back in the middle.",
+            Config::side_drag,
+            "sideDrag",
+        );
+        let shake = switch(
+            "Shake to center",
+            "While dragging, a quick shake left and right puts the launcher back in the middle.",
+            Config::shake_centers,
+            "shakeCenters",
+        );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, stay]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, push]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, push, side, shake]))
             .group(self.glow_group())
     }
 
