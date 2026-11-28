@@ -59,24 +59,27 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// What a match needs to show: below this, the meaning is too far off. EmbeddingGemma puts
-/// a short query and a fitting name at about 0.35 to 0.6, and unrelated ones lower.
-pub const SHOW_FROM: f32 = 0.3;
+/// What a match needs at least: below this, the meaning is too far off.
+pub const SHOW_FROM: f32 = 0.2;
+/// How far a match must stand out from all the rest, in standard deviations: how alike two
+/// texts come out depends on the model and the texts, so a match is one far above the others.
+pub const STANDS_OUT: f32 = 3.0;
 /// How far below the best match others may be and still show.
-pub const NEAR_BEST: f32 = 0.08;
+pub const NEAR_BEST: f32 = 0.05;
 
-/// The best `count` of `items` for the query vector, with how alike they are, best first,
-/// leaving out those below `SHOW_FROM`.
+/// The best `count` of `items` for the query vector, with how alike they are, best first:
+/// those that stand out from the rest (see `STANDS_OUT`), above `SHOW_FROM`.
 pub fn nearest<'a, K: Copy>(
     query: &[f32],
     items: impl IntoIterator<Item = (K, &'a [f32])>,
     count: usize,
 ) -> Vec<(K, f32)> {
-    let mut found: Vec<(K, f32)> = items
-        .into_iter()
-        .map(|(key, vector)| (key, similarity(query, vector)))
-        .filter(|(_, score)| *score >= SHOW_FROM)
-        .collect();
+    let all: Vec<(K, f32)> = items.into_iter().map(|(key, vector)| (key, similarity(query, vector))).collect();
+    let n = all.len().max(1) as f32;
+    let mean = all.iter().map(|f| f.1).sum::<f32>() / n;
+    let spread = (all.iter().map(|f| (f.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
+    let bar = SHOW_FROM.max(mean + STANDS_OUT * spread);
+    let mut found: Vec<(K, f32)> = all.into_iter().filter(|(_, score)| *score >= bar).collect();
     found.sort_by(|a, b| b.1.total_cmp(&a.1));
     if let Some(best) = found.first().map(|f| f.1) {
         found.retain(|f| f.1 >= best - NEAR_BEST);
@@ -140,13 +143,18 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_nearest() {
-        let query = [1.0, 0.0];
-        let (a, b, c, d) = ([0.9f32, 0.436], [0.0f32, 1.0], [0.85f32, 0.527], [0.6f32, 0.8]);
-        let found = nearest(&query, [(0, &a[..]), (1, &b[..]), (2, &c[..]), (3, &d[..])], 5);
-        // b is too far off, and d too far below the best.
-        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [0, 2]);
-        assert_eq!(nearest(&query, [(0, &a[..]), (2, &c[..])], 1).len(), 1);
+    fn finds_what_stands_out() {
+        let query = [1.0f32, 0.0];
+        let unit = |x: f32| [x, (1.0 - x * x).sqrt()];
+        // Forty things at about 0.1 alike, and two at 0.3 and 0.28.
+        let mut items: Vec<[f32; 2]> = (0..40).map(|i| unit(0.08 + (i % 5) as f32 * 0.01)).collect();
+        items.push(unit(0.3));
+        items.push(unit(0.28));
+        let found = nearest(&query, items.iter().enumerate().map(|(i, v)| (i, &v[..])), 5);
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [40, 41]);
+        // Nothing stands out: nothing found.
+        let flat: Vec<[f32; 2]> = (0..40).map(|i| unit(0.2 + (i % 5) as f32 * 0.02)).collect();
+        assert!(nearest(&query, flat.iter().enumerate().map(|(i, v)| (i, &v[..])), 5).is_empty());
     }
 
     #[test]

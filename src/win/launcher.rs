@@ -1029,8 +1029,15 @@ impl Launcher {
         (0..self.catalog.searchable.len())
             .map(|i| {
                 let name = self.catalog.entry(i).map(|e| e.name.as_str()).unwrap_or_default();
-                let kind = if self.catalog.is_setting(i) { "Windows setting or tool" } else { "App" };
-                oryx_win::meaning::document_text(name, &format!("{kind}: {name}"))
+                let text = if self.catalog.is_setting(i) {
+                    match settings::hints(name) {
+                        "" => format!("Windows setting: {name}"),
+                        hints => format!("Windows setting: {name}. For {hints}."),
+                    }
+                } else {
+                    format!("App: {name}")
+                };
+                oryx_win::meaning::document_text(name, &text)
             })
             .collect()
     }
