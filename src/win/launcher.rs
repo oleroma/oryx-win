@@ -690,7 +690,7 @@ impl Launcher {
             (Some(path), _, _) => decoded(store.file_icons.get(path)?),
             (None, Some(id), _) => {
                 let image = self.icons.get(id)?;
-                icon_tint(image.as_bytes(0)?.chunks_exact(4).map(|p| [p[2], p[1], p[0], p[3]]))
+                icon_tint(image.as_bytes(0)?.as_chunks::<4>().0.iter().map(|p| [p[2], p[1], p[0], p[3]]))
             }
             (None, None, Some(host)) => decoded(self.site_icons.get(host)?),
             _ => None,
