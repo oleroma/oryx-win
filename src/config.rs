@@ -392,7 +392,7 @@ impl Config {
     /// Search by meaning: apps, Settings pages and offline articles found by what's meant, by
     /// a small embedding model. On unless turned off; it works once its model is downloaded.
     pub fn meaning(&self) -> bool {
-        self.root.get("meaning").and_then(Value::as_bool).unwrap_or(true)
+        self.root.get("meaning").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Whether answers as you type wait for text that matches no program. On unless turned off.
