@@ -209,6 +209,9 @@ pub struct Launcher {
     resizing: Option<(f32, f32)>,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
+    /// While Tab or a click moves between items that each show a popup, the popup keeps its
+    /// height until the next one has something to show, so it doesn't close and open again.
+    answer_hold: f32,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
     page: Option<(String, String)>,
@@ -367,6 +370,7 @@ impl Launcher {
             max_height: 600.0,
             resizing: None,
             answer_size: 0.0,
+            answer_hold: 0.0,
             page: None,
             page_task: None,
             page_requests,
@@ -434,10 +438,11 @@ impl Launcher {
                     let sources = if reply.done && sources > 0.0 { 30.0 + sources * 22.0 } else { 0.0 };
                     text_height(text) + sources + 24.0 + STATUS_HEIGHT
                 }
-                Some(_) => return 0.0,
+                Some(_) => 0.0,
                 None => self.card_height(),
             }
         };
+        let natural = natural.max(self.answer_hold);
         if natural <= 0.0 {
             return 0.0;
         }
@@ -649,8 +654,20 @@ impl Launcher {
 
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if chip != self.chip {
-            self.reply = None;
-            self.close_page();
+            // The popup stays when the new item shows one too: its page or answer replaces
+            // what's shown once it comes. Otherwise it closes.
+            let every = Store::get(cx).config.page_popup();
+            let typed = !self.query(cx).is_empty();
+            let next = chip.as_ref().and_then(|id| self.deck.items.iter().find(|item| &item.id == id));
+            let pops = next.is_some_and(|item| item.opens_in_popup(every) || item.kind() == Some(ItemKind::Ask));
+            let shown = self.answer_height();
+            if typed && pops && shown > 0.0 {
+                self.answer_hold = shown - HANDLE_HEIGHT;
+            } else {
+                self.answer_hold = 0.0;
+                self.reply = None;
+                self.close_page();
+            }
         }
         self.chip = chip;
         self.scroll_to_chip();
@@ -1375,6 +1392,11 @@ impl Launcher {
         let stop = Arc::new(AtomicBool::new(false));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         let mut extra = item.template.clone();
+        // The answer takes the popup's place; it keeps its height until the answer comes.
+        if self.page.is_some() {
+            self.answer_hold = self.answer_hold.max(self.answer_height() - HANDLE_HEIGHT);
+            self.close_page();
+        }
         let next_model = ai::ask_model(&item, config).map(|id| ai::short_name(&id));
         if config.ai_pass_answer()
             && let Some((model, text)) = self.answer_so_far(&question)
@@ -1446,6 +1468,7 @@ impl Launcher {
             ai::Event::Sources(passages) => reply.sources = Some(passages),
             ai::Event::Piece(ai_piece) => match ai_piece {
                 oryx_win::ai::Piece::Text(text) => {
+                    self.answer_hold = 0.0;
                     reply.waiting = None;
                     reply.text.push_str(&text);
                     reply.scroll.scroll_to_bottom();
@@ -1456,6 +1479,7 @@ impl Launcher {
                     }
                 }
                 oryx_win::ai::Piece::Error(error) => {
+                    self.answer_hold = 0.0;
                     reply.waiting = None;
                     reply.error = Some(error);
                     reply.done = true;
@@ -1738,6 +1762,7 @@ impl Launcher {
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
         self.answer_size = Store::get(cx).config.answer_height() as f32;
+        self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
             Ok(true) => super::remapper::set(Store::get(cx).config.active_remaps()),
             Ok(false) => {}
@@ -1854,8 +1879,14 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         let typed = typed.unwrap_or_else(|| self.query(cx));
-        // An answer stays under the page and shows again once the page closes.
-        self.close_page();
+        // The page view stays up and loads the new page, so the popup doesn't close and open
+        // again. An offline article's answer stays under it and shows again once it closes;
+        // another item's answer goes.
+        self.page_task = None;
+        self.answer_hold = 0.0;
+        if !local {
+            self.reply = None;
+        }
         self.rows.clear();
         self.answer = None;
         self.status = None;
