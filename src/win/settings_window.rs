@@ -465,7 +465,6 @@ fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
 /// The two models that answer, the popup's and the answer window's, each with the graphics
 /// it runs on.
 fn main_model_items(info: &ai::Info, config: &Config) -> Vec<SettingItem> {
-    use oryx_win::ai::Place;
     let models: Vec<(SharedString, SharedString)> = info
         .models
         .iter()
@@ -597,7 +596,7 @@ fn meaning_items(info: &ai::Info) -> Vec<SettingItem> {
             vec![("igpu".into(), chip.into()), ("gpu".into(), card.into()), ("cpu".into(), "Processor".into())],
             |cx: &App| {
                 match Store::get(cx).config.meaning_place() {
-                    oryx_win::ai::Place::Card => "gpu",
+                    oryx_win::ai::Place::Card | oryx_win::ai::Place::CardOnly => "gpu",
                     oryx_win::ai::Place::Chip => "igpu",
                     oryx_win::ai::Place::Processor => "cpu",
                 }
