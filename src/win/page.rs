@@ -615,6 +615,8 @@ fn swap() {
         round(&back.view, front.bounds);
         if front.visible {
             _ = back.view.set_visible(true);
+            // The keyboard doesn't stay in the page going out of sight.
+            _ = front.view.focus_parent();
             _ = front.view.set_visible(false);
         }
         _ = front.view.load_url("about:blank");

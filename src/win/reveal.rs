@@ -199,6 +199,10 @@ pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
 pub fn bring_to_front(hwnd: HWND) -> bool {
     unsafe {
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            // The keyboard goes to the launcher itself: Windows would give it back to the
+            // child window that had it last, such as the page view, hidden by now, and typing
+            // would only beep.
+            _ = SetFocus(Some(hwnd));
             return true;
         }
         let foreground = GetForegroundWindow();
