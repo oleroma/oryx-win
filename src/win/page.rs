@@ -135,6 +135,9 @@ struct Back {
     finished: bool,
 }
 
+/// Web apps whose search runs inside the app shown, through its own search box.
+const IN_APP: [&str; 2] = ["https://www.youtube.com", "https://music.youtube.com"];
+
 /// How long a page loading behind may take before it's shown anyway, in milliseconds.
 const SWAP_WAIT: u32 = 1500;
 const SWAP_TIMER: usize = 1;
@@ -310,6 +313,29 @@ fn work() {
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
+                // A new search on a heavy web app shown already, like YouTube, runs inside it,
+                // as typing in its own search box would, instead of loading the whole app again.
+                let in_app = !local
+                    && IN_APP.contains(&origin(&url).as_str())
+                    && CURRENT.with(|c| c.borrow().loaded)
+                    && SHOWN.with(|shown| {
+                        shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && origin(&s.url) == origin(&url))
+                    });
+                if in_app {
+                    cancel_behind();
+                    CURRENT.with(|c| c.borrow_mut().send = Some(send.clone()));
+                    SHOWN.with(|shown| {
+                        if let Some(shown) = shown.borrow_mut().as_mut() {
+                            let script = format!(
+                                "if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};"
+                            );
+                            _ = shown.view.evaluate_script(&script);
+                            shown.url = url.clone();
+                        }
+                    });
+                    log::info!("page: searching inside {}", origin(&url));
+                    continue;
+                }
                 // A page shown already, of a website: the new one loads behind it and swaps in
                 // once it's drawn.
                 let front_shown = SHOWN.with(|shown| {
@@ -494,6 +520,38 @@ const SCRIPT: &str = r#"
     root.appendChild(style);
   }
   hideBars();
+  // A new search inside the app shown: its own search box takes the text and searches, so the
+  // app doesn't load again. If the app didn't go to the results, the page loads them itself.
+  window.__oryxInApp = function (url) {
+    try {
+      var to = new URL(url);
+      if (to.origin !== location.origin) return false;
+      var key = to.searchParams.has('search_query') ? 'search_query' : 'q';
+      var q = to.searchParams.get(key);
+      if (q === null) return false;
+      var box = document.querySelector('input[name="search_query"], yt-searchbox input, ' +
+        'ytmusic-search-box input#input, ytmusic-search-box input');
+      if (!box) return false;
+      var setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setValue.call(box, q);
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      if (box.form && box.form.requestSubmit) {
+        box.form.requestSubmit();
+      } else {
+        ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+          box.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        });
+      }
+      window.__oryxInAppLast = url;
+      setTimeout(function () {
+        if (window.__oryxInAppLast !== url) return;
+        if (new URL(location.href).searchParams.get(key) !== q) location.href = url;
+      }, 1500);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
   // Tells Oryx once the page has drawn its first content, so a page loading out of sight
   // shows as soon as there's something to see.
   if (location.protocol !== 'about:') {
