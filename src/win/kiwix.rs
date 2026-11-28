@@ -225,15 +225,12 @@ fn ensure_server(files: &[String]) -> Result<Endpoint, String> {
 /// pages that use a word, such as "WW2" in small articles, while the title "WW2" leads to World
 /// War II. Each comes with its page's title and first paragraph, read through redirects.
 fn title_hits(endpoint: &Endpoint, book: &str, question: &str) -> Vec<kiwix::Hit> {
-    let words = kiwix::key_words(question);
-    let mut terms = vec![question.trim().to_string()];
-    terms.extend(words.iter().filter(|w| w.chars().count() >= 2).take(4).cloned());
     let mut found: Vec<kiwix::Hit> = Vec::new();
-    for term in terms {
+    for term in kiwix::title_terms(question) {
         let Ok(json) = http::get(endpoint, &kiwix::suggest_path(book, &term, 2), SLOW, 1 << 20) else { continue };
         for hit in kiwix::parse_suggest(&String::from_utf8_lossy(&json)) {
-            // Only titles that are the term itself or begin with it, not every title it starts.
-            if !hit.title.to_lowercase().starts_with(&term.to_lowercase()) || found.iter().any(|h| h.path == hit.path) {
+            // Only the title that is the term itself, not every title it starts.
+            if !hit.title.eq_ignore_ascii_case(term.trim()) || found.iter().any(|h| h.path == hit.path) {
                 continue;
             }
             found.push(hit);

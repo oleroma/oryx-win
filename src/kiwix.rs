@@ -357,7 +357,8 @@ pub fn raw_path(book: &str, article: &str) -> String {
 /// Articles whose titles start like `term`, `count` of them: catches what a full-text search
 /// misses, such as "WW2", which leads to World War II.
 pub fn suggest_path(book: &str, term: &str, count: usize) -> String {
-    format!("/suggest?books.name={}&term={}&count={count}", encode(book), encode(term))
+    // kiwix-serve's suggestions take the book by `content`, not `books.name`.
+    format!("/suggest?content={}&term={}&count={count}", encode(book), encode(term))
 }
 
 /// The articles of a title suggestion answer, without the "containing …" search it ends with.
@@ -379,6 +380,22 @@ pub fn parse_suggest(json: &str) -> Vec<Hit> {
             })
         })
         .collect()
+}
+
+/// The terms worth looking up as article titles: the whole question, and its words that look
+/// like names or abbreviations (with a capital or a digit, such as "WW2" or "Rome"), not plain
+/// words such as "dates", whose titles are about something else.
+pub fn title_terms(question: &str) -> Vec<String> {
+    let mut terms = vec![question.trim().to_string()];
+    for word in question.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2) {
+        let lower = word.to_lowercase();
+        let named = word.chars().any(|c| c.is_ascii_digit() || c.is_uppercase());
+        if named && !STOP.contains(&lower.as_str()) && !terms.iter().any(|t| t.to_lowercase() == lower) {
+            terms.push(word.to_string());
+        }
+    }
+    terms.truncate(5);
+    terms
 }
 
 /// A search hit: the article's title and its path in the book.
@@ -639,6 +656,13 @@ mod tests {
 </feed>"#;
 
     #[test]
+    fn looks_up_names_as_titles() {
+        assert_eq!(title_terms(" ww2 dates "), ["ww2 dates", "ww2"]);
+        assert_eq!(title_terms("when did Rome fall"), ["when did Rome fall", "Rome"]);
+        assert_eq!(title_terms("I like it"), ["I like it"]);
+    }
+
+    #[test]
     fn reads_title_suggestions() {
         let json = r#"[{"value":"WW2","label":"<b>WW2</b>","kind":"path","path":"WW2"},
             {"value":"ww2 ","label":"containing 'ww2'...","kind":"pattern"}]"#;
@@ -646,7 +670,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].title.as_str(), hits[0].path.as_str()), ("WW2", "WW2"));
         assert!(parse_suggest("not json").is_empty());
-        assert_eq!(suggest_path("wikipedia_en", "ww 2", 3), "/suggest?books.name=wikipedia_en&term=ww+2&count=3");
+        assert_eq!(suggest_path("wikipedia_en", "ww 2", 3), "/suggest?content=wikipedia_en&term=ww+2&count=3");
     }
 
     #[test]
