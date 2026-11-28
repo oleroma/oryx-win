@@ -98,6 +98,8 @@ enum Ask {
     FocusParent,
     /// The page loading behind has loaded, or took too long: show it.
     Swap,
+    /// Draw the glow's latest light over the page.
+    Glow,
 }
 
 struct Shown {
@@ -151,6 +153,8 @@ thread_local! {
     /// The id of the view in front, whose page the launcher hears from.
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
+    /// The glow's light last drawn over the page, so the same frame isn't sent twice.
+    static GLOW: RefCell<(String, f32)> = RefCell::new((String::from("none"), 0.0));
 }
 
 fn is_front(id: u32) -> bool {
@@ -197,6 +201,18 @@ pub fn focus_launcher() {
     ask(Ask::FocusParent);
 }
 
+/// Draws the glow's light, a CSS `box-shadow` value, inside the page's edge, over the page,
+/// where GPUI can't draw: the same light the launcher draws inside its panels. `radius` is the
+/// page's corners, in DIPs, which are the page's own CSS pixels.
+pub fn glow(css: String, radius: f32) {
+    let now = (css, radius);
+    if GLOW.with(|g| *g.borrow() == now) {
+        return;
+    }
+    GLOW.with(|g| *g.borrow_mut() = now);
+    ask(Ask::Glow);
+}
+
 /// Closes the page, giving the keyboard back to the launcher.
 pub fn close() {
     ask(Ask::Close);
@@ -208,6 +224,9 @@ fn ask(what: Ask) {
         // Only the latest place counts.
         if let Ask::Place(_) = what {
             asks.retain(|a| !matches!(a, Ask::Place(_)));
+        }
+        if let Ask::Glow = what {
+            asks.retain(|a| !matches!(a, Ask::Glow));
         }
         asks.push_back(what);
     });
@@ -378,7 +397,11 @@ fn work() {
                 cancel_behind();
                 hide();
             }
-            Ask::Swap => swap(),
+            Ask::Swap => {
+                swap();
+                draw_glow();
+            }
+            Ask::Glow => draw_glow(),
             Ask::FocusParent => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow().as_ref() {
                     _ = shown.view.focus_parent();
@@ -388,11 +411,23 @@ fn work() {
     }
 }
 
+/// Draws the latest glow over the page shown.
+fn draw_glow() {
+    let (css, radius) = GLOW.with(|g| g.borrow().clone());
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow().as_ref() {
+            let script = format!("window.__oryxGlow && window.__oryxGlow({css:?}, {radius:.1})");
+            _ = shown.view.evaluate_script(&script);
+        }
+    });
+}
+
 /// Hides the page view and gives the keyboard back. The view stays for next time, but its page
 /// goes, so nothing plays or runs behind; what it loaded stays in the browser's disk cache, so
 /// it shows again quickly.
 fn hide() {
     CURRENT.with(|c| c.borrow_mut().send = None);
+    GLOW.with(|g| g.borrow_mut().0 = String::from("none"));
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow_mut().as_mut()
             && shown.visible
@@ -422,6 +457,22 @@ const SCRIPT: &str = r#"
     root.appendChild(style);
   }
   hideBars();
+  // The popup's glow, shining in from the page's edge over everything on it, taking no clicks.
+  var glow = null;
+  window.__oryxGlow = function (shadow, radius) {
+    var root = document.documentElement;
+    if (!root) return;
+    if (!glow) {
+      glow = document.createElement('div');
+      glow.setAttribute('aria-hidden', 'true');
+      glow.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;' +
+        'margin:0;padding:0;border:0;background:none;';
+    }
+    glow.style.borderRadius = radius + 'px';
+    if (glow.parentNode !== root) root.appendChild(glow);
+    glow.style.boxShadow = shadow;
+    glow.style.display = shadow === 'none' ? 'none' : 'block';
+  };
   document.addEventListener('click', function (e) {
     if (e.button !== 0 || e.defaultPrevented) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
@@ -539,6 +590,8 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 {
                     if is_front(id) {
                         CURRENT.with(|c| c.borrow_mut().loaded = true);
+                        // A new page has no glow of its own yet.
+                        ask(Ask::Glow);
                     } else if BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
                         ask(Ask::Swap);
                     }

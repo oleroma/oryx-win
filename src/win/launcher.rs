@@ -94,7 +94,7 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
-    /// Asked and waiting for the first words: the glow under the panel shimmers meanwhile.
+    /// Asked and waiting for the first words: the glow in the panel shimmers meanwhile.
     busy: bool,
     /// When it finished, for the glow's fade.
     done_at: Option<std::time::Instant>,
@@ -511,7 +511,7 @@ impl Launcher {
         }));
     }
 
-    /// What the glow under the panel shows now.
+    /// What the glow in the panel shows now.
     fn glow(&self) -> Glow {
         let glow = self.answer_glow();
         match self.pulse_at {
@@ -2102,8 +2102,14 @@ impl Render for Launcher {
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
         self.tick_glow(glow, cx);
-        let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
-        // The glow lights the bottom panel: the answer's when one shows.
+        let style = Store::get(cx).config.glow_style();
+        let glow =
+            GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since, style };
+        // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
+        // page, which GPUI can't draw on, the page draws the same light itself.
+        if self.page.is_some() {
+            super::page::glow(oryx_win::glow::css(&glow.layers()), PANEL_RADIUS - PAGE_INSET);
+        }
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
             gpui::canvas(
@@ -2393,14 +2399,14 @@ impl Render for Launcher {
 
 /// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
 const ANSWER_GAP: f32 = 10.0;
-const PANEL_RADIUS: f32 = 12.0;
+pub const PANEL_RADIUS: f32 = 12.0;
 /// How long the glow lingers once an answer is written, then fades.
 const GLOW_END: Duration = Duration::from_millis(1600);
 
-/// The glow under the panel: off; a soft white shimmer while the answer is on its way (Esc
+/// The glow inside the panel: off; a soft white shimmer while the answer is on its way (Esc
 /// stops it); shifting neon colours while the model writes; and a short fade once it's done.
 #[derive(Clone, Copy, PartialEq)]
-enum Glow {
+pub enum Glow {
     Off,
     Waiting,
     Writing,
@@ -2480,20 +2486,13 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     .detach();
 }
 
-// The glow must fit inside the window's see-through margin on every side, or it's cut off.
-const _: () = {
-    assert!(oryx_win::glow::REACH_SIDE <= reveal::MARGIN);
-    assert!(oryx_win::glow::REACH_BELOW <= reveal::MARGIN_BOTTOM);
-    assert!(oryx_win::glow::REACH_ABOVE <= reveal::MARGIN_TOP);
-};
-
 /// How long one glow takes to give way to the next, such as the waiting light to the neon.
 const GLOW_SHIFT: Duration = Duration::from_millis(450);
 
-/// The glow's light at this frame, `secs` since it began.
-fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
+/// The glow's light at this frame, `secs` since it began, in `style`.
+pub fn glow_layers(glow: Glow, secs: f32, style: oryx_win::glow::Style) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
-    let light = |light, strength| layers(light, secs, strength, PANEL_RADIUS);
+    let light = |light, strength| layers(light, secs, strength, style);
     match glow {
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting, 1.0),
@@ -2515,6 +2514,7 @@ struct GlowFrame {
     was: Glow,
     changed: std::time::Instant,
     since: std::time::Instant,
+    style: oryx_win::glow::Style,
 }
 
 impl GlowFrame {
@@ -2523,33 +2523,15 @@ impl GlowFrame {
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
         // A pulse starts at once; easing it in would swallow it.
         if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
-            glow_layers(self.now, secs)
+            glow_layers(self.now, secs, self.style)
         } else {
-            oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
+            oryx_win::glow::blend(glow_layers(self.was, secs, self.style), glow_layers(self.now, secs, self.style), mix)
         }
     }
 
-    /// The light as shapes to draw behind the panel, each blurred.
-    fn lights(self) -> Vec<gpui::AnyElement> {
-        use oryx_win::glow::Place;
-        let layers = self.layers();
-        if layers.is_empty() {
-            return Vec::new();
-        }
-        layers
-            .into_iter()
-            .map(|l| {
-                let light = div().absolute().rounded(px(l.radius)).shadow(vec![gpui::BoxShadow {
-                    color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
-                    offset: gpui::point(px(0.0), px(0.0)),
-                    blur_radius: px(l.blur),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }]);
-                let Place::Around { drop } = l.place;
-                light.left_0().right_0().top(px(drop)).bottom(px(-drop)).into_any_element()
-            })
-            .collect()
+    /// The light, drawn over the panel it shines into.
+    fn light(self) -> gpui::AnyElement {
+        inner_light(&self.layers(), PANEL_RADIUS)
     }
 
     fn off(self) -> GlowFrame {
@@ -2557,13 +2539,34 @@ impl GlowFrame {
     }
 }
 
-/// The main panel with its glow drawn behind it, as it is at this frame.
+/// Light shining inward from the rim of a panel with corners of `radius`: a layer over the
+/// panel, its size and shape, that takes no clicks or wheel turns, so what's under it works.
+pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyElement {
+    let shadows = layers
+        .iter()
+        .map(|l| gpui::BoxShadow {
+            color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
+            offset: gpui::point(px(l.offset[0]), px(l.offset[1])),
+            blur_radius: px(l.blur),
+            spread_radius: px(l.spread),
+            inset: true,
+        })
+        .collect::<Vec<_>>();
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .when(!shadows.is_empty(), |this| this.shadow(shadows))
+        .into_any_element()
+}
+
+/// The main panel with its glow shining in from its rim, as it is at this frame.
 fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
-    div().flex_none().relative().children(glow.lights()).child(panel).into_any_element()
+    div().flex_none().relative().child(panel).child(glow.light()).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
-/// the glow shines around this panel instead of the main one.
+/// the glow shines inside this panel instead of the main one.
 /// About how tall `text` shows in the answer, in DIPs: lines wrapped at the panel's width.
 fn text_height(text: &str) -> f32 {
     const PER_LINE: usize = 84;
@@ -2589,22 +2592,29 @@ fn answer_panel(
         .mt(px(ANSWER_GAP))
         .flex_1()
         .min_h_0()
-        .relative()
         .flex()
         .flex_col()
-        .children(glow.lights())
         .child(
             div()
-                .id("answer-panel")
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .overflow_hidden()
-                .rounded(px(PANEL_RADIUS))
-                .border_1()
-                .border_color(border)
-                .bg(background)
-                .child(content),
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("answer-panel")
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .bg(background)
+                        .child(content),
+                )
+                .child(glow.light()),
         )
         .child(handle)
         .into_any_element()

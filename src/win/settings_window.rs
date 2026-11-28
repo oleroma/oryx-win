@@ -15,6 +15,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::{Radio, RadioGroup};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
 use gpui_component::{Disableable, Icon, IconName};
 use oryx_win::config::Config;
@@ -94,6 +95,69 @@ pub struct SettingsWindow {
     /// What's typed to search the Kiwix catalog, and the language to search in ("" for all).
     source_query: String,
     source_lang: String,
+    /// The glow's sliders on the Look page, in `GLOW_KNOBS` order, and when its preview began.
+    glow_sliders: Vec<gpui::Entity<SliderState>>,
+    glow_since: std::time::Instant,
+}
+
+/// The glow's settings: key, title, description, range and step, and how a style holds each
+/// (as the setting's number, which is percent for all but the depth).
+struct GlowKnob {
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    min: f32,
+    max: f32,
+    get: fn(&oryx_win::glow::Style) -> f32,
+    set: fn(&mut oryx_win::glow::Style, f32),
+}
+
+const GLOW_KNOBS: [GlowKnob; 4] = [
+    GlowKnob {
+        key: "glowBrightness",
+        title: "Brightness",
+        description: "How bright the light is; all the way down turns the glow off.",
+        min: 0.0,
+        max: 100.0,
+        get: |s| s.brightness * 100.0,
+        set: |s, v| s.brightness = v / 100.0,
+    },
+    GlowKnob {
+        key: "glowDepth",
+        title: "Depth",
+        description: "How far the light reaches in from the rim, in pixels.",
+        min: oryx_win::glow::Style::DEPTH_MIN,
+        max: oryx_win::glow::Style::DEPTH_MAX,
+        get: |s| s.depth,
+        set: |s, v| s.depth = v,
+    },
+    GlowKnob {
+        key: "glowShimmer",
+        title: "Shimmer",
+        description: "How much the light flickers and drifts around the rim, like gas in a neon tube.",
+        min: 0.0,
+        max: 100.0,
+        get: |s| s.shimmer * 100.0,
+        set: |s, v| s.shimmer = v / 100.0,
+    },
+    GlowKnob {
+        key: "glowBurn",
+        title: "Edge burn",
+        description: "How hot the line right at the rim burns, from none to white hot.",
+        min: 0.0,
+        max: 100.0,
+        get: |s| s.burn * 100.0,
+        set: |s, v| s.burn = v / 100.0,
+    },
+];
+
+/// The glow as its sliders stand now, moved or not yet saved.
+fn slider_style(sliders: &[gpui::Entity<SliderState>], cx: &App) -> oryx_win::glow::Style {
+    let mut style = Store::get(cx).config.glow_style();
+    for (knob, slider) in GLOW_KNOBS.iter().zip(sliders) {
+        (knob.set)(&mut style, slider.read(cx).value().start());
+    }
+    style.clamped()
 }
 
 impl SettingsWindow {
@@ -129,7 +193,29 @@ impl SettingsWindow {
             }
         })
         .detach();
+        let style = Store::get(cx).config.glow_style();
+        let glow_sliders = GLOW_KNOBS
+            .iter()
+            .map(|knob| {
+                let slider = cx.new(|_| {
+                    SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value((knob.get)(&style).round())
+                });
+                // The preview follows the slider as it moves; the setting is saved once it's let go.
+                let key = knob.key;
+                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| match event {
+                    SliderEvent::Change(_) => cx.notify(),
+                    SliderEvent::Release(value) => {
+                        let value = value.start().round().max(0.0) as u64;
+                        save(cx, |config| config.set_number(key, value));
+                    }
+                })
+                .detach();
+                slider
+            })
+            .collect();
         SettingsWindow {
+            glow_sliders,
+            glow_since: std::time::Instant::now(),
             model_draft: String::new(),
             show_downloads: false,
             source_query: String::new(),
@@ -1248,6 +1334,48 @@ impl SettingsWindow {
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels]))
             .group(SettingGroup::new().title("Answer popup").items([popup, delay]))
+            .group(self.glow_group())
+    }
+
+    /// The glow's settings, with a preview that shows it as it's set.
+    fn glow_group(&self) -> SettingGroup {
+        let sliders = self.glow_sliders.clone();
+        let since = self.glow_since;
+        let preview =
+            SettingItem::render(move |_, window, cx| glow_preview(slider_style(&sliders, cx), since, window, cx));
+        let mut items = vec![preview];
+        for (knob, slider) in GLOW_KNOBS.iter().zip(&self.glow_sliders) {
+            let slider = slider.clone();
+            let unit = if knob.key == "glowDepth" { " px" } else { "%" };
+            let field = SettingField::render(move |_, _, cx| {
+                let value = slider.read(cx).value().start().round();
+                h_flex()
+                    .w(px(260.0))
+                    .gap_3()
+                    .child(div().flex_1().child(Slider::new(&slider)))
+                    .child(div().w(px(44.0)).text_sm().text_right().child(format!("{value:.0}{unit}")))
+            });
+            items.push(SettingItem::new(knob.title, field).description(knob.description));
+        }
+        let sliders = self.glow_sliders.clone();
+        items.push(SettingItem::render(move |_, _, _| {
+            let sliders = sliders.clone();
+            h_flex().child(Button::new("glow-reset").label("Back to the default glow").small().on_click(
+                move |_, window, cx| {
+                    save(cx, |config| config.reset_glow());
+                    let style = Store::get(cx).config.glow_style();
+                    for (knob, slider) in GLOW_KNOBS.iter().zip(&sliders) {
+                        slider.update(cx, |slider, cx| slider.set_value((knob.get)(&style).round(), window, cx));
+                    }
+                },
+            ))
+        }));
+        SettingGroup::new()
+            .title("Glow")
+            .description(
+                "The light that shines in from the popup's rim while an answer comes, and flashes when you switch deck items.",
+            )
+            .items(items)
     }
 
     fn files_page(&self) -> SettingPage {
@@ -2433,4 +2561,66 @@ impl Render for SettingsWindow {
             .text_color(cx.theme().foreground)
             .child(Settings::new("oryx-settings").sidebar_width(px(200.0)).pages(pages))
     }
+}
+
+/// A small panel with the glow inside it as set, going through what it shows in the popup:
+/// the waiting light, the neon while an answer is written, and its fade.
+fn glow_preview(
+    style: oryx_win::glow::Style,
+    since: std::time::Instant,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    use super::launcher::{Glow, PANEL_RADIUS, glow_layers, inner_light};
+    use oryx_win::glow::blend;
+    const WAIT: f32 = 3.0;
+    const WRITE: f32 = 7.0;
+    const FADE: f32 = 1.6;
+    const REST: f32 = 1.0;
+    const SHIFT: f32 = 0.45;
+    let secs = since.elapsed().as_secs_f32();
+    let t = secs % (WAIT + WRITE + FADE + REST);
+    let now = std::time::Instant::now();
+    let layers = if t < WAIT {
+        glow_layers(Glow::Waiting, secs, style)
+    } else if t < WAIT + WRITE {
+        let writing = glow_layers(Glow::Writing, secs, style);
+        let mix = (t - WAIT) / SHIFT;
+        if mix < 1.0 { blend(glow_layers(Glow::Waiting, secs, style), writing, mix) } else { writing }
+    } else if t < WAIT + WRITE + FADE {
+        let at = now - std::time::Duration::from_secs_f32(t - WAIT - WRITE);
+        glow_layers(Glow::Ending(at), secs, style)
+    } else {
+        Vec::new()
+    };
+    window.request_animation_frame();
+    let theme = cx.theme();
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .py_2()
+        .child(
+            div()
+                .relative()
+                .w(px(420.0))
+                .h(px(120.0))
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(
+                            "The sky looks blue because air scatters short, blue wavelengths of sunlight \
+                             much more than long, red ones.",
+                        ),
+                )
+                .child(inner_light(&layers, PANEL_RADIUS)),
+        )
+        .into_any_element()
 }
