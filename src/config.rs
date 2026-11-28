@@ -97,6 +97,27 @@ impl Config {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// How the popup's inner glow looks: "glowBrightness", "glowShimmer" and "glowBurn" in
+    /// percent, "glowDepth" in DIPs; the defaults are a slight neon light, crisp and smooth.
+    pub fn glow_style(&self) -> crate::glow::Style {
+        let default = crate::glow::Style::default();
+        let percent = |key: &str, or: f32| self.root.get(key).and_then(Value::as_u64).map_or(or, |n| n as f32 / 100.0);
+        crate::glow::Style {
+            brightness: percent("glowBrightness", default.brightness),
+            depth: self.root.get("glowDepth").and_then(Value::as_u64).map_or(default.depth, |n| n as f32),
+            shimmer: percent("glowShimmer", default.shimmer),
+            burn: percent("glowBurn", default.burn),
+        }
+        .clamped()
+    }
+
+    /// Puts the glow back to its defaults.
+    pub fn reset_glow(&mut self) {
+        for key in ["glowBrightness", "glowDepth", "glowShimmer", "glowBurn"] {
+            self.root.remove(key);
+        }
+    }
+
     /// Light or dark: "light", "dark", or "system" (the default) to follow Windows.
     pub fn theme(&self) -> &str {
         match self.root.get("theme").and_then(Value::as_str) {
@@ -405,10 +426,11 @@ impl Config {
         self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
     }
 
-    /// How long Tab waits on a website item before its page opens in the popup, in
-    /// milliseconds, so passing through the deck doesn't open every page. 400 unless set.
-    pub fn page_delay(&self) -> u64 {
-        self.root.get("pageDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
+    /// How long Tab waits on an assistant before it starts answering, in milliseconds, so
+    /// passing through the deck doesn't run every model. 400 unless set. Website pages show at
+    /// once: they're cheap to start and stop.
+    pub fn ask_delay(&self) -> u64 {
+        self.root.get("askDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
     }
 
     /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.

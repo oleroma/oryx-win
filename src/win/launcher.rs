@@ -94,7 +94,7 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
-    /// Asked and waiting for the first words: the glow under the panel shimmers meanwhile.
+    /// Asked and waiting for the first words: the glow in the panel shimmers meanwhile.
     busy: bool,
     /// When it finished, for the glow's fade.
     done_at: Option<std::time::Instant>,
@@ -214,6 +214,8 @@ pub struct Launcher {
     answer_hold: f32,
     /// When a deck item was last chosen, for the glow's pulse.
     pulse_at: Option<std::time::Instant>,
+    /// The neon colour of each deck icon worked out so far, by where the icon comes from.
+    tints: HashMap<String, Option<[f32; 3]>>,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
     page: Option<(String, String)>,
@@ -374,6 +376,7 @@ impl Launcher {
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
+            tints: HashMap::new(),
             page: None,
             page_task: None,
             page_requests,
@@ -511,7 +514,7 @@ impl Launcher {
         }));
     }
 
-    /// What the glow under the panel shows now.
+    /// What the glow in the panel shows now.
     fn glow(&self) -> Glow {
         let glow = self.answer_glow();
         match self.pulse_at {
@@ -659,6 +662,44 @@ impl Launcher {
         }
     }
 
+    /// The colour of the chosen item's icon, for the glow's light, so it shows on white pages
+    /// too. None while there's no chip, its icon hasn't loaded, or it has no colour.
+    fn chip_tint(&mut self, cx: &App) -> Option<[f32; 3]> {
+        use oryx_win::glow::icon_tint;
+        let item = self.chip_item()?.clone();
+        let store = Store::get(cx);
+        let decoded = |image: &gpui::Image| -> Option<[f32; 3]> {
+            let format = image::ImageFormat::from_extension(image.format.extension())?;
+            let pixels = image::load_from_memory_with_format(&image.bytes, format).ok()?.into_rgba8();
+            icon_tint(pixels.pixels().map(|p| p.0))
+        };
+        // Where the icon shows from, in the order the deck draws it.
+        let file = deck::icon_file(&item).filter(|path| store.file_icons.contains_key(*path));
+        let app = deck::icon_app(&item).filter(|id| self.icons.contains_key(*id));
+        let host = deck::site_host(&item).or_else(|| ai::ask_badge(&item, &store.config).map(|(h, _)| h.to_string()));
+        let key = match (file, app, &host) {
+            (Some(path), _, _) => format!("file:{path}"),
+            (None, Some(id), _) => format!("app:{id}"),
+            (None, None, Some(host)) if self.site_icons.contains_key(host) => format!("site:{host}"),
+            _ => return None,
+        };
+        if let Some(&tint) = self.tints.get(&key) {
+            return tint;
+        }
+        let tint = match (file, app, &host) {
+            (Some(path), _, _) => decoded(store.file_icons.get(path)?),
+            (None, Some(id), _) => {
+                let image = self.icons.get(id)?;
+                icon_tint(image.as_bytes(0)?.as_chunks::<4>().0.iter().map(|p| [p[2], p[1], p[0], p[3]]))
+            }
+            (None, None, Some(host)) => decoded(self.site_icons.get(host)?),
+            _ => None,
+        };
+        // Kept even when there's no colour, so a grey icon isn't looked at every frame.
+        self.tints.insert(key, tint);
+        tint
+    }
+
     fn chip_item(&self) -> Option<&DeckItem> {
         let id = self.chip.as_ref()?;
         self.deck.items.iter().find(|item| &item.id == id)
@@ -720,25 +761,31 @@ impl Launcher {
 
     fn refresh_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if self.page.as_ref().is_some_and(|(_, typed)| *typed != query) {
-            // A website's page follows what's typed, once typing pauses; others close.
-            let every = Store::get(cx).config.page_popup();
-            let delay = Store::get(cx).config.page_delay().max(300);
-            match self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
-                Some(item) if !query.trim().is_empty() => {
-                    let typed = query.clone();
-                    self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_millis(delay)).await;
-                        _ = this.update_in(cx, |this, window, cx| {
-                            if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && this.page.is_some() {
-                                this.run_item(item, typed, window, cx);
-                            }
-                        });
-                    }));
+        // A website item's page follows what's typed, once typing pauses: shown again after Esc
+        // closed it, or when the text changed. Other pages close when the text changes.
+        let every = Store::get(cx).config.page_popup();
+        // A short pause in typing, so each key doesn't start a page.
+        let delay = 300;
+        let website = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned();
+        let stale = self.page.as_ref().is_some_and(|(_, typed)| *typed != query);
+        match website {
+            Some(item) if !query.trim().is_empty() && (stale || self.page.is_none()) => {
+                let typed = query.clone();
+                self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(delay)).await;
+                    _ = this.update_in(cx, |this, window, cx| {
+                        let shown = this.page.as_ref().is_some_and(|(_, shown)| *shown == typed);
+                        if this.chip.as_ref() == Some(&item.id) && this.query(cx) == typed && !shown {
+                            this.run_item(item, typed, window, cx);
+                        }
+                    });
+                }));
+                if self.page.is_some() {
                     return;
                 }
-                _ => self.close_page(),
             }
+            _ if stale => self.close_page(),
+            _ => {}
         }
         let store = Store::get(cx);
         let config = &store.config;
@@ -1653,30 +1700,31 @@ impl Launcher {
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
-        // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
-        // website shown in the popup shows its page.
+        // A website shown in the popup shows its page as soon as Tab lands on it; a page is
+        // cheap to start and to stop. An assistant answers what's typed, in the same panel, once
+        // Tab stays on it a moment, so passing through doesn't run every model.
         let query = self.query(cx);
         let config = &Store::get(cx).config;
-        let (every, delay) = (config.page_popup(), config.page_delay());
+        let (every, delay) = (config.page_popup(), config.ask_delay());
+        self.page_wait = None;
         if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
             && !query.is_empty()
         {
-            // Only once Tab stays on it a moment, so passing through doesn't open the page.
-            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
-                _ = this.update_in(cx, |this, window, cx| {
-                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
-                        this.run_item(item, query, window, cx);
-                    }
-                });
-            }));
+            self.run_item(item, query, window, cx);
             return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
             && !query.is_empty()
         {
-            log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
-            self.ask(item, query, window, cx);
+            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
+                        log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
+                        this.ask(item, query, window, cx);
+                    }
+                });
+            }));
         }
     }
 
@@ -1818,6 +1866,17 @@ impl Launcher {
         let every = Store::get(cx).config.page_popup();
         if self.deck.items.iter().any(|item| item.opens_in_popup(every)) {
             super::page::warm(self.hwnd);
+            // Their sites' connections are opened now, while the text is typed, so a page
+            // starts loading at once instead of first looking up and connecting to its site.
+            let amazon = handoff::amazon_domain(Store::get(cx).config.amazon());
+            let sites = self
+                .deck
+                .items
+                .iter()
+                .filter(|item| item.opens_in_popup(every))
+                .filter_map(|item| deck::link_target(&item.template.replace("{amazon}", &amazon), "a"))
+                .collect();
+            super::page::preconnect(sites);
         }
         // New apps get their meaning in the background.
         let setup = ai::Setup::from(&Store::get(cx).config);
@@ -2102,8 +2161,26 @@ impl Render for Launcher {
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
         self.tick_glow(glow, cx);
-        let glow = GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since };
-        // The glow lights the bottom panel: the answer's when one shows.
+        let style = Store::get(cx).config.glow_style();
+        let tint = self.chip_tint(cx);
+        let glow = GlowFrame {
+            now: glow,
+            was: self.glow_was,
+            changed: self.glow_changed,
+            since: self.glow_since,
+            style,
+            tint,
+            on_light: !cx.theme().mode.is_dark(),
+        };
+        // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
+        // page, which GPUI can't draw on, the page draws the same light itself.
+        if self.page.is_some() {
+            // The page picks the one that suits it: the light on a dark page, the deep colour on
+            // a light one.
+            let layers = glow.layers();
+            let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
+            super::page::glow(dark, light, PANEL_RADIUS - PAGE_INSET);
+        }
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
             gpui::canvas(
@@ -2386,6 +2463,9 @@ impl Render for Launcher {
                         }),
                     )
                     .into_any_element();
+                // Over a page the page draws the light itself; drawn here too, it showed as a
+                // second ring around the page's edge.
+                let glow = if self.page.is_some() { glow.off() } else { glow };
                 this.child(answer_panel(answer, glow, background, theme.border, handle))
             })
     }
@@ -2393,14 +2473,14 @@ impl Render for Launcher {
 
 /// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
 const ANSWER_GAP: f32 = 10.0;
-const PANEL_RADIUS: f32 = 12.0;
+pub const PANEL_RADIUS: f32 = 12.0;
 /// How long the glow lingers once an answer is written, then fades.
 const GLOW_END: Duration = Duration::from_millis(1600);
 
-/// The glow under the panel: off; a soft white shimmer while the answer is on its way (Esc
+/// The glow inside the panel: off; a soft white shimmer while the answer is on its way (Esc
 /// stops it); shifting neon colours while the model writes; and a short fade once it's done.
 #[derive(Clone, Copy, PartialEq)]
-enum Glow {
+pub enum Glow {
     Off,
     Waiting,
     Writing,
@@ -2480,30 +2560,29 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
     .detach();
 }
 
-// The glow must fit inside the window's see-through margin on every side, or it's cut off.
-const _: () = {
-    assert!(oryx_win::glow::REACH_SIDE <= reveal::MARGIN);
-    assert!(oryx_win::glow::REACH_BELOW <= reveal::MARGIN_BOTTOM);
-    assert!(oryx_win::glow::REACH_ABOVE <= reveal::MARGIN_TOP);
-};
-
 /// How long one glow takes to give way to the next, such as the waiting light to the neon.
 const GLOW_SHIFT: Duration = Duration::from_millis(450);
 
-/// The glow's light at this frame, `secs` since it began.
-fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
+/// The glow's light at this frame, `secs` since it began, in `style`. The waiting light and
+/// the pulse take the colour `tint` when there is one, else they're white.
+pub fn glow_layers(
+    glow: Glow,
+    secs: f32,
+    style: oryx_win::glow::Style,
+    tint: Option<[f32; 3]>,
+) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
-    let light = |light, strength| layers(light, secs, strength, PANEL_RADIUS);
+    let light = |light, strength| layers(light, secs, strength, style);
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => light(Light::Waiting, 1.0),
+        Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
             let t = (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).clamp(0.0, 1.0);
             let strength = if t < 0.15 { t / 0.15 } else { 1.0 - (t - 0.15) / 0.85 };
-            light(Light::Waiting, strength * strength.max(0.0))
+            light(Light::Waiting(tint), strength * strength.max(0.0))
         }
     }
 }
@@ -2515,6 +2594,11 @@ struct GlowFrame {
     was: Glow,
     changed: std::time::Instant,
     since: std::time::Instant,
+    style: oryx_win::glow::Style,
+    /// The chosen item's icon colour, for the white lights.
+    tint: Option<[f32; 3]>,
+    /// The panels are light, as in the light theme.
+    on_light: bool,
 }
 
 impl GlowFrame {
@@ -2523,33 +2607,22 @@ impl GlowFrame {
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
         // A pulse starts at once; easing it in would swallow it.
         if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
-            glow_layers(self.now, secs)
+            glow_layers(self.now, secs, self.style, self.tint)
         } else {
-            oryx_win::glow::blend(glow_layers(self.was, secs), glow_layers(self.now, secs), mix)
+            let (was, now) = (
+                glow_layers(self.was, secs, self.style, self.tint),
+                glow_layers(self.now, secs, self.style, self.tint),
+            );
+            oryx_win::glow::blend(was, now, mix)
         }
     }
 
-    /// The light as shapes to draw behind the panel, each blurred.
-    fn lights(self) -> Vec<gpui::AnyElement> {
-        use oryx_win::glow::Place;
+    /// The light, drawn over the panel it shines into: deep colour in the light theme, where
+    /// pale light would wash out.
+    fn light(self) -> gpui::AnyElement {
         let layers = self.layers();
-        if layers.is_empty() {
-            return Vec::new();
-        }
-        layers
-            .into_iter()
-            .map(|l| {
-                let light = div().absolute().rounded(px(l.radius)).shadow(vec![gpui::BoxShadow {
-                    color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
-                    offset: gpui::point(px(0.0), px(0.0)),
-                    blur_radius: px(l.blur),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }]);
-                let Place::Around { drop } = l.place;
-                light.left_0().right_0().top(px(drop)).bottom(px(-drop)).into_any_element()
-            })
-            .collect()
+        let layers = if self.on_light { oryx_win::glow::on_light(&layers) } else { layers };
+        inner_light(&layers, PANEL_RADIUS)
     }
 
     fn off(self) -> GlowFrame {
@@ -2557,13 +2630,34 @@ impl GlowFrame {
     }
 }
 
-/// The main panel with its glow drawn behind it, as it is at this frame.
+/// Light shining inward from the rim of a panel with corners of `radius`: a layer over the
+/// panel, its size and shape, that takes no clicks or wheel turns, so what's under it works.
+pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyElement {
+    let shadows = layers
+        .iter()
+        .map(|l| gpui::BoxShadow {
+            color: gpui::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] }.into(),
+            offset: gpui::point(px(l.offset[0]), px(l.offset[1])),
+            blur_radius: px(l.blur),
+            spread_radius: px(l.spread),
+            inset: true,
+        })
+        .collect::<Vec<_>>();
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .when(!shadows.is_empty(), |this| this.shadow(shadows))
+        .into_any_element()
+}
+
+/// The main panel with its glow shining in from its rim, as it is at this frame.
 fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
-    div().flex_none().relative().children(glow.lights()).child(panel).into_any_element()
+    div().flex_none().relative().child(panel).child(glow.light()).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
-/// the glow shines around this panel instead of the main one.
+/// the glow shines inside this panel instead of the main one.
 /// About how tall `text` shows in the answer, in DIPs: lines wrapped at the panel's width.
 fn text_height(text: &str) -> f32 {
     const PER_LINE: usize = 84;
@@ -2589,22 +2683,29 @@ fn answer_panel(
         .mt(px(ANSWER_GAP))
         .flex_1()
         .min_h_0()
-        .relative()
         .flex()
         .flex_col()
-        .children(glow.lights())
         .child(
             div()
-                .id("answer-panel")
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .overflow_hidden()
-                .rounded(px(PANEL_RADIUS))
-                .border_1()
-                .border_color(border)
-                .bg(background)
-                .child(content),
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("answer-panel")
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .overflow_hidden()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .bg(background)
+                        .child(content),
+                )
+                .child(glow.light()),
         )
         .child(handle)
         .into_any_element()

@@ -30,6 +30,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
 # The page view in the answer popup: a WebView2 child window.
 wry = { version = "=0.58.2", default-features = false }
+# WebView2 settings wry doesn't reach: page dialogs and muting. The same version wry uses.
+webview2-com = "=0.39.1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

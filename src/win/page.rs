@@ -98,6 +98,10 @@ enum Ask {
     FocusParent,
     /// The page loading behind has loaded, or took too long: show it.
     Swap,
+    /// Draw the glow's latest light over the page.
+    Glow,
+    /// Open connections to these sites ahead, while no page shows.
+    Preconnect(Vec<String>),
 }
 
 struct Shown {
@@ -127,10 +131,15 @@ struct Back {
     view: WebView,
     id: u32,
     loading: Option<String>,
+    /// Whether that page has finished loading; until then, it may still be redirecting.
+    finished: bool,
 }
 
+/// Web apps whose search runs inside the app shown, through its own search box.
+const IN_APP: [&str; 2] = ["https://www.youtube.com", "https://music.youtube.com"];
+
 /// How long a page loading behind may take before it's shown anyway, in milliseconds.
-const SWAP_WAIT: u32 = 2500;
+const SWAP_WAIT: u32 = 1500;
 const SWAP_TIMER: usize = 1;
 
 fn tell(event: PageEvent) {
@@ -151,6 +160,8 @@ thread_local! {
     /// The id of the view in front, whose page the launcher hears from.
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
+    /// The glow's light last drawn over the page, so the same frame isn't sent twice.
+    static GLOW: RefCell<(String, String, f32)> = RefCell::new((String::from("none"), String::from("none"), 0.0));
 }
 
 fn is_front(id: u32) -> bool {
@@ -197,6 +208,26 @@ pub fn focus_launcher() {
     ask(Ask::FocusParent);
 }
 
+/// Draws the glow's light, a CSS `box-shadow` value, inside the page's edge, over the page,
+/// where GPUI can't draw: the same light the launcher draws inside its panels. `radius` is the
+/// page's corners, in DIPs, which are the page's own CSS pixels. `dark` is the light for a
+/// dark page, `light` for a light one; the page picks by its own background.
+pub fn glow(dark: String, light: String, radius: f32) {
+    let now = (dark, light, radius);
+    if GLOW.with(|g| *g.borrow() == now) {
+        return;
+    }
+    GLOW.with(|g| *g.borrow_mut() = now);
+    ask(Ask::Glow);
+}
+
+/// Opens connections to the sites at these addresses ahead, in the hidden page view, so their
+/// pages start loading at once: the browser looks up and connects to each site now, and keeps
+/// the connections for the next few seconds.
+pub fn preconnect(urls: Vec<String>) {
+    ask(Ask::Preconnect(urls));
+}
+
 /// Closes the page, giving the keyboard back to the launcher.
 pub fn close() {
     ask(Ask::Close);
@@ -208,6 +239,9 @@ fn ask(what: Ask) {
         // Only the latest place counts.
         if let Ask::Place(_) = what {
             asks.retain(|a| !matches!(a, Ask::Place(_)));
+        }
+        if let Ask::Glow = what {
+            asks.retain(|a| !matches!(a, Ask::Glow));
         }
         asks.push_back(what);
     });
@@ -279,6 +313,29 @@ fn work() {
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
+                // A new search on a heavy web app shown already, like YouTube, runs inside it,
+                // as typing in its own search box would, instead of loading the whole app again.
+                let in_app = !local
+                    && IN_APP.contains(&origin(&url).as_str())
+                    && CURRENT.with(|c| c.borrow().loaded)
+                    && SHOWN.with(|shown| {
+                        shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && origin(&s.url) == origin(&url))
+                    });
+                if in_app {
+                    cancel_behind();
+                    CURRENT.with(|c| c.borrow_mut().send = Some(send.clone()));
+                    SHOWN.with(|shown| {
+                        if let Some(shown) = shown.borrow_mut().as_mut() {
+                            let script = format!(
+                                "if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};"
+                            );
+                            _ = shown.view.evaluate_script(&script);
+                            shown.url = url.clone();
+                        }
+                    });
+                    log::info!("page: searching inside {}", origin(&url));
+                    continue;
+                }
                 // A page shown already, of a website: the new one loads behind it and swaps in
                 // once it's drawn.
                 let front_shown = SHOWN.with(|shown| {
@@ -326,6 +383,7 @@ fn work() {
                     shown.bounds = bounds;
                     _ = shown.view.set_bounds(bounds.rect());
                     round(&shown.view, bounds);
+                    mute(&shown.view, false);
                     _ = shown.view.set_visible(true);
                     shown.visible = true;
                     log::info!("page: showing {}{}", origin(&url), if again && loaded { " again" } else { "" });
@@ -378,7 +436,29 @@ fn work() {
                 cancel_behind();
                 hide();
             }
-            Ask::Swap => swap(),
+            Ask::Swap => {
+                swap();
+                draw_glow();
+            }
+            Ask::Glow => draw_glow(),
+            Ask::Preconnect(urls) => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow_mut().as_mut()
+                    && !shown.visible
+                {
+                    let mut sites: Vec<String> = urls.iter().map(|url| origin(url)).collect();
+                    sites.sort();
+                    sites.dedup();
+                    let links: String = sites
+                        .iter()
+                        .filter(|site| site.starts_with("https://") || site.starts_with("http://"))
+                        .filter(|site| !site.contains(['"', '<', '>']))
+                        .map(|site| format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">"))
+                        .collect();
+                    _ = shown.view.load_html(&format!("<!doctype html><html><head>{links}</head></html>"));
+                    // Shown next time, it loads its page anew.
+                    shown.url.clear();
+                }
+            }),
             Ask::FocusParent => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow().as_ref() {
                     _ = shown.view.focus_parent();
@@ -388,15 +468,33 @@ fn work() {
     }
 }
 
+/// Draws the latest glow over the page shown.
+fn draw_glow() {
+    let (dark, light, radius) = GLOW.with(|g| g.borrow().clone());
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow().as_ref() {
+            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:.1})");
+            _ = shown.view.evaluate_script(&script);
+        }
+    });
+}
+
 /// Hides the page view and gives the keyboard back. The view stays for next time, but its page
 /// goes, so nothing plays or runs behind; what it loaded stays in the browser's disk cache, so
 /// it shows again quickly.
 fn hide() {
     CURRENT.with(|c| c.borrow_mut().send = None);
+    GLOW.with(|g| {
+        let mut g = g.borrow_mut();
+        g.0 = String::from("none");
+        g.1 = String::from("none");
+    });
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow_mut().as_mut()
             && shown.visible
         {
+            // Silent at once, even if the page holds on to its sound while it unloads.
+            mute(&shown.view, true);
             _ = shown.view.set_visible(false);
             _ = shown.view.focus_parent();
             _ = shown.view.load_url("about:blank");
@@ -422,6 +520,98 @@ const SCRIPT: &str = r#"
     root.appendChild(style);
   }
   hideBars();
+  // A new search inside the app shown: its own search box takes the text and searches, so the
+  // app doesn't load again. If the app didn't go to the results, the page loads them itself.
+  window.__oryxInApp = function (url) {
+    try {
+      var to = new URL(url);
+      if (to.origin !== location.origin) return false;
+      var key = to.searchParams.has('search_query') ? 'search_query' : 'q';
+      var q = to.searchParams.get(key);
+      if (q === null) return false;
+      var box = document.querySelector('input[name="search_query"], yt-searchbox input, ' +
+        'ytmusic-search-box input#input, ytmusic-search-box input');
+      if (!box) return false;
+      var setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setValue.call(box, q);
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      if (box.form && box.form.requestSubmit) {
+        box.form.requestSubmit();
+      } else {
+        ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+          box.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        });
+      }
+      window.__oryxInAppLast = url;
+      setTimeout(function () {
+        if (window.__oryxInAppLast !== url) return;
+        if (new URL(location.href).searchParams.get(key) !== q) location.href = url;
+      }, 1500);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  // Tells Oryx once the page has drawn its first content, so a page loading out of sight
+  // shows as soon as there's something to see.
+  if (location.protocol !== 'about:') {
+    var told = false;
+    var painted = function () {
+      if (told) return;
+      told = true;
+      window.ipc.postMessage('painted');
+    };
+    try {
+      new PerformanceObserver(function (list) {
+        if (list.getEntriesByName('first-contentful-paint').length) painted();
+      }).observe({ type: 'paint', buffered: true });
+    } catch (e) {}
+    document.addEventListener('DOMContentLoaded', function () { setTimeout(painted, 400); });
+  }
+  // The popup's glow, shining in from the page's edge over everything on it, taking no clicks.
+  // On a dark page it adds light; on a light one, which light can't brighten, it tints like
+  // coloured glass. Whether the page is light is looked at now and then, not every frame.
+  var glow = null, light = null, lookedAt = 0;
+  function background(el) {
+    for (; el && el.nodeType === 1; el = el.parentElement) {
+      var c = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+      if (c && (c.length < 4 || +c[3] > 0.5)) return c;
+    }
+    return null;
+  }
+  function pageIsLight() {
+    var w = innerWidth, h = innerHeight, sum = 0, n = 0;
+    var spots = [[0.5, 0.5], [0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9], [0.5, 0.1], [0.5, 0.9]];
+    for (var i = 0; i < spots.length; i++) {
+      var c = background(document.elementFromPoint(w * spots[i][0], h * spots[i][1]));
+      // A page with no colour of its own shows white.
+      var rgb = c ? [+c[0], +c[1], +c[2]] : [255, 255, 255];
+      sum += 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+      n++;
+    }
+    return sum / n > 140;
+  }
+  window.__oryxGlow = function (dark, lightShadow, radius) {
+    var root = document.documentElement;
+    if (!root) return;
+    if (!glow) {
+      glow = document.createElement('div');
+      glow.setAttribute('aria-hidden', 'true');
+      glow.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;' +
+        'margin:0;padding:0;border:0;background:none;';
+    }
+    if (glow.parentNode !== root) root.appendChild(glow);
+    var now = Date.now();
+    if (light === null || now - lookedAt > 700) {
+      lookedAt = now;
+      try { light = pageIsLight(); } catch (e) { light = true; }
+    }
+    var shadow = light ? lightShadow : dark;
+    glow.style.borderRadius = radius + 'px';
+    glow.style.mixBlendMode = light ? 'multiply' : 'screen';
+    glow.style.boxShadow = shadow;
+    glow.style.display = shadow === 'none' ? 'none' : 'block';
+  };
   document.addEventListener('click', function (e) {
     if (e.button !== 0 || e.defaultPrevented) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
@@ -494,10 +684,20 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
             .with_focused(false)
             .with_initialization_script(SCRIPT)
             .with_ipc_handler(move |request| {
+                let body = request.body();
+                // A page loading behind has drawn its first content: it shows now, without
+                // waiting for the rest of it (pictures, ads, scripts) to finish loading.
+                if body == "painted" {
+                    if !is_front(id)
+                        && BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some()))
+                    {
+                        ask(Ask::Swap);
+                    }
+                    return;
+                }
                 if !is_front(id) {
                     return;
                 }
-                let body = request.body();
                 if body == "close" {
                     tell(PageEvent::Close);
                 } else if let Some(href) = body.strip_prefix("tab ") {
@@ -539,7 +739,15 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 {
                     if is_front(id) {
                         CURRENT.with(|c| c.borrow_mut().loaded = true);
-                    } else if BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
+                        // A new page has no glow of its own yet.
+                        ask(Ask::Glow);
+                    } else if BACK.with(|b| match b.borrow_mut().as_mut() {
+                        Some(back) if back.id == id && back.loading.is_some() => {
+                            back.finished = true;
+                            true
+                        }
+                        _ => false,
+                    }) {
                         ask(Ask::Swap);
                     }
                 }
@@ -554,7 +762,10 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 NewWindowResponse::Deny
             })
             .build_as_child(&Parent(parent))
-            .map(|view| (view, id))
+            .map(|view| {
+                quiet_dialogs(&view);
+                (view, id)
+            })
             .map_err(|err| format!("Couldn't show the page: {err}"))
     })
 }
@@ -565,7 +776,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
     let bounds = SHOWN.with(|s| s.borrow().as_ref().map_or(bounds, |s| s.bounds));
     if BACK.with(|b| b.borrow().is_none()) {
         match make(parent, "about:blank", bounds) {
-            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None })),
+            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None, finished: false })),
             Err(err) => {
                 log::warn!("page: {err}");
                 return;
@@ -575,6 +786,8 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
     BACK.with(|back| {
         let mut back = back.borrow_mut();
         let Some(back) = back.as_mut() else { return };
+        // A page loading out of sight makes no sound until it's shown.
+        mute(&back.view, true);
         _ = back.view.set_background_color(background);
         _ = back.view.set_bounds(bounds.rect());
         round(&back.view, bounds);
@@ -582,6 +795,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
             log::warn!("page: {err}");
         }
         back.loading = Some(url.to_string());
+        back.finished = false;
     });
     log::info!("page: loading {} behind", origin(url));
     // SAFETY: a timer on Oryx's own hidden window.
@@ -596,6 +810,7 @@ fn cancel_behind() {
         if let Some(back) = back.borrow_mut().as_mut()
             && back.loading.take().is_some()
         {
+            mute(&back.view, true);
             _ = back.view.load_url("about:blank");
         }
     });
@@ -604,6 +819,8 @@ fn cancel_behind() {
 /// Puts the page loaded behind in front, and the one shown behind, emptied.
 fn swap() {
     let Some(mut back) = BACK.with(|b| b.borrow_mut().take()) else { return };
+    // Shown on its first paint, it may still redirect within its site until it has loaded.
+    let finished = back.finished;
     let Some(url) = back.loading.take() else {
         BACK.with(|b| *b.borrow_mut() = Some(back));
         return;
@@ -613,7 +830,9 @@ fn swap() {
         let Some(front) = shown.as_mut() else { return };
         _ = back.view.set_bounds(front.bounds.rect());
         round(&back.view, front.bounds);
+        mute(&front.view, true);
         if front.visible {
+            mute(&back.view, false);
             _ = back.view.set_visible(true);
             // The keyboard doesn't stay in the page going out of sight.
             _ = front.view.focus_parent();
@@ -625,9 +844,51 @@ fn swap() {
         front.url = url.clone();
         FRONT.with(|f| f.set(front.id));
     });
-    CURRENT.with(|c| c.borrow_mut().loaded = true);
+    CURRENT.with(|c| c.borrow_mut().loaded = finished);
     BACK.with(|b| *b.borrow_mut() = Some(back));
     log::info!("page: showing {}", origin(&url));
+}
+
+/// Pages can't open their own dialogs (alerts, confirms, "leave this site?"): such a dialog
+/// is modal to the launcher, so it blocked every click with an error sound while it waited,
+/// unseen, and a page asking before it unloads kept playing after the popup closed. Leaving a
+/// page always goes ahead; other dialogs are dismissed.
+fn quiet_dialogs(view: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD;
+    use webview2_com::ScriptDialogOpeningEventHandler;
+    let core = view.webview();
+    // SAFETY: plain WebView2 calls on the page's own view, on the thread that made it.
+    unsafe {
+        if let Ok(settings) = core.Settings() {
+            _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+        }
+        let handler = ScriptDialogOpeningEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                let mut kind = Default::default();
+                args.Kind(&mut kind)?;
+                if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD {
+                    args.Accept()?;
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(err) = core.add_ScriptDialogOpening(&handler, &mut token) {
+            log::warn!("page: page dialogs stay on: {err}");
+        }
+    }
+}
+
+/// Mutes or unmutes a page, so only the page shown makes sound.
+fn mute(view: &WebView, muted: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    if let Ok(core) = view.webview().cast::<ICoreWebView2_8>() {
+        // SAFETY: a plain WebView2 call on the page's own view.
+        unsafe {
+            _ = core.SetIsMuted(muted);
+        }
+    }
 }
 
 /// Clips the page's window to round corners, like the panel around it. The launcher draws over
