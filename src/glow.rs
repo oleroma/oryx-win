@@ -206,6 +206,27 @@ pub fn icon_tint(pixels: impl IntoIterator<Item = [u8; 4]>) -> Option<[f32; 3]> 
     Some(in_gamut(0.74, chroma, hue))
 }
 
+/// The same light for a light surface, such as a white web page. Light can't brighten white,
+/// and pale or white light on it only washes out to a faint pastel haze. So on white the neon
+/// shows the way coloured light through glass does: deep and saturated, darkening the surface
+/// with its colour (drawn with `multiply` over a page), with no white-hot core.
+pub fn on_light(layers: &[Layer]) -> Vec<Layer> {
+    layers
+        .iter()
+        .map(|layer| {
+            let [r, g, b, a] = layer.color;
+            let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            let (_, oa, ob) = linear_to_oklab([lin(r), lin(g), lin(b)]);
+            let chroma = (oa * oa + ob * ob).sqrt();
+            // A white light (next to no colour) stays a soft grey, a shade at the rim.
+            let deep = if chroma < 0.02 { chroma } else { (chroma * 1.6).max(0.15) };
+            let hue = ob.atan2(oa).rem_euclid(TAU) / TAU;
+            let rgb = in_gamut(0.62, deep, hue);
+            Layer { color: srgba(rgb, (a * 1.3).min(1.0)), ..*layer }
+        })
+        .collect()
+}
+
 /// A layer as a CSS `box-shadow` value, for the glow drawn over a web page. CSS takes a blur
 /// as twice the Gaussian's standard deviation.
 pub fn css(layers: &[Layer]) -> String {
@@ -447,5 +468,17 @@ mod tests {
         let tint = icon_tint(vec![[30, 160, 60, 255]; 10]).unwrap();
         let rim = layers(Light::Waiting(Some(tint)), 1.0, 1.0, Style::default()).remove(0).color;
         assert!(rim[1] > rim[0] && rim[1] > rim[2], "{rim:?}");
+    }
+
+    #[test]
+    fn light_surfaces_get_deep_colour_and_no_white_core() {
+        let all = on_light(&glow(Light::Writing, 2.0));
+        assert_eq!(all.len(), glow(Light::Writing, 2.0).len());
+        for layer in all {
+            let [r, g, b, _] = layer.color;
+            // No channel near white on every side: the colour stays saturated.
+            assert!(r.min(g).min(b) < 0.75, "{layer:?}");
+            assert!(layer.color.iter().all(|v| (0.0..=1.0).contains(v)), "{layer:?}");
+        }
     }
 }

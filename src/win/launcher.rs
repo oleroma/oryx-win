@@ -2157,11 +2157,16 @@ impl Render for Launcher {
             since: self.glow_since,
             style,
             tint,
+            on_light: !cx.theme().mode.is_dark(),
         };
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
         if self.page.is_some() {
-            super::page::glow(oryx_win::glow::css(&glow.layers()), PANEL_RADIUS - PAGE_INSET);
+            // The page picks the one that suits it: the light on a dark page, the deep colour on
+            // a light one.
+            let layers = glow.layers();
+            let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
+            super::page::glow(dark, light, PANEL_RADIUS - PAGE_INSET);
         }
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
@@ -2576,6 +2581,8 @@ struct GlowFrame {
     style: oryx_win::glow::Style,
     /// The chosen item's icon colour, for the white lights.
     tint: Option<[f32; 3]>,
+    /// The panels are light, as in the light theme.
+    on_light: bool,
 }
 
 impl GlowFrame {
@@ -2594,9 +2601,12 @@ impl GlowFrame {
         }
     }
 
-    /// The light, drawn over the panel it shines into.
+    /// The light, drawn over the panel it shines into: deep colour in the light theme, where
+    /// pale light would wash out.
     fn light(self) -> gpui::AnyElement {
-        inner_light(&self.layers(), PANEL_RADIUS)
+        let layers = self.layers();
+        let layers = if self.on_light { oryx_win::glow::on_light(&layers) } else { layers };
+        inner_light(&layers, PANEL_RADIUS)
     }
 
     fn off(self) -> GlowFrame {

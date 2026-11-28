@@ -154,7 +154,7 @@ thread_local! {
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     /// The glow's light last drawn over the page, so the same frame isn't sent twice.
-    static GLOW: RefCell<(String, f32)> = RefCell::new((String::from("none"), 0.0));
+    static GLOW: RefCell<(String, String, f32)> = RefCell::new((String::from("none"), String::from("none"), 0.0));
 }
 
 fn is_front(id: u32) -> bool {
@@ -203,9 +203,10 @@ pub fn focus_launcher() {
 
 /// Draws the glow's light, a CSS `box-shadow` value, inside the page's edge, over the page,
 /// where GPUI can't draw: the same light the launcher draws inside its panels. `radius` is the
-/// page's corners, in DIPs, which are the page's own CSS pixels.
-pub fn glow(css: String, radius: f32) {
-    let now = (css, radius);
+/// page's corners, in DIPs, which are the page's own CSS pixels. `dark` is the light for a
+/// dark page, `light` for a light one; the page picks by its own background.
+pub fn glow(dark: String, light: String, radius: f32) {
+    let now = (dark, light, radius);
     if GLOW.with(|g| *g.borrow() == now) {
         return;
     }
@@ -414,10 +415,10 @@ fn work() {
 
 /// Draws the latest glow over the page shown.
 fn draw_glow() {
-    let (css, radius) = GLOW.with(|g| g.borrow().clone());
+    let (dark, light, radius) = GLOW.with(|g| g.borrow().clone());
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow().as_ref() {
-            let script = format!("window.__oryxGlow && window.__oryxGlow({css:?}, {radius:.1})");
+            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:.1})");
             _ = shown.view.evaluate_script(&script);
         }
     });
@@ -428,7 +429,11 @@ fn draw_glow() {
 /// it shows again quickly.
 fn hide() {
     CURRENT.with(|c| c.borrow_mut().send = None);
-    GLOW.with(|g| g.borrow_mut().0 = String::from("none"));
+    GLOW.with(|g| {
+        let mut g = g.borrow_mut();
+        g.0 = String::from("none");
+        g.1 = String::from("none");
+    });
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow_mut().as_mut()
             && shown.visible
@@ -461,8 +466,29 @@ const SCRIPT: &str = r#"
   }
   hideBars();
   // The popup's glow, shining in from the page's edge over everything on it, taking no clicks.
-  var glow = null;
-  window.__oryxGlow = function (shadow, radius) {
+  // On a dark page it adds light; on a light one, which light can't brighten, it tints like
+  // coloured glass. Whether the page is light is looked at now and then, not every frame.
+  var glow = null, light = null, lookedAt = 0;
+  function background(el) {
+    for (; el && el.nodeType === 1; el = el.parentElement) {
+      var c = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+      if (c && (c.length < 4 || +c[3] > 0.5)) return c;
+    }
+    return null;
+  }
+  function pageIsLight() {
+    var w = innerWidth, h = innerHeight, sum = 0, n = 0;
+    var spots = [[0.5, 0.5], [0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9], [0.5, 0.1], [0.5, 0.9]];
+    for (var i = 0; i < spots.length; i++) {
+      var c = background(document.elementFromPoint(w * spots[i][0], h * spots[i][1]));
+      // A page with no colour of its own shows white.
+      var rgb = c ? [+c[0], +c[1], +c[2]] : [255, 255, 255];
+      sum += 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+      n++;
+    }
+    return sum / n > 140;
+  }
+  window.__oryxGlow = function (dark, lightShadow, radius) {
     var root = document.documentElement;
     if (!root) return;
     if (!glow) {
@@ -471,8 +497,15 @@ const SCRIPT: &str = r#"
       glow.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;' +
         'margin:0;padding:0;border:0;background:none;';
     }
-    glow.style.borderRadius = radius + 'px';
     if (glow.parentNode !== root) root.appendChild(glow);
+    var now = Date.now();
+    if (light === null || now - lookedAt > 700) {
+      lookedAt = now;
+      try { light = pageIsLight(); } catch (e) { light = true; }
+    }
+    var shadow = light ? lightShadow : dark;
+    glow.style.borderRadius = radius + 'px';
+    glow.style.mixBlendMode = light ? 'multiply' : 'screen';
     glow.style.boxShadow = shadow;
     glow.style.display = shadow === 'none' ? 'none' : 'block';
   };
