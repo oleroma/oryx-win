@@ -709,7 +709,7 @@ impl Launcher {
             }
         }
         self.rows = rows;
-        if !wants_meaning || !super::meaning::ready(&ai::Setup::from(config)) {
+        if !wants_meaning || super::meaning::for_apps(&ai::Setup::from(config)).is_none() {
             self.meaning_task = None;
         } else if self.meaning.0 != query {
             self.find_by_meaning(query.clone(), window, cx);
@@ -805,12 +805,7 @@ impl Launcher {
                         _ => {}
                     });
                 } else {
-                    match kiwix::find(
-                        &asked,
-                        &setup.sources,
-                        kiwix::CARD_READ,
-                        super::meaning::ready(&setup).then_some(&setup),
-                    ) {
+                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ, super::meaning::for_sources(&setup)) {
                         Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         Err(err) => log::warn!("kiwix: card: {err}"),
                     }
@@ -1025,7 +1020,7 @@ impl Launcher {
 
     /// Asks for suggestions a moment after typing stops; a newer keystroke drops the request.
     /// What search by meaning compares the query with: each catalog entry, by index.
-    fn meaning_documents(&self) -> Vec<String> {
+    fn meaning_documents(&self, setup: &ai::Setup) -> Vec<String> {
         (0..self.catalog.searchable.len())
             .map(|i| {
                 let name = self.catalog.entry(i).map(|e| e.name.as_str()).unwrap_or_default();
@@ -1037,14 +1032,14 @@ impl Launcher {
                 } else {
                     format!("App: {name}")
                 };
-                oryx_win::meaning::document_text(name, &text)
+                super::meaning::document_text(setup, name, &text)
             })
             .collect()
     }
 
     fn find_by_meaning(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let setup = ai::Setup::from(&Store::get(cx).config);
-        let documents = self.meaning_documents();
+        let documents = self.meaning_documents(&setup);
         self.meaning_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
             let text = query.clone();
@@ -1715,7 +1710,7 @@ impl Launcher {
         // Ask items show their model's maker and version, so keep the model list fresh.
         let config = &Store::get(cx).config;
         let asks = self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
-        if asks || config.meaning() {
+        if asks || config.meaning_sources() || config.meaning_apps() {
             ai::look(ai::Setup::from(config));
         }
         if asks {
@@ -1727,7 +1722,9 @@ impl Launcher {
             super::page::warm(self.hwnd);
         }
         // New apps get their meaning in the background.
-        super::meaning::prepare(ai::Setup::from(&Store::get(cx).config), self.meaning_documents());
+        let setup = ai::Setup::from(&Store::get(cx).config);
+        let documents = self.meaning_documents(&setup);
+        super::meaning::prepare(setup, documents);
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
         if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {

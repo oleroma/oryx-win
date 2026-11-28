@@ -339,7 +339,7 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
     let models: Vec<(SharedString, SharedString)> = info
         .models
         .iter()
-        .filter(|m| m.status.usable() && m.id != oryx_win::meaning::MODEL)
+        .filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id))
         .map(|m| (m.id.clone().into(), ai::short_name(&m.id).into()))
         .collect();
     let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
@@ -405,6 +405,92 @@ fn main_model_items(info: &ai::Info) -> Vec<SettingItem> {
             "aiModel",
         ),
         place_pick("Answer window runs on", window_model),
+    ]
+}
+
+/// Search by meaning: its model, where it runs, and what it finds.
+fn meaning_items(info: &ai::Info) -> Vec<SettingItem> {
+    use oryx_win::meaning::{EMBEDDERS, is_embedder};
+    let has = |id: &str| info.models.iter().any(|m| m.id == id && m.status.usable());
+    let mut models: Vec<(SharedString, SharedString)> = EMBEDDERS
+        .iter()
+        .map(|e| {
+            let label = if has(e.id) { e.label.to_string() } else { format!("{} · download {}", e.label, e.size) };
+            (e.id.into(), label.into())
+        })
+        .collect();
+    for model in info.models.iter().filter(|m| is_embedder(&m.id) && !EMBEDDERS.iter().any(|e| e.id == m.id)) {
+        models.push((model.id.clone().into(), ai::short_name(&model.id).into()));
+    }
+    let running = info.running == Some(true);
+    let model = SettingItem::new(
+        "Model",
+        SettingField::dropdown(
+            models,
+            |cx: &App| Store::get(cx).config.meaning_model().into(),
+            move |value: SharedString, cx: &mut App| {
+                save(cx, |config| config.set_text("meaningModel", &value));
+                if running && !ai::has_model(&value) {
+                    ai::download_model(ai::Setup::from(&Store::get(cx).config), value.to_string());
+                }
+            },
+        ),
+    )
+    .description("Turns text into its meaning. Small: it runs beside the answer models and doesn't count among them.");
+    let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
+    let card = card.map_or("Graphics card".to_string(), |c| format!("Graphics card ({})", c.description));
+    let chip = chip.map_or("Integrated graphics".to_string(), |c| format!("Integrated graphics ({})", c.description));
+    let place = SettingItem::new(
+        "Runs on",
+        SettingField::dropdown(
+            vec![("igpu".into(), chip.into()), ("gpu".into(), card.into()), ("cpu".into(), "Processor".into())],
+            |cx: &App| {
+                match Store::get(cx).config.meaning_place() {
+                    oryx_win::ai::Place::Card => "gpu",
+                    oryx_win::ai::Place::Chip => "igpu",
+                    oryx_win::ai::Place::Processor => "cpu",
+                }
+                .into()
+            },
+            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("meaningPlace", &value)),
+        ),
+    )
+    .description("The model server starts again with the next question.");
+    let state = SettingItem::render(|_, _, cx| {
+        let config = &Store::get(cx).config;
+        let id = config.meaning_model();
+        let info = ai::info();
+        let found = info.models.iter().find(|m| m.id == id);
+        let text = match found.map(|m| &m.status) {
+            Some(status) if status.usable() => "Downloaded.".to_string(),
+            Some(status @ oryx_win::ai::Status::Downloading { .. }) => format!("Downloading: {}.", status.label()),
+            _ if info.running == Some(true) => "Not downloaded yet.".to_string(),
+            _ => "Downloads once the model server runs.".to_string(),
+        };
+        let get = found.is_none() && info.running == Some(true);
+        h_flex().gap_2().child(div().text_sm().text_color(cx.theme().muted_foreground).child(text)).when(get, |row| {
+            row.child(button_item("meaning-get", "Download", |cx| {
+                let setup = ai::Setup::from(&Store::get(cx).config);
+                ai::download_model(setup, Store::get(cx).config.meaning_model())
+            }))
+        })
+    });
+    vec![
+        state,
+        model,
+        place,
+        switch(
+            "Better offline answers",
+            "Picks the passages from your sources that mean what you asked, not just those with its words.",
+            Config::meaning_sources,
+            "meaningSources",
+        ),
+        switch(
+            "Apps and Settings pages",
+            "Finds them by what you mean too, like \"change screen resolution\" for Display, under the matches.",
+            Config::meaning_apps,
+            "meaningApps",
+        ),
     ]
 }
 
@@ -494,44 +580,7 @@ impl SettingsWindow {
             }),
         )
         .description("Oryx looks for new apps by itself; this looks now.");
-        let info = ai::info();
-        let model = info.models.iter().find(|m| m.id == oryx_win::meaning::MODEL);
-        let meaning_text = match model.map(|m| &m.status) {
-            Some(oryx_win::ai::Status::Downloading { .. }) => format!("Downloading its model: {}.", model.map(|m| m.status.label()).unwrap_or_default()),
-            Some(status) if status.usable() => {
-                "Finds apps, Settings pages and offline articles by what you mean, like \"change my wallpaper\" for Background. A small model on the integrated graphics does it; nothing leaves this PC.".to_string()
-            }
-            _ if info.running == Some(true) => format!(
-                "Finds apps, Settings pages and offline articles by what you mean. It needs a small model ({}); it runs on the integrated graphics.",
-                oryx_win::meaning::SIZE
-            ),
-            _ => "Finds apps, Settings pages and offline articles by what you mean. Its model downloads once the model server runs (Settings → AI).".to_string(),
-        };
-        let needs_model = model.is_none() && info.running == Some(true);
-        let meaning = SettingItem::new(
-            "Search by meaning",
-            SettingField::render(move |_, _, cx| {
-                let on = Store::get(cx).config.meaning();
-                h_flex()
-                    .gap_2()
-                    .when(needs_model, |row| {
-                        row.child(button_item("meaning-get", "Download model", |cx| {
-                            ai::download_model(
-                                ai::Setup::from(&Store::get(cx).config),
-                                oryx_win::meaning::MODEL.to_string(),
-                            )
-                        }))
-                    })
-                    .child(
-                        gpui_component::switch::Switch::new("meaning-on")
-                            .checked(on)
-                            .on_click(|on, _, cx| save(cx, |config| config.set_flag("meaning", *on))),
-                    )
-            }),
-        )
-        .description(SharedString::from(meaning_text));
         SettingPage::new("Search").group(SettingGroup::new().items([
-            meaning,
             switch(
                 "Shortcuts",
                 "Lock, Sleep, Play/Pause, volume and other Windows buttons as matches.",
@@ -712,7 +761,7 @@ impl SettingsWindow {
                 div().text_sm().text_color(cx.theme().muted_foreground).child(text)
             }));
         }
-        for model in info.models.iter().filter(|m| m.id != oryx_win::meaning::MODEL) {
+        for model in info.models.iter().filter(|m| !oryx_win::meaning::is_embedder(&m.id)) {
             let memory = model.memory().map(|m| format!("needs {m} · ")).unwrap_or_default();
             let text = format!("{memory}{}\n{}", model.status.label(), model.id);
             models.push(
@@ -829,6 +878,12 @@ impl SettingsWindow {
             .group(models_group);
         let page = if open { page.group(downloads) } else { page };
         page.group(SettingGroup::new().title("Memory").items(memory_items(&info)))
+            .group(
+                SettingGroup::new()
+                    .title("Search by meaning")
+                    .description("A small model that finds by meaning, on this PC.")
+                    .items(meaning_items(&info)),
+            )
             .group(SettingGroup::new().title("Answers as you type").items(as_you_type_items()))
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
@@ -1311,7 +1366,7 @@ impl SettingsWindow {
                             ai::info()
                                 .models
                                 .iter()
-                                .filter(|m| m.status.usable() && m.id != oryx_win::meaning::MODEL)
+                                .filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id))
                                 .map(|m| {
                                     let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
                                     (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())

@@ -254,7 +254,7 @@ pub fn find(
         let all: Vec<(Source, kiwix::Hit)> =
             lists.iter().flat_map(|(source, hits)| hits.iter().map(move |hit| (source.clone(), hit.clone()))).collect();
         let texts: Vec<String> =
-            all.iter().map(|(_, hit)| oryx_win::meaning::document_text(&hit.title, &hit.snippet)).collect();
+            all.iter().map(|(_, hit)| super::meaning::document_text(setup, &hit.title, &hit.snippet)).collect();
         match super::meaning::scores(setup, question, &texts) {
             Ok(scores) => {
                 let mut ranked: Vec<(f32, (Source, kiwix::Hit))> = scores.into_iter().zip(all).collect();

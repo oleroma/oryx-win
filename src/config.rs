@@ -389,10 +389,34 @@ impl Config {
         self.root.get("pageDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
     }
 
-    /// Search by meaning: apps, Settings pages and offline articles found by what's meant, by
-    /// a small embedding model. Off unless turned on; it works once its model is downloaded.
-    pub fn meaning(&self) -> bool {
-        self.root.get("meaning").and_then(Value::as_bool).unwrap_or(false)
+    /// Search by meaning's embedding model, which finds by what's meant rather than the words.
+    pub fn meaning_model(&self) -> String {
+        self.root
+            .get("meaningModel")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(crate::meaning::MODEL)
+            .to_string()
+    }
+
+    /// Where the embedding model runs: the integrated graphics unless placed elsewhere.
+    pub fn meaning_place(&self) -> crate::ai::Place {
+        match self.root.get("meaningPlace").and_then(Value::as_str) {
+            Some("gpu") => crate::ai::Place::Card,
+            Some("cpu") => crate::ai::Place::Processor,
+            _ => crate::ai::Place::Chip,
+        }
+    }
+
+    /// Whether the passages from the offline sources are picked by meaning. On unless turned
+    /// off; it works once the model is downloaded.
+    pub fn meaning_sources(&self) -> bool {
+        self.root.get("meaningSources").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether apps and Settings pages are found by meaning too. Off unless turned on.
+    pub fn meaning_apps(&self) -> bool {
+        self.root.get("meaningApps").and_then(Value::as_bool).unwrap_or(false)
     }
 
     /// Whether answers as you type wait for text that matches no program. On unless turned off.

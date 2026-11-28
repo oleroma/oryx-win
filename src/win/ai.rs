@@ -40,8 +40,19 @@ pub struct Keep {
     pub memory_margin: u64,
     pub sleep_minutes: u64,
     pub places: Vec<(String, ai::Place)>,
-    /// Whether search by meaning is on, which keeps its embedding model too.
-    pub meaning: bool,
+    /// Search by meaning, when any of it is on, which keeps its embedding model too.
+    pub meaning: Option<Meaning>,
+}
+
+/// Search by meaning: its model, where it runs, and what it's used for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meaning {
+    pub model: String,
+    pub place: ai::Place,
+    /// Picks the passages from the offline sources.
+    pub sources: bool,
+    /// Finds apps and Settings pages.
+    pub apps: bool,
 }
 
 impl Keep {
@@ -51,7 +62,12 @@ impl Keep {
             memory_margin: config.ai_memory_margin(),
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
-            meaning: config.meaning(),
+            meaning: (config.meaning_sources() || config.meaning_apps()).then(|| Meaning {
+                model: config.meaning_model(),
+                place: config.meaning_place(),
+                sources: config.meaning_sources(),
+                apps: config.meaning_apps(),
+            }),
         }
     }
 
@@ -60,7 +76,7 @@ impl Keep {
         let mut args: Vec<String> = [
             "--models-max",
             // The embedding model for search by meaning is small and doesn't count.
-            &(self.models_max + u64::from(self.meaning)).to_string(),
+            &(self.models_max + u64::from(self.meaning.is_some())).to_string(),
             "--models-memory-margin",
             &self.memory_margin.to_string(),
             "--cache-type-k",
@@ -80,8 +96,7 @@ impl Keep {
     fn presets(&self, exe: &Path) -> String {
         let known = known_models();
         let places: Vec<(String, ai::Place)> = self.places.iter().filter(|(m, _)| known.contains(m)).cloned().collect();
-        let embedder =
-            (self.meaning && known.iter().any(|m| m == oryx_win::meaning::MODEL)).then_some(oryx_win::meaning::MODEL);
+        let embedder = self.meaning.as_ref().filter(|m| known.contains(&m.model)).map(|m| (m.model.as_str(), m.place));
         ai::presets(&devices(exe), &places, embedder)
     }
 
@@ -673,21 +688,17 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     }
     if !super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Waiting("Searching your sources…".into()));
-        let passages = match super::kiwix::find(
-            question,
-            &setup.sources,
-            request.reading,
-            super::meaning::ready(setup).then_some(setup),
-        ) {
-            Ok(passages) => passages,
-            Err(err) => {
-                log::warn!("kiwix: {err}");
-                if !setup.from_memory {
-                    return Err(format!("Couldn't search the sources: {err}"));
+        let passages =
+            match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
+                Ok(passages) => passages,
+                Err(err) => {
+                    log::warn!("kiwix: {err}");
+                    if !setup.from_memory {
+                        return Err(format!("Couldn't search the sources: {err}"));
+                    }
+                    Vec::new()
                 }
-                Vec::new()
-            }
-        };
+            };
         send(Event::Sources(passages.clone()));
         if passages.is_empty() && !setup.from_memory {
             send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));

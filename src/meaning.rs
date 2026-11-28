@@ -6,21 +6,72 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// The model that does it: Google's EmbeddingGemma, 300M parameters, about 330 MB, quick on
-/// integrated graphics.
-pub const MODEL: &str = "ggml-org/embeddinggemma-300M-GGUF:Q8_0";
-/// Its download size, for the button.
-pub const SIZE: &str = "330 MB";
+/// An embedding model to pick from, with how it wants its texts put.
+pub struct Embedder {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub size: &'static str,
+}
 
-/// How a query is put to EmbeddingGemma, which was trained with these prompts.
-pub fn query_text(query: &str) -> String {
-    format!("task: search result | query: {}", query.trim())
+/// The ones offered, best first for most PCs. Any other with "embed" in its name works too,
+/// with plain texts.
+pub const EMBEDDERS: [Embedder; 3] = [
+    Embedder { id: "ggml-org/embeddinggemma-300M-GGUF:Q8_0", label: "EmbeddingGemma 300M (Google)", size: "330 MB" },
+    Embedder { id: "Qwen/Qwen3-Embedding-0.6B-GGUF:Q8_0", label: "Qwen3 Embedding 0.6B (Alibaba)", size: "640 MB" },
+    Embedder { id: "nomic-ai/nomic-embed-text-v1.5-GGUF:Q8_0", label: "Nomic Embed v1.5", size: "140 MB" },
+];
+
+/// The model picked unless another is: Google's EmbeddingGemma, quick on integrated graphics.
+pub const MODEL: &str = EMBEDDERS[0].id;
+
+/// Whether a model makes embeddings rather than chatting.
+pub fn is_embedder(id: &str) -> bool {
+    EMBEDDERS.iter().any(|e| e.id == id) || id.to_ascii_lowercase().contains("embed")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Style {
+    Gemma,
+    Qwen,
+    Nomic,
+    Plain,
+}
+
+fn style(model: &str) -> Style {
+    let model = model.to_ascii_lowercase();
+    if model.contains("embeddinggemma") {
+        Style::Gemma
+    } else if model.contains("qwen3-embedding") {
+        Style::Qwen
+    } else if model.contains("nomic-embed") {
+        Style::Nomic
+    } else {
+        Style::Plain
+    }
+}
+
+/// How a query is put to the model, with the prompt it was trained with.
+pub fn query_text(model: &str, query: &str) -> String {
+    let query = query.trim();
+    match style(model) {
+        Style::Gemma => format!("task: search result | query: {query}"),
+        Style::Qwen => {
+            format!("Instruct: Given a search query, find the passages or pages that answer it\nQuery: {query}")
+        }
+        Style::Nomic => format!("search_query: {query}"),
+        Style::Plain => query.to_string(),
+    }
 }
 
 /// How a thing to find is put to it.
-pub fn document_text(title: &str, text: &str) -> String {
-    let title = if title.trim().is_empty() { "none" } else { title.trim() };
-    format!("title: {title} | text: {}", text.trim())
+pub fn document_text(model: &str, title: &str, text: &str) -> String {
+    let (title, text) = (title.trim(), text.trim());
+    match style(model) {
+        Style::Gemma => format!("title: {} | text: {text}", if title.is_empty() { "none" } else { title }),
+        Style::Nomic => format!("search_document: {title}. {text}"),
+        Style::Qwen | Style::Plain if title.is_empty() => text.to_string(),
+        Style::Qwen | Style::Plain => format!("{title}. {text}"),
+    }
 }
 
 /// The OpenAI-style embeddings request.
@@ -133,6 +184,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn puts_texts_the_way_each_model_learned() {
+        assert_eq!(query_text(MODEL, " wifi "), "task: search result | query: wifi");
+        assert_eq!(document_text(MODEL, "", "x"), "title: none | text: x");
+        assert_eq!(query_text(EMBEDDERS[2].id, "wifi"), "search_query: wifi");
+        assert_eq!(document_text("someone/bge-m3-GGUF", "Network", "wifi"), "Network. wifi");
+        assert!(
+            is_embedder(EMBEDDERS[1].id)
+                && is_embedder("x/bge-small-embed:Q8")
+                && !is_embedder("unsloth/Qwen3-8B-GGUF:Q4_K_M")
+        );
+    }
+
+    #[test]
     fn reads_embeddings_in_order_as_unit_vectors() {
         let body = br#"{"data":[{"index":1,"embedding":[0,2]},{"index":0,"embedding":[3,4]}]}"#;
         let vectors = parse_response(body, 2).unwrap();
@@ -164,7 +228,7 @@ mod tests {
         let back = Store::parse(&store.to_json(), "m");
         assert_eq!(back.vectors["Display"], [0.1235, 1.0]);
         assert!(Store::parse(&store.to_json(), "other").vectors.is_empty());
-        assert_eq!(query_text(" wallpaper "), "task: search result | query: wallpaper");
-        assert_eq!(document_text("", "Display"), "title: none | text: Display");
+        assert_eq!(query_text(MODEL, " wallpaper "), "task: search result | query: wallpaper");
+        assert_eq!(document_text(MODEL, "", "Display"), "title: none | text: Display");
     }
 }
