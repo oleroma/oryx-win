@@ -1085,7 +1085,35 @@ impl SettingsWindow {
             Config::deck_labels,
             "deckLabels",
         );
-        SettingPage::new("Look").group(SettingGroup::new().items([theme, labels]))
+        let popup = switch(
+            "Websites open in the answer popup",
+            "Tab to a website item, or click it, and its page shows under the launcher first; what you click there opens in the browser. Each website item can say otherwise in its settings.",
+            Config::page_popup,
+            "pagePopup",
+        );
+        let delay = SettingItem::new(
+            "Wait before showing the page",
+            SettingField::dropdown(
+                options([
+                    ("0", "No wait"),
+                    ("200", "0.2 seconds"),
+                    ("400", "0.4 seconds"),
+                    ("700", "0.7 seconds"),
+                    ("1000", "1 second"),
+                    ("1500", "1.5 seconds"),
+                ]),
+                |cx: &App| Store::get(cx).config.page_delay().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    if let Ok(ms) = value.parse() {
+                        save(cx, |config| config.set_number("pageDelay", ms));
+                    }
+                },
+            ),
+        )
+        .description("How long Tab stays on a website item before its page shows, so tabbing past it doesn't open it.");
+        SettingPage::new("Look")
+            .group(SettingGroup::new().items([theme, labels]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, delay]))
     }
 
     fn files_page(&self) -> SettingPage {
@@ -1193,10 +1221,20 @@ impl SettingsWindow {
                 items.push(pick(
                     view,
                     "Opens",
-                    "In the answer popup: a light page to look through under the launcher, and what you click there opens in the browser. Return on the page opens it in the browser too.",
-                    options([("", "In the browser"), ("popup", "In the answer popup first")]),
-                    |item| if item.popup() { "popup".into() } else { String::new() },
-                    |item, value| item.set_popup(value == "popup"),
+                    "In the answer popup: a light page to look through under the launcher, and what you click there opens in the browser. Return on the page opens it in the browser too. \"Like every website\" follows Settings → Look.",
+                    options([("", "Like every website"), ("browser", "In the browser"), ("popup", "In the answer popup first")]),
+                    |item| match item.popup() {
+                        Some(true) => "popup".into(),
+                        Some(false) => "browser".into(),
+                        None => String::new(),
+                    },
+                    |item, value| {
+                        item.set_popup(match value.as_str() {
+                            "popup" => Some(true),
+                            "browser" => Some(false),
+                            _ => None,
+                        })
+                    },
                 ));
             }
             Some(ItemKind::Text) => {

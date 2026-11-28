@@ -377,6 +377,18 @@ impl Config {
         self.root.get("aiPassAnswer").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Whether website items open in the answer popup first, unless an item says otherwise.
+    /// Off unless turned on.
+    pub fn page_popup(&self) -> bool {
+        self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// How long Tab waits on a website item before its page opens in the popup, in
+    /// milliseconds, so passing through the deck doesn't open every page. 400 unless set.
+    pub fn page_delay(&self) -> u64 {
+        self.root.get("pageDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
+    }
+
     /// Search by meaning: apps, Settings pages and offline articles found by what's meant, by
     /// a small embedding model. On unless turned off; it works once its model is downloaded.
     pub fn meaning(&self) -> bool {

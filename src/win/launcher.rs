@@ -196,6 +196,8 @@ pub struct Launcher {
     /// Apps and Settings pages found by meaning, and the text they're for.
     meaning: (String, Vec<usize>),
     meaning_task: Option<Task<()>>,
+    /// Tab's wait on a website item before its page shows.
+    page_wait: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
     submit_when_loaded: bool,
@@ -355,6 +357,7 @@ impl Launcher {
             suggest_task: None,
             meaning: (String::new(), Vec::new()),
             meaning_task: None,
+            page_wait: None,
             selected: None,
             submit_when_loaded: false,
             status: None,
@@ -1214,7 +1217,10 @@ impl Launcher {
             }
             Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
                 // Shown in the answer popup first; Return on the page shown opens it in the browser.
-                Some(url) if item.popup() && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) => {
+                Some(url)
+                    if item.opens_in_popup(Store::get(cx).config.page_popup())
+                        && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
+                {
                     log::info!("deck: {} in the page view with {typed} characters", item.label);
                     return self.show_page(url, Some(text), false, window, cx);
                 }
@@ -1545,10 +1551,21 @@ impl Launcher {
         // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
         // website shown in the popup shows its page.
         let query = self.query(cx);
-        if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Link) && item.popup()).cloned()
+        let config = &Store::get(cx).config;
+        let (every, delay) = (config.page_popup(), config.page_delay());
+        if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
             && !query.is_empty()
         {
-            return self.run_item(item, query, window, cx);
+            // Only once Tab stays on it a moment, so passing through doesn't open the page.
+            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
+                        this.run_item(item, query, window, cx);
+                    }
+                });
+            }));
+            return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
             && !query.is_empty()
@@ -2279,7 +2296,7 @@ const GLOW_SHIFT: Duration = Duration::from_millis(450);
 /// The glow's light at this frame, `secs` since it began.
 fn glow_layers(glow: Glow, secs: f32) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
-    let light = |light, strength| layers(light, secs, strength, reveal::WIDTH, PANEL_RADIUS);
+    let light = |light, strength| layers(light, secs, strength, PANEL_RADIUS);
     match glow {
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting, 1.0),
@@ -2325,13 +2342,8 @@ impl GlowFrame {
                     spread_radius: px(0.0),
                     inset: false,
                 }]);
-                match l.place {
-                    Place::Around { drop } => light.left_0().right_0().top(px(drop)).bottom(px(-drop)),
-                    Place::Bottom { left, width, height, lift } => {
-                        light.left(px(left)).w(px(width)).h(px(height)).bottom(px(lift))
-                    }
-                }
-                .into_any_element()
+                let Place::Around { drop } = l.place;
+                light.left_0().right_0().top(px(drop)).bottom(px(-drop)).into_any_element()
             })
             .collect()
     }

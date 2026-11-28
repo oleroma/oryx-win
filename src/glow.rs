@@ -7,10 +7,6 @@
 //! outwards. Every layer has the panel's own shape and corners. The wider layers sit a little
 //! low, so the light spills mostly below the panel and only faintly above it.
 //!
-//! Over the tube, a few hot spots drift along the bottom edge, each brightening and dimming on
-//! its own beat and a little off in hue, so the light shimmers and its colour flows along the
-//! panel instead of lighting it evenly.
-//!
 //! Colours turn around the OKLCH hue wheel at one lightness and chroma, so the glow keeps the
 //! same brightness as it shifts. Every motion is a whole number of waves per loop, so loops
 //! meet with no jump, and changes in strength are eased, never stepped.
@@ -33,12 +29,7 @@ pub struct Layer {
 pub enum Place {
     /// The panel's own shape, moved down by `drop`.
     Around { drop: f32 },
-    /// A strip along the panel's bottom edge, `left` from its left side.
-    Bottom { left: f32, width: f32, height: f32, lift: f32 },
 }
-
-/// A hot spot: where along the bottom edge (0 → 1), its linear colour and its strength.
-type Spot = (f32, [f32; 3], f32);
 
 /// What the glow shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,57 +48,31 @@ pub const HUE_TURN: f32 = 12.0;
 /// The tube's layers, widest first: `(blur, drop, alpha, white)`.
 const TUBE: [(f32, f32, f32, f32); 5] =
     [(8.0, 4.0, 0.22, 0.0), (5.0, 3.0, 0.26, 0.0), (3.0, 1.5, 0.3, 0.1), (1.6, 0.5, 0.4, 0.3), (0.7, 0.0, 0.5, 0.6)];
-/// The hot spots: how many, their size and blur, and how strong at most.
-const SPOTS: usize = 3;
-const SPOT_WIDTH: f32 = 0.3;
-const SPOT_HEIGHT: f32 = 12.0;
-const SPOT_LIFT: f32 = 2.0;
-const SPOT_BLUR: f32 = 8.0;
-const SPOT_ALPHA: f32 = 0.75;
-/// How far apart in hue the spots at either end of the panel are, as a share of the wheel.
-const SPOT_HUES: f32 = 0.2;
-
 /// How far the light reaches from the panel's edge at most, in DIPs, to the sides, below and
 /// above. A blur spreads three times its size, so the window's see-through margin must be at
 /// least this big or the glow is cut off.
 pub const REACH_SIDE: f32 = 3.0 * TUBE[0].0;
 pub const REACH_BELOW: f32 = TUBE[0].1 + 3.0 * TUBE[0].0;
 pub const REACH_ABOVE: f32 = 3.0 * TUBE[0].0 - TUBE[0].1;
-const _: () = assert!(3.0 * SPOT_BLUR - SPOT_LIFT <= REACH_BELOW);
 
 /// The glow at `secs` seconds since it began, at `strength` from 0 (off) to 1, around a panel
-/// `width` wide with corners of `radius`. Layers come widest first, so the brighter, tighter
+/// with corners of `radius`. Layers come widest first, so the brighter, tighter
 /// ones are drawn over them.
-pub fn layers(light: Light, secs: f32, strength: f32, width: f32, radius: f32) -> Vec<Layer> {
+pub fn layers(light: Light, secs: f32, strength: f32, radius: f32) -> Vec<Layer> {
     let strength = strength.clamp(0.0, 1.0);
     if strength <= 0.0 {
         return Vec::new();
     }
-    let (tube_color, tube_alpha, spots): ([f32; 3], f32, Vec<Spot>) = match light {
+    let (tube_color, tube_alpha) = match light {
         Light::Waiting => {
-            // Breathes between a third and full brightness, while one soft spot sweeps along.
+            // Breathes between a third and full brightness.
             let breath = 0.5 - 0.5 * (secs / BREATH * TAU).cos();
-            let white = oklch_to_linear(0.92, 0.02, 0.65);
-            let sweep = 0.5 - 0.5 * (secs / (2.0 * BREATH) * TAU).cos();
-            (white, 0.7 * (0.3 + 0.7 * breath), vec![(sweep, white, 0.5 * (0.4 + 0.6 * breath))])
+            (oklch_to_linear(0.92, 0.02, 0.65), 0.7 * (0.3 + 0.7 * breath))
         }
-        Light::Writing => {
-            let hue = secs / HUE_TURN;
-            let spots = (0..SPOTS)
-                .map(|i| {
-                    let i = i as f32;
-                    let phase = secs / HUE_TURN;
-                    let at = 0.5 + 0.5 * ((phase * (i + 1.0) + i / 3.0) * TAU).sin();
-                    let beat = 0.5 + 0.5 * ((phase * (2.0 * i + 3.0) + i * 0.37) * TAU).sin();
-                    let color = in_gamut(0.72, 0.17, hue + SPOT_HUES * (at - 0.5));
-                    (at, color, 0.35 + 0.65 * beat)
-                })
-                .collect();
-            (in_gamut(0.72, 0.17, hue), 1.0, spots)
-        }
+        Light::Writing => (in_gamut(0.72, 0.17, secs / HUE_TURN), 1.0),
     };
     let white = |rgb: [f32; 3], w: f32| [0, 1, 2].map(|i| rgb[i] * (1.0 - w) + w);
-    let mut out: Vec<Layer> = TUBE
+    let out: Vec<Layer> = TUBE
         .iter()
         .map(|&(blur, drop, alpha, w)| Layer {
             place: Place::Around { drop },
@@ -116,19 +81,7 @@ pub fn layers(light: Light, secs: f32, strength: f32, width: f32, radius: f32) -
             color: srgba(white(tube_color, w), alpha * tube_alpha * strength),
         })
         .collect();
-    let spot_width = width * SPOT_WIDTH;
-    out.extend(spots.into_iter().map(|(at, color, alpha)| Layer {
-        place: Place::Bottom {
-            left: at * (width - spot_width),
-            width: spot_width,
-            height: SPOT_HEIGHT,
-            lift: SPOT_LIFT,
-        },
-        radius: SPOT_HEIGHT / 2.0,
-        blur: SPOT_BLUR,
-        color: srgba(color, SPOT_ALPHA * alpha * strength),
-    }));
-    out.sort_by(|a, b| b.blur.total_cmp(&a.blur));
+    // Widest first already, as the tube lists them.
     out
 }
 
@@ -203,18 +156,15 @@ mod tests {
     use super::*;
 
     fn glow(light: Light, secs: f32) -> Vec<Layer> {
-        layers(light, secs, 1.0, 680.0, 12.0)
+        layers(light, secs, 1.0, 12.0)
     }
 
     #[test]
-    fn colours_stay_in_srgb_and_spots_on_the_panel() {
+    fn colours_stay_in_srgb() {
         for i in 0..100 {
             let secs = i as f32 * 0.37;
             for layer in glow(Light::Writing, secs).into_iter().chain(glow(Light::Waiting, secs)) {
                 assert!(layer.color.iter().all(|v| (0.0..=1.0).contains(v)), "{layer:?}");
-                if let Place::Bottom { left, width, .. } = layer.place {
-                    assert!(left >= 0.0 && left + width <= 680.0 + 1e-3, "{layer:?}");
-                }
             }
         }
     }
@@ -222,9 +172,7 @@ mod tests {
     #[test]
     fn tube_keeps_the_panels_corners() {
         for layer in glow(Light::Writing, 1.0) {
-            if let Place::Around { .. } = layer.place {
-                assert_eq!(layer.radius, 12.0);
-            }
+            assert_eq!(layer.radius, 12.0);
         }
     }
 
@@ -232,8 +180,7 @@ mod tests {
     fn neon_keeps_its_brightness_as_it_turns() {
         // Relative luminance of the widest tube layer's colour stays within a narrow band.
         let lum = |secs: f32| {
-            let c =
-                glow(Light::Writing, secs).into_iter().find(|l| matches!(l.place, Place::Around { .. })).unwrap().color;
+            let c = glow(Light::Writing, secs)[0].color;
             let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
             0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
         };
@@ -254,23 +201,11 @@ mod tests {
     }
 
     #[test]
-    fn spots_shimmer() {
-        let spots = |secs| {
-            glow(Light::Writing, secs)
-                .into_iter()
-                .filter(|l| matches!(l.place, Place::Bottom { .. }))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(spots(0.0).len(), SPOTS);
-        assert_ne!(spots(0.0), spots(1.5));
-    }
-
-    #[test]
     fn fades_ease_and_end_at_nothing() {
         assert_eq!(fading(0.0), 1.0);
         assert_eq!(fading(1.0), 0.0);
         assert!(fading(0.6) > fading(0.8));
-        assert!(layers(Light::Writing, 1.0, 0.0, 680.0, 12.0).is_empty());
+        assert!(layers(Light::Writing, 1.0, 0.0, 12.0).is_empty());
         let (a, b) = (glow(Light::Waiting, 0.0), glow(Light::Writing, 0.0));
         let n = a.len() + b.len();
         assert_eq!(blend(a, b, 0.5).len(), n);

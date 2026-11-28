@@ -145,16 +145,22 @@ impl DeckItem {
     }
 
     /// Link items: whether the page shows in the answer popup first, instead of the browser.
-    pub fn popup(&self) -> bool {
-        self.extra.get("popup").and_then(Value::as_bool).unwrap_or(false)
+    /// Link items: whether this one opens in the answer popup first (Some(true)), in the
+    /// browser (Some(false)), or as Settings → Look says for every website (None).
+    pub fn popup(&self) -> Option<bool> {
+        self.extra.get("popup").and_then(Value::as_bool)
     }
 
-    pub fn set_popup(&mut self, on: bool) {
-        if on {
-            self.extra.insert("popup".into(), Value::Bool(true));
-        } else {
-            self.extra.remove("popup");
+    pub fn set_popup(&mut self, popup: Option<bool>) {
+        match popup {
+            Some(on) => _ = self.extra.insert("popup".into(), Value::Bool(on)),
+            None => _ = self.extra.remove("popup"),
         }
+    }
+
+    /// Whether this item opens in the answer popup first, given the setting for every website.
+    pub fn opens_in_popup(&self, every: bool) -> bool {
+        self.kind() == Some(ItemKind::Link) && self.popup().unwrap_or(every)
     }
 
     /// Ask items: how this item uses the sources. "on" searches them and may still answer from
