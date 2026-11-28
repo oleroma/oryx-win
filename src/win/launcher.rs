@@ -1234,7 +1234,16 @@ impl Launcher {
             }
             self.run_item(item, text, window, cx);
         } else {
-            self.set_chip(Some(item.id), window, cx);
+            self.set_chip(Some(item.id.clone()), window, cx);
+            // Like Tab landing on it, at once: a website shown in the popup shows its page and
+            // an assistant answers.
+            if !text.is_empty() {
+                if item.opens_in_popup(Store::get(cx).config.page_popup()) {
+                    self.run_item(item, text, window, cx);
+                } else if item.kind() == Some(ItemKind::Ask) {
+                    self.ask(item, text, window, cx);
+                }
+            }
         }
     }
 
