@@ -764,7 +764,8 @@ impl Launcher {
         // A website item's page follows what's typed, once typing pauses: shown again after Esc
         // closed it, or when the text changed. Other pages close when the text changes.
         let every = Store::get(cx).config.page_popup();
-        let delay = Store::get(cx).config.page_delay().max(300);
+        // A short pause in typing, so each key doesn't start a page.
+        let delay = 300;
         let website = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned();
         let stale = self.page.as_ref().is_some_and(|(_, typed)| *typed != query);
         match website {
@@ -1699,30 +1700,31 @@ impl Launcher {
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
-        // An assistant answers what's typed as soon as Tab lands on it, in the same panel, and a
-        // website shown in the popup shows its page.
+        // A website shown in the popup shows its page as soon as Tab lands on it; a page is
+        // cheap to start and to stop. An assistant answers what's typed, in the same panel, once
+        // Tab stays on it a moment, so passing through doesn't run every model.
         let query = self.query(cx);
         let config = &Store::get(cx).config;
-        let (every, delay) = (config.page_popup(), config.page_delay());
+        let (every, delay) = (config.page_popup(), config.ask_delay());
+        self.page_wait = None;
         if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
             && !query.is_empty()
         {
-            // Only once Tab stays on it a moment, so passing through doesn't open the page.
-            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
-                _ = this.update_in(cx, |this, window, cx| {
-                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
-                        this.run_item(item, query, window, cx);
-                    }
-                });
-            }));
+            self.run_item(item, query, window, cx);
             return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
             && !query.is_empty()
         {
-            log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
-            self.ask(item, query, window, cx);
+            self.page_wait = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    if this.chip.as_ref() == Some(&item.id) && this.query(cx) == query {
+                        log::info!("deck: {} on Tab with {} characters", item.label, query.chars().count());
+                        this.ask(item, query, window, cx);
+                    }
+                });
+            }));
         }
     }
 

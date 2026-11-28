@@ -346,7 +346,29 @@ fn as_you_type_items() -> Vec<SettingItem> {
         Config::ai_only_without_matches,
         "aiOnlyWithoutMatches",
     );
-    vec![mode, words, no_matches]
+    let wait = SettingItem::new(
+        "Wait on Tab before an assistant answers",
+        SettingField::dropdown(
+            options([
+                ("0", "No wait"),
+                ("200", "0.2 seconds"),
+                ("400", "0.4 seconds"),
+                ("700", "0.7 seconds"),
+                ("1000", "1 second"),
+                ("1500", "1.5 seconds"),
+            ]),
+            |cx: &App| Store::get(cx).config.ask_delay().to_string().into(),
+            |value: SharedString, cx: &mut App| {
+                if let Ok(ms) = value.parse() {
+                    save(cx, |config| config.set_number("askDelay", ms));
+                }
+            },
+        ),
+    )
+    .description(
+        "How long Tab stays on an assistant before it starts answering, so tabbing past it doesn't run its model. Website pages show at once.",
+    );
+    vec![mode, words, no_matches, wait]
 }
 
 /// How many models stay loaded, how much graphics memory stays free, when an unused model
@@ -1311,29 +1333,9 @@ impl SettingsWindow {
             Config::page_popup,
             "pagePopup",
         );
-        let delay = SettingItem::new(
-            "Wait before showing the page",
-            SettingField::dropdown(
-                options([
-                    ("0", "No wait"),
-                    ("200", "0.2 seconds"),
-                    ("400", "0.4 seconds"),
-                    ("700", "0.7 seconds"),
-                    ("1000", "1 second"),
-                    ("1500", "1.5 seconds"),
-                ]),
-                |cx: &App| Store::get(cx).config.page_delay().to_string().into(),
-                |value: SharedString, cx: &mut App| {
-                    if let Ok(ms) = value.parse() {
-                        save(cx, |config| config.set_number("pageDelay", ms));
-                    }
-                },
-            ),
-        )
-        .description("How long Tab stays on a website item before its page shows, so tabbing past it doesn't open it.");
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, delay]))
+            .group(SettingGroup::new().title("Answer popup").items([popup]))
             .group(self.glow_group())
     }
 
