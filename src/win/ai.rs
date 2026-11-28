@@ -460,14 +460,20 @@ fn presets_file() -> PathBuf {
 /// A changed device list changes the presets, so the next question restarts Oryx's server
 /// with models placed on what's there now.
 fn devices(exe: &Path) -> Vec<ai::Device> {
-    static FOUND: Mutex<Option<(PathBuf, Vec<String>, Vec<ai::Device>)>> = Mutex::new(None);
+    /// The devices found last: for which llama-server, and with which graphics adapters.
+    struct Found {
+        exe: PathBuf,
+        adapters: Vec<String>,
+        devices: Vec<ai::Device>,
+    }
+    static FOUND: Mutex<Option<Found>> = Mutex::new(None);
     let adapters = adapters();
     let mut found = FOUND.lock().unwrap();
-    if let Some((was, had, devices)) = found.as_ref()
-        && was == exe
-        && *had == adapters
+    if let Some(found) = found.as_ref()
+        && found.exe == exe
+        && found.adapters == adapters
     {
-        return devices.clone();
+        return found.devices.clone();
     }
     if found.is_some() {
         log::info!("ai: graphics adapters now: {}", adapters.join(", "));
@@ -492,7 +498,7 @@ fn devices(exe: &Path) -> Vec<ai::Device> {
     };
     let names: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.name, d.description)).collect();
     log::info!("ai: devices: {}", names.join(", "));
-    *found = Some((exe.to_path_buf(), adapters, devices.clone()));
+    *found = Some(Found { exe: exe.to_path_buf(), adapters, devices: devices.clone() });
     devices
 }
 
