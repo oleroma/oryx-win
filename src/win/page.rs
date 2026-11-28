@@ -100,6 +100,8 @@ enum Ask {
     Swap,
     /// Draw the glow's latest light over the page.
     Glow,
+    /// Open connections to these sites ahead, while no page shows.
+    Preconnect(Vec<String>),
 }
 
 struct Shown {
@@ -214,6 +216,13 @@ pub fn glow(dark: String, light: String, radius: f32) {
     }
     GLOW.with(|g| *g.borrow_mut() = now);
     ask(Ask::Glow);
+}
+
+/// Opens connections to the sites at these addresses ahead, in the hidden page view, so their
+/// pages start loading at once: the browser looks up and connects to each site now, and keeps
+/// the connections for the next few seconds.
+pub fn preconnect(urls: Vec<String>) {
+    ask(Ask::Preconnect(urls));
 }
 
 /// Closes the page, giving the keyboard back to the launcher.
@@ -406,6 +415,24 @@ fn work() {
                 draw_glow();
             }
             Ask::Glow => draw_glow(),
+            Ask::Preconnect(urls) => SHOWN.with(|shown| {
+                if let Some(shown) = shown.borrow_mut().as_mut()
+                    && !shown.visible
+                {
+                    let mut sites: Vec<String> = urls.iter().map(|url| origin(url)).collect();
+                    sites.sort();
+                    sites.dedup();
+                    let links: String = sites
+                        .iter()
+                        .filter(|site| site.starts_with("https://") || site.starts_with("http://"))
+                        .filter(|site| !site.contains(['"', '<', '>']))
+                        .map(|site| format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">"))
+                        .collect();
+                    _ = shown.view.load_html(&format!("<!doctype html><html><head>{links}</head></html>"));
+                    // Shown next time, it loads its page anew.
+                    shown.url.clear();
+                }
+            }),
             Ask::FocusParent => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow().as_ref() {
                     _ = shown.view.focus_parent();

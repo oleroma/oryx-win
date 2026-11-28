@@ -1864,6 +1864,17 @@ impl Launcher {
         let every = Store::get(cx).config.page_popup();
         if self.deck.items.iter().any(|item| item.opens_in_popup(every)) {
             super::page::warm(self.hwnd);
+            // Their sites' connections are opened now, while the text is typed, so a page
+            // starts loading at once instead of first looking up and connecting to its site.
+            let amazon = handoff::amazon_domain(Store::get(cx).config.amazon());
+            let sites = self
+                .deck
+                .items
+                .iter()
+                .filter(|item| item.opens_in_popup(every))
+                .filter_map(|item| deck::link_target(&item.template.replace("{amazon}", &amazon), "a"))
+                .collect();
+            super::page::preconnect(sites);
         }
         // New apps get their meaning in the background.
         let setup = ai::Setup::from(&Store::get(cx).config);
