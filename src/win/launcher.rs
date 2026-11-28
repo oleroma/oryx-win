@@ -2450,6 +2450,9 @@ impl Render for Launcher {
                         }),
                     )
                     .into_any_element();
+                // Over a page the page draws the light itself; drawn here too, it showed as a
+                // second ring around the page's edge.
+                let glow = if self.page.is_some() { glow.off() } else { glow };
                 this.child(answer_panel(answer, glow, background, theme.border, handle))
             })
     }
