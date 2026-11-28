@@ -207,6 +207,10 @@ pub struct Launcher {
     max_height: f32,
     /// A drag of the answer's handle.
     resizing: Option<Drag>,
+    /// Follows the mouse while the handle is dragged.
+    resize_task: Option<Task<()>>,
+    /// How far dragging the handle has lifted the launcher above its place, until it shows again.
+    lift: f32,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
@@ -382,6 +386,8 @@ impl Launcher {
             status_timer: None,
             max_height: 600.0,
             resizing: None,
+            resize_task: None,
+            lift: 0.0,
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
@@ -435,15 +441,21 @@ impl Launcher {
     /// bottom. Moving back up lowers it again first. It's back in its place the next time it opens.
     fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor - drag.last).abs() < 0.01 {
+            return;
+        }
         let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
         // On a whole pixel, so putting the cursor back there doesn't add up to a drift.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
         // on from there either.
         let room = (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
             .max(ANSWER_MIN)
-            - HANDLE_HEIGHT;
+            - HANDLE_HEIGHT
+            + drag.lift_from;
         let limit = (spot.work_height - zone).min(drag.from + room - drag.height);
         let limit = (limit * spot.scale).round() / spot.scale;
+        // A drag that starts with the launcher lifted starts on the line: moving up lowers it.
+        let limit = if drag.lift_from > 0.0 { drag.from } else { limit };
         let push = if zone > 0.0 {
             // The panel's top is MARGIN_TOP below the window's.
             let max_lift = drag.top + reveal::MARGIN_TOP - zone;
@@ -455,16 +467,41 @@ impl Launcher {
             reveal::set_cursor_y(self.hwnd(), push.cursor);
         }
         drag.lift = push.lift;
+        drag.last = push.cursor;
         self.resizing = Some(drag);
         let top = drag.top - push.lift;
         self.max_height = drag.max_height + push.lift;
-        self.answer_size = (drag.height + push.cursor - drag.from + push.lift).max(ANSWER_MIN);
+        self.lift = push.lift;
+        self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
         if (top - spot.top).abs() > 0.01 {
             reveal::set_top_and_height(self.hwnd(), top, self.desired_height());
         } else {
             self.fit(window);
         }
         cx.notify();
+    }
+
+    /// Follows the mouse while the handle is held, by asking Windows where the cursor is and
+    /// whether the button is still down. The window's own mouse events stop when the cursor
+    /// outruns the window or crosses a page in the popup, which left the drag stuck.
+    fn follow_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let dragging = this.update_in(cx, |this, window, cx| {
+                    let Some(drag) = this.resizing else { return false };
+                    if !reveal::main_button_down() || !this.visible() {
+                        this.end_resize(cx);
+                        return false;
+                    }
+                    this.drag_answer(drag, window, cx);
+                    true
+                });
+                if !matches!(dragging, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
@@ -1874,6 +1911,8 @@ impl Launcher {
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
+        self.lift = 0.0;
+        self.resizing = None;
         self.answer_size = Store::get(cx).config.answer_height() as f32;
         self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
@@ -2388,14 +2427,6 @@ impl Render for Launcher {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                let Some(drag) = this.resizing else { return };
-                if event.pressed_button != Some(MouseButton::Left) {
-                    return this.end_resize(cx);
-                }
-                this.drag_answer(drag, window, cx);
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
             .children(answer_after_text)
             .size_full()
             .flex()
@@ -2496,16 +2527,28 @@ impl Render for Launcher {
                                 this.resizing = None;
                                 this.answer_size = 0.0;
                                 Store::update_config(cx, |config| config.set_number("answerHeight", 0));
-                                this.fit(window);
+                                // Back down to its place too, if dragging lifted it.
+                                let lift = std::mem::take(&mut this.lift);
+                                if lift > 0.0
+                                    && let Some(spot) = reveal::spot(this.hwnd())
+                                {
+                                    this.max_height -= lift;
+                                    reveal::set_top_and_height(this.hwnd(), spot.top + lift, this.desired_height());
+                                } else {
+                                    this.fit(window);
+                                }
                                 cx.notify();
                             } else if let Some(spot) = reveal::spot(this.hwnd()) {
                                 this.resizing = Some(Drag {
                                     from: spot.cursor,
                                     height: this.answer_height() - HANDLE_HEIGHT,
-                                    top: spot.top,
-                                    max_height: this.max_height,
-                                    lift: 0.0,
+                                    top: spot.top + this.lift,
+                                    max_height: this.max_height - this.lift,
+                                    lift: this.lift,
+                                    lift_from: this.lift,
+                                    last: spot.cursor,
                                 });
+                                this.follow_drag(window, cx);
                             }
                         }),
                     )
@@ -2793,8 +2836,8 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
 }
 
 /// A drag of the answer's handle, in DIPs from the top of the screen's work area: where the
-/// cursor started, the answer's height then, the window's top and its height limit then, and
-/// how far the launcher has been lifted since.
+/// cursor started, the answer's height then, the window's top and height limit in its own
+/// place (not lifted), and how far the launcher is lifted above it.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     from: f32,
@@ -2802,6 +2845,10 @@ struct Drag {
     top: f32,
     max_height: f32,
     lift: f32,
+    /// How far it was lifted when the drag started.
+    lift_from: f32,
+    /// Where the cursor was when the drag was last followed.
+    last: f32,
 }
 
 fn hwnd_of(window: &Window) -> isize {

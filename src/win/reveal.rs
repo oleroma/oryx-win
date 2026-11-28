@@ -191,6 +191,17 @@ pub struct Spot {
     pub scale: f32,
 }
 
+/// Whether the main mouse button is held now, wherever the cursor is.
+pub fn main_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain queries. With the buttons swapped, the main one is the physical right one.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(i32::from(button.0)) as u16 & 0x8000 != 0
+    }
+}
+
 /// Puts the cursor `y` DIPs from the top of the window's work area, keeping it where it is
 /// sideways.
 pub fn set_cursor_y(hwnd: HWND, y: f32) {
