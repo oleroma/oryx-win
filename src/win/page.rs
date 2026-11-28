@@ -11,6 +11,9 @@
 //! without starting WebView2 again, and the same page shows again at once, where it was left.
 //! WebView2 keeps each site's files in Oryx's own browser cache as well.
 //!
+//! While a page shows, the next one loads in a second view behind it and the two swap once it
+//! has loaded, so moving between website items never shows a blank page.
+//!
 //! Making, moving and closing a WebView2 window runs Windows' message loop or sends messages to
 //! the launcher window, which GPUI can't take while it's in the middle of an update. So the
 //! launcher only asks for these, and a hidden window of Oryx's own does them on a later turn of
@@ -25,8 +28,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WM_APP, WNDCLASSW,
-    WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
+    WM_APP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::w;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -93,10 +96,14 @@ enum Ask {
     Close,
     /// Gives the keyboard back to the launcher, keeping the page.
     FocusParent,
+    /// The page loading behind has loaded, or took too long: show it.
+    Swap,
 }
 
 struct Shown {
     view: WebView,
+    /// Which view this is, for its handlers: see `FRONT`.
+    id: u32,
     bounds: Bounds,
     /// What it shows or showed last, and whether that finished loading.
     url: String,
@@ -113,6 +120,19 @@ struct Current {
     loaded: bool,
 }
 
+/// A second page view, where the next page loads out of sight while one is shown, and the
+/// address it's loading; once that page has loaded the two swap, so the popup never shows a
+/// blank page between two sites.
+struct Back {
+    view: WebView,
+    id: u32,
+    loading: Option<String>,
+}
+
+/// How long a page loading behind may take before it's shown anyway, in milliseconds.
+const SWAP_WAIT: u32 = 2500;
+const SWAP_TIMER: usize = 1;
+
 fn tell(event: PageEvent) {
     if let Some(send) = CURRENT.with(|c| c.borrow().send.clone()) {
         send(event);
@@ -127,6 +147,14 @@ thread_local! {
     static HOST: Cell<isize> = const { Cell::new(0) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static CURRENT: RefCell<Current> = RefCell::new(Current::default());
+    static BACK: RefCell<Option<Back>> = const { RefCell::new(None) };
+    /// The id of the view in front, whose page the launcher hears from.
+    static FRONT: Cell<u32> = const { Cell::new(0) };
+    static NEXT_ID: Cell<u32> = const { Cell::new(1) };
+}
+
+fn is_front(id: u32) -> bool {
+    FRONT.with(Cell::get) == id
 }
 
 /// Shows `url` in a page view at `bounds` in the launcher window `parent`, replacing any page
@@ -234,6 +262,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         work();
         return LRESULT(0);
     }
+    if msg == WM_TIMER && wparam.0 == SWAP_TIMER {
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(hwnd), SWAP_TIMER);
+        }
+        ask(Ask::Swap);
+        return LRESULT(0);
+    }
     // SAFETY: the default handling of every other message.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
@@ -243,6 +279,19 @@ fn work() {
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
+                // A page shown already, of a website: the new one loads behind it and swaps in
+                // once it's drawn.
+                let front_shown = SHOWN.with(|shown| {
+                    shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && !s.url.is_empty())
+                });
+                if front_shown && !local {
+                    CURRENT.with(|c| {
+                        *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded: false }
+                    });
+                    load_behind(parent, &url, bounds, background);
+                    continue;
+                }
+                cancel_behind();
                 let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
                 let loaded = again && CURRENT.with(|c| c.borrow().loaded);
                 CURRENT.with(|c| {
@@ -250,9 +299,11 @@ fn work() {
                 });
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
                     match make(parent, "about:blank", bounds) {
-                        Ok(view) => {
+                        Ok((view, id)) => {
+                            FRONT.with(|f| f.set(id));
                             SHOWN.with(|shown| {
-                                *shown.borrow_mut() = Some(Shown { view, bounds, url: String::new(), visible: false })
+                                *shown.borrow_mut() =
+                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
                             });
                         }
                         Err(err) => {
@@ -284,10 +335,12 @@ fn work() {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
                     let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
                     match make(parent, "about:blank", bounds) {
-                        Ok(view) => {
+                        Ok((view, id)) => {
                             log::info!("page: page view made ahead");
+                            FRONT.with(|f| f.set(id));
                             SHOWN.with(|shown| {
-                                *shown.borrow_mut() = Some(Shown { view, bounds, url: String::new(), visible: false })
+                                *shown.borrow_mut() =
+                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
                             });
                         }
                         Err(err) => log::warn!("page: {err}"),
@@ -321,7 +374,11 @@ fn work() {
                     _ = shown.view.evaluate_script(&script);
                 }
             }),
-            Ask::Close => hide(),
+            Ask::Close => {
+                cancel_behind();
+                hide();
+            }
+            Ask::Swap => swap(),
             Ask::FocusParent => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow().as_ref() {
                     _ = shown.view.focus_parent();
@@ -422,7 +479,12 @@ impl HasWindowHandle for Parent {
 }
 
 /// Makes the page view, its handlers going by the page shown now.
-fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
+fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), String> {
+    let id = NEXT_ID.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    });
     CONTEXT.with(|context| {
         let mut context = context.borrow_mut();
         WebViewBuilder::new_with_web_context(&mut context)
@@ -431,7 +493,10 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
             .with_visible(false)
             .with_focused(false)
             .with_initialization_script(SCRIPT)
-            .with_ipc_handler(|request| {
+            .with_ipc_handler(move |request| {
+                if !is_front(id) {
+                    return;
+                }
                 let body = request.body();
                 if body == "close" {
                     tell(PageEvent::Close);
@@ -450,7 +515,11 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
                     }
                 }
             })
-            .with_navigation_handler(|to| {
+            .with_navigation_handler(move |to| {
+                // A page loading behind goes where it leads; it's checked once it's in front.
+                if !is_front(id) {
+                    return true;
+                }
                 // Links clicked go through the script; what's left are moves the page makes
                 // itself, which stay when they're on its own site.
                 let (stays, loaded, shown) = CURRENT.with(|c| {
@@ -464,22 +533,99 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<WebView, String> {
                 tell(PageEvent::Open(to));
                 false
             })
-            .with_on_page_load_handler(|event, url| {
+            .with_on_page_load_handler(move |event, url| {
                 if let PageLoadEvent::Finished = event
                     && !url.starts_with("about:")
                 {
-                    CURRENT.with(|c| c.borrow_mut().loaded = true);
+                    if is_front(id) {
+                        CURRENT.with(|c| c.borrow_mut().loaded = true);
+                    } else if BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
+                        ask(Ask::Swap);
+                    }
                 }
             })
-            .with_new_window_req_handler(|to, _| {
+            .with_new_window_req_handler(move |to, _| {
+                if !is_front(id) {
+                    return NewWindowResponse::Deny;
+                }
                 // Pages that open links in a new window themselves; a middle click comes
                 // through the script instead.
                 tell(PageEvent::Open(to));
                 NewWindowResponse::Deny
             })
             .build_as_child(&Parent(parent))
+            .map(|view| (view, id))
             .map_err(|err| format!("Couldn't show the page: {err}"))
     })
+}
+
+/// Loads `url` in the view behind, made the first time, and swaps it in once it has loaded or
+/// `SWAP_WAIT` has passed.
+fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8, u8)) {
+    let bounds = SHOWN.with(|s| s.borrow().as_ref().map_or(bounds, |s| s.bounds));
+    if BACK.with(|b| b.borrow().is_none()) {
+        match make(parent, "about:blank", bounds) {
+            Ok((view, id)) => BACK.with(|b| *b.borrow_mut() = Some(Back { view, id, loading: None })),
+            Err(err) => {
+                log::warn!("page: {err}");
+                return;
+            }
+        }
+    }
+    BACK.with(|back| {
+        let mut back = back.borrow_mut();
+        let Some(back) = back.as_mut() else { return };
+        _ = back.view.set_background_color(background);
+        _ = back.view.set_bounds(bounds.rect());
+        round(&back.view, bounds);
+        if let Err(err) = back.view.load_url(url) {
+            log::warn!("page: {err}");
+        }
+        back.loading = Some(url.to_string());
+    });
+    log::info!("page: loading {} behind", origin(url));
+    // SAFETY: a timer on Oryx's own hidden window.
+    unsafe {
+        SetTimer(Some(HWND(host() as _)), SWAP_TIMER, SWAP_WAIT, None);
+    }
+}
+
+/// Stops a page loading behind.
+fn cancel_behind() {
+    BACK.with(|back| {
+        if let Some(back) = back.borrow_mut().as_mut()
+            && back.loading.take().is_some()
+        {
+            _ = back.view.load_url("about:blank");
+        }
+    });
+}
+
+/// Puts the page loaded behind in front, and the one shown behind, emptied.
+fn swap() {
+    let Some(mut back) = BACK.with(|b| b.borrow_mut().take()) else { return };
+    let Some(url) = back.loading.take() else {
+        BACK.with(|b| *b.borrow_mut() = Some(back));
+        return;
+    };
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        let Some(front) = shown.as_mut() else { return };
+        _ = back.view.set_bounds(front.bounds.rect());
+        round(&back.view, front.bounds);
+        if front.visible {
+            _ = back.view.set_visible(true);
+            _ = front.view.set_visible(false);
+        }
+        _ = front.view.load_url("about:blank");
+        std::mem::swap(&mut front.view, &mut back.view);
+        std::mem::swap(&mut front.id, &mut back.id);
+        front.url = url.clone();
+        FRONT.with(|f| f.set(front.id));
+    });
+    CURRENT.with(|c| c.borrow_mut().loaded = true);
+    BACK.with(|b| *b.borrow_mut() = Some(back));
+    log::info!("page: showing {}", origin(&url));
 }
 
 /// Clips the page's window to round corners, like the panel around it. The launcher draws over
