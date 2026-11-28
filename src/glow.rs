@@ -67,8 +67,9 @@ impl Style {
 /// What the glow shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Light {
-    /// A soft white light breathing while the answer is on its way.
-    Waiting,
+    /// A soft light breathing while the answer is on its way: white, or the colour of the
+    /// item's icon (see [`icon_tint`]), which also shows on white pages.
+    Waiting(Option<[f32; 3]>),
     /// Neon colours flowing while the model writes.
     Writing,
 }
@@ -100,10 +101,14 @@ pub fn layers(light: Light, secs: f32, strength: f32, style: Style) -> Vec<Layer
         return Vec::new();
     }
     let (tube_color, tube_alpha) = match light {
-        Light::Waiting => {
+        Light::Waiting(tint) => {
             // Breathes between a third and full brightness.
             let breath = 0.5 - 0.5 * (secs / BREATH * TAU).cos();
-            (oklch_to_linear(0.92, 0.02, 0.65), 0.75 * (0.3 + 0.7 * breath))
+            let color = tint.unwrap_or_else(|| oklch_to_linear(0.92, 0.02, 0.65));
+            // A coloured light is a little stronger, as white light on a dark panel looks
+            // brighter than coloured light of the same strength.
+            let alpha = if tint.is_some() { 0.9 } else { 0.75 };
+            (color, alpha * (0.3 + 0.7 * breath))
         }
         Light::Writing => (in_gamut(0.72, 0.17, secs / HUE_TURN), 1.0),
     };
@@ -151,6 +156,54 @@ pub fn layers(light: Light, secs: f32, strength: f32, style: Style) -> Vec<Layer
     // Widest first, so the brighter, tighter ones are drawn over them.
     out.sort_by(|a, b| b.blur.total_cmp(&a.blur));
     out
+}
+
+/// The neon colour of an icon, from its pixels (RGBA, straight alpha): the hue most of its
+/// coloured pixels share, weighted by how colourful and solid each is, at the same lightness
+/// as the glow's neon, so every icon's light is as bright as any other. None for an icon with
+/// next to no colour, such as a black or grey one. Linear sRGB.
+pub fn icon_tint(pixels: impl IntoIterator<Item = [u8; 4]>) -> Option<[f32; 3]> {
+    const BINS: usize = 24;
+    let mut bins = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); BINS];
+    let mut solid = 0.0f32;
+    for [r, g, b, a] in pixels {
+        if a < 32 {
+            continue;
+        }
+        let alpha = a as f32 / 255.0;
+        solid += alpha;
+        let lin = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let (_, oa, ob) = linear_to_oklab([lin(r), lin(g), lin(b)]);
+        let chroma = (oa * oa + ob * ob).sqrt();
+        if chroma < 0.04 {
+            continue;
+        }
+        let hue = ob.atan2(oa).rem_euclid(TAU) / TAU;
+        let bin = &mut bins[((hue * BINS as f32) as usize).min(BINS - 1)];
+        let weight = alpha * chroma;
+        bin.0 += weight;
+        bin.1 += weight * oa / chroma;
+        bin.2 += weight * ob / chroma;
+        bin.3 += weight * chroma;
+    }
+    // The strongest hue, with its neighbours on either side so a hue on a bin's edge isn't split.
+    let around = |i: usize| [(i + BINS - 1) % BINS, i, (i + 1) % BINS].map(|j| bins[j]);
+    let best = (0..BINS).max_by(|&i, &j| {
+        let sum = |i| around(i).iter().map(|b| b.0).sum::<f32>();
+        sum(i).total_cmp(&sum(j))
+    })?;
+    let (weight, x, y, c) =
+        around(best).iter().fold((0.0, 0.0, 0.0, 0.0), |s, b| (s.0 + b.0, s.1 + b.1, s.2 + b.2, s.3 + b.3));
+    // Too little colour to call it the icon's: a few tinted pixels on a grey icon.
+    if solid <= 0.0 || weight / solid < 0.02 {
+        return None;
+    }
+    let hue = y.atan2(x).rem_euclid(TAU) / TAU;
+    let chroma = (c / weight).clamp(0.13, 0.2);
+    Some(in_gamut(0.74, chroma, hue))
 }
 
 /// A layer as a CSS `box-shadow` value, for the glow drawn over a web page. CSS takes a blur
@@ -242,6 +295,18 @@ fn oklch_to_linear(l: f32, c: f32, h: f32) -> [f32; 3] {
     ]
 }
 
+/// Linear sRGB to OKLab (L, a, b), per Björn Ottosson.
+fn linear_to_oklab([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
 fn to_srgb(v: f32) -> f32 {
     let v = v.clamp(0.0, 1.0);
     if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
@@ -260,7 +325,7 @@ mod tests {
         let hot = Style { brightness: 1.0, shimmer: 1.0, burn: 1.0, ..Style::default() };
         for i in 0..100 {
             let secs = i as f32 * 0.37;
-            let all = glow(Light::Writing, secs).into_iter().chain(glow(Light::Waiting, secs)).chain(layers(
+            let all = glow(Light::Writing, secs).into_iter().chain(glow(Light::Waiting(None), secs)).chain(layers(
                 Light::Writing,
                 secs,
                 1.0,
@@ -294,7 +359,7 @@ mod tests {
     #[test]
     fn steady_without_shimmer() {
         let steady = Style { shimmer: 0.0, ..Style::default() };
-        for layer in layers(Light::Waiting, 0.0, 1.0, steady) {
+        for layer in layers(Light::Waiting(None), 0.0, 1.0, steady) {
             assert_eq!(layer.offset, [0.0, 0.0]);
         }
         let a = layers(Light::Writing, 1.0, 1.0, steady);
@@ -350,8 +415,37 @@ mod tests {
         assert_eq!(fading(1.0), 0.0);
         assert!(fading(0.6) > fading(0.8));
         assert!(layers(Light::Writing, 1.0, 0.0, Style::default()).is_empty());
-        let (a, b) = (glow(Light::Waiting, 0.0), glow(Light::Writing, 0.0));
+        let (a, b) = (glow(Light::Waiting(None), 0.0), glow(Light::Writing, 0.0));
         let n = a.len() + b.len();
         assert_eq!(blend(a, b, 0.5).len(), n);
+    }
+
+    #[test]
+    fn icon_tint_takes_the_main_colour() {
+        // A red disc with a white mark and a transparent corner: red wins.
+        let mut pixels = vec![[220, 30, 40, 255]; 300];
+        pixels.extend(vec![[255, 255, 255, 255]; 200]);
+        pixels.extend(vec![[0, 0, 0, 0]; 200]);
+        let [r, g, b] = icon_tint(pixels).unwrap();
+        assert!(r > g * 2.0 && r > b * 2.0, "{r} {g} {b}");
+        // Blue beats a little red.
+        let mut pixels = vec![[30, 90, 230, 255]; 300];
+        pixels.extend(vec![[220, 30, 40, 255]; 50]);
+        let [r, _, b] = icon_tint(pixels).unwrap();
+        assert!(b > r, "{r} {b}");
+    }
+
+    #[test]
+    fn grey_icons_have_no_tint() {
+        assert_eq!(icon_tint(vec![[20, 20, 20, 255]; 100]), None);
+        assert_eq!(icon_tint(vec![[128, 128, 128, 255]; 100]), None);
+        assert_eq!(icon_tint(Vec::new()), None);
+    }
+
+    #[test]
+    fn tinted_waiting_light_takes_the_tint() {
+        let tint = icon_tint(vec![[30, 160, 60, 255]; 10]).unwrap();
+        let rim = layers(Light::Waiting(Some(tint)), 1.0, 1.0, Style::default()).remove(0).color;
+        assert!(rim[1] > rim[0] && rim[1] > rim[2], "{rim:?}");
     }
 }

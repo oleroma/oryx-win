@@ -214,6 +214,8 @@ pub struct Launcher {
     answer_hold: f32,
     /// When a deck item was last chosen, for the glow's pulse.
     pulse_at: Option<std::time::Instant>,
+    /// The neon colour of each deck icon worked out so far, by where the icon comes from.
+    tints: HashMap<String, Option<[f32; 3]>>,
     /// A page shown in the answer popup, and the text it was opened for: typing something else
     /// closes it.
     page: Option<(String, String)>,
@@ -374,6 +376,7 @@ impl Launcher {
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
+            tints: HashMap::new(),
             page: None,
             page_task: None,
             page_requests,
@@ -657,6 +660,44 @@ impl Launcher {
             })
             .detach();
         }
+    }
+
+    /// The colour of the chosen item's icon, for the glow's light, so it shows on white pages
+    /// too. None while there's no chip, its icon hasn't loaded, or it has no colour.
+    fn chip_tint(&mut self, cx: &App) -> Option<[f32; 3]> {
+        use oryx_win::glow::icon_tint;
+        let item = self.chip_item()?.clone();
+        let store = Store::get(cx);
+        let decoded = |image: &gpui::Image| -> Option<[f32; 3]> {
+            let format = image::ImageFormat::from_extension(image.format.extension())?;
+            let pixels = image::load_from_memory_with_format(&image.bytes, format).ok()?.into_rgba8();
+            icon_tint(pixels.pixels().map(|p| p.0))
+        };
+        // Where the icon shows from, in the order the deck draws it.
+        let file = deck::icon_file(&item).filter(|path| store.file_icons.contains_key(*path));
+        let app = deck::icon_app(&item).filter(|id| self.icons.contains_key(*id));
+        let host = deck::site_host(&item).or_else(|| ai::ask_badge(&item, &store.config).map(|(h, _)| h.to_string()));
+        let key = match (file, app, &host) {
+            (Some(path), _, _) => format!("file:{path}"),
+            (None, Some(id), _) => format!("app:{id}"),
+            (None, None, Some(host)) if self.site_icons.contains_key(host) => format!("site:{host}"),
+            _ => return None,
+        };
+        if let Some(&tint) = self.tints.get(&key) {
+            return tint;
+        }
+        let tint = match (file, app, &host) {
+            (Some(path), _, _) => decoded(store.file_icons.get(path)?),
+            (None, Some(id), _) => {
+                let image = self.icons.get(id)?;
+                icon_tint(image.as_bytes(0)?.chunks_exact(4).map(|p| [p[2], p[1], p[0], p[3]]))
+            }
+            (None, None, Some(host)) => decoded(self.site_icons.get(host)?),
+            _ => None,
+        };
+        // Kept even when there's no colour, so a grey icon isn't looked at every frame.
+        self.tints.insert(key, tint);
+        tint
     }
 
     fn chip_item(&self) -> Option<&DeckItem> {
@@ -2108,8 +2149,15 @@ impl Render for Launcher {
         let glow = self.glow();
         self.tick_glow(glow, cx);
         let style = Store::get(cx).config.glow_style();
-        let glow =
-            GlowFrame { now: glow, was: self.glow_was, changed: self.glow_changed, since: self.glow_since, style };
+        let tint = self.chip_tint(cx);
+        let glow = GlowFrame {
+            now: glow,
+            was: self.glow_was,
+            changed: self.glow_changed,
+            since: self.glow_since,
+            style,
+            tint,
+        };
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
         if self.page.is_some() {
@@ -2494,20 +2542,26 @@ fn redraw_after(wait: Duration, cx: &mut Context<Launcher>) {
 /// How long one glow takes to give way to the next, such as the waiting light to the neon.
 const GLOW_SHIFT: Duration = Duration::from_millis(450);
 
-/// The glow's light at this frame, `secs` since it began, in `style`.
-pub fn glow_layers(glow: Glow, secs: f32, style: oryx_win::glow::Style) -> Vec<oryx_win::glow::Layer> {
+/// The glow's light at this frame, `secs` since it began, in `style`. The waiting light and
+/// the pulse take the colour `tint` when there is one, else they're white.
+pub fn glow_layers(
+    glow: Glow,
+    secs: f32,
+    style: oryx_win::glow::Style,
+    tint: Option<[f32; 3]>,
+) -> Vec<oryx_win::glow::Layer> {
     use oryx_win::glow::{Light, fading, layers};
     let light = |light, strength| layers(light, secs, strength, style);
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => light(Light::Waiting, 1.0),
+        Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
             let t = (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).clamp(0.0, 1.0);
             let strength = if t < 0.15 { t / 0.15 } else { 1.0 - (t - 0.15) / 0.85 };
-            light(Light::Waiting, strength * strength.max(0.0))
+            light(Light::Waiting(tint), strength * strength.max(0.0))
         }
     }
 }
@@ -2520,6 +2574,8 @@ struct GlowFrame {
     changed: std::time::Instant,
     since: std::time::Instant,
     style: oryx_win::glow::Style,
+    /// The chosen item's icon colour, for the white lights.
+    tint: Option<[f32; 3]>,
 }
 
 impl GlowFrame {
@@ -2528,9 +2584,13 @@ impl GlowFrame {
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
         // A pulse starts at once; easing it in would swallow it.
         if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
-            glow_layers(self.now, secs, self.style)
+            glow_layers(self.now, secs, self.style, self.tint)
         } else {
-            oryx_win::glow::blend(glow_layers(self.was, secs, self.style), glow_layers(self.now, secs, self.style), mix)
+            let (was, now) = (
+                glow_layers(self.was, secs, self.style, self.tint),
+                glow_layers(self.now, secs, self.style, self.tint),
+            );
+            oryx_win::glow::blend(was, now, mix)
         }
     }
 

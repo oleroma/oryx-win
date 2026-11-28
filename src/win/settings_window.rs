@@ -2582,14 +2582,14 @@ fn glow_preview(
     let t = secs % (WAIT + WRITE + FADE + REST);
     let now = std::time::Instant::now();
     let layers = if t < WAIT {
-        glow_layers(Glow::Waiting, secs, style)
+        glow_layers(Glow::Waiting, secs, style, None)
     } else if t < WAIT + WRITE {
-        let writing = glow_layers(Glow::Writing, secs, style);
+        let writing = glow_layers(Glow::Writing, secs, style, None);
         let mix = (t - WAIT) / SHIFT;
-        if mix < 1.0 { blend(glow_layers(Glow::Waiting, secs, style), writing, mix) } else { writing }
+        if mix < 1.0 { blend(glow_layers(Glow::Waiting, secs, style, None), writing, mix) } else { writing }
     } else if t < WAIT + WRITE + FADE {
         let at = now - std::time::Duration::from_secs_f32(t - WAIT - WRITE);
-        glow_layers(Glow::Ending(at), secs, style)
+        glow_layers(Glow::Ending(at), secs, style, None)
     } else {
         Vec::new()
     };
