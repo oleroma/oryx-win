@@ -552,11 +552,15 @@ impl Place {
     }
 }
 
-/// The devices models may use with the setting for every model: "igpu" leaves out the
-/// graphics card, so it stays free as if it were off.
+/// The devices models may use with the setting for every model: "igpu" leaves only the
+/// integrated graphics, so the graphics card stays free as if it were off. The card can be
+/// listed twice, as CUDA0 and as a Vulkan device, and both go.
 pub fn for_mode(devices: &[Device], mode: &str) -> Vec<Device> {
-    let card = pick_gpus(devices).0.map(|d| d.name.clone());
-    devices.iter().filter(|d| mode != "igpu" || Some(&d.name) != card.as_ref()).cloned().collect()
+    let chip = pick_gpus(devices).1.map(|d| d.name.clone());
+    match (mode, chip) {
+        ("igpu", Some(chip)) => devices.iter().filter(|d| d.name == chip).cloned().collect(),
+        _ => devices.to_vec(),
+    }
 }
 
 /// Where a model placed at `place` runs with these devices: on the card, the integrated
@@ -852,5 +856,11 @@ mod tests {
             chip_only.iter().map(|d| Device { name: "Vulkan1".into(), ..d.clone() }).collect::<Vec<_>>()
         );
         assert_eq!(for_mode(&both, ""), both);
+        let listed_twice = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
+        );
+        let only: Vec<String> = for_mode(&listed_twice, "igpu").into_iter().map(|d| d.name).collect();
+        assert_eq!(only, ["Vulkan1"]);
+        assert_eq!(for_mode(&card_only, "igpu"), card_only);
     }
 }
