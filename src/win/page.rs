@@ -70,6 +70,7 @@ enum Ask {
         url: String,
         local: bool,
         bounds: Bounds,
+        background: (u8, u8, u8, u8),
         send: Rc<dyn Fn(PageEvent)>,
     },
     /// Makes the page view ahead, hidden, so the first page shows quicker.
@@ -127,8 +128,17 @@ thread_local! {
 /// Shows `url` in a page view at `bounds` in the launcher window `parent`, replacing any page
 /// shown. `local` pages (offline articles) keep their own links in place. `send` gets what the
 /// page asks of the launcher.
-pub fn show(parent: isize, url: &str, local: bool, bounds: Bounds, send: impl Fn(PageEvent) + 'static) {
-    ask(Ask::Show { parent, url: url.to_string(), local, bounds, send: Rc::new(send) });
+/// `background` is the panel's colour, shown until the page draws its own, so it doesn't flash
+/// white.
+pub fn show(
+    parent: isize,
+    url: &str,
+    local: bool,
+    bounds: Bounds,
+    background: (u8, u8, u8, u8),
+    send: impl Fn(PageEvent) + 'static,
+) {
+    ask(Ask::Show { parent, url: url.to_string(), local, bounds, background, send: Rc::new(send) });
 }
 
 /// Makes the page view ahead, hidden, in the launcher window `parent`.
@@ -223,7 +233,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 fn work() {
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
-            Ask::Show { parent, url, local, bounds, send } => {
+            Ask::Show { parent, url, local, bounds, background, send } => {
                 let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
                 let loaded = again && CURRENT.with(|c| c.borrow().loaded);
                 CURRENT.with(|c| {
@@ -246,6 +256,7 @@ fn work() {
                 SHOWN.with(|shown| {
                     let mut shown = shown.borrow_mut();
                     let Some(shown) = shown.as_mut() else { return };
+                    _ = shown.view.set_background_color(background);
                     if !(again && loaded) {
                         if let Err(err) = shown.view.load_url(&url) {
                             log::warn!("page: {err}");

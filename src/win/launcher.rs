@@ -1805,7 +1805,10 @@ impl Launcher {
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         // It's put in place once the panel is laid out (see the canvas in render).
         let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
-        super::page::show(self.hwnd, &url, local, unplaced, move |event| {
+        let rgba = gpui::Rgba::from(cx.theme().background);
+        let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
+        super::page::show(self.hwnd, &url, local, unplaced, background, move |event| {
             _ = events_tx.unbounded_send(event);
         });
         self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
