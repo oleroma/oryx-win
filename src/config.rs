@@ -400,6 +400,12 @@ impl Config {
         }
     }
 
+    /// How much one other app must load the graphics card, in percent, for the card to count
+    /// as busy, so answers go to the integrated graphics; 0 never does.
+    pub fn ai_busy_load(&self) -> u64 {
+        self.root.get("aiBusyLoad").and_then(Value::as_u64).unwrap_or(30).min(100)
+    }
+
     pub fn ai_place(&self, model: &str) -> crate::ai::Place {
         self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
     }

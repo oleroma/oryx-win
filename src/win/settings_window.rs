@@ -411,7 +411,7 @@ fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
         &[("5", "5 minutes"), ("15", "15 minutes"), ("60", "1 hour"), ("0", "Never")],
         Config::ai_sleep_minutes,
     )
-    .description("Sleeping gives back its memory; the next question wakes it. A full-screen game unloads every model either way.");
+    .description("Sleeping gives back its memory; the next question wakes it. A game on the graphics card unloads its models either way.");
     let pass = switch(
         "Pass the answer on",
         "Tab from one Ask item to another, or from the answer as you type to an Ask item, and the next model gets the answer so far to check and build on.",
@@ -459,7 +459,17 @@ fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
         "Integrated graphics for all keeps the graphics card free, even models set to it only; models set to the processor stay there. \
          Changing it closes llama-server at once, freeing the graphics it used; the next question starts it again.",
     );
-    vec![devices, gpus, max, margin, sleep, pass]
+    let busy = number(
+        "Graphics card is busy from",
+        "aiBusyLoad",
+        &[("0", "Never"), ("15", "15% load"), ("30", "30% load"), ("50", "50% load"), ("70", "70% load")],
+        Config::ai_busy_load,
+    )
+    .description(
+        "When a game or another app loads the graphics card this much, in a window or full screen, the card's models are unloaded \
+         and answers come from the integrated graphics until it lets go. Not for models set to the graphics card only.",
+    );
+    vec![devices, gpus, busy, max, margin, sleep, pass]
 }
 
 /// The two models that answer, the popup's and the answer window's, each with the graphics
@@ -473,7 +483,7 @@ fn main_model_items(info: &ai::Info, config: &Config) -> Vec<SettingItem> {
         .collect();
     let (card, chip) = oryx_win::ai::pick_gpus(&info.devices);
     let mut places = vec![
-        ("", "Graphics card, else integrated graphics".to_string()),
+        ("", "Graphics card; integrated graphics when it's off or busy".to_string()),
         ("gpu-only", "Graphics card only".to_string()),
         ("igpu", "Integrated graphics".to_string()),
         ("cpu", "Processor".to_string()),
@@ -510,6 +520,10 @@ fn main_model_items(info: &ai::Info, config: &Config) -> Vec<SettingItem> {
         let now = match setup.keep.runs_on(&model, &devices) {
             _ if devices.is_empty() || model.is_empty() => String::new(),
             None => "Won't answer now: the graphics card is off. ".into(),
+            Some(Place::Card) if config.ai_place(&model) == Place::Card && ai::card_busy().is_some() => format!(
+                "Answers from the integrated graphics now: the graphics card is busy with {}. ",
+                ai::card_busy().unwrap_or_default()
+            ),
             Some(Place::Chip) if card_off => "Runs on the integrated graphics now: the graphics card is off. ".into(),
             Some(Place::Chip) if config.ai_gpus() == "igpu" => {
                 "Runs on the integrated graphics now, as Run models on says. ".into()

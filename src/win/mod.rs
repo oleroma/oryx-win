@@ -8,6 +8,7 @@ mod autostart;
 mod catalog;
 mod command;
 mod file_icon;
+mod gpu_load;
 mod handoff;
 mod http;
 mod instance;

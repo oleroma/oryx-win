@@ -42,6 +42,11 @@ pub struct Keep {
     pub places: Vec<(String, ai::Place)>,
     /// Where every model runs, over each one's place: see `Config::ai_gpus`.
     pub gpus: String,
+    /// How much another app must load the graphics card for it to count as busy, in percent;
+    /// 0 never. While busy, answers come from a model's twin on the integrated graphics.
+    pub busy_load: u64,
+    /// Where the models' files are, for the twins.
+    pub models_dir: PathBuf,
     /// Search by meaning, when any of it is on, which keeps its embedding model too.
     pub meaning: Option<Meaning>,
 }
@@ -65,6 +70,8 @@ impl Keep {
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
             gpus: config.ai_gpus().to_string(),
+            busy_load: config.ai_busy_load(),
+            models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             meaning: (config.meaning_sources() || config.meaning_apps()).then(|| Meaning {
                 model: config.meaning_model(),
                 place: config.meaning_place(),
@@ -109,14 +116,27 @@ impl Keep {
             .as_ref()
             .filter(|m| known.contains(&m.model))
             .map(|m| (m.model.as_str(), m.place.with_mode(&self.gpus)));
-        ai::presets(&ai::for_mode(&devices(exe), &self.gpus), &places, embedder)
+        // A twin on the integrated graphics for each model that runs on the card with a
+        // fallback, to answer while a game has the card.
+        let twins: Vec<(String, String)> = known
+            .iter()
+            .filter(|m| self.busy_load > 0 && !oryx_win::meaning::is_embedder(m))
+            .filter(|m| self.place(m) == ai::Place::Card)
+            .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
+            .collect();
+        ai::presets(&ai::for_mode(&devices(exe), &self.gpus), &places, embedder, &twins)
+    }
+
+    /// Where a model is placed, with the setting for every model.
+    fn place(&self, model: &str) -> ai::Place {
+        let place = self.places.iter().find(|(m, _)| m == model).map(|(_, p)| *p).unwrap_or_default();
+        place.with_mode(&self.gpus)
     }
 
     /// Where a model runs now, with the devices there are and the setting for every model;
     /// None when it's card-only and the card is off.
     pub fn runs_on(&self, model: &str, devices: &[ai::Device]) -> Option<ai::Place> {
-        let place = self.places.iter().find(|(m, _)| m == model).map(|(_, p)| *p).unwrap_or_default();
-        ai::runs_on(place.with_mode(&self.gpus), &ai::for_mode(devices, &self.gpus))
+        ai::runs_on(self.place(model), &ai::for_mode(devices, &self.gpus))
     }
 
     /// What tells one way of starting the server from another, to notice a change.
@@ -127,6 +147,13 @@ impl Keep {
 
 impl Setup {
     pub fn from(config: &Config) -> Setup {
+        let setup = Setup::read(config);
+        // Kept for the watcher, which has no settings of its own.
+        *LATEST.lock().unwrap() = Some(setup.clone());
+        setup
+    }
+
+    fn read(config: &Config) -> Setup {
         Setup {
             server: config.ai_server(),
             model: config.ai_model(),
@@ -206,6 +233,8 @@ pub struct Info {
 }
 
 static INFO: Mutex<Option<Info>> = Mutex::new(None);
+/// The setup as the settings last said.
+static LATEST: Mutex<Option<Setup>> = Mutex::new(None);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 static LOOKING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -275,8 +304,47 @@ pub fn look(setup: Setup) {
     });
 }
 
-/// The models the server has: the router's list with their status, else the OpenAI-style one.
+/// The models the server has, without the twins on the integrated graphics Oryx adds.
 fn models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
+    all_models(endpoint).map(|list| list.into_iter().filter(|m| !ai::is_twin(&m.id)).collect())
+}
+
+/// A model's twin on the integrated graphics, when it has one: placed on the card with a
+/// fallback, and the server lists the twin.
+fn twin_of<'a>(setup: &Setup, model: &Model, list: &'a [Model]) -> Option<&'a Model> {
+    if setup.keep.busy_load == 0 || setup.keep.place(&model.id) != ai::Place::Card {
+        return None;
+    }
+    let twin = ai::twin_name(&model.id);
+    list.iter().find(|m| m.id == twin && m.status.usable())
+}
+
+/// What a twin's preset says for its file: the file in the models folder (a Hugging Face
+/// cache), else the name to get it by.
+fn twin_source(models_dir: &Path, model: &str) -> String {
+    let file = ai::cache_place(model).and_then(|(folder, quant)| {
+        let snapshots = std::fs::read_dir(models_dir.join(folder).join("snapshots")).ok()?;
+        let mut files: Vec<PathBuf> = snapshots
+            .flatten()
+            .filter_map(|snapshot| std::fs::read_dir(snapshot.path()).ok())
+            .flat_map(|files| files.flatten().map(|f| f.path()))
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                name.ends_with(".gguf") && name.contains(&quant) && !name.starts_with("mmproj")
+            })
+            .collect();
+        // A model in parts is named by its first part.
+        files.sort();
+        files.into_iter().next()
+    });
+    match file {
+        Some(file) => format!("model = {}", file.display()),
+        None => format!("hf-repo = {model}"),
+    }
+}
+
+/// The models the server has: the router's list with their status, else the OpenAI-style one.
+fn all_models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
     let read = |path: &str| {
         let body = http::get(endpoint, &endpoint.path(path), QUICK, 8 << 20)?;
         ai::parse_models(&body).ok_or_else(|| "the server's model list doesn't read".to_string())
@@ -366,7 +434,8 @@ fn known_models() -> Vec<String> {
 }
 
 fn remember_models(list: &[Model]) {
-    let text: Vec<&str> = list.iter().filter(|m| m.status.usable()).map(|m| m.id.as_str()).collect();
+    let text: Vec<&str> =
+        list.iter().filter(|m| m.status.usable() && !ai::is_twin(&m.id)).map(|m| m.id.as_str()).collect();
     let text = text.join("\n");
     let file = paths::llama_dir().join("known-models.txt");
     if std::fs::read_to_string(&file).ok().as_deref() != Some(&text) {
@@ -427,25 +496,9 @@ fn devices(exe: &Path) -> Vec<ai::Device> {
     devices
 }
 
-/// The graphics adapters Windows has now, by name. Cheap to ask, and it doesn't wake a
-/// sleeping graphics card the way llama.cpp's device list does.
+/// The graphics adapters Windows has now, by name.
 fn adapters() -> Vec<String> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
-    let mut names = Vec::new();
-    // SAFETY: plain DXGI queries; the descriptions are read from the returned structs.
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return names };
-        let mut index = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(index) {
-            index += 1;
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            names.push(String::from_utf16_lossy(&desc.Description[..len]));
-        }
-    }
+    let mut names: Vec<String> = super::gpu_load::adapters().into_iter().map(|a| a.name).collect();
     names.sort();
     names
 }
@@ -492,15 +545,21 @@ pub fn preload(setup: Setup) {
     if PRELOADING.swap(true, Ordering::SeqCst) {
         return;
     }
-    if game_running() || stopped() {
-        // Loaded only when asked while a game plays, or after the server was stopped.
+    if stopped() {
+        // Loaded only when asked after the server was stopped.
         PRELOADING.store(false, Ordering::SeqCst);
         return;
     }
     std::thread::spawn(move || {
         let loaded = ensure_server(&setup).and_then(|endpoint| {
-            let list = models(&endpoint)?;
+            let list = all_models(&endpoint)?;
             let model = ai::pick_model(&list, setup.model.as_deref()).ok_or("no model")?;
+            // While a game has the card: the twin on the integrated graphics, or nothing.
+            let model = if card_busy().is_some() || game_running() {
+                twin_of(&setup, model, &list).ok_or("the graphics card is busy")?
+            } else {
+                model
+            };
             if model.status == Status::Unloaded {
                 let body = serde_json::json!({ "model": model.id }).to_string();
                 http::post(&endpoint, &endpoint.path("/models/load"), &body, QUICK)?;
@@ -583,15 +642,23 @@ fn borderless_in_front() -> bool {
 /// adapters: when the card is switched off (eco mode) or on again, Oryx's llama-server is closed,
 /// so it doesn't hold a card that's going away, and the next question starts it on what's there.
 pub fn watch_games(setup: Setup) {
+    use super::gpu_load;
     std::thread::spawn(move || {
         let mut playing = false;
         let mut had = adapters();
+        let sampler = gpu_load::Sampler::new();
+        if sampler.is_none() {
+            log::warn!("ai: can't read the GPU load counters; only full-screen games are noticed");
+        }
+        let mut busy = ai::Busy::default();
         loop {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(5));
+            // The settings as they are now.
+            let setup = LATEST.lock().unwrap().clone().unwrap_or_else(|| setup.clone());
             let now = game_running();
-            if now && !playing {
-                log::info!("ai: a game is on: unloading the models");
-                unload_all(&setup);
+            if now && !playing && !busy.on {
+                log::info!("ai: a full-screen game is on: unloading the models on the graphics card");
+                unload_card(&setup);
             }
             playing = now;
             let adapters = adapters();
@@ -600,8 +667,39 @@ pub fn watch_games(setup: Setup) {
                 had = adapters;
                 restart_for_gpus(&setup);
             }
+            // Another app loading the card, in a window or full screen: answers move to the
+            // integrated graphics until it lets go.
+            let list = gpu_load::adapters();
+            let top = match (&sampler, gpu_load::card(&list)) {
+                (Some(sampler), Some(card)) if setup.keep.busy_load > 0 && list.len() > 1 => {
+                    gpu_load::top_app(&sampler.sample(), card)
+                }
+                _ => None,
+            };
+            let over = top.as_ref().is_some_and(|(_, load)| *load >= setup.keep.busy_load as f64);
+            if busy.sample(over) {
+                if busy.on {
+                    let (name, load) = top.clone().unwrap_or_default();
+                    log::info!("ai: the graphics card is busy with {name} ({load:.0}%): unloading its models");
+                    gpu_load::set_busy(Some(name));
+                    unload_card(&setup);
+                } else {
+                    log::info!("ai: the graphics card is free again");
+                    gpu_load::set_busy(None);
+                }
+            } else if busy.on
+                && over
+                && let Some((name, _)) = top
+            {
+                gpu_load::set_busy(Some(name));
+            }
         }
     });
+}
+
+/// The app keeping the graphics card busy, when answers should stay off the card.
+pub fn card_busy() -> Option<String> {
+    super::gpu_load::busy()
 }
 
 /// For a change of where models run: frees the graphics at once, in the background.
@@ -627,10 +725,29 @@ pub fn restart_for_gpus(setup: &Setup) {
 
 /// Unloads every model the server holds, asleep or awake; how many went.
 fn unload_all(setup: &Setup) -> usize {
+    unload_where(setup, |_| true)
+}
+
+/// Unloads the models on the graphics card, leaving those on the integrated graphics and the
+/// processor (the twins too) to go on answering.
+fn unload_card(setup: &Setup) -> usize {
+    let devices = llama_server_exe().map(|exe| devices(&exe)).unwrap_or_default();
+    unload_where(setup, |id| {
+        let place = if oryx_win::meaning::is_embedder(id) {
+            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(&setup.keep.gpus), &devices))
+        } else {
+            Some(setup.keep.runs_on(id, &devices))
+        };
+        !ai::is_twin(id) && place.flatten() == Some(ai::Place::Card)
+    })
+}
+
+fn unload_where(setup: &Setup, which: impl Fn(&str) -> bool) -> usize {
     let Ok(endpoint) = setup.endpoint() else { return 0 };
-    let Ok(list) = models(&endpoint) else { return 0 };
+    let Ok(list) = all_models(&endpoint) else { return 0 };
     let mut gone = 0;
-    for model in list.iter().filter(|m| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping)) {
+    let held = |m: &&Model| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping);
+    for model in list.iter().filter(held).filter(|m| which(&m.id)) {
         let body = serde_json::json!({ "model": model.id }).to_string();
         match http::post(&endpoint, &endpoint.path("/models/unload"), &body, QUICK) {
             Ok(_) => {
@@ -810,9 +927,10 @@ pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: i
 fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
     let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = server(setup, || send(Event::Waiting("Starting the model server…".into())))?;
-    let list = models(&endpoint)?;
+    let list = all_models(&endpoint)?;
     let model =
         ai::pick_model(&list, setup.model.as_deref()).ok_or("No model yet: download one in Settings → AI")?.clone();
+    let shown = short_name(&model.id);
     send(Event::Model(model.id.clone()));
     let on = llama_server_exe().filter(|_| endpoint.is_local()).map(|exe| {
         let devices = devices(&exe);
@@ -825,12 +943,23 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
             short_name(&model.id)
         ));
     }
+    // While another app has the card, the model's twin on the integrated graphics answers.
+    let busy = card_busy().filter(|_| endpoint.is_local());
+    let twin = busy.as_ref().and_then(|_| twin_of(setup, &model, &list)).cloned();
+    let moved = twin.is_some();
+    let model = twin.unwrap_or(model);
+    if moved {
+        log::info!("ai: the graphics card is busy: {} answers", model.id);
+    }
     if model.status != Status::Loaded && model.status != Status::Unknown {
-        let where_ = match on {
-            Some((Some(ai::Place::Chip), true)) => " on the integrated graphics: the graphics card is off",
-            _ => "",
+        let where_ = match (on, &busy) {
+            (_, Some(app)) if moved => format!(" on the integrated graphics: the graphics card is busy with {app}"),
+            (Some((Some(ai::Place::Chip), true)), _) => {
+                " on the integrated graphics: the graphics card is off".to_string()
+            }
+            _ => String::new(),
         };
-        send(Event::Waiting(format!("Loading {}{where_}…", short_name(&model.id))));
+        send(Event::Waiting(format!("Loading {shown}{where_}…")));
     }
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
@@ -871,7 +1000,7 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
             );
         }
         if model.status != Status::Loaded && model.status != Status::Unknown {
-            send(Event::Waiting(format!("Loading {}…", short_name(&model.id))));
+            send(Event::Waiting(format!("Loading {shown}…")));
         }
     }
     if stop.load(Ordering::SeqCst) {
