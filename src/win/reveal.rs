@@ -197,10 +197,12 @@ pub struct Place {
 }
 
 /// The tallest the window may be with its top `top` DIPs down a work area `work_height` tall:
-/// a share of the work area, and its panels no lower than `zone` DIPs above the bottom (the
-/// push zone, Settings → Look).
+/// its panels reach no lower than `zone` DIPs above the bottom (the push zone, Settings →
+/// Look). Moved up, it has the room down to there, so a popup shortened near the bottom grows
+/// back to its length.
 pub fn max_height_for(top: f32, work_height: f32, zone: f32) -> f32 {
-    (work_height * MAX_HEIGHT).min(work_height - zone - top + MARGIN_BOTTOM).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
+    let zone = zone.max(work_height * (1.0 - TOP - MAX_HEIGHT));
+    (work_height - zone - top + MARGIN_BOTTOM).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
 }
 
 /// The window's top kept where its panel, `panel` DIPs tall, stays at least `zone` DIPs from
