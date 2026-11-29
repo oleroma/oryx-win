@@ -3390,6 +3390,21 @@ impl Launcher {
         // come show; a row that fits stays where it is.
         let room = outline.width - 2.0 - pad * 2.0;
         let back = self.cycled_back;
+        // A row longer than the panel wraps round: it starts at the chosen pill going forward,
+        // ends at it going back, and the rest follow on in a loop, so the row never runs out
+        // beside the tab.
+        let rows: Vec<Vec<usize>> = rows
+            .into_iter()
+            .map(|mut row| {
+                let length: f32 = row.iter().map(|&i| width(i)).sum();
+                let at = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id));
+                if let Some(at) = at.filter(|_| length > room + 0.5) {
+                    let count = row.len();
+                    row.rotate_left(if back { (at + 1) % count } else { at });
+                }
+                row
+            })
+            .collect();
         let place = |row: &[usize], at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
@@ -3401,7 +3416,7 @@ impl Launcher {
             let centre = if back { (outline.width - first).max(first) } else { first };
             (Some(centre - (1.0 + pad) - (before + half)), centre)
         };
-        let tab_x = self.deck_rows().iter().find_map(|row| {
+        let tab_x = rows.iter().find_map(|row| {
             let at = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id))?;
             Some(place(row, at).1)
         });
