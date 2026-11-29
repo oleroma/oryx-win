@@ -1083,15 +1083,19 @@ impl Launcher {
         let gap = reveal::button_gap();
         let top = self.side_button_top() - reveal::MARGIN_TOP;
         let tall = INPUT_HEIGHT;
-        let reach = gap + stick;
-        let (start, segments) = oryx_win::shape::outline(w + reach * 2.0, tall, round, smoothing);
-        let pill: Vec<(f32, f32)> =
-            oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x - reach, y + top)).collect();
         let r = outline.round();
         let (start, segments) =
             oryx_win::shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline.smoothing);
         let grown: Vec<(f32, f32)> =
             oryx_win::shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
+        // The pill reaches as far past the panel's sides as they are at its middle: as the
+        // corners' curve comes in, the two buttons come closer with it.
+        let (from, to) = oryx_win::shape::span_at(&grown, top + tall / 2.0).unwrap_or((-gap, w + gap));
+        let (start, segments) = oryx_win::shape::outline(to - from + stick * 2.0, tall, round, smoothing);
+        let pill: Vec<(f32, f32)> = oryx_win::shape::points(start, &segments, 16)
+            .into_iter()
+            .map(|(x, y)| (x + from - stick, y + top))
+            .collect();
         let (mut outer, mut inner) = (Vec::new(), Vec::new());
         let steps = tall.ceil() as usize;
         for step in 0..=steps {
