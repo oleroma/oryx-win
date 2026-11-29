@@ -1340,7 +1340,7 @@ impl Launcher {
         };
         let button = super::shape::polygon_button("open-button", width, height, polygon, look)
             .cursor_pointer()
-            .child(end_label(true, stick, Icon::new(icon).small().text_color(theme.muted_foreground)))
+            .child(end_label(true, round, Icon::new(icon).small().text_color(theme.muted_foreground)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1374,7 +1374,7 @@ impl Launcher {
         let shape = self.in_window(left, top, &polygon);
         let button = super::shape::polygon_button("esc-button", width, height, polygon, look)
             .cursor_pointer()
-            .child(end_label(false, stick, div().text_xs().text_color(theme.muted_foreground).child("esc")))
+            .child(end_label(false, round, div().text_xs().text_color(theme.muted_foreground).child("esc")))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
         Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
@@ -4359,9 +4359,9 @@ fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> 
 const SIDE_GRIP: f32 = 6.0;
 
 /// A side button's label, kept at the same place from the button's outer end however wide the
-/// button gets: in the middle of the part sticking out past the panel, `stick` wide.
-fn end_label(right: bool, stick: f32, label: impl IntoElement) -> gpui::AnyElement {
-    let span = stick.max(END_LABEL_MIN);
+/// button gets: on the centre of the pill's round end, `round` in from the end.
+fn end_label(right: bool, round: f32, label: impl IntoElement) -> gpui::AnyElement {
+    let span = (round * 2.0).max(END_LABEL_MIN);
     let holder = div().absolute().top_0().bottom_0().w(px(span)).flex().items_center().justify_center().child(label);
     if right { holder.right_0() } else { holder.left_0() }.into_any_element()
 }
