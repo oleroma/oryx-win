@@ -4117,7 +4117,10 @@ impl Render for Launcher {
                             .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
-                            .items_end()
+                            // Held to the panel's top, so the text rises with the deck as a new
+                            // line slides in from the bottom; beside a popup, at the split.
+                            .when(split_room, |row| row.items_end())
+                            .when(!split_room, |row| row.items_start())
                             .gap_2()
                             .px_3()
                             .py(px(INPUT_PAD))
