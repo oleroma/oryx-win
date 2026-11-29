@@ -39,8 +39,8 @@ impl Picture {
     }
 
     /// Whether nothing at all is drawn.
+    pub fn is_clear(&self) -> bool {
         self.bgra.iter().skip(3).step_by(4).all(|&a| a == 0)
-        self.bgra.chunks_exact(4).all(|p| p[3] == 0)
     }
 
     /// Sets a pixel from premultiplied colour and its alpha.
