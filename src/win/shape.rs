@@ -7,7 +7,7 @@ use gpui::{
     App, Bounds, Div, ElementId, Hsla, PathBuilder, Pixels, SharedString, Stateful, Window, canvas, div, point, px,
     size,
 };
-use oryx_win::shape::{Segment, outline_corners};
+use oryx_win::shape::{Point, Segment, band, outline_corners, points};
 
 /// Fills the shape over `bounds`, with corners of `radii` (top left, top right, bottom right,
 /// bottom left).
@@ -71,6 +71,115 @@ pub fn surface(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla) -> gpu
                 move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
                     paint(window, bounds, radii, smoothing, fill);
                     outline(window, bounds, radii, smoothing, border);
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Where a part sits in the shape it's cut from: `top` DIPs down from the shape's top, in a
+/// shape `height` DIPs tall and as wide as the part. A part that's the whole shape has a top of
+/// 0 and its own height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    pub top: f32,
+    pub height: f32,
+}
+
+/// How many points each curve of a cut shape is drawn with.
+const PER_CURVE: usize = 32;
+
+/// The polygon of a `width` by `cut.height` shape with corners `radii`, `inset` in from its
+/// edge, cut to the band the part `part_height` tall takes, with the part's top at 0: inset
+/// from the cut edges too, where the part was cut from more of the shape.
+fn cut_polygon(width: f32, part_height: f32, cut: Cut, radii: [f32; 4], smoothing: f32, inset: f32) -> Vec<Point> {
+    let (w, h) = (width - inset * 2.0, cut.height - inset * 2.0);
+    if w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let (start, segments) = outline_corners(w, h, radii.map(|r| (r - inset).max(0.0)), smoothing);
+    let polygon: Vec<Point> =
+        points(start, &segments, PER_CURVE).into_iter().map(|(x, y)| (x + inset, y + inset - cut.top)).collect();
+    let cut_above = cut.top > 0.5;
+    let cut_below = cut.top + part_height < cut.height - 0.5;
+    band(&polygon, if cut_above { inset } else { f32::MIN }, if cut_below { part_height - inset } else { f32::MAX })
+}
+
+fn polygon_path(bounds: Bounds<Pixels>, polygon: &[Point], stroke: Option<f32>) -> Option<gpui::Path<Pixels>> {
+    let (first, rest) = polygon.split_first()?;
+    let at = |&(x, y): &Point| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+    let mut path = match stroke {
+        Some(width) => PathBuilder::stroke(px(width)),
+        None => PathBuilder::fill(),
+    };
+    path.move_to(at(first));
+    for p in rest {
+        path.line_to(at(p));
+    }
+    path.close();
+    path.build().map_err(|err| log::warn!("shape: couldn't draw a cut part: {err}")).ok()
+}
+
+/// A part of a panel cut from a taller shape (see `Cut`), filling its parent: filled, with its
+/// border round it and along the cut.
+pub fn part(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla, cut: Cut) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let shape = cut_polygon(width, height, cut, radii, smoothing, 0.0);
+                    if let Some(path) = polygon_path(bounds, &shape, None) {
+                        window.paint_path(path, fill);
+                    }
+                    let edge = cut_polygon(width, height, cut, radii, smoothing, 0.5);
+                    if let Some(path) = polygon_path(bounds, &edge, Some(1.0)) {
+                        window.paint_path(path, border);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// The shade inside a part's edge, over what's in it: darkest at the edge, fading out over
+/// `depth` DIPs as light falling off does, along the cut too. `strength` 0 draws none.
+pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f32, color: Hsla) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    if strength <= 0.0 || depth <= 0.0 {
+                        return;
+                    }
+                    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    // About 24 rings at most, each as wide as its step.
+                    let step = (depth / 24.0).max(1.0);
+                    let mut inset = 1.0 + step / 2.0;
+                    while inset < depth + 1.0 {
+                        let into = (inset - 1.0) / depth;
+                        // Light falls off as the square of the way in, from the edge's shade.
+                        let alpha = strength * (1.0 - into).powi(2) * 0.6;
+                        let ring = cut_polygon(width, height, cut, radii, smoothing, inset);
+                        if alpha > 0.002
+                            && let Some(path) = polygon_path(bounds, &ring, Some(step))
+                        {
+                            window.paint_path(path, color.opacity(alpha));
+                        }
+                        inset += step;
+                    }
                 },
             )
             .size_full(),

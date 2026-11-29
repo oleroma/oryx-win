@@ -60,6 +60,10 @@ pub struct Bounds {
     pub radii: [f32; 4],
     /// How the corners blend into the sides, as the panel's do.
     pub smoothing: f32,
+    /// Where the page sits in the shape it's cut from, when its panel is part of a taller one:
+    /// how far below that shape's top, and the shape's height; 0 and 0 for a shape of its own.
+    pub shape_top: f32,
+    pub shape_height: f32,
 }
 
 impl Bounds {
@@ -536,7 +540,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0 };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0 };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -616,6 +620,8 @@ fn work() {
                         height: 1.0,
                         radii: [0.0; 4],
                         smoothing: 0.0,
+                        shape_top: 0.0,
+                        shape_height: 0.0,
                     });
                     SHOWN.with(|shown| {
                         *shown.borrow_mut() =
@@ -1214,11 +1220,15 @@ fn round(view: &WebView, bounds: Bounds) {
         // The same outline the panel is drawn with, as a polygon: a window's region has only
         // straight edges.
         let (w, h) = (bounds.width.round(), bounds.height.round());
-        let (start, segments) = oryx_win::shape::outline_corners(w, h, bounds.radii, bounds.smoothing);
-        let points: Vec<POINT> = oryx_win::shape::points(start, &segments, 12)
-            .into_iter()
-            .map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 })
-            .collect();
+        // Cut from a taller shape, it's the band of that shape where the page is.
+        let tall = bounds.shape_height > h + 0.5;
+        let (shape_h, top) = if tall { (bounds.shape_height.round(), bounds.shape_top.round()) } else { (h, 0.0) };
+        let (start, segments) = oryx_win::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
+        let polygon: Vec<(f32, f32)> =
+            oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x, y - top)).collect();
+        let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
+        let points: Vec<POINT> =
+            polygon.into_iter().map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 }).collect();
         let region = CreatePolygonRgn(&points, WINDING);
         SetWindowRgn(hwnd, Some(region), true);
     }

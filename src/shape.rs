@@ -108,6 +108,99 @@ pub fn points(start: Point, segments: &[Segment], per_curve: usize) -> Vec<Point
     points
 }
 
+/// Where a horizontal line `y` down crosses a polygon: its leftmost and rightmost points
+/// there, or None above or below it.
+pub fn span_at(polygon: &[Point], y: f32) -> Option<(f32, f32)> {
+    let mut span: Option<(f32, f32)> = None;
+    for (i, &(x0, y0)) in polygon.iter().enumerate() {
+        let (x1, y1) = polygon[(i + 1) % polygon.len()];
+        if (y0 - y1).abs() < f32::EPSILON {
+            if (y0 - y).abs() < 1e-3 {
+                for x in [x0, x1] {
+                    span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                }
+            }
+            continue;
+        }
+        if (y - y0) * (y - y1) <= 0.0 {
+            let x = x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+            span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+        }
+    }
+    span
+}
+
+/// The part of a convex polygon between the heights `top` and `bottom`: a band cut across
+/// it, straight where it was cut.
+pub fn band(polygon: &[Point], top: f32, bottom: f32) -> Vec<Point> {
+    fn clip(polygon: &[Point], keep: impl Fn(Point) -> bool, cross: impl Fn(Point, Point) -> Point) -> Vec<Point> {
+        let mut out = Vec::with_capacity(polygon.len() + 2);
+        for (i, &a) in polygon.iter().enumerate() {
+            let b = polygon[(i + 1) % polygon.len()];
+            match (keep(a), keep(b)) {
+                (true, true) => out.push(b),
+                (true, false) => out.push(cross(a, b)),
+                (false, true) => {
+                    out.push(cross(a, b));
+                    out.push(b);
+                }
+                (false, false) => {}
+            }
+        }
+        out
+    }
+    let at = |line: f32| {
+        move |a: Point, b: Point| {
+            let t = if (b.1 - a.1).abs() < f32::EPSILON { 0.0 } else { (line - a.1) / (b.1 - a.1) };
+            (a.0 + (b.0 - a.0) * t, line)
+        }
+    };
+    let below = clip(polygon, |p| p.1 >= top, at(top));
+    if below.is_empty() {
+        return below;
+    }
+    clip(&below, |p| p.1 <= bottom, at(bottom))
+}
+
+/// How far inside a `width` by `height` rectangle with corners `radius` round a point is,
+/// negative outside: about, for a blended corner.
+pub fn depth_inside(width: f32, height: f32, radius: f32, (x, y): Point) -> f32 {
+    let radius = radius.clamp(0.0, width.min(height) / 2.0);
+    let (hw, hh) = (width / 2.0, height / 2.0);
+    let qx = (x - hw).abs() - (hw - radius);
+    let qy = (y - hh).abs() - (hh - radius);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    -(outside + qx.max(qy).min(0.0) - radius)
+}
+
+/// Points along each corner's curve on a polygon of the outline of a `width` by `height`
+/// rectangle, about `spacing` apart, with the corner each is on: 0 top left, 1 top right,
+/// 2 bottom right, 3 bottom left. Points on the straight sides are left out.
+pub fn along_corners(polygon: &[Point], width: f32, height: f32, spacing: f32) -> Vec<(Point, usize)> {
+    let mut out: Vec<(Point, usize)> = Vec::new();
+    for &(x, y) in polygon {
+        let straight = x.abs() < 0.5 || y.abs() < 0.5 || (x - width).abs() < 0.5 || (y - height).abs() < 0.5;
+        if straight {
+            continue;
+        }
+        let corner = match (x < width / 2.0, y < height / 2.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        let far = out
+            .iter()
+            .rev()
+            .find(|(_, c)| *c == corner)
+            .is_none_or(|&((px, py), _)| ((px - x).powi(2) + (py - y).powi(2)).sqrt() >= spacing);
+        if far {
+            out.push(((x, y), corner));
+        }
+    }
+    out
+}
+
 /// One corner's shape, after Figma's corner smoothing: a straight-to-curved blend, the middle
 /// of the circle, and the blend back out, symmetric about the corner's diagonal.
 #[derive(Clone, Copy, Debug)]
@@ -267,5 +360,40 @@ mod tests {
         assert_eq!(diagonal_inset(400.0, 300.0, 0.0, 0.6), 0.0);
         // A blended corner sits further in.
         assert!(diagonal_inset(400.0, 300.0, 100.0, 0.6) > circle);
+    }
+
+    #[test]
+    fn cuts_a_band_across_and_finds_spans() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let cut = band(&square, 2.0, 5.0);
+        assert_eq!(span_at(&cut, 3.0), Some((0.0, 10.0)));
+        assert!(cut.iter().all(|p| p.1 >= 2.0 - 1e-4 && p.1 <= 5.0 + 1e-4));
+        assert!(band(&square, 20.0, 30.0).is_empty());
+        // A circle's span narrows toward its top.
+        let (start, segments) = outline(100.0, 100.0, 50.0, 0.0);
+        let circle = points(start, &segments, 32);
+        let (a, b) = span_at(&circle, 50.0).unwrap();
+        assert!((b - a - 100.0).abs() < 0.5);
+        let (a, b) = span_at(&circle, 10.0).unwrap();
+        assert!((b - a - 60.0).abs() < 1.0, "{a} {b}");
+    }
+
+    #[test]
+    fn tells_how_deep_inside_a_point_is() {
+        assert!((depth_inside(100.0, 60.0, 0.0, (50.0, 30.0)) - 30.0).abs() < 1e-4);
+        assert!((depth_inside(100.0, 60.0, 10.0, (50.0, 5.0)) - 5.0).abs() < 1e-4);
+        // Beyond a round corner, outside.
+        assert!(depth_inside(100.0, 60.0, 30.0, (2.0, 2.0)) < 0.0);
+        assert!(depth_inside(100.0, 60.0, 30.0, (30.0, 30.0)) > 0.0);
+    }
+
+    #[test]
+    fn spreads_points_along_the_corners() {
+        let (start, segments) = outline(200.0, 100.0, 40.0, 0.6);
+        let polygon = points(start, &segments, 24);
+        let along = along_corners(&polygon, 200.0, 100.0, 10.0);
+        for corner in 0..4 {
+            assert!(along.iter().filter(|(_, c)| *c == corner).count() >= 4);
+        }
     }
 }

@@ -68,11 +68,44 @@ const DECK_LABEL_WIDTH: f32 = 68.0;
 const DECK_LABEL_HEIGHT: f32 = 18.0;
 const DECK_PADDING: f32 = 6.0;
 
-/// The deck's room from the panel's edge with corners `radius` round: about as far in as the
-/// corner's curve reaches at its middle, so rounder corners make the deck taller and narrower
-/// and nothing in it reaches the curve.
-fn deck_pad(radius: f32) -> f32 {
-    (radius * 0.3).max(DECK_PADDING)
+/// The panel and the popup under it are parts of one shape, cut across by the gap between
+/// them (the pill split): its corners round the whole of it, so they can grow until it's a
+/// pill standing up. In DIPs, as last laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Outline {
+    width: f32,
+    /// The panel's height, and the popup's under the gap, 0 with none.
+    panel: f32,
+    gap: f32,
+    popup: f32,
+    /// The corners asked for, and how they blend.
+    radius: f32,
+    smoothing: f32,
+}
+
+impl Outline {
+    /// The whole shape's height, from the panel's top to the popup's bottom.
+    fn height(self) -> f32 {
+        if self.popup > 0.0 { self.panel + self.gap + self.popup } else { self.panel }
+    }
+
+    /// How round the corners are drawn: no rounder than half the shape's shorter side.
+    fn round(self) -> f32 {
+        self.radius.min(self.width.min(self.height()) / 2.0).max(0.0)
+    }
+
+    fn panel_cut(self) -> super::shape::Cut {
+        super::shape::Cut { top: 0.0, height: self.height() }
+    }
+
+    fn popup_cut(self) -> super::shape::Cut {
+        super::shape::Cut { top: self.panel + self.gap, height: self.height() }
+    }
+
+    /// How far inside the whole shape a point of the panel is, negative outside.
+    fn depth(self, at: (f32, f32)) -> f32 {
+        oryx_win::shape::depth_inside(self.width, self.height(), self.round(), at)
+    }
 }
 
 /// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
@@ -99,7 +132,7 @@ impl DeckLook {
             room: config.tile_room(),
             round: config.tile_radius(),
             smoothing: config.tile_smoothing(),
-            pad: deck_pad(config.panel_radius()),
+            pad: DECK_PADDING,
         }
     }
 
@@ -238,6 +271,8 @@ pub struct Launcher {
     config_version: u64,
     /// Whether deck cells show their names, from the config.
     deck_look: DeckLook,
+    /// The panel and popup's shape, as last laid out.
+    outline: Outline,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -465,6 +500,7 @@ impl Launcher {
             answer_at: Default::default(),
             config_version: 0,
             deck_look: DeckLook::from(&oryx_win::config::Config::default()),
+            outline: Outline::default(),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -823,6 +859,19 @@ impl Launcher {
         cx.foreground_executor().spawn(async move { reveal::set_left(HWND(hwnd as _), left) }).detach();
     }
 
+    /// The panel and popup's shape for this frame.
+    fn measure_outline(&self, window: &Window, cx: &App) -> Outline {
+        let popup = self.answer_height();
+        Outline {
+            width: f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
+            panel: self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM),
+            gap: reveal::popup_gap(),
+            popup: if popup > 0.0 { popup - HANDLE_HEIGHT } else { 0.0 },
+            radius: self.corner_radius(cx),
+            smoothing: Store::get(cx).config.panel_smoothing(),
+        }
+    }
+
     /// How round the panels' corners are now: as a corner is being dragged, or as set.
     fn corner_radius(&self, cx: &App) -> f32 {
         self.rounding.map_or_else(|| Store::get(cx).config.panel_radius(), |round| round.now)
@@ -837,7 +886,10 @@ impl Launcher {
         }
         round.last = (spot.cursor_x, spot.cursor);
         let inward = (spot.cursor_x - round.from.0) * round.inward.0 + (spot.cursor - round.from.1) * round.inward.1;
-        let most = (spot.work_height.min(spot.work_width) / 2.0).max(oryx_win::config::PANEL_RADIUS_MIN as f32);
+        // Round enough, the whole shape is a pill: rounder does nothing more.
+        let pill = self.outline.width.min(self.outline.height()) / 2.0;
+        let most = if pill > 0.0 { pill } else { spot.work_height.min(spot.work_width) / 2.0 }
+            .max(oryx_win::config::PANEL_RADIUS_MIN as f32);
         round.now = (round.radius + inward / 2.0).clamp(oryx_win::config::PANEL_RADIUS_MIN as f32, most);
         self.rounding = Some(round);
         cx.notify();
@@ -2724,7 +2776,16 @@ impl Launcher {
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0 };
+        let unplaced = super::page::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            radii: [0.0; 4],
+            smoothing: 0.0,
+            shape_top: 0.0,
+            shape_height: 0.0,
+        };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
@@ -2845,71 +2906,80 @@ impl Launcher {
         let look = self.deck_look;
         let labels = look.labels;
         let pad = look.pad;
-        // Items scrolled toward a row's end fade out over the room by the panel's edge.
-        let fade = |from_left: bool| {
-            let (solid, clear) = (theme.background, theme.background.opacity(0.0));
-            let (a, b) = if from_left { (solid, clear) } else { (clear, solid) };
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(pad))
-                .when(from_left, |d| d.left_0())
-                .when(!from_left, |d| d.right_0())
-                .bg(gpui::linear_gradient(90.0, gpui::linear_color_stop(a, 0.0), gpui::linear_color_stop(b, 1.0)))
-        };
+        let outline = self.outline;
+        // Items the corners' curve comes near go into the shade along the edge, and out of
+        // sight once they'd reach past it.
+        let fade_over = Store::get(cx).config.edge_shadow_depth().max(4.0);
+        let reach = look.tile / 2.0 + look.room / 2.0;
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
+            let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
             if let Some(scroll) = self.deck_scrolls.get(row_index) {
                 line = line.track_scroll(scroll);
             }
+            // Where the row's cells start in the panel, and its middle's height there: a row
+            // shorter than the deck sits in its middle.
+            let room = outline.width - 2.0 - pad * 2.0;
+            let start = 1.0 + pad + ((room - row.len() as f32 * look.cell_width()) / 2.0).max(0.0) + scrolled;
+            let middle = 1.0 + pad + (row_index as f32 + 0.5) * look.cell_height();
             // A row shorter than the deck sits in its middle; a longer one scrolls.
-            let cells = div().flex_none().flex().flex_row().mx_auto().children(row.into_iter().map(|index| {
-                let item = &self.deck.items[index];
-                let chosen = self.chip.as_ref() == Some(&item.id);
-                div()
-                    .id(("deck", index))
-                    .relative()
-                    .w(px(look.cell_width()))
-                    .h(px(look.cell_height()))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(px(look.room))
-                    .when(chosen, |cell| {
-                        cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
-                            .text_color(theme.accent_foreground)
-                    })
-                    .child(self.item_icon(item, look.tile, cx))
-                    .when(labels, |cell| {
-                        cell.child(
-                            div()
-                                .w_full()
-                                .px_1()
-                                .pt(px(look.room / 2.0))
-                                .text_xs()
-                                .text_center()
-                                .truncate()
-                                .child(item.label.clone()),
-                        )
-                    })
-                    .when(!labels, |cell| {
-                        let label = SharedString::from(item.label.clone());
-                        cell.tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+            let cells = div().flex_none().flex().flex_row().mx_auto().children(row.into_iter().enumerate().map(
+                |(at, index)| {
+                    let item = &self.deck.items[index];
+                    let chosen = self.chip.as_ref() == Some(&item.id);
+                    let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                    let shown = if outline.width > 0.0 {
+                        ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    div()
+                        .id(("deck", index))
+                        .opacity(shown)
+                        .relative()
+                        .w(px(look.cell_width()))
+                        .h(px(look.cell_height()))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(look.room))
+                        .when(chosen, |cell| {
+                            cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
+                                .text_color(theme.accent_foreground)
                         })
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
-                    )
-            }));
-            div().relative().w_full().child(line.child(cells)).child(fade(true)).child(fade(false))
+                        .child(self.item_icon(item, look.tile, cx))
+                        .when(labels, |cell| {
+                            cell.child(
+                                div()
+                                    .w_full()
+                                    .px_1()
+                                    .pt(px(look.room / 2.0))
+                                    .text_xs()
+                                    .text_center()
+                                    .truncate()
+                                    .child(item.label.clone()),
+                            )
+                        })
+                        .when(!labels, |cell| {
+                            let label = SharedString::from(item.label.clone());
+                            cell.tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                            })
+                        })
+                        .when(shown > 0.05, |cell| {
+                            cell.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
+                            )
+                        })
+                },
+            ));
+            line.child(cells)
         });
         Some(
             div()
@@ -2963,8 +3033,7 @@ impl Render for Launcher {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
-        // A corner being dragged moves the deck with it.
-        self.deck_look.pad = deck_pad(self.corner_radius(cx));
+        self.outline = self.measure_outline(window, cx);
         let theme = cx.theme().clone();
         // The chip sits on the input's bottom line, the one that stays put while a wrapped
         // prompt grows upward, so the chip never moves; without its name it's a circle round
@@ -3041,7 +3110,21 @@ impl Render for Launcher {
             if popup_joins || (square_buttons && open_shows && input_at_bottom) { 0.0 } else { r },
             if popup_joins || (square_buttons && esc_shows && input_at_bottom) { 0.0 } else { r },
         ];
-        let answer_radii = if square_popup { [0.0, 0.0, r, r] } else { [r; 4] };
+        let outline = self.outline;
+        let popup_shows = outline.popup > 0.0;
+        // With a popup, the panel and the popup are cut from one shape, rounded all round; the
+        // radii below are only how their light and the page's glow follow it.
+        let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
+        let round = outline.round();
+        let answer_radii = [0.0, 0.0, round, round];
+        let light_radii = if popup_shows { [round, round, 0.0, 0.0] } else { panel_radii.map(|x| x.min(round)) };
+        let shade = {
+            let config = &Store::get(cx).config;
+            let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
+            move |cut: super::shape::Cut| {
+                super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black())
+            }
+        };
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
             // a light one.
@@ -3060,8 +3143,10 @@ impl Render for Launcher {
                         y: f32::from(bounds.origin.y) * scale,
                         width: f32::from(bounds.size.width) * scale,
                         height: f32::from(bounds.size.height) * scale,
-                        radii: answer_radii.map(|r| (r - inset).max(0.0) * scale),
+                        radii: shape_radii.map(|r| (r - inset).max(0.0) * scale),
                         smoothing,
+                        shape_top: (outline.panel + outline.gap) * scale,
+                        shape_height: (outline.height() - inset * 2.0) * scale,
                     });
                 },
                 |_, _, _, _| {},
@@ -3123,27 +3208,54 @@ impl Render for Launcher {
         };
         self.follow_input_height(window, cx);
         let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
-        let bottom = reveal::MARGIN_BOTTOM + if self.answer_height() > 0.0 { HANDLE_HEIGHT } else { 0.0 };
-        // Each grip sits on its corner's curve, where it crosses the corner's diagonal.
-        let width = f32::from(window.viewport_size().width) - reveal::margin() * 2.0;
-        let answer_shows = self.answer_height() > 0.0;
-        let (low_radii, low_height) = if answer_shows {
-            (answer_radii, self.answer_height() - HANDLE_HEIGHT)
-        } else {
-            (panel_radii, self.panel_height())
+        // Grips all along each corner's curve, so the whole of it can be grabbed; a square
+        // corner has one on its point.
+        let corners = {
+            let (w, h) = (outline.width, outline.height());
+            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+            let polygon = oryx_win::shape::points(start, &segments, 24);
+            let mut along = oryx_win::shape::along_corners(&polygon, w, h, CORNER_GRIP * 0.6);
+            for (corner, point) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
+                if !along.iter().any(|(_, c)| *c == corner) {
+                    along.push((point, corner));
+                }
+            }
+            // The window is cut to the panels' shape, so what's in them ends at the curve; the
+            // grips stay whole.
+            let top = reveal::MARGIN_TOP + self.frame.map_or(0.0, |frame| self.frame_top - frame);
+            let left = reveal::margin();
+            let placed: Vec<(f32, f32)> = polygon.iter().map(|&(x, y)| (x + left, y + top)).collect();
+            let mut parts = vec![reveal::Clipped {
+                left,
+                top,
+                width: w,
+                height: outline.panel,
+                outline: oryx_win::shape::band(&placed, top, top + outline.panel),
+            }];
+            if popup_shows {
+                let from = top + outline.panel + outline.gap;
+                parts.push(reveal::Clipped {
+                    left,
+                    top: from,
+                    width: w,
+                    height: outline.popup,
+                    outline: oryx_win::shape::band(&placed, from, top + h),
+                });
+            }
+            let grips: Vec<(f32, f32)> = along.iter().map(|&((x, y), _)| (x + left, y + top)).collect();
+            let hwnd = self.hwnd;
+            cx.foreground_executor()
+                .spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &grips, CORNER_GRIP) })
+                .detach();
+            along
+                .into_iter()
+                .enumerate()
+                .map(|(n, (at, corner))| {
+                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                    corner_handle(inward, at, n, cx)
+                })
+                .collect::<Vec<_>>()
         };
-        let on_curve = |radius: f32, height: f32| oryx_win::shape::diagonal_inset(width, height, radius, smoothing);
-        let insets = [
-            on_curve(panel_radii[0], self.panel_height()),
-            on_curve(panel_radii[1], self.panel_height()),
-            on_curve(low_radii[2], low_height),
-            on_curve(low_radii[3], low_height),
-        ];
-        let corners = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
-            .into_iter()
-            .zip(insets)
-            .map(|(inward, inset)| corner_handle(inward, bottom, inset, cx))
-            .collect::<Vec<_>>();
         let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
@@ -3300,7 +3412,13 @@ impl Render for Launcher {
                     .overflow_hidden()
                     .relative()
                     .p(px(1.0))
-                    .child(super::shape::surface(panel_radii, smoothing, theme.background, theme.border))
+                    .child(super::shape::part(
+                        shape_radii,
+                        smoothing,
+                        theme.background,
+                        theme.border,
+                        outline.panel_cut(),
+                    ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
                     .child(
@@ -3380,7 +3498,8 @@ impl Render for Launcher {
                         )
                     }),
                 panel_glow,
-                panel_radii,
+                light_radii,
+                shade(outline.panel_cut()),
             ))
             .when_some(page.or(card).or(reply), |this, answer| {
                 // The launcher draws over the page view's window, so its panel stays see-through.
@@ -3446,7 +3565,17 @@ impl Render for Launcher {
                 // Over a page the page draws the light itself; drawn here too, it showed as a
                 // second ring around the page's edge.
                 let glow = if self.page.is_some() { glow.off() } else { glow };
-                this.child(answer_panel(answer, glow, background, theme.border, handle, answer_radii, smoothing))
+                this.child(answer_panel(
+                    answer,
+                    glow,
+                    background,
+                    theme.border,
+                    handle,
+                    (shape_radii, answer_radii),
+                    smoothing,
+                    outline.popup_cut(),
+                    shade(outline.popup_cut()),
+                ))
             })
     }
 }
@@ -3635,8 +3764,13 @@ pub fn inner_light(layers: &[oryx_win::glow::Layer], radii: [f32; 4]) -> gpui::A
 }
 
 /// The main panel with its glow shining in from its rim, as it is at this frame.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame, radii: [f32; 4]) -> gpui::AnyElement {
-    div().flex_none().relative().child(panel).child(glow.light(radii)).into_any_element()
+fn panel_with_glow(
+    panel: gpui::Stateful<gpui::Div>,
+    glow: GlowFrame,
+    radii: [f32; 4],
+    shade: gpui::AnyElement,
+) -> gpui::AnyElement {
+    div().flex_none().relative().child(panel).child(shade).child(glow.light(radii)).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
@@ -3655,14 +3789,17 @@ fn text_height(text: &str) -> f32 {
     lines * LINE + 16.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_panel(
     content: gpui::AnyElement,
     glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
     handle: gpui::AnyElement,
-    radii: [f32; 4],
+    (shape_radii, radii): ([f32; 4], [f32; 4]),
     smoothing: f32,
+    cut: super::shape::Cut,
+    shade: gpui::AnyElement,
 ) -> gpui::AnyElement {
     div()
         .mt(px(reveal::popup_gap()))
@@ -3685,9 +3822,10 @@ fn answer_panel(
                         .relative()
                         .overflow_hidden()
                         .p(px(1.0))
-                        .child(super::shape::surface(radii, smoothing, background, border))
+                        .child(super::shape::part(shape_radii, smoothing, background, border, cut))
                         .child(content),
                 )
+                .child(shade)
                 .child(glow.light(radii)),
         )
         .child(handle)
@@ -3897,13 +4035,8 @@ struct Round {
 
 /// A square grip on one of the outer corners: `inward` points toward the panel's middle, and
 /// `bottom` is how far above the window's bottom the corner is, for the bottom ones.
-fn corner_handle(inward: (f32, f32), bottom: f32, inset: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
-    let id = match inward {
-        (x, y) if x > 0.0 && y > 0.0 => "corner-top-left",
-        (_, y) if y > 0.0 => "corner-top-right",
-        (x, _) if x > 0.0 => "corner-bottom-left",
-        _ => "corner-bottom-right",
-    };
+fn corner_handle(inward: (f32, f32), at: (f32, f32), n: usize, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+    let id = ("corner-grip", n);
     let cursor = if inward.0 * inward.1 > 0.0 {
         gpui::CursorStyle::ResizeUpLeftDownRight
     } else {
@@ -3931,14 +4064,10 @@ fn corner_handle(inward: (f32, f32), bottom: f32, inset: f32, cx: &mut Context<L
             this.follow_drag(window, cx);
         }),
     );
-    let side = reveal::margin() + inset - CORNER_GRIP / 2.0;
-    let grip = if inward.0 > 0.0 { grip.left(px(side)) } else { grip.right(px(side)) };
-    let grip = if inward.1 > 0.0 {
-        grip.top(px(reveal::MARGIN_TOP + inset - CORNER_GRIP / 2.0))
-    } else {
-        grip.bottom(px(bottom + inset - CORNER_GRIP / 2.0))
-    };
-    grip.into_any_element()
+    // `at` is on the shape's edge, from its top left.
+    grip.left(px(reveal::margin() + at.0 - CORNER_GRIP / 2.0))
+        .top(px(reveal::MARGIN_TOP + at.1 - CORNER_GRIP / 2.0))
+        .into_any_element()
 }
 
 /// How big the grip on each corner is, in DIPs, half outside the panel's curve.

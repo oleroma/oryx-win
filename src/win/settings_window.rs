@@ -124,8 +124,9 @@ struct CornerKnob {
     get: fn(&Config) -> f32,
 }
 
-/// The first four are the corners', the rest the deck icons'.
-const CORNER_KNOBS: [CornerKnob; 8] = [
+/// The first four are the corners', the next four the deck icons', the last two the edge's
+/// shadow.
+const CORNER_KNOBS: [CornerKnob; 10] = [
     CornerKnob {
         key: "panelRadius",
         title: "Panel corners",
@@ -201,6 +202,24 @@ const CORNER_KNOBS: [CornerKnob; 8] = [
         max: 100.0,
         unit: "%",
         get: |config| config.tile_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "edgeShadow",
+        title: "Edge shadow",
+        description: "How dark the shade inside the panels' edges is; deck icons near a round corner fade into it.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.edge_shadow() * 100.0,
+    },
+    CornerKnob {
+        key: "edgeShadowDepth",
+        title: "Edge shadow depth",
+        description: "How far in from the edge the shade reaches, and how gradually icons fade into it.",
+        min: 2.0,
+        max: 60.0,
+        unit: " px",
+        get: |config| config.edge_shadow_depth(),
     },
 ];
 
@@ -1755,6 +1774,7 @@ impl SettingsWindow {
     /// The corners' settings, as sliders.
     fn corners_group(&self, plates: SettingItem) -> SettingGroup {
         let mut items = self.knob_items(0, 4);
+        items.extend(self.knob_items(8, 10));
         items.push(plates);
         let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];
         items.push(number_choice(

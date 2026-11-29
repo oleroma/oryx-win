@@ -591,3 +591,83 @@ fn class_name(hwnd: HWND) -> String {
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
+
+/// A part of the launcher cut to its shape: the box it's laid out in, and its outline, in
+/// DIPs from the window's top left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clipped {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub outline: Vec<(f32, f32)>,
+}
+
+thread_local! {
+    /// The clip last given to the window, in its own pixels, so the same one isn't set again.
+    static CLIP: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its
+/// outline isn't drawn and lets the mouse through, so the panels' contents end at their round
+/// corners. The rest of the window stays as it is, and each grip, `grip` DIPs wide round its
+/// point, stays whole.
+pub fn clip(hwnd: HWND, parts: &[Clipped], grips: &[(f32, f32)], grip: f32) {
+    use windows::Win32::Graphics::Gdi::{
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    unsafe {
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let px = |v: f32| (v * scale).round() as i32;
+        let mut key = vec![client.right, client.bottom];
+        let polygons: Vec<(RECT, Vec<POINT>)> = parts
+            .iter()
+            .filter(|part| part.outline.len() >= 3 && part.width > 0.0 && part.height > 0.0)
+            .map(|part| {
+                let rect = RECT {
+                    left: px(part.left),
+                    top: px(part.top),
+                    right: px(part.left + part.width),
+                    bottom: px(part.top + part.height),
+                };
+                let points = part.outline.iter().map(|&(x, y)| POINT { x: px(x), y: px(y) }).collect();
+                (rect, points)
+            })
+            .collect();
+        for (rect, points) in &polygons {
+            key.extend([rect.left, rect.top, rect.right, rect.bottom]);
+            key.extend(points.iter().flat_map(|p| [p.x, p.y]));
+        }
+        let half = grip / 2.0;
+        let grips: Vec<RECT> = grips
+            .iter()
+            .map(|&(x, y)| RECT { left: px(x - half), top: px(y - half), right: px(x + half), bottom: px(y + half) })
+            .collect();
+        key.extend(grips.iter().flat_map(|r| [r.left, r.top]));
+        if CLIP.with(|c| *c.borrow() == key) {
+            return;
+        }
+        CLIP.with(|c| *c.borrow_mut() = key);
+        let all = CreateRectRgn(0, 0, client.right, client.bottom);
+        for (rect, points) in &polygons {
+            let outside = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+            let inside = CreatePolygonRgn(points, WINDING);
+            CombineRgn(Some(outside), Some(outside), Some(inside), RGN_DIFF);
+            CombineRgn(Some(all), Some(all), Some(outside), RGN_DIFF);
+            _ = DeleteObject(outside.into());
+            _ = DeleteObject(inside.into());
+        }
+        for rect in &grips {
+            let back = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+            CombineRgn(Some(all), Some(all), Some(back), RGN_OR);
+            _ = DeleteObject(back.into());
+        }
+        // The window owns the region from here on.
+        SetWindowRgn(hwnd, Some(all), true);
+    }
+}

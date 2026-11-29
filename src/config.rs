@@ -167,6 +167,17 @@ impl Config {
         self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
     }
 
+    /// How dark the shadow along the panels' inside edge is, 0 to 1: "edgeShadow" in
+    /// percent, 35 unless set. Deck items going near the edge fade into it.
+    pub fn edge_shadow(&self) -> f32 {
+        self.root.get("edgeShadow").and_then(Value::as_u64).map_or(35, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How far in from the edge that shadow reaches, in DIPs: "edgeShadowDepth", 14 unless set.
+    pub fn edge_shadow_depth(&self) -> f32 {
+        self.root.get("edgeShadowDepth").and_then(Value::as_u64).map_or(14, |n| n.clamp(2, 60)) as f32
+    }
+
     /// How round the outer corners of the side buttons (esc, open) are, in DIPs:
     /// "sideButtonRadius", 40 unless set; half the button's height or more is a half pill.
     pub fn side_button_radius(&self) -> f32 {
