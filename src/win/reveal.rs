@@ -616,6 +616,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
     };
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     unsafe {
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
@@ -623,17 +624,25 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
         if GetClientRect(hwnd, &mut client).is_err() {
             return;
         }
+        // A window's region is placed from the window's corner, not its client area's: where
+        // the client area starts inside the window shifts everything, or the cut sits up and
+        // left of what's drawn and eats the right and bottom edges.
+        let (mut corner, mut origin) = (RECT::default(), POINT::default());
+        if GetWindowRect(hwnd, &mut corner).is_err() || !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return;
+        }
+        let (dx, dy) = (origin.x - corner.left, origin.y - corner.top);
         let px = |v: f32| (v * scale).round() as i32;
-        let mut key = vec![client.right, client.bottom];
+        let mut key = vec![client.right, client.bottom, dx, dy];
         let polygons: Vec<(RECT, Vec<POINT>)> = parts
             .iter()
             .filter(|part| part.outline.len() >= 3 && part.width > 0.0 && part.height > 0.0)
             .map(|part| {
                 let rect = RECT {
-                    left: px(part.left),
-                    top: px(part.top),
-                    right: px(part.left + part.width),
-                    bottom: px(part.top + part.height),
+                    left: px(part.left) + dx,
+                    top: px(part.top) + dy,
+                    right: px(part.left + part.width) + dx,
+                    bottom: px(part.top + part.height) + dy,
                 };
                 // A polygon's region leaves out its right and bottom edges' pixels: those sides
                 // go one further, so the border there isn't cut off.
@@ -642,7 +651,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
                     .outline
                     .iter()
                     .map(|&(x, y)| {
-                        let (x, y) = (px(x), px(y));
+                        let (x, y) = (px(x) + dx, px(y) + dy);
                         POINT { x: x + i32::from(x > mid_x), y: y + i32::from(y > mid_y) }
                     })
                     .collect();
@@ -656,7 +665,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
         let keep: Vec<Vec<POINT>> = keep
             .iter()
             .filter(|shape| shape.len() >= 3)
-            .map(|shape| shape.iter().map(|&(x, y)| POINT { x: px(x), y: px(y) }).collect())
+            .map(|shape| shape.iter().map(|&(x, y)| POINT { x: px(x) + dx, y: px(y) + dy }).collect())
             .collect();
         for shape in &keep {
             key.push(-1);
@@ -666,7 +675,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
             return;
         }
         CLIP.with(|c| *c.borrow_mut() = key);
-        let all = CreateRectRgn(0, 0, client.right, client.bottom);
+        let all = CreateRectRgn(0, 0, corner.right - corner.left, corner.bottom - corner.top);
         for (rect, points) in &polygons {
             let outside = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
             let inside = CreatePolygonRgn(points, WINDING);
