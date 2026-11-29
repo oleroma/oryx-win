@@ -852,6 +852,15 @@ impl Launcher {
         (outline.left + left + 1.0, outline.left + right - 1.0)
     }
 
+    /// How far a corner's curve comes in from the shape's left and right sides between `from`
+    /// and `to` DIPs down it: what's drawn there is moved in by as much, to stay inside the
+    /// curve whole instead of being cut by it.
+    fn curve_inset(&self, from: f32, to: f32, cx: &App) -> (f32, f32) {
+        let outline = self.outline;
+        let (left, right) = self.inside_shape(from, to, cx);
+        ((left - outline.left - 1.0).max(0.0), (outline.left + outline.width - 1.0 - right).max(0.0))
+    }
+
     /// The sizes the prompt's row is worked out from.
     fn prompt_sizes(&self, cx: &App) -> oryx_win::prompt::Sizes {
         let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
@@ -3929,8 +3938,37 @@ impl Render for Launcher {
                 .child(text)
                 .into_any_element()
         };
+        // Rows beside a round corner stay inside its curve, from where the list was laid out.
+        let list = self.scroll.bounds();
+        let list_top = f32::from(list.top() + self.scroll.offset().y) - self.outline.top + LIST_PADDING;
+        let row_insets: Vec<(f32, f32)> = (0..self.rows.len())
+            .map(|row| {
+                if list.size.height <= px(0.0) {
+                    return (0.0, 0.0);
+                }
+                let top = list_top + row as f32 * ROW_HEIGHT;
+                self.curve_inset(top, top + ROW_HEIGHT, cx)
+            })
+            .collect();
+        if !self.rows.is_empty() {
+            // The list is laid out after this: where it lands differently, as when it first
+            // shows, the rows are drawn again by where it is.
+            let (scroll, used) = (self.scroll.clone(), (list.top(), list.size.height));
+            let launcher = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let now = scroll.bounds();
+                if (now.top(), now.size.height) != used {
+                    _ = launcher.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
+        let panel_height = self.outline.panel;
+        let status_inset = self.curve_inset(panel_height - STATUS_HEIGHT, panel_height, cx);
+        let hint_bottom = panel_height - if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
+        let hint_inset = self.curve_inset(hint_bottom - ROW_HEIGHT - LIST_PADDING * 2.0, hint_bottom, cx);
         let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
+            let inset = row_insets[row];
             let (icon, label, pinned) = match kind {
                 Row::Entry(index) | Row::Meaning(index) => {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
@@ -3955,6 +3993,8 @@ impl Render for Launcher {
                 .items_center()
                 .gap_3()
                 .px_3()
+                .ml(px(inset.0))
+                .mr(px(inset.1))
                 .rounded(px(8.0))
                 .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
                 .child(icon)
@@ -4160,7 +4200,8 @@ impl Render for Launcher {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .px_4()
+                                .pl(px(16.0 + hint_inset.0))
+                                .pr(px(16.0 + hint_inset.1))
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_color(theme.muted_foreground)
@@ -4174,7 +4215,8 @@ impl Render for Launcher {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .px_4()
+                                .pl(px(16.0 + status_inset.0))
+                                .pr(px(16.0 + status_inset.1))
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(status),
