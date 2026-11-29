@@ -825,7 +825,8 @@ impl Launcher {
 
     /// A wrapped prompt grew or lost a line: the launcher grows or shrinks upward by as much, so
     /// the line being typed stays where it is and the deck moves, up to the push zone's line
-    /// near the screen's top; past it, it grows downward.
+    /// near the screen's top; past it, the row holds still and the earlier lines go on up
+    /// under the deck, as a console's do.
     fn follow_input_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let measured = self.input_measured.get();
         if measured <= 0.0 {
@@ -863,7 +864,9 @@ impl Launcher {
                 let up = if grow <= room + 0.5 { grow } else { ((room / line).floor() * line).max(0.0) };
                 if up > 0.5 {
                     let rise = this.rise.get_or_insert(Rise { extra: was, split, up: 0.0, snap: false });
-                    rise.extra = extra;
+                    // Only the room it rose for: past the top margin the prompt goes on up under
+                    // the deck instead.
+                    rise.extra = if split > 0.0 { extra } else { (rise.extra + up).min(extra) };
                     if split > 0.0 {
                         rise.split = split + up;
                     }
@@ -881,10 +884,19 @@ impl Launcher {
                 }
             }
             if this.rise.is_some() {
-                // Taken once the rise lands.
-                if let Some(rise) = this.rise.as_mut() {
+                // Taken once the rise lands, as far as it rose for.
+                if let Some(rise) = this.rise.as_mut()
+                    && (by < 0.0 || split > 0.0)
+                {
                     rise.extra = extra;
                 }
+                return;
+            }
+            // Growing with no room left above, the row holds its height and the prompt grows on
+            // up under the deck's shadow, the line being typed staying where it is.
+            if by > 0.0 && split <= 0.0 && spot.is_some() && !this.rising {
+                this.input_capped = true;
+                cx.notify();
                 return;
             }
             this.input_extra = extra;
@@ -968,18 +980,16 @@ impl Launcher {
         if self.held.is_some() { self.frame_top } else { spot.top }
     }
 
-    /// The most lines the prompt grows to, with the launcher's top at `top`: as many as fit
-    /// up to the top margin; past them it scrolls, under the deck's shadow.
-    fn cap_input_lines(&mut self, top: f32, spot: &reveal::Spot, line: f32, cx: &mut Context<Self>) {
-        let above = self.room_above(top, spot, cx);
+    /// Whether the prompt is taller than its row, its first lines under the deck's shadow; it
+    /// grows to its full height, never scrolling inside itself.
+    fn cap_input_lines(&mut self, _top: f32, _spot: &reveal::Spot, _line: f32, cx: &mut Context<Self>) {
+        let measured = (self.input_measured.get() - INPUT_HEIGHT).max(0.0);
         let room = if self.split > 0.0 { self.split.max(INPUT_HEIGHT) - INPUT_HEIGHT } else { self.input_extra };
-        let fits = (1 + ((room + above) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
-        self.input_capped = self.input_extra > 0.0 && above < line && self.input_extra + 0.5 >= room;
-        if fits != self.input_lines {
-            self.input_capping = fits < self.input_lines;
-            self.input_lines = fits;
+        self.input_capped = measured > room + 0.5;
+        if self.input_lines != INPUT_LINES {
+            self.input_lines = INPUT_LINES;
             if Store::get(cx).config.wrap_prompts() {
-                self.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+                self.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
             }
         }
     }
@@ -4117,10 +4127,9 @@ impl Render for Launcher {
                             .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
-                            // Held to the panel's top, so the text rises with the deck as a new
-                            // line slides in from the bottom; beside a popup, at the split.
-                            .when(split_room, |row| row.items_end())
-                            .when(!split_room, |row| row.items_start())
+                            // Held to the bottom, as a console's prompt is: the line being typed
+                            // stays put and the lines before it go up, under the deck.
+                            .items_end()
                             .gap_2()
                             .px_3()
                             .py(px(INPUT_PAD))
