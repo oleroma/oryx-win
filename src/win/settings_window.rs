@@ -223,7 +223,7 @@ const CORNER_KNOBS: [CornerKnob; 10] = [
     },
 ];
 
-const GLOW_KNOBS: [GlowKnob; 4] = [
+const GLOW_KNOBS: [GlowKnob; 5] = [
     GlowKnob {
         key: "glowBrightness",
         title: "Brightness",
@@ -250,6 +250,16 @@ const GLOW_KNOBS: [GlowKnob; 4] = [
         max: 100.0,
         get: |s| s.shimmer * 100.0,
         set: |s, v| s.shimmer = v / 100.0,
+    },
+    GlowKnob {
+        key: "glowFlicker",
+        title: "Flicker",
+        description: "How unevenly the light burns along the rim: brighter and dimmer patches drifting slowly, like a low \
+                      fire.",
+        min: 0.0,
+        max: 100.0,
+        get: |s| s.flicker * 100.0,
+        set: |s, v| s.flicker = v / 100.0,
     },
     GlowKnob {
         key: "glowBurn",

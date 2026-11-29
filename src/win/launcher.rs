@@ -396,6 +396,8 @@ pub struct Launcher {
     /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
     /// in DIPs from the panel's top-left. Its tab rises from the input to there.
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
+    /// Where the pinned items' pills other than the chosen one are, the same way.
+    pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     lag_task: Option<Task<()>>,
     /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
     /// screen's; past them it scrolls, under the shade at the input's top.
@@ -622,6 +624,7 @@ impl Launcher {
             clip_span_task: None,
             rise: None,
             tab_at: Default::default(),
+            pin_spots: Default::default(),
             lag_task: None,
             input_lines: INPUT_LINES,
             input_capped: false,
@@ -1620,9 +1623,7 @@ impl Launcher {
             self.glow_changed = std::time::Instant::now();
         }
         self.glow_now = glow;
-        // The pinned neon stands still once it has eased in: nothing to draw again.
-        let still = glow == Glow::Pinned && self.glow_changed.elapsed() > GLOW_SHIFT;
-        if glow == Glow::Off || still {
+        if glow == Glow::Off {
             self.glow_ticker = None;
             return;
         }
@@ -1645,7 +1646,6 @@ impl Launcher {
         let glow = self.answer_glow();
         match self.pulse_at {
             Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_)) => Glow::Pulse(at),
-            _ if glow == Glow::Off && self.pinned => Glow::Pinned,
             _ => glow,
         }
     }
@@ -3421,6 +3421,7 @@ impl Launcher {
                 outline.attach().clamp(first, (outline.width - first).max(first))
             });
         self.tab_at.set(None);
+        self.pin_spots.borrow_mut().clear();
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
@@ -3454,10 +3455,12 @@ impl Launcher {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
                 let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                let half = look.cell_width() / 2.0 - PILL_GAP / 2.0;
+                let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                 if chosen {
-                    let half = look.cell_width() / 2.0 - PILL_GAP / 2.0;
-                    let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                     self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
+                } else if self.pins.contains_key(&item.id) {
+                    self.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
                 }
                 let near_tab = tab_x.map_or(1.0, |tab_x| {
                     let away = ((centre.0 - tab_x).abs() / look.cell_width()).round().max(1.0) - 1.0;
@@ -3490,9 +3493,6 @@ impl Launcher {
                             .gap(px(look.room))
                             .px(px(look.room - PILL_GAP / 2.0))
                             .child(pill)
-                            .when(chosen && self.pinned, |this| {
-                                this.border_2().border_color(theme.ring).rounded(px(look.pill_round()))
-                            })
                             .child(self.item_icon(item, look.tile, look.tile_round(), cx))
                             .when(labels, |this| {
                                 this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
@@ -3676,8 +3676,9 @@ impl Render for Launcher {
         // deck's darker strip.
         let frame = self.tab_frame(shape_radii, smoothing);
         let strip = deck_strip(cx);
-        // The glow shines in from the whole panel's edge, deck and all, not only the tab's.
-        let frame_glow = {
+        // The glow shines in only where things happen: the popup, from its edge, with none
+        // along where it joins the panel.
+        let frame_glow = popup_shows.then(|| {
             let shift = (outline.left, outline.top - self.root_y());
             let (start, segments) =
                 oryx_win::shape::outline_corners(outline.width, outline.height(), shape_radii, smoothing);
@@ -3685,7 +3686,33 @@ impl Render for Launcher {
                 .into_iter()
                 .map(|(x, y)| (x + shift.0, y + shift.1))
                 .collect();
-            super::shape::polygon_glow(placed, glow.light_layers())
+            let band = (shift.1 + outline.panel + outline.gap, shift.1 + outline.height());
+            super::shape::polygon_glow(placed, Some(band), glow.light_layers(), glow.flicker())
+        });
+        // Neon light from behind the chosen tab, and dimmer behind pinned pills, where
+        // something is kept going. It moves with the glow while that's on, else stands still.
+        let halos = {
+            let config = &Store::get(cx).config;
+            let style = config.glow_style();
+            let secs = if glow.now == Glow::Off { 0.0 } else { glow.since.elapsed().as_secs_f32() };
+            let height = self.deck_look.cell_height() - PILL_GAP;
+            let round = self.deck_look.pill_round();
+            let pill = |(left, right, top): (f32, f32, f32)| {
+                let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
+                oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
+            };
+            let mut spots: Vec<super::shape::Halo> = self
+                .pin_spots
+                .borrow()
+                .iter()
+                .map(|&spot| {
+                    (pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style))
+                })
+                .collect();
+            if let Some(spot) = self.tab_at.get() {
+                spots.push((pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, TAB_HALO, style)));
+            }
+            super::shape::halos(spots)
         };
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
@@ -4029,6 +4056,7 @@ impl Render for Launcher {
                     .relative()
                     .p(px(1.0))
                     .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
+                    .child(halos)
                     // The chosen item's tab with the input under it: one frame, the popup's
                     // colour, standing out of the deck's strip.
                     // It runs on into the popup, so no edge is drawn where the two meet.
@@ -4212,7 +4240,7 @@ impl Render for Launcher {
                     measure(self.laid_out.clone(), 4),
                 ))
             })
-            .child(frame_glow)
+            .children(frame_glow)
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
@@ -4237,12 +4265,11 @@ pub enum Glow {
     Ending(std::time::Instant),
     /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
     Pulse(std::time::Instant),
-    /// A steady neon while the chosen item is pinned, so a pinned tab shows as one.
-    Pinned,
 }
 
-/// How bright the pinned tab's steady neon is, against the neon while an answer is written.
-const PINNED_GLOW: f32 = 0.6;
+/// How bright the light behind the chosen tab and behind pinned pills is.
+const TAB_HALO: f32 = 0.85;
+const PIN_HALO: f32 = 0.5;
 
 /// How long the pulse on choosing a deck item lasts.
 const PULSE: Duration = Duration::from_millis(650);
@@ -4332,8 +4359,6 @@ pub fn glow_layers(
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
-        // Still: the colours of the neon's first moment, so a pinned tab doesn't draw every frame.
-        Glow::Pinned => layers(Light::Writing, 0.0, PINNED_GLOW, style),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
@@ -4359,6 +4384,12 @@ struct GlowFrame {
 }
 
 impl GlowFrame {
+    /// How unevenly the light burns along the rim now (Settings → Look → Glow): the amount and
+    /// the seconds it has drifted for.
+    fn flicker(self) -> (f32, f32) {
+        (self.style.flicker, self.since.elapsed().as_secs_f32())
+    }
+
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = self.since.elapsed().as_secs_f32();
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
@@ -4893,8 +4924,9 @@ fn corner_handle(
     grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
 }
 
-/// How big the grips along each corner's drawn bar are, in DIPs.
-const CORNER_GRIP: f32 = 14.0;
+/// How big the grips along each corner's drawn bar are, in DIPs: well past the bar, so it's easy
+/// to catch.
+const CORNER_GRIP: f32 = 26.0;
 /// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
 /// in DIPs, as thick as the other handles' bars.
 const CORNER_MARK_INSET: f32 = 5.0;

@@ -183,19 +183,82 @@ pub fn smooth_depths(field: &[f32], width: u32, height: u32, radius: u32) -> Vec
     depths.iter().zip(a).map(|(&d, smooth)| d.min(smooth)).collect()
 }
 
+/// Light burning unevenly along an edge: brighter and dimmer patches about `size` pixels
+/// across, drifting with `time` (seconds) like a low fire. `amount` 0 is even.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Flicker {
+    pub amount: f32,
+    pub size: f32,
+    pub time: f32,
+}
+
+impl Flicker {
+    /// How bright the light is at `x`, `y` now: around 1, from 1 - amount to 1 + amount.
+    pub fn at(&self, x: f32, y: f32) -> f32 {
+        if self.amount <= 0.0 || self.size <= 0.0 {
+            return 1.0;
+        }
+        let (u, v, t) = (x / self.size, y / self.size, self.time);
+        // Waves of different sizes and speeds, one bending another, so the patches wander
+        // instead of marching.
+        let slow = (u * 1.7 + t * 0.9).sin() * (v * 1.3 - t * 0.7).cos();
+        let quick = (u * 3.1 - v * 2.3 + t * 2.3 + (u * 0.8 - t * 0.5).sin() * 1.5).sin();
+        let breath = (t * 1.9 + u * 0.4).sin();
+        let n = 0.5 * slow + 0.3 * quick + 0.2 * breath;
+        (1.0 + self.amount * n).max(0.0)
+    }
+}
+
 /// Light shining inward from the edge of the shape `field` was made from (see `signed_field`),
 /// each of `lights` over the ones before it, reaching in at most `reach` pixels: by `depths`
-/// (see `smooth_depths`), cut off at the shape's own edge.
-pub fn glow(field: &[f32], depths: &[f32], width: u32, height: u32, lights: &[Light], reach: f32) -> Picture {
+/// (see `smooth_depths`), cut off at the shape's own edge, burning unevenly by `flicker`.
+pub fn glow(
+    field: &[f32],
+    depths: &[f32],
+    width: u32,
+    height: u32,
+    lights: &[Light],
+    reach: f32,
+    flicker: Flicker,
+) -> Picture {
     let mut picture = Picture::new(width, height);
     for (i, (&d, &inside)) in field.iter().zip(depths).enumerate().take(width as usize * height as usize) {
         let shown = coverage(d);
         if shown <= 0.0 || inside >= reach + 0.5 {
             continue;
         }
+        let (x, y) = ((i % width as usize) as f32, (i / width as usize) as f32);
+        let shown = shown * flicker.at(x, y);
         let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
         for light in lights {
-            let over = light.alpha(inside) * shown;
+            let over = (light.alpha(inside) * shown).min(1.0);
+            if over <= 0.0 {
+                continue;
+            }
+            r = light.color.r * over + r * (1.0 - over);
+            g = light.color.g * over + g * (1.0 - over);
+            b = light.color.b * over + b * (1.0 - over);
+            a = over + a * (1.0 - over);
+        }
+        picture.put(i, (r, g, b), a);
+    }
+    picture
+}
+
+/// Light glowing out from behind the shape `field` was made from, around its edge: each of
+/// `lights` over the ones before, by how far out a pixel is, reaching out at most `reach`
+/// pixels; none inside, where the shape covers it.
+pub fn halo(field: &[f32], width: u32, height: u32, lights: &[Light], reach: f32) -> Picture {
+    let mut picture = Picture::new(width, height);
+    for (i, &d) in field.iter().enumerate().take(width as usize * height as usize) {
+        let out = -d;
+        if out >= reach || out < -0.5 {
+            continue;
+        }
+        let out = out.max(0.0);
+        let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
+        for light in lights {
+            let over = light.alpha(out);
             if over <= 0.0 {
                 continue;
             }
@@ -419,7 +482,7 @@ mod tests {
         let field = signed_field(&square, 40, 40, 20.0);
         let light = Light { spread: 2.0, blur: 10.0, color: WHITE };
         let depths = smooth_depths(&field, 40, 40, 3);
-        let picture = glow(&field, &depths, 40, 40, &[light], 20.0);
+        let picture = glow(&field, &depths, 40, 40, &[light], 20.0, Flicker::default());
         assert_eq!(picture.alpha(0, 20), 255);
         assert!(picture.alpha(6, 20) > 0 && picture.alpha(6, 20) < 255);
         assert_eq!(picture.alpha(20, 20), 0);
@@ -434,6 +497,26 @@ mod tests {
         assert!((depths[30 * 60 + 10] - field[30 * 60 + 10]).abs() < 0.01);
         // On the corner's diagonal, the crease, it's rounded down.
         assert!(depths[10 * 60 + 10] < field[10 * 60 + 10] - 0.2);
+    }
+
+    #[test]
+    fn halo_glows_outside_only() {
+        let square = rect(10.0, 10.0, 30.0, 30.0);
+        let field = signed_field(&square, 40, 40, 12.0);
+        let light = Light { spread: 1.0, blur: 8.0, color: WHITE };
+        let picture = halo(&field, 40, 40, &[light], 10.0);
+        assert!(picture.alpha(8, 20) > 0);
+        assert_eq!(picture.alpha(20, 20), 0);
+        assert_eq!(picture.alpha(0, 0), 0);
+    }
+
+    #[test]
+    fn flicker_stays_around_even() {
+        let flicker = Flicker { amount: 0.4, size: 20.0, time: 3.0 };
+        let samples: Vec<f32> = (0..200).map(|i| flicker.at(i as f32 * 3.0, i as f32 * 1.7)).collect();
+        assert!(samples.iter().all(|&f| (0.6..=1.4).contains(&f)));
+        assert!(samples.iter().any(|&f| f > 1.1) && samples.iter().any(|&f| f < 0.9));
+        assert_eq!(Flicker::default().at(5.0, 5.0), 1.0);
     }
 
     #[test]

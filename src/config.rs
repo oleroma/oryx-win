@@ -330,7 +330,7 @@ impl Config {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }
 
-    /// How the popup's inner glow looks: "glowBrightness", "glowShimmer" and "glowBurn" in
+    /// How the popup's inner glow looks: "glowBrightness", "glowShimmer", "glowBurn" and "glowFlicker" in
     /// percent, "glowDepth" in DIPs; the defaults are a slight neon light, crisp and smooth.
     pub fn glow_style(&self) -> crate::glow::Style {
         let default = crate::glow::Style::default();
@@ -340,13 +340,14 @@ impl Config {
             depth: self.root.get("glowDepth").and_then(Value::as_u64).map_or(default.depth, |n| n as f32),
             shimmer: percent("glowShimmer", default.shimmer),
             burn: percent("glowBurn", default.burn),
+            flicker: percent("glowFlicker", default.flicker),
         }
         .clamped()
     }
 
     /// Puts the glow back to its defaults.
     pub fn reset_glow(&mut self) {
-        for key in ["glowBrightness", "glowDepth", "glowShimmer", "glowBurn"] {
+        for key in ["glowBrightness", "glowDepth", "glowShimmer", "glowBurn", "glowFlicker"] {
             self.root.remove(key);
         }
     }

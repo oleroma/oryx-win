@@ -444,12 +444,26 @@ fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fi
 /// Light shining inward from the edge of `polygon` (in the parent's DIPs), over the whole of
 /// its parent: each layer as an inset shadow would be, full over its spread and fading out
 /// over its blur, so it follows any shape.
-pub fn polygon_glow(polygon: Vec<Point>, layers: Vec<oryx_win::glow::Layer>) -> gpui::AnyElement {
+///
+/// Only the stretch of it from `band`'s top to its bottom is lit when given: the rest of the
+/// shape is left dark, with no edge along the band's ends. `flicker` is how unevenly it burns
+/// along the rim and the seconds it has drifted for.
+pub fn polygon_glow(
+    polygon: Vec<Point>,
+    band: Option<(f32, f32)>,
+    layers: Vec<oryx_win::glow::Layer>,
+    (flicker, time): (f32, f32),
+) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
             return;
         }
-        let Some((snapped, origin)) = Snapped::around(window, bounds, extent(&polygon)) else { return };
+        let (left, top, right, bottom) = extent(&polygon);
+        let (top, bottom) = band.map_or((top, bottom), |(from, to)| (top.max(from), bottom.min(to)));
+        if bottom <= top {
+            return;
+        }
+        let Some((snapped, origin)) = Snapped::around(window, bounds, (left, top, right, bottom)) else { return };
         let placed = snapped.place_from(origin, &polygon);
         let scale = snapped.x_scale;
         let lights: Vec<raster::Light> = layers
@@ -462,20 +476,76 @@ pub fn polygon_glow(polygon: Vec<Point>, layers: Vec<oryx_win::glow::Layer>) -> 
             })
             .collect();
         let reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
+        // Patches of a few dozen DIPs, placed in the window, so they hold still as the
+        // picture's box changes.
+        let flicker = raster::Flicker {
+            amount: flicker,
+            size: FLICKER_SIZE * scale,
+            time: if flicker > 0.0 { time } else { 0.0 },
+        };
         let numbers: Vec<f32> = lights
             .iter()
             .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
-            .chain([reach])
+            .chain([reach, flicker.amount, flicker.time])
             .collect();
         let key = key("glow", &snapped, &placed, &numbers);
         let image = picture(window, cx, key, || {
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
             let made = fields(&snapped, &placed, GLOW_REACH * scale + rounding as f32 * 2.0 + 1.0, rounding);
-            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach)
+            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, flicker)
         });
         paint_image(window, snapped.bounds, image);
     })
 }
+
+/// How big the flicker's brighter and dimmer patches are, in DIPs.
+const FLICKER_SIZE: f32 = 36.0;
+
+/// A shape, in its parent's DIPs, and the layers of the light glowing from behind it.
+pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);
+
+/// Light glowing out from behind each of `spots`, a shape (in the parent's DIPs) with its
+/// light's layers, over the whole of its parent: put it behind the shapes it lights.
+pub fn halos(spots: Vec<Halo>) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        for (polygon, layers) in &spots {
+            if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
+                continue;
+            }
+            let reach_dips =
+                layers.iter().map(|l| l.spread.max(0.0) + l.blur.max(0.0)).fold(0.0, f32::max).min(HALO_REACH);
+            let (left, top, right, bottom) = extent(polygon);
+            let room = (left - reach_dips, top - reach_dips, right + reach_dips, bottom + reach_dips);
+            let Some((snapped, origin)) = Snapped::around(window, bounds, room) else { continue };
+            let placed = snapped.place_from(origin, polygon);
+            let scale = snapped.x_scale;
+            let lights: Vec<raster::Light> = layers
+                .iter()
+                .filter(|l| l.color[3] > 0.0)
+                .map(|l| raster::Light {
+                    spread: l.spread * scale,
+                    blur: l.blur * scale,
+                    color: Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
+                })
+                .collect();
+            let reach = reach_dips * scale;
+            let numbers: Vec<f32> = lights
+                .iter()
+                .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
+                .chain([reach])
+                .collect();
+            let key = key("halo", &snapped, &placed, &numbers);
+            let image = picture(window, cx, key, || {
+                let field = raster::signed_field(&placed, snapped.width, snapped.height, reach + 1.0);
+                raster::halo(&field, snapped.width, snapped.height, &lights, reach)
+            });
+            paint_image(window, snapped.bounds, image);
+        }
+    })
+}
+
+/// The furthest a halo reaches out from behind its shape, in DIPs.
+const HALO_REACH: f32 = 16.0;
 
 /// The shadow a shape casts outward onto what's around it, over the whole of its parent:
 /// `polygon` in the parent's DIPs, only above `above`, darkest at its edge and falling off as
