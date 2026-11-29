@@ -808,8 +808,27 @@ impl Launcher {
                 return;
             }
             this.input_extra = extra;
-            // Beside a popup the prompt scrolls in the room the split gives it.
+            // Beside a popup the input row grows with the prompt too, a row at a time, lifting
+            // the deck while there's room above; the popup keeps its size. A split dragged
+            // taller than the prompt leaves it room to grow into first.
             if this.split > 0.0 {
+                let grow = INPUT_HEIGHT + extra + this.chip_row() - this.split;
+                if grow > 0.5
+                    && let Some(spot) = reveal::spot(this.hwnd())
+                        .filter(|_| this.visible() && this.resizing.is_none() && this.held.is_none())
+                    && this.room_above(&spot, cx) + 0.5 >= grow
+                {
+                    let line = this.input.read(cx).line_height().map(f32::from).filter(|l| *l > 0.0).unwrap_or(24.0);
+                    this.split += grow;
+                    this.input_raised += grow;
+                    if grow <= line * 1.5 {
+                        this.slide_input(this.input_lag + grow, cx);
+                    }
+                    let top = spot.top - grow;
+                    let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+                    this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
+                    this.put(spot.left, top, cx);
+                }
                 this.cap_input_to_split(cx);
                 cx.notify();
                 return;
@@ -827,7 +846,7 @@ impl Launcher {
             let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
             // A whole row at a time, while there's a whole row of room above.
             let up = if by > 0.0 {
-                if spot.top + 0.5 >= by { by } else { 0.0 }
+                if this.room_above(&spot, cx) + 0.5 >= by { by } else { 0.0 }
             } else if std::mem::take(&mut this.input_capping) {
                 0.0
             } else {
@@ -843,9 +862,10 @@ impl Launcher {
                 this.lag_task = None;
             }
             // As many lines as fit between the screen's top and the line being typed.
-            let fits = 1 + ((extra + top.max(0.0)) / line + 0.01).floor() as usize;
+            let above = (this.room_above(&spot, cx) - up).max(0.0);
+            let fits = 1 + ((extra + above) / line + 0.01).floor() as usize;
             let fits = fits.clamp(1, INPUT_LINES);
-            this.input_capped = extra > 0.0 && top < line;
+            this.input_capped = extra > 0.0 && above < line;
             if fits != this.input_lines {
                 this.input_capping = fits < this.input_lines;
                 this.input_lines = fits;
@@ -858,6 +878,13 @@ impl Launcher {
             this.put(spot.left, top, cx);
             cx.notify();
         });
+    }
+
+    /// How far the panel's top may still rise for a growing prompt: up to the top margin, the
+    /// push zone's line near the screen's top (Settings → Look).
+    fn room_above(&self, spot: &reveal::Spot, cx: &App) -> f32 {
+        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+        (spot.top - (zone - reveal::MARGIN_TOP)).max(0.0)
     }
 
     /// Whether a popup shows under the panel, or is about to: an answer, a page, or the card.
@@ -906,8 +933,10 @@ impl Launcher {
         }
         let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
         let room = self.split.max(INPUT_HEIGHT + self.chip_row()) - self.chip_row();
-        let fits = (1 + ((room - INPUT_HEIGHT) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
-        self.input_capped = INPUT_HEIGHT + self.input_extra >= room - 0.5 && self.input_extra > 0.0;
+        // It may grow on into the room above, up to the screen's top, a whole row at a time.
+        let above = reveal::spot(self.hwnd()).filter(|_| self.visible()).map_or(0.0, |spot| self.room_above(&spot, cx));
+        let fits = (1 + ((room - INPUT_HEIGHT + above) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
+        self.input_capped = INPUT_HEIGHT + self.input_extra >= room - 0.5 && self.input_extra > 0.0 && above < line;
         if fits != self.input_lines {
             self.input_lines = fits;
             if Store::get(cx).config.wrap_prompts() {
