@@ -256,6 +256,13 @@ pub struct Launcher {
     /// drawing, with no window moved or resized a frame before it's drawn again, which made
     /// the bottom jump. The window's top, in DIPs from the work area's top.
     frame: Option<f32>,
+    /// The chip is pinned (right-click it): hiding keeps it, its text, and its page or answer,
+    /// and they come back after a restart.
+    pinned: bool,
+    /// A frame is on its way in or out: drags only note where they are until it's there.
+    framing: bool,
+    /// The pinned chip from the settings has been put back since Oryx started.
+    pin_restored: bool,
     /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
     frame_top: f32,
     /// The input row's height as last laid out, and how much taller than one line it has made
@@ -453,6 +460,9 @@ impl Launcher {
             widening: None,
             rounding: None,
             frame: None,
+            pinned: false,
+            framing: false,
+            pin_restored: false,
             frame_top: 0.0,
             input_measured: Default::default(),
             input_extra: 0.0,
@@ -565,7 +575,7 @@ impl Launcher {
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
-        if self.frame.is_some() {
+        if self.frame.is_some() || self.framing {
             // Only drawn: the window holds still around it.
             self.frame_top = top;
             if (left - spot.left).abs() > pixel {
@@ -618,7 +628,7 @@ impl Launcher {
             }
         }
         self.moving = Some(moving);
-        if self.frame.is_some() {
+        if self.frame.is_some() || self.framing {
             self.frame_top = top;
             if (left - spot.left).abs() > 0.5 / spot.scale {
                 self.slide_to(left, cx);
@@ -717,21 +727,39 @@ impl Launcher {
         let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
         let frame = reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone).min(top);
         let height = reveal::max_height_for(frame, spot.work_height, zone);
-        self.frame = Some(frame);
         self.frame_top = top;
-        let (hwnd, left) = (self.hwnd, spot.left);
-        cx.notify();
-        cx.foreground_executor().spawn(async move { reveal::set_spot(HWND(hwnd as _), left, frame, height) }).detach();
+        self.reframe(Some(frame), spot.left, frame, height, cx);
     }
 
     /// Lets the window go back to the launcher's own size, where it was drawn.
     fn close_frame(&mut self, cx: &mut Context<Self>) {
-        if self.frame.take().is_some()
+        if self.frame.is_some()
             && let Some(spot) = reveal::spot(self.hwnd())
         {
-            self.put(spot.left, self.frame_top, cx);
-            cx.notify();
+            let height = self.desired_height();
+            self.reframe(None, spot.left, self.frame_top, height, cx);
         }
+    }
+
+    /// Switches the frame and puts the window at `top`, `height` tall, in one step, outside
+    /// GPUI's update: the window draws itself while Windows moves it, with the frame already
+    /// switched, so the launcher never shows a frame where it was drawn for the other size.
+    fn reframe(&mut self, frame: Option<f32>, left: f32, top: f32, height: f32, cx: &mut Context<Self>) {
+        let hwnd = self.hwnd;
+        self.framing = true;
+        cx.spawn(async move |this, cx| {
+            if this
+                .update(cx, |this, cx| {
+                    this.frame = frame;
+                    this.framing = false;
+                    cx.notify();
+                })
+                .is_ok()
+            {
+                reveal::set_spot(HWND(hwnd as _), left, top, height);
+            }
+        })
+        .detach();
     }
 
     /// Moves the launcher sideways during a drag, the window with it, at once.
@@ -1063,7 +1091,7 @@ impl Launcher {
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
     fn fit(&self, window: &mut Window) {
         // While a drag holds the window still, the launcher is only drawn inside it.
-        if !self.visible() || self.frame.is_some() {
+        if !self.visible() || self.frame.is_some() || self.framing {
             return;
         }
         let height = px(self.desired_height());
@@ -1239,6 +1267,10 @@ impl Launcher {
                 self.reply = None;
                 self.close_page();
             }
+        }
+        if self.pinned && chip != self.chip {
+            self.pinned = false;
+            Store::update_config(cx, |config| config.set_pinned_chip(None));
         }
         self.chip = chip;
         self.scroll_to_chip();
@@ -2217,6 +2249,11 @@ impl Launcher {
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
+        self.preview_chip(window, cx);
+    }
+
+    /// Shows what the chosen item gives for the text typed, as landing on it with Tab does.
+    fn preview_chip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A website shown in the popup shows its page as soon as Tab lands on it; a page is
         // cheap to start and to stop. An assistant answers what's typed, in the same panel, once
         // Tab stays on it a moment, so passing through doesn't run every model.
@@ -2249,6 +2286,44 @@ impl Launcher {
                 });
             }));
         }
+    }
+
+    /// Pins the chip, or unpins it (a right-click on it).
+    fn toggle_chip_pin(&mut self, cx: &mut Context<Self>) {
+        if self.chip.is_none() {
+            return;
+        }
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.save_pin(cx);
+        } else {
+            Store::update_config(cx, |config| config.set_pinned_chip(None));
+        }
+        cx.notify();
+    }
+
+    /// Keeps the pinned chip and its text in the settings.
+    fn save_pin(&self, cx: &mut Context<Self>) {
+        let (Some(id), text) = (self.chip.clone(), self.input.read(cx).value().to_string()) else { return };
+        if Store::get(cx).config.pinned_chip() != Some((id.clone(), text.clone())) {
+            Store::update_config(cx, |config| config.set_pinned_chip(Some((&id, &text))));
+        }
+    }
+
+    /// After a restart, puts the pinned chip back with its text, and shows its page or answer.
+    fn restore_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.pin_restored, true) {
+            return;
+        }
+        let Some((id, text)) = Store::get(cx).config.pinned_chip() else { return };
+        if !self.deck.items.iter().any(|item| item.id == id) {
+            Store::update_config(cx, |config| config.set_pinned_chip(None));
+            return;
+        }
+        self.set_chip(Some(id), window, cx);
+        self.pinned = true;
+        self.input.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.preview_chip(window, cx);
     }
 
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
@@ -2391,6 +2466,7 @@ impl Launcher {
             store::apply_theme(Some(window), cx);
             self.refresh_results(window, cx);
         }
+        self.restore_pin(window, cx);
         if Store::get(cx).config.currency_conversion() {
             rates::refresh_if_stale();
         }
@@ -2472,6 +2548,11 @@ impl Launcher {
         reveal::hide(self.hwnd());
         super::shell::launcher_shown(false);
         self.glow_ticker = None;
+        if self.pinned {
+            // Pinned: everything stays as it is for the next show; the text is kept for a restart.
+            self.save_pin(cx);
+            return;
+        }
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if self.chip.is_some() {
             self.chip = None;
@@ -2749,7 +2830,9 @@ impl Render for Launcher {
                         gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                     })
                 })
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)));
+                .when(self.pinned, |chip| chip.border_2().border_color(theme.ring))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.toggle_chip_pin(cx)));
             first_line(chip.into_any_element())
         });
         let rows = self.deck_rows().len();

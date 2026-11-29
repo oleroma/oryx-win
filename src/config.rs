@@ -227,6 +227,29 @@ impl Config {
         self.root.get(key).and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
     }
 
+    /// The pinned chip, kept between launches: its deck item's id and the text typed for it
+    /// ("pinnedChip").
+    pub fn pinned_chip(&self) -> Option<(String, String)> {
+        let pin = self.root.get("pinnedChip")?.as_object()?;
+        let id = pin.get("id")?.as_str()?.to_string();
+        let text = pin.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some((id, text))
+    }
+
+    pub fn set_pinned_chip(&mut self, pin: Option<(&str, &str)>) {
+        match pin {
+            Some((id, text)) => {
+                let mut map = Map::new();
+                map.insert("id".into(), Value::from(id));
+                map.insert("text".into(), Value::from(text));
+                self.root.insert("pinnedChip".into(), Value::Object(map));
+            }
+            None => {
+                self.root.remove("pinnedChip");
+            }
+        }
+    }
+
     pub fn set_side_shift(&mut self, shift: f32) {
         self.set_shift("sideShift", shift);
     }
