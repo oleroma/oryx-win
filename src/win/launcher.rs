@@ -3242,16 +3242,15 @@ impl Render for Launcher {
                     outline: oryx_win::shape::band(&placed, from, top + h),
                 });
             }
-            let grips: Vec<(f32, f32)> = along.iter().map(|&((x, y), _)| (x + left, y + top)).collect();
             let hwnd = self.hwnd;
-            cx.foreground_executor()
-                .spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &grips, CORNER_GRIP) })
-                .detach();
+            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts) }).detach();
             along
                 .into_iter()
                 .enumerate()
                 .map(|(n, (at, corner))| {
                     let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                    // The cut ends at the curve, so the grip sits mostly inside it.
+                    let at = (at.0 + inward.0 * CORNER_GRIP / 4.0, at.1 + inward.1 * CORNER_GRIP / 4.0);
                     corner_handle(inward, at, n, cx)
                 })
                 .collect::<Vec<_>>()
@@ -4070,8 +4069,8 @@ fn corner_handle(inward: (f32, f32), at: (f32, f32), n: usize, cx: &mut Context<
         .into_any_element()
 }
 
-/// How big the grip on each corner is, in DIPs, half outside the panel's curve.
-const CORNER_GRIP: f32 = 14.0;
+/// How big the grips along each corner are, in DIPs, mostly inside the panel's curve.
+const CORNER_GRIP: f32 = 18.0;
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
 /// cursor and the window started, and where the cursor was last.
