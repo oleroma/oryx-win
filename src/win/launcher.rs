@@ -368,6 +368,11 @@ pub struct Launcher {
     /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
     /// it instead of taking room from the popup. 0 while no popup shows.
     split: f32,
+    /// Whether the launcher is as narrow as a phone (Settings → Look, "Phone pages in a narrow
+    /// popup"): the chip then gets its own row under the prompt.
+    narrow: bool,
+    /// The chip row's height last drawn, so a change fits the window to it.
+    chip_row_was: f32,
     /// A drag of the split between the input and the popup.
     split_drag: Option<SplitDrag>,
     /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
@@ -580,6 +585,8 @@ impl Launcher {
             input_capped: false,
             input_capping: false,
             split: 0.0,
+            narrow: false,
+            chip_row_was: 0.0,
             split_drag: None,
             wheel_steps: Default::default(),
             answer_size: 0.0,
@@ -860,7 +867,13 @@ impl Launcher {
     /// The input row's height: the prompt's lines, or the room the split gives it beside a
     /// popup.
     fn input_row(&self) -> f32 {
-        if self.split > 0.0 { self.split.max(INPUT_HEIGHT) } else { INPUT_HEIGHT + self.input_extra }
+        let least = INPUT_HEIGHT + self.chip_row();
+        if self.split > 0.0 { self.split.max(least) } else { least + self.input_extra }
+    }
+
+    /// The chip's own row under the prompt, while the launcher is narrow; 0 otherwise.
+    fn chip_row(&self) -> f32 {
+        if self.narrow && self.chip_item().is_some() { CHIP_ROW } else { 0.0 }
     }
 
     /// As a popup opens, the input row keeps the room the prompt took, and the popup gets the
@@ -868,7 +881,7 @@ impl Launcher {
     fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup_open() {
             if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + self.input_extra;
+                self.split = INPUT_HEIGHT + self.input_extra + self.chip_row();
                 self.input_lag = 0.0;
                 self.lag_task = None;
                 cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
@@ -891,7 +904,7 @@ impl Launcher {
             return;
         }
         let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-        let room = self.split.max(INPUT_HEIGHT);
+        let room = self.split.max(INPUT_HEIGHT + self.chip_row()) - self.chip_row();
         let fits = (1 + ((room - INPUT_HEIGHT) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
         self.input_capped = INPUT_HEIGHT + self.input_extra >= room - 0.5 && self.input_extra > 0.0;
         if fits != self.input_lines {
@@ -907,8 +920,9 @@ impl Launcher {
     /// bottom stay where they are.
     fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
-        let most = (drag.room + drag.popup - ANSWER_MIN).max(INPUT_HEIGHT);
-        let room = (drag.room + spot.cursor - drag.from).clamp(INPUT_HEIGHT, most);
+        let least = INPUT_HEIGHT + self.chip_row();
+        let most = (drag.room + drag.popup - ANSWER_MIN).max(least);
+        let room = (drag.room + spot.cursor - drag.from).clamp(least, most);
         if (room - self.split).abs() < 0.01 {
             return;
         }
@@ -3357,11 +3371,22 @@ impl Render for Launcher {
         let popup_joins = answer_below && square_popup;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
-        // A narrow popup asks sites for their phone pages, if set to.
-        super::page::set_width(
+        // A narrow popup asks sites for their phone pages, if set to, and the chip moves under
+        // the prompt.
+        let (width, below) = (
             f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
             Store::get(cx).config.mobile_below() as f32,
         );
+        super::page::set_width(width, below);
+        self.narrow = oryx_win::agent::wants_mobile(width, below, 24.0, self.narrow);
+        // The chip's row coming or going changes the panel's height: the window follows.
+        if (self.chip_row() - self.chip_row_was).abs() > 0.5 {
+            self.chip_row_was = self.chip_row();
+            cx.defer_in(window, |this, window, cx| {
+                this.fit(window);
+                cx.notify();
+            });
+        }
         // The side buttons follow the panel's curve, so its corners stay round beside them.
         let panel_radii = [r, r, if popup_joins { 0.0 } else { r }, if popup_joins { 0.0 } else { r }];
         let outline = self.outline;
@@ -3371,6 +3396,8 @@ impl Render for Launcher {
         let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
         let round = outline.round();
         let lag = self.input_lag;
+        let chip_row = self.chip_row();
+        let (chip_inline, chip_own) = if chip_row > 0.0 { (None, chip) } else { (chip, None) };
         let split_room = self.split > 0.0;
         // Room at the input row's ends: enough that the chip and the text clear the curve beside
         // the line they sit on, however round the corners are.
@@ -3722,9 +3749,11 @@ impl Render for Launcher {
                             .pr(px(row_pad.1))
                             // While the panel's top slides up to a new line, the row shows only
                             // what's below the deck, the new line still in the deck's shade.
-                            .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
-                            .when(lag > 0.0 && !split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
-                            .children(chip)
+                            .when(split_room, |row| row.h(px(self.input_row() - chip_row)).overflow_hidden())
+                            .when(lag > 0.0 && !split_room, |row| {
+                                row.h(px(self.input_row() - chip_row - lag)).overflow_hidden()
+                            })
+                            .children(chip_inline)
                             .child(
                                 div()
                                     .relative()
@@ -3747,6 +3776,20 @@ impl Render for Launcher {
                                 ))
                             }),
                     )
+                    // Narrow, the chip gets its own row under the prompt.
+                    .when_some(chip_own, |this, chip| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .h(px(CHIP_ROW))
+                                .pb(px(INPUT_PAD))
+                                .pl(px(row_pad.0))
+                                .pr(px(row_pad.1))
+                                .flex()
+                                .items_center()
+                                .child(chip),
+                        )
+                    })
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
@@ -4415,8 +4458,9 @@ fn split_handle(
                 let popup = this.answer_height() - HANDLE_HEIGHT;
                 if event.click_count >= 2 {
                     this.split_drag = None;
-                    let room = (INPUT_HEIGHT + this.input_extra).max(INPUT_HEIGHT);
-                    let most = (this.split + popup - ANSWER_MIN).max(INPUT_HEIGHT);
+                    let least = INPUT_HEIGHT + this.chip_row();
+                    let room = least + this.input_extra;
+                    let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
                     this.answer_size = (popup - (room - this.split)).max(ANSWER_MIN);
                     this.split = room;
@@ -4578,6 +4622,9 @@ const INPUT_PAD: f32 = 4.0;
 /// corner and the chip or text beside it.
 const ROW_END_PAD: f32 = 12.0;
 const ROW_CLEAR: f32 = 6.0;
+/// The chip's own row under the prompt while the launcher is narrow, in DIPs: the chip's line,
+/// and room under it.
+const CHIP_ROW: f32 = INPUT_HEIGHT - INPUT_PAD;
 /// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
 /// of it, and a prompt too long to fit scrolls into it.
 const INPUT_SHADE: f32 = 14.0;
