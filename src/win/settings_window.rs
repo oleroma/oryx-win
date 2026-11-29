@@ -1588,6 +1588,19 @@ impl SettingsWindow {
             |config| config.shake_rules().within,
             "shakeTime",
         );
+        let shake_pause = number_choice(
+            "Shake: pause after",
+            "How long the launcher stays in its place after a shake before the drag moves it again, so the hand can stop.",
+            &[
+                ("0", "None"),
+                ("200", "0.2 seconds"),
+                ("400", "0.4 seconds"),
+                ("700", "0.7 seconds"),
+                ("1000", "1 second"),
+            ],
+            |config| config.shake_rules().pause,
+            "shakePause",
+        );
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_stick, wrap, wheel, smoothing]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
@@ -1598,7 +1611,7 @@ impl SettingsWindow {
                         "Drag the handle above the launcher to put it anywhere on its display; it opens there from then \
                          on. Double-click the handle to put it back.",
                     )
-                    .items([keep_bottom, shake, shake_swing, shake_turns, shake_time]),
+                    .items([keep_bottom, shake, shake_swing, shake_turns, shake_time, shake_pause]),
             )
             .group(self.glow_group())
     }

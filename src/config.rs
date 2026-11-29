@@ -168,6 +168,7 @@ impl Config {
             turns: number("shakeTurns")
                 .map_or(base.turns, |turns| turns.clamp(2, crate::drag::MAX_TURNS as u64) as usize),
             within: number("shakeTime").map_or(base.within, |time| time.clamp(200, 5000)),
+            pause: number("shakePause").map_or(base.pause, |pause| pause.min(3000)),
         }
     }
 

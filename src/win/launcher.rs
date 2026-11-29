@@ -509,9 +509,13 @@ impl Launcher {
         if slides {
             let now = drag.began.elapsed().as_millis() as u64;
             if shakes && drag.shake.moved(spot.cursor_x, now) {
-                // Back in the middle, and the drag goes on sideways from there.
-                drag.from_x = spot.cursor_x;
+                // Back in the middle, where it waits a moment for the hand to stop, and the drag
+                // goes on sideways from there.
+                drag.held_until = now + config.shake_rules().pause;
                 drag.left = spot.middle();
+            }
+            if now <= drag.held_until {
+                drag.from_x = spot.cursor_x;
             }
             let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
             left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
@@ -547,11 +551,16 @@ impl Launcher {
         moving.last = (spot.cursor_x, spot.cursor);
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
-        if config.shake_centers() && moving.shake.moved(spot.cursor_x, moving.began.elapsed().as_millis() as u64) {
-            // Back in its place, and the drag goes on from there.
-            moving.from = (spot.cursor_x, spot.cursor);
+        let now = moving.began.elapsed().as_millis() as u64;
+        if config.shake_centers() && moving.shake.moved(spot.cursor_x, now) {
+            // Back in its place, where it waits a moment for the hand to stop, and the drag goes
+            // on from there.
+            moving.held_until = now + config.shake_rules().pause;
             moving.left = spot.middle();
             moving.top = spot.home_top();
+        }
+        if now <= moving.held_until {
+            moving.from = (spot.cursor_x, spot.cursor);
         }
         let left = oryx_win::drag::keep_in(
             moving.left + spot.cursor_x - moving.from.0,
@@ -2985,6 +2994,7 @@ impl Render for Launcher {
                                         Store::get(cx).config.shake_rules(),
                                     ),
                                     began: std::time::Instant::now(),
+                                    held_until: 0,
                                 };
                                 hold::start((this.lift * spot.scale).round() as i32);
                                 this.resizing = Some(drag);
@@ -3331,6 +3341,7 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                     last: (spot.cursor_x, spot.cursor),
                     shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
                     began: std::time::Instant::now(),
+                    held_until: 0,
                     answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
@@ -3412,6 +3423,8 @@ struct Move {
     last: (f32, f32),
     shake: oryx_win::drag::Shake,
     began: std::time::Instant,
+    /// Until when, in milliseconds since `began`, a shake holds it in its place.
+    held_until: u64,
     /// The popup's length, while one shows and moving sets it (Settings → Look): it only gets
     /// shorter, as the bottom margin squeezes it.
     answer: Option<f32>,
@@ -3485,6 +3498,8 @@ struct Drag {
     left: f32,
     /// Watches for a shake, which puts the launcher back in the middle.
     shake: oryx_win::drag::Shake,
+    /// Until when, in milliseconds since `began`, a shake holds it in the middle.
+    held_until: u64,
     began: std::time::Instant,
 }
 

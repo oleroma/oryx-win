@@ -46,11 +46,14 @@ pub struct Rules {
     pub swing: f32,
     pub turns: usize,
     pub within: u64,
+    /// How long the launcher stays in its place after a shake before the drag moves it again,
+    /// in milliseconds, so the hand can stop.
+    pub pause: u64,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { swing: 30.0, turns: 4, within: 900 }
+        Self { swing: 30.0, turns: 4, within: 900, pause: 400 }
     }
 }
 
