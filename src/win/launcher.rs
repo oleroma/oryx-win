@@ -1091,6 +1091,12 @@ impl Launcher {
         self.frame.map_or(0.0, |frame| self.frame_top - frame)
     }
 
+    /// A side button's outline in the window, from where it's placed in the launcher's box.
+    fn in_window(&self, left: f32, top: f32, polygon: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let top = top + self.root_y();
+        polygon.iter().map(|&(x, y)| (x + left, y + top)).collect()
+    }
+
     fn side_button_top(&self) -> f32 {
         self.outline.top + 1.0 + self.deck_height() + self.input_extra
     }
@@ -1157,7 +1163,7 @@ impl Launcher {
     /// The button outside the input row's end, while a page or an answer shows: the esc button
     /// mirrored, a half pill round on the right. It opens the page in the browser, as Return
     /// does, or the answer in the answer window.
-    fn open_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn open_button(&self, cx: &mut Context<Self>) -> Option<(gpui::AnyElement, Vec<(f32, f32)>)> {
         let config = &Store::get(cx).config;
         let page = self.page.is_some();
         if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
@@ -1173,6 +1179,7 @@ impl Launcher {
             border: Some(theme.border),
         };
         let (left, top, width, height, polygon) = self.side_piece(true, stick, round, look.smoothing)?;
+        let shape = self.in_window(left, top, &polygon);
         let (icon, tip) = if page {
             (IconName::ExternalLink, "Open in the browser")
         } else {
@@ -1190,13 +1197,13 @@ impl Launcher {
                     this.open_answers(window, cx);
                 }
             }));
-        Some(div().absolute().left(px(left)).top(px(top)).child(button).into_any_element())
+        Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
     }
 
     /// The esc button, when the launcher stays open until Esc: a half pill as tall as the input
     /// row, detached from the panel's side by a small gap, its outer corners round and its inner
     /// side straight. A click does what Esc does, closing the popup first, then the launcher.
-    fn esc_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn esc_button(&self, cx: &mut Context<Self>) -> Option<(gpui::AnyElement, Vec<(f32, f32)>)> {
         let config = &Store::get(cx).config;
         if config.stay_open() != "always" {
             return None;
@@ -1211,12 +1218,13 @@ impl Launcher {
             border: Some(theme.border),
         };
         let (left, top, width, height, polygon) = self.side_piece(false, stick, round, look.smoothing)?;
+        let shape = self.in_window(left, top, &polygon);
         let button = super::shape::polygon_button("esc-button", width, height, polygon, look)
             .cursor_pointer()
             .child(div().text_xs().text_color(theme.muted_foreground).child("esc"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
-        Some(div().absolute().left(px(left)).top(px(top)).child(button).into_any_element())
+        Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
     }
 
     /// One to three dots, stepping every 400 ms while the answer is on its way.
@@ -3278,7 +3286,11 @@ impl Render for Launcher {
         let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
         let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
         let move_handle = move_handle(border, muted, top_plate, cx);
-        let open_button = self.open_button(cx);
+        // The side buttons may sit in the panel's box beside a round corner: the window keeps
+        // their shapes when it's cut to the panels', and they're drawn over the panel.
+        let (open_button, open_shape) = self.open_button(cx).unzip();
+        let (esc_button, esc_shape) = self.esc_button(cx).unzip();
+        let keep: Vec<Vec<(f32, f32)>> = open_shape.into_iter().chain(esc_shape).collect();
         let input_measure = {
             let measured = self.input_measured.clone();
             gpui::canvas(
@@ -3332,7 +3344,7 @@ impl Render for Launcher {
                 });
             }
             let hwnd = self.hwnd;
-            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts) }).detach();
+            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep) }).detach();
             along
                 .into_iter()
                 .enumerate()
@@ -3344,7 +3356,6 @@ impl Render for Launcher {
                 })
                 .collect::<Vec<_>>()
         };
-        let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
@@ -3476,10 +3487,8 @@ impl Render for Launcher {
             )
             .children(answer_after_text)
             .child(move_handle)
-            .children(open_button)
             .children(sides)
             .children(corners)
-            .children(esc_button)
             .relative()
             .w_full()
             .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
@@ -3667,6 +3676,8 @@ impl Render for Launcher {
                     measure(self.laid_out.clone(), 4),
                 ))
             })
+            .children(open_button)
+            .children(esc_button)
     }
 }
 

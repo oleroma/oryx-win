@@ -610,10 +610,11 @@ thread_local! {
 
 /// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its
 /// outline isn't drawn and lets the mouse through, so the panels' contents end at their round
-/// corners. The rest of the window stays as it is.
-pub fn clip(hwnd: HWND, parts: &[Clipped]) {
+/// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
+/// DIPs in the window), even where they're in a part's box.
+pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
     use windows::Win32::Graphics::Gdi::{
-        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn, WINDING,
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     unsafe {
@@ -652,6 +653,15 @@ pub fn clip(hwnd: HWND, parts: &[Clipped]) {
             key.extend([rect.left, rect.top, rect.right, rect.bottom]);
             key.extend(points.iter().flat_map(|p| [p.x, p.y]));
         }
+        let keep: Vec<Vec<POINT>> = keep
+            .iter()
+            .filter(|shape| shape.len() >= 3)
+            .map(|shape| shape.iter().map(|&(x, y)| POINT { x: px(x), y: px(y) }).collect())
+            .collect();
+        for shape in &keep {
+            key.push(-1);
+            key.extend(shape.iter().flat_map(|p| [p.x, p.y]));
+        }
         if CLIP.with(|c| *c.borrow() == key) {
             return;
         }
@@ -664,6 +674,11 @@ pub fn clip(hwnd: HWND, parts: &[Clipped]) {
             CombineRgn(Some(all), Some(all), Some(outside), RGN_DIFF);
             _ = DeleteObject(outside.into());
             _ = DeleteObject(inside.into());
+        }
+        for shape in &keep {
+            let back = CreatePolygonRgn(shape, WINDING);
+            CombineRgn(Some(all), Some(all), Some(back), RGN_OR);
+            _ = DeleteObject(back.into());
         }
         // The window owns the region from here on.
         SetWindowRgn(hwnd, Some(all), true);
