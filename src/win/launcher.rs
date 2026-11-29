@@ -84,7 +84,7 @@ const TAB_SHADOW_MAX: f32 = 12.0;
 const PILL_LABEL_MAX: f32 = 160.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
-const DECK_PADDING: f32 = 6.0;
+const DECK_PADDING: f32 = 3.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
 /// its own top left, in DIPs.
@@ -3403,7 +3403,8 @@ impl Launcher {
                     .chars()
                     .map(|ch| text.advance(font, size, ch).map_or(f32::from(size) * 0.55, |a| f32::from(a.width)))
                     .sum();
-                bare + look.room + label.ceil().min(PILL_LABEL_MAX)
+                // The label ends on the centre of the pill's round end.
+                look.room * 2.0 + look.tile + label.ceil().min(PILL_LABEL_MAX) + PILL_GAP / 2.0 + look.pill_round()
             })
             .collect()
     }
@@ -3703,12 +3704,15 @@ impl Render for Launcher {
         let body_top = 1.0 + self.deck_height();
         let input_bottom = body_top + if split_room { self.input_row() } else { self.input_row() - lag };
         let well = {
-            let radius = (self.deck_look.pill_round() - INPUT_WELL_INSET).max(2.0);
+            // The tab is the chosen pill's own shape at its top, round as the pill.
+            let round = self.deck_look.pill_round();
+            let radius = (round - INPUT_WELL_INSET).max(2.0);
             oryx_win::shape::inset_tab_frame(
                 outline.width,
                 (body_top + INPUT_WELL_INSET, input_bottom - INPUT_WELL_INSET),
                 self.tab_at.get(),
                 radius,
+                round,
                 INPUT_WELL_INSET,
             )
         };
@@ -5025,8 +5029,9 @@ const INPUT_PAD: f32 = 4.0;
 /// corner and the chip or text beside it.
 const ROW_END_PAD: f32 = 12.0;
 const ROW_CLEAR: f32 = 6.0;
-/// How far the prompt's well is set in from the input row's edges, in DIPs.
-const INPUT_WELL_INSET: f32 = 4.0;
+/// How far the tab and input's frame is set in from the panel's edges, in DIPs: as far as the
+/// deck's pills are, past the panel's border, so a pill at the row's start lines up with it.
+const INPUT_WELL_INSET: f32 = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
 
 /// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
 /// of it, and a prompt too long to fit scrolls into it.
