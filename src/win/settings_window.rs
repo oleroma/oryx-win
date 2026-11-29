@@ -130,8 +130,8 @@ const CORNER_KNOBS: [CornerKnob; 10] = [
     CornerKnob {
         key: "panelRadius",
         title: "Panel corners",
-        description: "How round the launcher's and the popup's corners are. You can also drag a corner: toward the \
-                      middle rounds it more. Double-click a corner to set it back.",
+        description: "With corners rounded by hand: how round the launcher's and the popup's corners are. You can \
+                      also drag a corner: toward the middle rounds it more. Double-click a corner to set it back.",
         min: oryx_win::config::PANEL_RADIUS_MIN as f32,
         max: 120.0,
         unit: " px",
@@ -1783,7 +1783,15 @@ impl SettingsWindow {
 
     /// The corners' settings, as sliders.
     fn corners_group(&self, plates: SettingItem) -> SettingGroup {
-        let mut items = self.knob_items(0, 4);
+        let mut items = vec![switch(
+            "Corners rounded by hand",
+            "Off: the panel's corners are as round as fits the chosen tab, which nests in them with the same room \
+             all the way round. On: the panel's corners are as round as the slider below says, and each corner has \
+             a handle to drag.",
+            Config::bevel_corners,
+            "bevelCorners",
+        )];
+        items.extend(self.knob_items(0, 4));
         items.extend(self.knob_items(8, 10));
         items.push(plates);
         let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];

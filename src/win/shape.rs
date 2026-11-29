@@ -280,21 +280,46 @@ pub fn fill(radii: [f32; 4], smoothing: f32, color: Hsla) -> gpui::AnyElement {
 /// what's in a box only to the box, and the window is cut a little outside the shape's
 /// smooth edge, so whatever went past the curve showed there as a dark fringe.
 pub fn between(left: f32, right: f32, child: impl IntoElement) -> Between {
-    Between { left, right, child: child.into_any_element() }
+    Between { left, right, slice: None, child: child.into_any_element() }
+}
+
+/// One of `of` slices of `child`, each a screen pixel or so tall, counted down from its top:
+/// drawn only where it's inside `shape`, an outline in DIPs in the window, `inset` DIPs in
+/// from its edge. GPUI cuts what it draws only to boxes: `of` copies of the same thing in
+/// the same place, each cut to its slice's stretch of the shape, are together that thing cut
+/// along the shape's curve, without moving any of it.
+pub fn slice(shape: std::rc::Rc<Vec<Point>>, inset: f32, index: usize, of: usize, child: impl IntoElement) -> Between {
+    Between { left: 0.0, right: 0.0, slice: Some((shape, inset, index, of.max(1))), child: child.into_any_element() }
 }
 
 pub struct Between {
     left: f32,
     right: f32,
+    slice: Option<(std::rc::Rc<Vec<Point>>, f32, usize, usize)>,
     child: gpui::AnyElement,
 }
 
 impl Between {
-    fn mask(&self) -> gpui::ContentMask<Pixels> {
-        // As tall as anything: only the sides are cut.
-        let (top, bottom) = (px(-1.0e6), px(1.0e6));
+    fn mask(&self, bounds: Bounds<Pixels>, window: &Window) -> gpui::ContentMask<Pixels> {
+        let Some((shape, inset, index, of)) = &self.slice else {
+            // As tall as anything: only the sides are cut.
+            let (top, bottom) = (px(-1.0e6), px(1.0e6));
+            return gpui::ContentMask {
+                bounds: Bounds::from_corners(point(px(self.left), top), point(px(self.right.max(self.left)), bottom)),
+            };
+        };
+        // The slices meet on whole screen pixels, so none shows twice or leaves a seam.
+        let scale = window.scale_factor();
+        let (top, height) = (f32::from(bounds.top()), f32::from(bounds.size.height));
+        let edge = |k: usize| ((top + height * k as f32 / *of as f32) * scale).round() / scale;
+        let (from, to) = (edge(*index), edge(*index + 1));
+        // The narrowest the shape is anywhere in the slice.
+        let span = [from, (from + to) / 2.0, to].into_iter().try_fold((f32::MIN, f32::MAX), |(left, right), y| {
+            oryx_win::shape::span_at(shape, y).map(|(a, b)| (left.max(a + inset), right.min(b - inset)))
+        });
+        let (left, right) = span.unwrap_or((0.0, 0.0));
         gpui::ContentMask {
-            bounds: Bounds::from_corners(point(px(self.left), top), point(px(self.right.max(self.left)), bottom)),
+            bounds: Bounds::from_corners(point(px(left), px(from)), point(px(right.max(left)), px(to.max(from)))),
         }
     }
 }
@@ -333,25 +358,27 @@ impl gpui::Element for Between {
         &mut self,
         _: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_content_mask(Some(self.mask()), |window| self.child.prepaint(window, cx));
+        let mask = self.mask(bounds, window);
+        window.with_content_mask(Some(mask), |window| self.child.prepaint(window, cx));
     }
 
     fn paint(
         &mut self,
         _: Option<&gpui::GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
-        _: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _: &mut (),
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_content_mask(Some(self.mask()), |window| self.child.paint(window, cx));
+        let mask = self.mask(bounds, window);
+        window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
     }
 }
 

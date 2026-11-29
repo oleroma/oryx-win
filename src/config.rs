@@ -155,6 +155,12 @@ impl Config {
         self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
     }
 
+    /// Whether the panel's corners are rounded by hand ("panelRadius", and dragging a corner):
+    /// "bevelCorners", off unless set. Off, they're as round as nests the chosen tab in them.
+    pub fn bevel_corners(&self) -> bool {
+        self.root.get("bevelCorners").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
     /// set. Never so small a corner is hard to grab, nor more than half the screen.
     pub fn panel_radius(&self) -> f32 {

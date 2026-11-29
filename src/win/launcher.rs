@@ -1212,7 +1212,13 @@ impl Launcher {
 
     /// How round the panels' corners are now: as a corner is being dragged, or as set.
     fn corner_radius(&self, cx: &App) -> f32 {
-        self.rounding.map_or_else(|| Store::get(cx).config.panel_radius(), |round| round.now)
+        let config = &Store::get(cx).config;
+        match self.rounding {
+            Some(round) => round.now,
+            None if config.bevel_corners() => config.panel_radius(),
+            // As round as nests the chosen tab: its corner and the panel's share one centre.
+            None => self.deck_look.pill_round() + INPUT_WELL_INSET,
+        }
     }
 
     /// Follows a drag of a corner: toward the panel's middle rounds every corner more, outward
@@ -3690,7 +3696,9 @@ impl Render for Launcher {
         let well = {
             // The tab is the chosen pill's own shape at its top, round as the pill.
             let round = self.deck_look.pill_round();
-            let radius = (round - INPUT_WELL_INSET).max(2.0);
+            // The frame's other corners nest in the panel's the same way, never rounder than
+            // the tab.
+            let radius = (self.corner_radius(cx) - INPUT_WELL_INSET).clamp(2.0, round);
             oryx_win::shape::inset_tab_frame(
                 outline.width,
                 (body_top + INPUT_WELL_INSET, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
@@ -3737,11 +3745,17 @@ impl Render for Launcher {
         }
         // Where the bottom corners' handles' bars are, in the window: the page leaves them to
         // the launcher. Start, middle and end of each.
+        let bevel = Store::get(cx).config.bevel_corners();
         let bottom_bars: [Option<[(f32, f32); 3]>; 2] = {
             let (w, h) = (outline.width, outline.height());
             let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
             let polygon = oryx_win::shape::points(start, &segments, 24);
-            let bars = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
+            // Only corners rounded by hand have handles.
+            let bars = if bevel {
+                oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+            } else {
+                Default::default()
+            };
             [&bars[3], &bars[2]].map(|bar| {
                 let at = |p: (f32, f32)| (p.0 + outline.left, p.1 + outline.top);
                 match bar.as_slice() {
@@ -3856,7 +3870,12 @@ impl Render for Launcher {
             let (w, h) = (outline.width, outline.height());
             let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
             let polygon = oryx_win::shape::points(start, &segments, 24);
-            let bars = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
+            // Only corners rounded by hand have handles.
+            let bars = if bevel {
+                oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+            } else {
+                Default::default()
+            };
             let mut along: Vec<((f32, f32), usize)> = Vec::new();
             for (corner, bar) in bars.iter().enumerate() {
                 if bar.len() < 2 {
@@ -3876,6 +3895,9 @@ impl Render for Launcher {
                         along.push((point, corner));
                     }
                 }
+            }
+            if !bevel {
+                along.clear();
             }
             // The window is cut to the panels' shape, so what's in them ends at the curve; the
             // grips stay whole.
@@ -3946,16 +3968,18 @@ impl Render for Launcher {
                 .child(text)
                 .into_any_element()
         };
-        // Rows beside a round corner stay inside its curve, from where the list was laid out.
+        // A row beside a round corner is cut along the curve, in slices (see `shape::slice`):
+        // which rows, by where the list was last laid out; every row until it has been.
         let list = self.scroll.bounds();
         let list_top = f32::from(list.top() + self.scroll.offset().y) - self.outline.top + LIST_PADDING;
-        let row_insets: Vec<(f32, f32)> = (0..self.rows.len())
+        let row_slices: Vec<bool> = (0..self.rows.len())
             .map(|row| {
                 if list.size.height <= px(0.0) {
-                    return (0.0, 0.0);
+                    return true;
                 }
                 let top = list_top + row as f32 * ROW_HEIGHT;
-                self.curve_inset(top, top + ROW_HEIGHT, cx)
+                let (left, right) = self.curve_inset(top - 4.0, top + ROW_HEIGHT + 4.0, cx);
+                left > LIST_PADDING || right > LIST_PADDING
             })
             .collect();
         if !self.rows.is_empty() {
@@ -3970,55 +3994,74 @@ impl Render for Launcher {
                 }
             });
         }
-        let panel_height = self.outline.panel;
-        let status_inset = self.curve_inset(panel_height - STATUS_HEIGHT, panel_height, cx);
-        let hint_bottom = panel_height - if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
-        let hint_inset = self.curve_inset(hint_bottom - ROW_HEIGHT - LIST_PADDING * 2.0, hint_bottom, cx);
+        // The panel's shape in the window, for the slices.
+        let row_shape = {
+            let outline = self.outline;
+            let smoothing = Store::get(cx).config.panel_smoothing();
+            let (start, segments) =
+                oryx_win::shape::outline_corners(outline.width, outline.height(), self.shape_radii(cx), smoothing);
+            std::rc::Rc::new(
+                oryx_win::shape::points(start, &segments, 24)
+                    .into_iter()
+                    .map(|(x, y)| (x + outline.left, y + outline.top))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let slices = (ROW_HEIGHT * window.scale_factor()).ceil() as usize;
         let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
-            let inset = row_insets[row];
-            let (icon, label, pinned) = match kind {
+            let (image, sign, label, pinned) = match kind {
                 Row::Entry(index) | Row::Meaning(index) => {
                     let entry = self.catalog.entry(index).expect("rows point into the catalog");
-                    let icon = match self.icons.get(&entry.id) {
-                        Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
-                        None if entry.id.starts_with("shortcut:") => glyph("⚡".into()),
-                        None if self.catalog.is_setting(index) => glyph("⚙".into()),
-                        None => {
-                            glyph(entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
-                        }
+                    let image = self.icons.get(&entry.id).cloned();
+                    let sign = if entry.id.starts_with("shortcut:") {
+                        "⚡".to_string()
+                    } else if self.catalog.is_setting(index) {
+                        "⚙".to_string()
+                    } else {
+                        entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
                     };
-                    (icon, entry.name.clone(), pins.contains(&entry.id))
+                    (image, sign, entry.name.clone(), pins.contains(&entry.id))
                 }
-                Row::SearchSettings => (glyph("⚙".into()), format!("Search Settings for \"{query}\""), false),
-                Row::Suggestion(i) => (glyph("🔍".into()), self.suggestions[i].clone(), false),
+                Row::SearchSettings => (None, "⚙".to_string(), format!("Search Settings for \"{query}\""), false),
+                Row::Suggestion(i) => (None, "🔍".to_string(), self.suggestions[i].clone(), false),
             };
-            div()
-                .id(row)
-                .h(px(ROW_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .ml(px(inset.0))
-                .mr(px(inset.1))
-                .rounded(px(8.0))
-                .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
-                .child(icon)
-                .child(div().flex_1().truncate().child(label))
-                .when(matches!(kind, Row::Meaning(_)), |row| {
-                    row.child(div().text_xs().opacity(0.6).child("by meaning"))
-                })
-                .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| this.open_row(row, window, cx)),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
-                )
+            let shown = || {
+                let icon = match &image {
+                    Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
+                    None => glyph(sign.clone()),
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .rounded(px(8.0))
+                    .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
+                    .child(icon)
+                    .child(div().flex_1().truncate().child(label.clone()))
+                    .when(matches!(kind, Row::Meaning(_)), |row| {
+                        row.child(div().text_xs().opacity(0.6).child("by meaning"))
+                    })
+                    .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
+            };
+            let line = div().id(row).h(px(ROW_HEIGHT)).flex_none().relative();
+            let line = if row_slices[row] {
+                line.children((0..slices).map(|slice| {
+                    super::shape::slice(row_shape.clone(), 1.0, slice, slices, shown().absolute().top_0().left_0())
+                }))
+            } else {
+                line.child(shown())
+            };
+            line.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| this.open_row(row, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
+            )
         });
         let input = Textarea::new(&self.input).appearance(false).large();
         let mut answer_beside = None;
@@ -4208,8 +4251,7 @@ impl Render for Launcher {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .pl(px(16.0 + hint_inset.0))
-                                .pr(px(16.0 + hint_inset.1))
+                                .px_4()
                                 .border_t_1()
                                 .border_color(theme.border)
                                 .text_color(theme.muted_foreground)
@@ -4223,8 +4265,7 @@ impl Render for Launcher {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .pl(px(16.0 + status_inset.0))
-                                .pr(px(16.0 + status_inset.1))
+                                .px_4()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(status),
