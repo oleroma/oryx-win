@@ -2508,6 +2508,9 @@ impl Render for Launcher {
         } else {
             self.answer_at.set(None);
         }
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let move_handle = move_handle(border, muted, cx);
+        let theme = cx.theme();
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::dismiss))
@@ -2539,7 +2542,7 @@ impl Render for Launcher {
                 }),
             )
             .children(answer_after_text)
-            .child(move_handle(theme.border, theme.muted_foreground, cx))
+            .child(move_handle)
             .relative()
             .size_full()
             .flex()
