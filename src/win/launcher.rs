@@ -1543,7 +1543,12 @@ impl Launcher {
         let shape = self.in_window(left, top, &polygon);
         let button = super::shape::polygon_button("esc-button", width, height, polygon, look)
             .cursor_pointer()
-            .child(end_label(false, round, div().text_xs().text_color(theme.muted_foreground).child("esc")))
+            .child(end_label(
+                false,
+                round,
+                Icon::empty().path("icons/log-out.svg").small().text_color(theme.muted_foreground),
+            ))
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Close (Esc)").build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
         Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
