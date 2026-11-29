@@ -84,7 +84,7 @@ const TAB_SHADOW_MAX: f32 = 12.0;
 const PILL_LABEL_MAX: f32 = 160.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
-const DECK_PADDING: f32 = 3.0;
+const DECK_PADDING: f32 = PILL_GAP / 2.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
 /// its own top left, in DIPs.
@@ -3693,17 +3693,29 @@ impl Render for Launcher {
         // frame's colour for the results.
         let body_top = 1.0 + self.deck_height();
         let input_bottom = body_top + self.input_row() - lag;
+        // Under a deck, the frame starts as far below its pills as they are from each other
+        // and from the panel's edge.
+        let well_top = if self.deck_height() > 0.0 {
+            body_top + PILL_GAP / 2.0 - self.deck_look.pad
+        } else {
+            body_top + INPUT_WELL_INSET
+        };
+        // The text stays in the frame's middle, on whole DIPs.
+        let input_lift = ((body_top + INPUT_WELL_INSET - well_top) / 2.0).floor().clamp(0.0, INPUT_PAD);
         let well = {
             // The tab is the chosen pill's own shape at its top, round as the pill.
             let round = self.deck_look.pill_round();
             // The frame's other corners nest in the panel's the same way, never rounder than
             // the tab.
             let radius = (self.corner_radius(cx) - INPUT_WELL_INSET).clamp(2.0, round);
+            // Where the tab meets the frame it bends round the pill beside it, the same gap
+            // from it all the way: one centre with that pill's end.
+            let fillet = round + PILL_GAP;
             oryx_win::shape::inset_tab_frame(
                 outline.width,
-                (body_top + INPUT_WELL_INSET, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
+                (well_top, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
                 self.tab_at.get(),
-                radius,
+                (radius, fillet),
                 round,
                 INPUT_WELL_INSET,
             )
@@ -4178,7 +4190,7 @@ impl Render for Launcher {
                         let config = &Store::get(cx).config;
                         this.child(super::shape::outer_shadow(
                             well.clone(),
-                            body_top + INPUT_WELL_INSET,
+                            well_top,
                             config.edge_shadow().max(0.2),
                             config.edge_shadow_depth().min(TAB_SHADOW_MAX),
                             shape_polygon.clone(),
@@ -4195,11 +4207,12 @@ impl Render for Launcher {
                             .items_end()
                             .gap_2()
                             .px_3()
-                            .py(px(INPUT_PAD))
+                            .pt(px(INPUT_PAD - input_lift))
+                            .pb(px(INPUT_PAD + input_lift))
                             .pl(px(row_pad.0))
                             .pr(px(row_pad.1))
                             // Beside a popup, the split's bar has room of its own under the text.
-                            .when(split_room, |row| row.pb(px(INPUT_PAD + SPLIT_ROOM)))
+                            .when(split_room, |row| row.pb(px(INPUT_PAD + input_lift + SPLIT_ROOM)))
                             // Fixed to the lines it has room for, less what the deck still
                             // covers while it slides up to a new line: the row's bottom, and
                             // the line being typed on it, stay where they are, and a line there's
