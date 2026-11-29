@@ -530,7 +530,7 @@ impl Launcher {
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
         if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
-            self.put(left, top, window);
+            self.put(left, top, cx);
         } else {
             self.fit(window);
         }
@@ -540,7 +540,7 @@ impl Launcher {
     /// Follows a drag of the handle above the panel: the whole launcher, with its answer, goes
     /// where the mouse takes it on its display, and opens there from then on. A quick shake
     /// puts it back in its place. The answer's handle then works the same from wherever it is.
-    fn move_launcher(&mut self, mut moving: Move, window: &mut Window, cx: &mut Context<Self>) {
+    fn move_launcher(&mut self, mut moving: Move, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
         if (spot.cursor - moving.last.1).abs() < 0.01 && (spot.cursor_x - moving.last.0).abs() < 0.01 {
             return;
@@ -575,7 +575,7 @@ impl Launcher {
         if self.page.is_some() {
             super::page::stretch((self.desired_height() - was) * spot.scale);
         }
-        self.put(left, top, window);
+        self.put(left, top, cx);
         cx.notify();
     }
 
@@ -617,25 +617,31 @@ impl Launcher {
             this.input_raised += up;
             let top = spot.top - up;
             this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
-            this.put(spot.left, top, window);
+            this.put(spot.left, top, cx);
             cx.notify();
         });
     }
 
     /// Moves the window's corner to `left` and `top` on its display and makes it as tall as
-    /// what it shows, and tells GPUI the new size at once. Windows' own word of it comes while
-    /// GPUI is busy and is lost, so the panels kept their old size, clipped or short of the
-    /// window, until something else drew them again.
-    fn put(&self, left: f32, top: f32, window: &mut Window) {
-        let height = self.desired_height();
-        reveal::set_spot(self.hwnd(), left, top, height);
-        let width = window.bounds().size.width;
-        window.resize(size(width, px(height)));
+    /// what it shows. Done a moment later, outside GPUI's update: moved from inside one,
+    /// Windows' word of the new size reached GPUI while it was busy and was lost, so the panels
+    /// kept their old size, clipped or short of the window, until something else drew them.
+    fn put(&self, left: f32, top: f32, cx: &App) {
+        let (hwnd, height) = (self.hwnd, self.desired_height());
+        cx.foreground_executor().spawn(async move { reveal::set_spot(HWND(hwnd as _), left, top, height) }).detach();
+    }
+
+    /// Moves the window's left to `left` and makes it `width` wide, the same way.
+    fn put_width(&self, left: f32, width: f32, cx: &App) {
+        let hwnd = self.hwnd;
+        cx.foreground_executor()
+            .spawn(async move { reveal::set_left_and_width(HWND(hwnd as _), left, width) })
+            .detach();
     }
 
     /// Follows a drag of one of the panel's sides: the other side moves as much the other way,
     /// so the launcher widens or narrows about its middle.
-    fn widen(&mut self, mut widen: Widen, window: &mut Window, cx: &mut Context<Self>) {
+    fn widen(&mut self, mut widen: Widen, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
         if (spot.cursor_x - widen.last).abs() < 0.01 {
             return;
@@ -646,9 +652,7 @@ impl Launcher {
         let panel = (widen.width + 2.0 * widen.side * (spot.cursor_x - widen.from)).clamp(reveal::WIDTH_MIN, most);
         let width = panel + reveal::margin() * 2.0;
         let left = oryx_win::drag::keep_in(widen.middle - width / 2.0, width, spot.work_width, reveal::margin());
-        reveal::set_left_and_width(self.hwnd(), left, width);
-        let height = window.bounds().size.height;
-        window.resize(size(px(width), height));
+        self.put_width(left, width, cx);
         cx.notify();
     }
 
@@ -692,9 +696,9 @@ impl Launcher {
                         return false;
                     }
                     if let Some(widen) = this.widening {
-                        this.widen(widen, window, cx);
+                        this.widen(widen, cx);
                     } else if let Some(moving) = this.moving {
-                        this.move_launcher(moving, window, cx);
+                        this.move_launcher(moving, cx);
                     } else if let Some(drag) = this.resizing {
                         this.drag_answer(drag, window, cx);
                     } else {
@@ -2923,7 +2927,7 @@ impl Render for Launcher {
                                 let lift = std::mem::take(&mut this.lift);
                                 this.max_height -= lift;
                                 if let Some(spot) = reveal::spot(this.hwnd()) {
-                                    this.put(spot.middle(), spot.top + lift, window);
+                                    this.put(spot.middle(), spot.top + lift, cx);
                                 } else {
                                     this.fit(window);
                                 }
@@ -3270,7 +3274,7 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                     let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
                     let top = reveal::keep_top(spot.home_top(), this.panel_height(), spot.work_height, zone);
                     this.max_height = reveal::max_height_for(top, spot.work_height, zone);
-                    this.put(spot.middle(), top, window);
+                    this.put(spot.middle(), top, cx);
                     cx.notify();
                     return;
                 }
@@ -3318,9 +3322,7 @@ fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui
                         spot.work_width,
                         reveal::margin(),
                     );
-                    reveal::set_left_and_width(this.hwnd(), left, width);
-                    let height = window.bounds().size.height;
-                    window.resize(size(px(width), height));
+                    this.put_width(left, width, cx);
                     cx.notify();
                     return;
                 }
