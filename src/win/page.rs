@@ -1227,8 +1227,15 @@ fn round(view: &WebView, bounds: Bounds) {
         let polygon: Vec<(f32, f32)> =
             oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x, y - top)).collect();
         let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
-        let points: Vec<POINT> =
-            polygon.into_iter().map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 }).collect();
+        // A polygon's region leaves out its right and bottom edges' pixels: those sides go one
+        // further.
+        let points: Vec<POINT> = polygon
+            .into_iter()
+            .map(|(x, y)| POINT {
+                x: x.round() as i32 + i32::from(x > w / 2.0),
+                y: y.round() as i32 + i32::from(y > h / 2.0),
+            })
+            .collect();
         let region = CreatePolygonRgn(&points, WINDING);
         SetWindowRgn(hwnd, Some(region), true);
     }

@@ -635,7 +635,17 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], grips: &[(f32, f32)], grip: f32) {
                     right: px(part.left + part.width),
                     bottom: px(part.top + part.height),
                 };
-                let points = part.outline.iter().map(|&(x, y)| POINT { x: px(x), y: px(y) }).collect();
+                // A polygon's region leaves out its right and bottom edges' pixels: those sides
+                // go one further, so the border there isn't cut off.
+                let (mid_x, mid_y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                let points = part
+                    .outline
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (x, y) = (px(x), px(y));
+                        POINT { x: x + i32::from(x > mid_x), y: y + i32::from(y > mid_y) }
+                    })
+                    .collect();
                 (rect, points)
             })
             .collect();
