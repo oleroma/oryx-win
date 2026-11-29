@@ -467,13 +467,12 @@ impl Launcher {
     /// answer upward, until the panel's top is as near the screen's top as the line is to its
     /// bottom. Moving back up lowers it again first. It's back in its place the next time it opens.
     ///
-    /// Sideways the launcher follows the mouse and stays where it's left; a quick shake puts it
-    /// back in the middle.
+    /// Sideways the launcher follows the mouse and stays where it's left.
     fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
-        let (slides, shakes) = (config.side_drag(), config.shake_centers());
+        let slides = config.side_drag();
         let was = self.desired_height();
         // On a whole pixel, where the cursor can stay.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
@@ -511,16 +510,6 @@ impl Launcher {
         }
         let mut left = spot.left;
         if slides {
-            let now = drag.began.elapsed().as_millis() as u64;
-            if shakes && drag.shake.moved(spot.cursor_x, now) {
-                // Back in the middle, where it waits a moment for the hand to stop, and the drag
-                // goes on sideways from there.
-                drag.held_until = now + config.shake_rules().pause;
-                drag.left = spot.middle();
-            }
-            if now <= drag.held_until {
-                drag.from_x = spot.cursor_x;
-            }
             let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
             left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
         }
@@ -545,8 +534,8 @@ impl Launcher {
     }
 
     /// Follows a drag of the handle above the panel: the whole launcher, with its answer, goes
-    /// where the mouse takes it on its display, and opens there from then on. A quick shake
-    /// puts it back in its place. The answer's handle then works the same from wherever it is.
+    /// where the mouse takes it on its display, and opens there from then on. A double click
+    /// on the handle puts it back in its place. The answer's handle then works the same from wherever it is.
     fn move_launcher(&mut self, mut moving: Move, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
         if (spot.cursor - moving.last.1).abs() < 0.01 && (spot.cursor_x - moving.last.0).abs() < 0.01 {
@@ -555,17 +544,6 @@ impl Launcher {
         moving.last = (spot.cursor_x, spot.cursor);
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
-        let now = moving.began.elapsed().as_millis() as u64;
-        if config.shake_centers() && moving.shake.moved(spot.cursor_x, now) {
-            // Back in its place, where it waits a moment for the hand to stop, and the drag goes
-            // on from there.
-            moving.held_until = now + config.shake_rules().pause;
-            moving.left = spot.middle();
-            moving.top = spot.home_top();
-        }
-        if now <= moving.held_until {
-            moving.from = (spot.cursor_x, spot.cursor);
-        }
         let left = oryx_win::drag::keep_in(
             moving.left + spot.cursor_x - moving.from.0,
             spot.width,
@@ -3053,12 +3031,6 @@ impl Render for Launcher {
                                     from_x: spot.cursor_x,
                                     left: spot.left,
                                     last_x: spot.cursor_x,
-                                    shake: oryx_win::drag::Shake::from(
-                                        spot.cursor_x,
-                                        Store::get(cx).config.shake_rules(),
-                                    ),
-                                    began: std::time::Instant::now(),
-                                    held_until: 0,
                                 };
                                 hold::start((this.lift * spot.scale).round() as i32);
                                 this.resizing = Some(drag);
@@ -3432,9 +3404,6 @@ fn move_handle(
                     left: spot.left,
                     top: spot.top,
                     last: (spot.cursor_x, spot.cursor),
-                    shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
-                    began: std::time::Instant::now(),
-                    held_until: 0,
                     answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
@@ -3574,10 +3543,6 @@ struct Move {
     left: f32,
     top: f32,
     last: (f32, f32),
-    shake: oryx_win::drag::Shake,
-    began: std::time::Instant,
-    /// Until when, in milliseconds since `began`, a shake holds it in its place.
-    held_until: u64,
     /// The popup's length, while one shows and moving sets it (Settings → Look): it only gets
     /// shorter, as the bottom margin squeezes it.
     answer: Option<f32>,
@@ -3649,11 +3614,6 @@ struct Drag {
     /// Where the cursor and the window's left started sideways.
     from_x: f32,
     left: f32,
-    /// Watches for a shake, which puts the launcher back in the middle.
-    shake: oryx_win::drag::Shake,
-    /// Until when, in milliseconds since `began`, a shake holds it in the middle.
-    held_until: u64,
-    began: std::time::Instant,
 }
 
 fn hwnd_of(window: &Window) -> isize {

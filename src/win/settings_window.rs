@@ -1642,52 +1642,6 @@ impl SettingsWindow {
             Config::move_sets_height,
             "moveSetsHeight",
         );
-        let shake = switch(
-            "Shake to center",
-            "While dragging either handle, a quick shake left and right puts the launcher back in its place, and the drag goes on from there.",
-            Config::shake_centers,
-            "shakeCenters",
-        );
-        let shake_swing = number_choice(
-            "Shake: each swing at least",
-            "How far the mouse goes each way for a swing to count. Wider means a drag that wobbles never counts.",
-            &[("15", "15 px"), ("30", "30 px"), ("50", "50 px"), ("80", "80 px"), ("120", "120 px")],
-            |config| config.shake_rules().swing.round() as u64,
-            "shakeSwing",
-        );
-        let shake_turns = number_choice(
-            "Shake: turns",
-            "How many times the mouse changes direction: 4 is left, right, left, right.",
-            &[("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6")],
-            |config| config.shake_rules().turns as u64,
-            "shakeTurns",
-        );
-        let shake_time = number_choice(
-            "Shake: within",
-            "How quickly all the turns must come. Shorter means only a really rapid shake counts.",
-            &[
-                ("500", "Half a second"),
-                ("700", "0.7 seconds"),
-                ("900", "0.9 seconds"),
-                ("1300", "1.3 seconds"),
-                ("2000", "2 seconds"),
-            ],
-            |config| config.shake_rules().within,
-            "shakeTime",
-        );
-        let shake_pause = number_choice(
-            "Shake: pause after",
-            "How long the launcher stays in its place after a shake before the drag moves it again, so the hand can stop.",
-            &[
-                ("0", "None"),
-                ("200", "0.2 seconds"),
-                ("400", "0.4 seconds"),
-                ("700", "0.7 seconds"),
-                ("1000", "1 second"),
-            ],
-            |config| config.shake_rules().pause,
-            "shakePause",
-        );
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
@@ -1698,7 +1652,7 @@ impl SettingsWindow {
                         "Drag the handle above the launcher to put it anywhere on its display; it opens there from then \
                          on. Double-click the handle to put it back.",
                     )
-                    .items([keep_bottom, shake, shake_swing, shake_turns, shake_time, shake_pause]),
+                    .items([keep_bottom]),
             )
             .group(self.corners_group(plates))
             .group(self.glow_group())

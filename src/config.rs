@@ -119,11 +119,6 @@ impl Config {
         self.root.get("sideDrag").and_then(Value::as_bool).unwrap_or(true)
     }
 
-    /// Whether shaking the launcher left and right while dragging puts it back in the middle.
-    pub fn shake_centers(&self) -> bool {
-        self.root.get("shakeCenters").and_then(Value::as_bool).unwrap_or(true)
-    }
-
     /// Whether the mouse wheel steps through the deck's items and the results one notch at a
     /// time, as Tab and the arrow keys do, instead of scrolling them.
     pub fn wheel_steps(&self) -> bool {
@@ -216,20 +211,6 @@ impl Config {
     /// answer in the answer window, while one shows.
     pub fn open_button(&self) -> bool {
         self.root.get("openButton").and_then(Value::as_bool).unwrap_or(true)
-    }
-
-    /// What counts as the shake that puts the launcher back in the middle: how far each swing
-    /// goes ("shakeSwing", DIPs), how many turns ("shakeTurns") within how long ("shakeTime", ms).
-    pub fn shake_rules(&self) -> crate::drag::Rules {
-        let base = crate::drag::Rules::default();
-        let number = |key: &str| self.root.get(key).and_then(Value::as_u64);
-        crate::drag::Rules {
-            swing: number("shakeSwing").map_or(base.swing, |swing| swing.clamp(10, 300) as f32),
-            turns: number("shakeTurns")
-                .map_or(base.turns, |turns| turns.clamp(2, crate::drag::MAX_TURNS as u64) as usize),
-            within: number("shakeTime").map_or(base.within, |time| time.clamp(200, 5000)),
-            pause: number("shakePause").map_or(base.pause, |pause| pause.min(3000)),
-        }
     }
 
     /// How far the launcher was dragged sideways from the middle of its display, in DIPs.

@@ -1,7 +1,7 @@
 //! Dragging the answer's handle. Near the screen's bottom the answer's bottom edge and the
 //! cursor stop, and the same mouse movement lifts the whole launcher instead, growing the
 //! answer upward, until the panel's top is as near the screen's top as the limit allows.
-//! Sideways the launcher follows the mouse, and a quick shake puts it back in the middle.
+//! Sideways the launcher follows the mouse.
 
 /// What a place of the pointer does to a drag. Lengths in DIPs from the top of the screen's
 /// work area.
@@ -37,75 +37,6 @@ pub fn keep_in(left: f32, width: f32, work_width: f32, margin: f32) -> f32 {
 /// window may stick out `before` its start and `after` its end.
 pub fn between(start: f32, size: f32, room: f32, before: f32, after: f32) -> f32 {
     start.clamp(-before, (room - size + after).max(-before))
-}
-
-/// What counts as a shake: swings of at least `swing` DIPs each way, `turns` of them within
-/// `within` milliseconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rules {
-    pub swing: f32,
-    pub turns: usize,
-    pub within: u64,
-    /// How long the launcher stays in its place after a shake before the drag moves it again,
-    /// in milliseconds, so the hand can stop.
-    pub pause: u64,
-}
-
-impl Default for Rules {
-    fn default() -> Self {
-        Self { swing: 30.0, turns: 4, within: 900, pause: 400 }
-    }
-}
-
-/// The most turns a shake can ask for.
-pub const MAX_TURNS: usize = 8;
-
-/// Watches the mouse's sideways movement for a quick shake: left, right, left, right.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Shake {
-    /// The furthest the mouse has got in the direction it's going, and that direction.
-    far: f32,
-    going: f32,
-    /// When it last turned, oldest first; 0 is none.
-    turned: [u64; MAX_TURNS],
-    rules: Rules,
-}
-
-impl Shake {
-    /// Starts watching from `x`.
-    pub fn from(x: f32, rules: Rules) -> Self {
-        Self { far: x, going: 0.0, turned: [0; MAX_TURNS], rules }
-    }
-
-    /// Takes the mouse's sideways place `x`, in DIPs, at `now` milliseconds. True on a shake.
-    pub fn moved(&mut self, x: f32, now: u64) -> bool {
-        if self.going == 0.0 {
-            if x != self.far {
-                self.going = (x - self.far).signum();
-                self.far = x;
-            }
-            return false;
-        }
-        if (x - self.far) * self.going >= 0.0 {
-            self.far = x;
-            return false;
-        }
-        if (x - self.far).abs() < self.rules.swing {
-            return false;
-        }
-        self.going = -self.going;
-        self.far = x;
-        let turns = self.rules.turns.clamp(2, MAX_TURNS);
-        let turned = &mut self.turned[..turns];
-        turned.rotate_left(1);
-        turned[turns - 1] = now.max(1);
-        let first = turned[0];
-        if first != 0 && now.saturating_sub(first) <= self.rules.within {
-            self.turned = [0; MAX_TURNS];
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -144,31 +75,5 @@ mod tests {
         // Up and down: the top margin may go off the top, nothing off the bottom.
         assert_eq!(between(-100.0, 200.0, 1000.0, 24.0, 0.0), -24.0);
         assert_eq!(between(900.0, 200.0, 1000.0, 24.0, 0.0), 800.0);
-    }
-
-    #[test]
-    fn a_quick_shake_counts_and_a_slow_one_does_not() {
-        // Left, right, left, right, 80 DIPs each way, 100 ms apart.
-        let mut shake = Shake::from(500.0, Rules::default());
-        let quick = [(420.0, 100), (500.0, 200), (420.0, 300), (500.0, 400), (420.0, 500), (500.0, 600)];
-        let found: Vec<bool> = quick.iter().map(|&(x, at)| shake.moved(x, at)).collect();
-        assert_eq!(found, [false, false, false, false, true, false]);
-        // The same swings half a second apart are just moving about.
-        let mut shake = Shake::from(500.0, Rules::default());
-        assert!(!quick.iter().any(|&(x, at)| shake.moved(x, at * 5)));
-        // Unless the rules give it the time; and swings too short for them never count.
-        let mut shake = Shake::from(500.0, Rules { within: 3000, ..Rules::default() });
-        assert!(quick.iter().any(|&(x, at)| shake.moved(x, at * 5)));
-        let mut shake = Shake::from(500.0, Rules { swing: 100.0, ..Rules::default() });
-        assert!(!quick.iter().any(|&(x, at)| shake.moved(x, at)));
-        // Fewer turns asked, sooner found.
-        let mut shake = Shake::from(500.0, Rules { turns: 2, ..Rules::default() });
-        let found: Vec<bool> = quick.iter().map(|&(x, at)| shake.moved(x, at)).collect();
-        assert_eq!(found, [false, false, true, false, true, false]);
-        // A steady drag one way, with a hand's tremble, never counts.
-        let mut shake = Shake::from(500.0, Rules::default());
-        assert!(
-            !(0..200u16).any(|i| shake.moved(500.0 + f32::from(i) * 3.0 - f32::from(i % 2) * 5.0, u64::from(i) * 8))
-        );
     }
 }
