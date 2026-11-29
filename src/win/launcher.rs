@@ -62,9 +62,21 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
+/// The colour of the deck's strip, darker than the frame standing out of it.
+fn deck_strip(cx: &App) -> gpui::Hsla {
+    let bg = cx.theme().background;
+    if cx.theme().mode.is_dark() {
+        gpui::Hsla { l: bg.l * 0.5, ..bg }
+    } else {
+        gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
+    }
+}
+
 /// How much dimmer each pill is, a pill further from the chosen tab, and the dimmest they get.
 const PILL_FADE_STEP: f32 = 0.18;
 const PILL_FADE_LEAST: f32 = 0.3;
+/// How far in the deck's row fades from each end, in cells.
+const ROW_FADE: f32 = 1.25;
 
 /// The deepest the chosen tab's shadow on its neighbours reaches, in DIPs.
 const TAB_SHADOW_MAX: f32 = 12.0;
@@ -3447,10 +3459,11 @@ impl Launcher {
                     let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                     self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
                 }
-                let shown = tab_x.map_or(1.0, |tab_x| {
+                let near_tab = tab_x.map_or(1.0, |tab_x| {
                     let away = ((centre.0 - tab_x).abs() / look.cell_width()).round().max(1.0) - 1.0;
                     (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
                 });
+                let shown = if chosen { 1.0 } else { near_tab };
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
@@ -3520,6 +3533,23 @@ impl Launcher {
                 .py(px(pad))
                 .relative()
                 .child(div().w_full().flex().flex_col().children(rows))
+                // The row fades away into the strip at each end, where the frame ends.
+                .children([90.0, 270.0].map(|angle| {
+                    let strip = deck_strip(cx);
+                    let fade = gpui::linear_gradient(
+                        angle,
+                        gpui::linear_color_stop(strip, 0.0),
+                        gpui::linear_color_stop(strip.opacity(0.0), 1.0),
+                    );
+                    // Not over the chosen tab, which stands at the left end on a round corner.
+                    let room = match tab_x {
+                        Some(tab_x) if angle < 180.0 => (tab_x - look.cell_width() / 2.0).max(0.0),
+                        _ => f32::MAX,
+                    };
+                    let side =
+                        div().absolute().top_0().bottom_0().w(px((look.cell_width() * ROW_FADE).min(room))).bg(fade);
+                    if angle < 180.0 { side.left_0() } else { side.right_0() }
+                }))
                 .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),
         )
@@ -3645,14 +3675,7 @@ impl Render for Launcher {
         // The chosen item's tab and the input and popup under it, as one frame: drawn over the
         // deck's darker strip.
         let frame = self.tab_frame(shape_radii, smoothing);
-        let strip = {
-            let bg = cx.theme().background;
-            if cx.theme().mode.is_dark() {
-                gpui::Hsla { l: bg.l * 0.5, ..bg }
-            } else {
-                gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
-            }
-        };
+        let strip = deck_strip(cx);
         // The glow shines in from the whole panel's edge, deck and all, not only the tab's.
         let frame_glow = {
             let shift = (outline.left, outline.top - self.root_y());
