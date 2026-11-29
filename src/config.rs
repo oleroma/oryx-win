@@ -117,6 +117,12 @@ impl Config {
         self.root.get("shakeCenters").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Whether the mouse wheel steps through the deck's items and the results one notch at a
+    /// time, as Tab and the arrow keys do, instead of scrolling them.
+    pub fn wheel_steps(&self) -> bool {
+        self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
     /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
     pub fn corner_smoothing(&self) -> f32 {

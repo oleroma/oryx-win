@@ -1517,6 +1517,13 @@ impl SettingsWindow {
             |config| (config.corner_smoothing() * 100.0).round() as u64,
             "cornerSmoothing",
         );
+        let wheel = switch(
+            "Wheel steps through items",
+            "Each notch of the mouse wheel moves to the next item instead of scrolling: over the deck as Tab does, \
+             scrolling a long row once it gets to the row's end; over the results as the arrow keys do.",
+            Config::wheel_steps,
+            "wheelSteps",
+        );
         let side = switch(
             "Drag the launcher sideways",
             "Dragging the handle under the answer left or right moves the launcher, and it opens there from then on. \
@@ -1558,7 +1565,7 @@ impl SettingsWindow {
             "shakeTime",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay, smoothing]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay, wheel, smoothing]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()

@@ -257,6 +257,25 @@ impl Spot {
     }
 }
 
+/// How many lines Windows scrolls for one notch of the wheel: 3 unless set otherwise.
+pub fn wheel_lines() -> f32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut lines: u32 = 3;
+    // SAFETY: reads one number into `lines`.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    // A page a notch (u32::MAX) or nothing: a notch is a notch.
+    if read.is_err() || lines == 0 || lines > 100 { 3.0 } else { lines as f32 }
+}
+
 /// Whether the main mouse button is held now, wherever the cursor is.
 pub fn main_button_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};

@@ -213,6 +213,8 @@ pub struct Launcher {
     lift: f32,
     /// A drag of the handle above the panel, which moves the whole launcher.
     moving: Option<Move>,
+    /// The wheel's movement counted out into item steps.
+    wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
@@ -391,6 +393,7 @@ impl Launcher {
             resize_task: None,
             lift: 0.0,
             moving: None,
+            wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
@@ -2396,9 +2399,42 @@ impl Launcher {
                 .py(px(DECK_PADDING))
                 .border_b_1()
                 .border_color(theme.border)
+                .relative()
                 .child(div().w_full().flex().flex_col().children(rows))
+                .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),
         )
+    }
+
+    /// A wheel notch over the deck or the results, while the wheel steps through items
+    /// (Settings → Look): the deck moves on an item as Tab does, scrolling its row when it gets
+    /// to the row's end; the results move their selection as the arrow keys do.
+    fn wheel(&mut self, over: Wheel, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (delta, per_step) = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => {
+                let lines = if lines.y != 0.0 { lines.y } else { lines.x };
+                (lines, reveal::wheel_lines())
+            }
+            gpui::ScrollDelta::Pixels(pixels) => {
+                let pixels = if pixels.y != px(0.0) { pixels.y } else { pixels.x };
+                (f32::from(pixels), 40.0)
+            }
+        };
+        // Turning the wheel towards you is a move on.
+        let steps = self.wheel_steps.take(-delta, per_step);
+        if steps == 0 {
+            return;
+        }
+        match over {
+            Wheel::Deck => {
+                for _ in 0..steps.unsigned_abs().min(20) {
+                    self.cycle_target(steps > 0, window, cx);
+                }
+                self.scroll_to_chip();
+            }
+            Wheel::Results => self.move_selection(steps as isize, cx),
+        }
+        cx.notify();
     }
 }
 
@@ -2494,6 +2530,7 @@ impl Render for Launcher {
         let move_handle = move_handle(border, muted, cx);
         let open_button = self.open_button(cx);
         let esc_button = self.esc_button(cx);
+        let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -2657,18 +2694,27 @@ impl Render for Launcher {
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
-                                .id("results")
-                                .border_t_1()
-                                .border_color(theme.border)
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
-                                .px(px(LIST_PADDING))
-                                .py(px(LIST_PADDING))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .children(rows),
+                                .child(
+                                    div()
+                                        .id("results")
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .px(px(LIST_PADDING))
+                                        .py(px(LIST_PADDING))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.scroll)
+                                        .children(rows),
+                                )
+                                .children(results_wheel),
                         )
                     })
                     .when_some(self.hint.clone(), |this, hint| {
@@ -3115,6 +3161,42 @@ struct Move {
     /// Shaken back to its place, where it stays for the rest of the drag.
     home: bool,
     began: std::time::Instant,
+}
+
+/// Where a wheel notch lands, while the wheel steps through items.
+#[derive(Clone, Copy, Debug)]
+enum Wheel {
+    Deck,
+    Results,
+}
+
+/// Takes the wheel over its parent, while the wheel steps through items: it's caught before
+/// the parent's own scrolling sees it, so the deck and the results move by items, not by lines.
+fn wheel_catcher(cx: &mut Context<Launcher>, over: Wheel) -> Option<gpui::AnyElement> {
+    if !Store::get(cx).config.wheel_steps() {
+        return None;
+    }
+    let launcher = cx.entity().downgrade();
+    Some(
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let launcher = launcher.clone();
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    _ = launcher.update(cx, |this, cx| this.wheel(over, event, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
 }
 
 /// The round open button's size, in DIPs: it fits in the see-through room beside the panel.
