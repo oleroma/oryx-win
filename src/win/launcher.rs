@@ -3900,7 +3900,15 @@ impl Render for Launcher {
             }
             let hwnd = self.hwnd;
             let span = self.clip_span(cx);
-            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep, span) }).detach();
+            let timers = cx.background_executor().clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    if reveal::clip(HWND(hwnd as _), &parts, &keep, span) {
+                        timers.timer(reveal::CLIP_SETTLE + Duration::from_millis(10)).await;
+                        reveal::tighten(HWND(hwnd as _));
+                    }
+                })
+                .detach();
             // A bar along the middle of each curve, as the other handles have: lit while the
             // cursor is on that corner's grips, or a corner is being dragged.
             let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
