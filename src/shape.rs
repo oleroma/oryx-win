@@ -68,6 +68,34 @@ pub fn outline_corners(width: f32, height: f32, radii: [f32; 4], smoothing: f32)
     (start, segments)
 }
 
+/// Points along an outline, `per_curve` along each curve: a polygon close to it, for where only
+/// straight edges will do, like a window's region.
+pub fn points(start: Point, segments: &[Segment], per_curve: usize) -> Vec<Point> {
+    let mut points = vec![start];
+    let mut at = start;
+    for segment in segments {
+        match *segment {
+            Segment::Line(to) => {
+                points.push(to);
+                at = to;
+            }
+            Segment::Cubic(p, q, to) => {
+                let steps = per_curve.max(1);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    let mix = |a: f32, b: f32, c: f32, d: f32| {
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                    };
+                    points.push((mix(at.0, p.0, q.0, to.0), mix(at.1, p.1, q.1, to.1)));
+                }
+                at = to;
+            }
+        }
+    }
+    points
+}
+
 /// One corner's shape, after Figma's corner smoothing: a straight-to-curved blend, the middle
 /// of the circle, and the blend back out, symmetric about the corner's diagonal.
 #[derive(Clone, Copy, Debug)]
@@ -138,32 +166,6 @@ impl Corner {
 mod tests {
     use super::*;
 
-    /// Points along the outline, a few per piece.
-    fn trace(start: Point, segments: &[Segment]) -> Vec<Point> {
-        let mut points = vec![start];
-        let mut at = start;
-        for segment in segments {
-            match *segment {
-                Segment::Line(to) => {
-                    points.push(to);
-                    at = to;
-                }
-                Segment::Cubic(p, q, to) => {
-                    for i in 1..=16 {
-                        let t = i as f32 / 16.0;
-                        let u = 1.0 - t;
-                        let mix = |a: f32, b: f32, c: f32, d: f32| {
-                            u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
-                        };
-                        points.push((mix(at.0, p.0, q.0, to.0), mix(at.1, p.1, q.1, to.1)));
-                    }
-                    at = to;
-                }
-            }
-        }
-        points
-    }
-
     fn end(segment: &Segment) -> Point {
         match *segment {
             Segment::Line(to) | Segment::Cubic(_, _, to) => to,
@@ -174,7 +176,7 @@ mod tests {
     fn equal_sides_and_half_a_side_make_a_circle() {
         for smoothing in [0.0, 0.6, 1.0] {
             let (start, segments) = outline(40.0, 40.0, 20.0, smoothing);
-            for (x, y) in trace(start, &segments) {
+            for (x, y) in points(start, &segments, 16) {
                 let off = ((x - 20.0).powi(2) + (y - 20.0).powi(2)).sqrt() - 20.0;
                 assert!(off.abs() < 0.02, "{smoothing}: {off} off the circle at {x},{y}");
             }
@@ -188,7 +190,7 @@ mod tests {
         {
             let (start, segments) = outline(w, h, r, s);
             assert_eq!(end(segments.last().unwrap()), start);
-            for (x, y) in trace(start, &segments) {
+            for (x, y) in points(start, &segments, 16) {
                 assert!((-0.01..=w + 0.01).contains(&x) && (-0.01..=h + 0.01).contains(&y), "{x},{y} outside");
             }
             // Where one piece meets the next, both go the same way: no kinks.
@@ -219,7 +221,7 @@ mod tests {
     fn rounds_only_the_corners_asked_for() {
         // A half pill: left corners half the height, right ones square.
         let (start, segments) = outline_corners(70.0, 56.0, [28.0, 0.0, 0.0, 28.0], 0.6);
-        let points = trace(start, &segments);
+        let points = points(start, &segments, 16);
         assert!(points.contains(&(70.0, 0.0)) && points.contains(&(70.0, 56.0)), "square right corners");
         for (x, y) in points.iter().copied().filter(|&(x, _)| x < 28.0) {
             let off = ((x - 28.0).powi(2) + (y - 28.0).powi(2)).sqrt();

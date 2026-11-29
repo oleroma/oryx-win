@@ -6,6 +6,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+/// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
+pub const PANEL_RADIUS_MIN: u64 = 8;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// The whole file, so saving never drops a field this version doesn't know.
@@ -150,6 +153,37 @@ impl Config {
     /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
     pub fn corner_smoothing(&self) -> f32 {
         self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
+    /// set. Never so small a corner is hard to grab, nor more than half the screen.
+    pub fn panel_radius(&self) -> f32 {
+        self.root.get("panelRadius").and_then(Value::as_u64).map_or(12, |radius| radius.clamp(PANEL_RADIUS_MIN, 2000))
+            as f32
+    }
+
+    /// How the launcher's and the popup's corners blend into their sides, 0 to 1:
+    /// "panelSmoothing" in percent, 60 unless set.
+    pub fn panel_smoothing(&self) -> f32 {
+        self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How round the outer corners of the side buttons (esc, open) are, in DIPs:
+    /// "sideButtonRadius", 40 unless set; half the button's height or more is a half pill.
+    pub fn side_button_radius(&self) -> f32 {
+        self.root.get("sideButtonRadius").and_then(Value::as_u64).map_or(40, |radius| radius.min(200)) as f32
+    }
+
+    /// Whether the handles above the launcher and under the popup sit on half-pill plates, like
+    /// the side buttons: "handlePlates", on unless set.
+    pub fn handle_plates(&self) -> bool {
+        self.root.get("handlePlates").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether Esc closes the popup, then the launcher, even while another app is in front, so
+    /// that app never gets it: "escAnywhere", on unless set.
+    pub fn esc_anywhere(&self) -> bool {
+        self.root.get("escAnywhere").and_then(Value::as_bool).unwrap_or(true)
     }
 
     /// Whether a round button outside the input row opens the page in the browser, or the

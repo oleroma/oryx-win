@@ -76,7 +76,7 @@ const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
 const ANSWER_MIN: f32 = 90.0;
 /// The handle under the answer that drags its height.
-const HANDLE_HEIGHT: f32 = 8.0;
+const HANDLE_HEIGHT: f32 = reveal::MARGIN_TOP;
 /// Room between the page view and its panel's edge: its border.
 const PAGE_INSET: f32 = 1.0;
 /// The room the answer card's passages take, and its answer, in DIPs.
@@ -215,6 +215,8 @@ pub struct Launcher {
     moving: Option<Move>,
     /// A drag of one of the panel's sides, which widens or narrows it about its middle.
     widening: Option<Widen>,
+    /// A drag of one of the corners, changing how round they all are.
+    rounding: Option<Round>,
     /// The input row's height as last laid out, and how much taller than one line it has made
     /// the panel: a wrapped prompt grows the launcher upward.
     input_measured: std::rc::Rc<std::cell::Cell<f32>>,
@@ -408,6 +410,7 @@ impl Launcher {
             lift: 0.0,
             moving: None,
             widening: None,
+            rounding: None,
             input_measured: Default::default(),
             input_extra: 0.0,
             input_raised: 0.0,
@@ -669,6 +672,33 @@ impl Launcher {
         cx.notify();
     }
 
+    /// How round the panels' corners are now: as a corner is being dragged, or as set.
+    fn corner_radius(&self, cx: &App) -> f32 {
+        self.rounding.map_or_else(|| Store::get(cx).config.panel_radius(), |round| round.now)
+    }
+
+    /// Follows a drag of a corner: toward the panel's middle rounds every corner more, outward
+    /// less, never so little the corner is hard to grab, nor more than half the screen.
+    fn round_corners(&mut self, mut round: Round, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor_x - round.last.0).abs() < 0.01 && (spot.cursor - round.last.1).abs() < 0.01 {
+            return;
+        }
+        round.last = (spot.cursor_x, spot.cursor);
+        let inward = (spot.cursor_x - round.from.0) * round.inward.0 + (spot.cursor - round.from.1) * round.inward.1;
+        let most = (spot.work_height.min(spot.work_width) / 2.0).max(oryx_win::config::PANEL_RADIUS_MIN as f32);
+        round.now = (round.radius + inward / 2.0).clamp(oryx_win::config::PANEL_RADIUS_MIN as f32, most);
+        self.rounding = Some(round);
+        cx.notify();
+    }
+
+    /// Ends a drag of a corner, keeping the radius.
+    fn end_round(&mut self, cx: &mut Context<Self>) {
+        if let Some(round) = self.rounding.take() {
+            Store::update_config(cx, |config| config.set_number("panelRadius", round.now.round() as u64));
+        }
+    }
+
     /// Ends a drag of a side, keeping the width for the next time it opens.
     fn end_widen(&mut self, cx: &mut Context<Self>) {
         if self.widening.take().is_some()
@@ -716,9 +746,12 @@ impl Launcher {
                         this.end_resize(cx);
                         this.end_move(cx);
                         this.end_widen(cx);
+                        this.end_round(cx);
                         return false;
                     }
-                    if let Some(widen) = this.widening {
+                    if let Some(round) = this.rounding {
+                        this.round_corners(round, cx);
+                    } else if let Some(widen) = this.widening {
                         this.widen(widen, cx);
                     } else if let Some(moving) = this.moving {
                         this.move_launcher(moving, cx);
@@ -818,7 +851,7 @@ impl Launcher {
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
         let height = INPUT_HEIGHT + self.input_extra;
-        let round = height / 2.0;
+        let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
             radii: [0.0, round, round, 0.0],
@@ -864,7 +897,7 @@ impl Launcher {
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
         let height = INPUT_HEIGHT + self.input_extra;
-        let round = height / 2.0;
+        let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
             radii: [round, 0.0, 0.0, round],
@@ -2234,6 +2267,7 @@ impl Launcher {
     /// input and, when the window was shown cloaked, uncloaks it with the first frame drawn for
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
+        super::shell::launcher_shown(Store::get(cx).config.esc_anywhere());
         self.max_height = shown.max_height;
         self.lift = 0.0;
         self.moving = None;
@@ -2356,6 +2390,7 @@ impl Launcher {
             return;
         }
         reveal::hide(self.hwnd());
+        super::shell::launcher_shown(false);
         self.glow_ticker = None;
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if self.chip.is_some() {
@@ -2398,7 +2433,7 @@ impl Launcher {
         self.page = Some((url.clone(), typed));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4] };
+        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0 };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
@@ -2441,6 +2476,11 @@ impl Launcher {
 
     /// Esc closes the answer popup, whatever it shows (a page, an answer on its way or done),
     /// and the next Esc hides the launcher. It never steps back through what was shown before.
+    /// Esc pressed in another app while the launcher shows: what Esc does in the launcher.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(&Dismiss, window, cx);
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         let page = self.page.is_some();
         if page {
@@ -2634,7 +2674,8 @@ impl Render for Launcher {
         let input_at_bottom =
             (self.rows.is_empty() || self.reply.is_some()) && self.hint.is_none() && self.status.is_none();
         let esc_shows = Store::get(cx).config.stay_open() == "always";
-        let r = PANEL_RADIUS;
+        let r = self.corner_radius(cx);
+        let smoothing = Store::get(cx).config.panel_smoothing();
         let panel_radii = [
             r,
             r,
@@ -2661,6 +2702,7 @@ impl Render for Launcher {
                         width: f32::from(bounds.size.width) * scale,
                         height: f32::from(bounds.size.height) * scale,
                         radii: answer_radii.map(|r| (r - inset).max(0.0) * scale),
+                        smoothing,
                     });
                 },
                 |_, _, _, _| {},
@@ -2690,7 +2732,18 @@ impl Render for Launcher {
         };
         // Made first: it takes the context, which the theme borrows from here on.
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
-        let move_handle = move_handle(border, muted, cx);
+        let plate = |cx: &App, radii: [f32; 4]| {
+            let config = &Store::get(cx).config;
+            config.handle_plates().then(|| Plate {
+                radii: radii.map(|r| r.min(config.side_button_radius())),
+                smoothing: config.corner_smoothing(),
+                fill: cx.theme().background,
+                border: cx.theme().border,
+            })
+        };
+        let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
+        let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
+        let move_handle = move_handle(border, muted, top_plate, cx);
         let open_button = self.open_button(cx);
         let input_measure = {
             let measured = self.input_measured.clone();
@@ -2711,6 +2764,9 @@ impl Render for Launcher {
         };
         self.follow_input_height(window, cx);
         let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
+        let bottom = reveal::MARGIN_BOTTOM + if self.answer_height() > 0.0 { HANDLE_HEIGHT } else { 0.0 };
+        let corners =
+            [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].map(|inward| corner_handle(inward, bottom, cx));
         let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
@@ -2845,6 +2901,7 @@ impl Render for Launcher {
             .child(move_handle)
             .children(open_button)
             .children(sides)
+            .children(corners)
             .children(esc_button)
             .relative()
             .size_full()
@@ -2862,13 +2919,9 @@ impl Render for Launcher {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded_tl(px(panel_radii[0]))
-                    .rounded_tr(px(panel_radii[1]))
-                    .rounded_br(px(panel_radii[2]))
-                    .rounded_bl(px(panel_radii[3]))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .relative()
+                    .p(px(1.0))
+                    .child(super::shape::surface(panel_radii, smoothing, theme.background, theme.border))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
                     .child(
@@ -2949,13 +3002,14 @@ impl Render for Launcher {
                 // to the text again.
                 let handle = div()
                     .id("answer-handle")
+                    .group("answer-handle")
                     .h(px(HANDLE_HEIGHT))
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .items_center()
+                    .items_end()
                     .cursor(gpui::CursorStyle::ResizeUpDown)
-                    .child(div().w(px(36.0)).h(px(3.0)).rounded(px(2.0)).bg(theme.border))
+                    .child(handle_bar("answer-handle", theme.border, theme.muted_foreground, bottom_plate))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -3007,7 +3061,7 @@ impl Render for Launcher {
                 // Over a page the page draws the light itself; drawn here too, it showed as a
                 // second ring around the page's edge.
                 let glow = if self.page.is_some() { glow.off() } else { glow };
-                this.child(answer_panel(answer, glow, background, theme.border, handle, answer_radii))
+                this.child(answer_panel(answer, glow, background, theme.border, handle, answer_radii, smoothing))
             })
     }
 }
@@ -3224,6 +3278,7 @@ fn answer_panel(
     border: gpui::Hsla,
     handle: gpui::AnyElement,
     radii: [f32; 4],
+    smoothing: f32,
 ) -> gpui::AnyElement {
     div()
         .mt(px(ANSWER_GAP))
@@ -3245,13 +3300,8 @@ fn answer_panel(
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
-                        .rounded_tl(px(radii[0]))
-                        .rounded_tr(px(radii[1]))
-                        .rounded_br(px(radii[2]))
-                        .rounded_bl(px(radii[3]))
-                        .border_1()
-                        .border_color(border)
-                        .bg(background)
+                        .p(px(1.0))
+                        .child(super::shape::surface(radii, smoothing, background, border))
                         .child(content),
                 )
                 .child(glow.light(radii)),
@@ -3296,7 +3346,44 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
 
 /// The handle above the panel, in the see-through room over it: dragging it moves the whole
 /// launcher, and a double click puts it back in its place.
-fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+/// A half-pill plate under a handle, its flat side toward the panel.
+#[derive(Clone, Copy)]
+struct Plate {
+    radii: [f32; 4],
+    smoothing: f32,
+    fill: gpui::Hsla,
+    border: gpui::Hsla,
+}
+
+/// How big a handle's plate is, in DIPs; a gap of `reveal::STICK_GAP` keeps it off the panel.
+const PLATE_WIDTH: f32 = 96.0;
+const PLATE_HEIGHT: f32 = reveal::MARGIN_TOP - reveal::STICK_GAP;
+
+/// A handle's bar, lighter under the mouse anywhere in `group`, on its plate if it has one; it
+/// fills the handle's height then, its flat side toward the panel.
+fn handle_bar(group: &'static str, color: gpui::Hsla, hover: gpui::Hsla, plate: Option<Plate>) -> gpui::AnyElement {
+    let bar = div().w(px(48.0)).h(px(4.0)).rounded(px(2.0)).bg(color).group_hover(group, move |style| style.bg(hover));
+    match plate {
+        None => div().h_full().flex().items_center().child(bar).into_any_element(),
+        Some(plate) => div()
+            .relative()
+            .w(px(PLATE_WIDTH))
+            .h(px(PLATE_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(super::shape::surface(plate.radii, plate.smoothing, plate.fill, plate.border))
+            .child(bar)
+            .into_any_element(),
+    }
+}
+
+fn move_handle(
+    color: gpui::Hsla,
+    hover: gpui::Hsla,
+    plate: Option<Plate>,
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
     div()
         .id("move-handle")
         .group("move-handle")
@@ -3307,11 +3394,9 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
         .h(px(reveal::MARGIN_TOP))
         .flex()
         .justify_center()
-        .items_center()
+        .items_start()
         .cursor(gpui::CursorStyle::OpenHand)
-        .child(
-            div().w(px(48.0)).h(px(4.0)).rounded(px(2.0)).bg(color).group_hover("move-handle", |style| style.bg(hover)),
-        )
+        .child(handle_bar("move-handle", color, hover, plate))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -3412,6 +3497,66 @@ struct Widen {
     middle: f32,
     side: f32,
 }
+
+/// A drag of a corner, in DIPs from the top left of the work area: where the cursor started
+/// and was last, the radius then and now, and which way is toward the panel's middle.
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    from: (f32, f32),
+    last: (f32, f32),
+    radius: f32,
+    now: f32,
+    inward: (f32, f32),
+}
+
+/// A square grip on one of the outer corners: `inward` points toward the panel's middle, and
+/// `bottom` is how far above the window's bottom the corner is, for the bottom ones.
+fn corner_handle(inward: (f32, f32), bottom: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+    let id = match inward {
+        (x, y) if x > 0.0 && y > 0.0 => "corner-top-left",
+        (_, y) if y > 0.0 => "corner-top-right",
+        (x, _) if x > 0.0 => "corner-bottom-left",
+        _ => "corner-bottom-right",
+    };
+    let cursor = if inward.0 * inward.1 > 0.0 {
+        gpui::CursorStyle::ResizeUpLeftDownRight
+    } else {
+        gpui::CursorStyle::ResizeUpRightDownLeft
+    };
+    let grip = div().id(id).absolute().size(px(CORNER_GRIP)).cursor(cursor).on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                this.rounding = None;
+                Store::update_config(cx, |config| config.set_number("panelRadius", PANEL_RADIUS as u64));
+                cx.notify();
+                return;
+            }
+            let Some(spot) = reveal::spot(this.hwnd()) else { return };
+            let radius = this.corner_radius(cx);
+            this.rounding = Some(Round {
+                from: (spot.cursor_x, spot.cursor),
+                last: (spot.cursor_x, spot.cursor),
+                radius,
+                now: radius,
+                inward,
+            });
+            this.follow_drag(window, cx);
+        }),
+    );
+    let side = reveal::margin() - CORNER_GRIP / 2.0;
+    let grip = if inward.0 > 0.0 { grip.left(px(side)) } else { grip.right(px(side)) };
+    let grip = if inward.1 > 0.0 {
+        grip.top(px(reveal::MARGIN_TOP - CORNER_GRIP / 2.0))
+    } else {
+        grip.bottom(px(bottom - CORNER_GRIP / 2.0))
+    };
+    grip.into_any_element()
+}
+
+/// How big the grip on each corner is, in DIPs, half outside the panel.
+const CORNER_GRIP: f32 = 14.0;
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
 /// cursor and the window started, and where the cursor was last.

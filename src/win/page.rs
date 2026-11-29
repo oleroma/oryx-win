@@ -24,10 +24,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreatePolygonRgn, SetWindowRgn, WINDING};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
@@ -60,6 +58,8 @@ pub struct Bounds {
     pub height: f32,
     /// Top-left, top-right, bottom-right and bottom-left; 0 is square.
     pub radii: [f32; 4],
+    /// How the corners blend into the sides, as the panel's do.
+    pub smoothing: f32,
 }
 
 impl Bounds {
@@ -427,7 +427,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4] };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0 };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -976,21 +976,15 @@ fn round(view: &WebView, bounds: Bounds) {
     let hwnd = view.hwnd();
     // SAFETY: plain calls on the page's own window; the region then belongs to the window.
     unsafe {
-        let (w, h) = (bounds.width.round() as i32, bounds.height.round() as i32);
-        // Round every corner by the largest radius, then fill back the corners that are
-        // that should be square with squares.
-        let most = bounds.radii.iter().cloned().fold(0.0f32, f32::max);
-        let d = (2.0 * most).round() as i32;
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-        let r = most.round() as i32;
-        let spots = [(0, 0), (w - r, 0), (w - r, h - r), (0, h - r)];
-        for (radius, (x, y)) in bounds.radii.iter().zip(spots) {
-            if r > 0 && (radius.round() as i32) < r {
-                let square = CreateRectRgn(x, y, x + r, y + r);
-                CombineRgn(Some(region), Some(region), Some(square), RGN_OR);
-                _ = DeleteObject(square.into());
-            }
-        }
+        // The same outline the panel is drawn with, as a polygon: a window's region has only
+        // straight edges.
+        let (w, h) = (bounds.width.round(), bounds.height.round());
+        let (start, segments) = oryx_win::shape::outline_corners(w, h, bounds.radii, bounds.smoothing);
+        let points: Vec<POINT> = oryx_win::shape::points(start, &segments, 12)
+            .into_iter()
+            .map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 })
+            .collect();
+        let region = CreatePolygonRgn(&points, WINDING);
         SetWindowRgn(hwnd, Some(region), true);
     }
 }

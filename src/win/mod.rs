@@ -165,6 +165,10 @@ pub fn run() {
                             continue;
                         }
                     }
+                    if let ShellEvent::Escape = event {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.escape(w, cx)));
+                        continue;
+                    }
                     if let ShellEvent::SpaceTaps = event {
                         cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
                     }
@@ -233,7 +237,7 @@ impl AppState {
     fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
             // Handled by the event loop.
-            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update | ShellEvent::Escape => {}
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::SpaceTaps => {
                 if Store::get(cx).config.space_taps() != "off" {

@@ -97,6 +97,7 @@ pub struct SettingsWindow {
     source_lang: String,
     /// The glow's sliders on the Look page, in `GLOW_KNOBS` order, and when its preview began.
     glow_sliders: Vec<gpui::Entity<SliderState>>,
+    corner_sliders: Vec<gpui::Entity<SliderState>>,
     glow_since: std::time::Instant,
 }
 
@@ -111,6 +112,59 @@ struct GlowKnob {
     get: fn(&oryx_win::glow::Style) -> f32,
     set: fn(&mut oryx_win::glow::Style, f32),
 }
+
+/// The corners' settings, as sliders: key, title, description, range, unit, and the setting now.
+struct CornerKnob {
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    min: f32,
+    max: f32,
+    unit: &'static str,
+    get: fn(&Config) -> f32,
+}
+
+const CORNER_KNOBS: [CornerKnob; 4] = [
+    CornerKnob {
+        key: "panelRadius",
+        title: "Panel corners",
+        description: "How round the launcher's and the popup's corners are. You can also drag a corner: toward the \
+                      middle rounds it more. Double-click a corner to set it back.",
+        min: oryx_win::config::PANEL_RADIUS_MIN as f32,
+        max: 120.0,
+        unit: " px",
+        get: Config::panel_radius,
+    },
+    CornerKnob {
+        key: "panelSmoothing",
+        title: "Panel corner blend",
+        description: "How the panels' corners blend into their sides: none is a plain quarter circle, more is a \
+                      smoother curve with no visible seam where it begins.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.panel_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "sideButtonRadius",
+        title: "Button corners",
+        description: "How round the outer corners of the side buttons and the handles' plates are; half their height \
+                      or more makes a half pill.",
+        min: 0.0,
+        max: 40.0,
+        unit: " px",
+        get: Config::side_button_radius,
+    },
+    CornerKnob {
+        key: "cornerSmoothing",
+        title: "Button corner blend",
+        description: "How the buttons' and plates' corners blend into their sides.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.corner_smoothing() * 100.0,
+    },
+];
 
 const GLOW_KNOBS: [GlowKnob; 4] = [
     GlowKnob {
@@ -213,8 +267,28 @@ impl SettingsWindow {
                 slider
             })
             .collect();
+        let corner_sliders = CORNER_KNOBS
+            .iter()
+            .map(|knob| {
+                let now = (knob.get)(&Store::get(cx).config).round();
+                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                // Saved as it moves, so the launcher, if it shows, follows.
+                let (key, get) = (knob.key, knob.get);
+                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let value = value.start().round().max(0.0) as u64;
+                    if get(&Store::get(cx).config).round() as u64 != value {
+                        save(cx, |config| config.set_number(key, value));
+                    }
+                    cx.notify();
+                })
+                .detach();
+                slider
+            })
+            .collect();
         SettingsWindow {
             glow_sliders,
+            corner_sliders,
             glow_since: std::time::Instant::now(),
             model_draft: String::new(),
             show_downloads: false,
@@ -1509,13 +1583,18 @@ impl SettingsWindow {
             Config::open_button,
             "openButton",
         );
-        let smoothing = number_choice(
-            "Button corners",
-            "How the corners of round buttons blend into their sides: plain quarter circles, or a smooth blend with \
-             no visible seam where the curve begins.",
-            &[("0", "Round"), ("30", "Slightly smooth"), ("60", "Smooth"), ("100", "Smoothest")],
-            |config| (config.corner_smoothing() * 100.0).round() as u64,
-            "cornerSmoothing",
+        let plates = switch(
+            "Handle plates",
+            "The handles above the launcher and under the popup sit on half pills, like the side buttons.",
+            Config::handle_plates,
+            "handlePlates",
+        );
+        let esc_anywhere = switch(
+            "Esc works from any app",
+            "While the launcher shows, Esc closes the popup, then the launcher, even when another app is in front; \
+             that app doesn't get it. Esc is that app's again once the launcher hides.",
+            Config::esc_anywhere,
+            "escAnywhere",
         );
         let esc_stick = number_choice(
             "Side buttons stick out",
@@ -1602,7 +1681,7 @@ impl SettingsWindow {
             "shakePause",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_stick, wrap, wheel, smoothing]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()
@@ -1613,7 +1692,28 @@ impl SettingsWindow {
                     )
                     .items([keep_bottom, shake, shake_swing, shake_turns, shake_time, shake_pause]),
             )
+            .group(self.corners_group(plates))
             .group(self.glow_group())
+    }
+
+    /// The corners' settings, as sliders.
+    fn corners_group(&self, plates: SettingItem) -> SettingGroup {
+        let mut items = Vec::new();
+        for (knob, slider) in CORNER_KNOBS.iter().zip(&self.corner_sliders) {
+            let slider = slider.clone();
+            let unit = knob.unit;
+            let field = SettingField::render(move |_, _, cx| {
+                let value = slider.read(cx).value().start().round();
+                h_flex()
+                    .w(px(260.0))
+                    .gap_3()
+                    .child(div().flex_1().child(Slider::new(&slider)))
+                    .child(div().w(px(44.0)).text_sm().text_right().child(format!("{value:.0}{unit}")))
+            });
+            items.push(SettingItem::new(knob.title, field).description(knob.description));
+        }
+        items.push(plates);
+        SettingGroup::new().title("Corners").items(items)
     }
 
     /// The glow's settings, with a preview that shows it as it's set.

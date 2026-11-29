@@ -33,6 +33,51 @@ pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, radii: [f32; 4], smoot
     }
 }
 
+/// Draws the shape's outline over `bounds` as a line one DIP wide, just inside its edge.
+pub fn outline(window: &mut Window, bounds: Bounds<Pixels>, radii: [f32; 4], smoothing: f32, color: Hsla) {
+    let (width, height) = (f32::from(bounds.size.width) - 1.0, f32::from(bounds.size.height) - 1.0);
+    if width <= 0.0 || height <= 0.0 || color.a <= 0.0 {
+        return;
+    }
+    let radii = radii.map(|radius| (radius - 0.5).max(0.0));
+    let (start, segments) = outline_corners(width, height, radii, smoothing);
+    let at = |(x, y): (f32, f32)| point(bounds.origin.x + px(x + 0.5), bounds.origin.y + px(y + 0.5));
+    let mut path = PathBuilder::stroke(px(1.0));
+    path.move_to(at(start));
+    for segment in segments {
+        match segment {
+            Segment::Line(to) => path.line_to(at(to)),
+            Segment::Cubic(a, b, to) => path.cubic_bezier_to(at(to), at(a), at(b)),
+        }
+    }
+    path.close();
+    match path.build() {
+        Ok(path) => window.paint_path(path, color),
+        Err(err) => log::warn!("shape: couldn't draw an outline: {err}"),
+    }
+}
+
+/// A panel's background, filling its parent: the shape filled, with a border line round it.
+/// With a clear fill, only the border shows, so what's under it (a page) shows through.
+pub fn surface(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    paint(window, bounds, radii, smoothing, fill);
+                    outline(window, bounds, radii, smoothing, border);
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 /// How a button looks: its corners, its fill and the fill under the mouse, and its border.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
