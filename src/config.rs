@@ -6,6 +6,10 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+/// The widest gap between the panel and the parts beside it, in DIPs; a part's own gap above
+/// it means it takes the common one.
+pub const GAP_MAX: u64 = 40;
+
 /// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
 pub const PANEL_RADIUS_MIN: u64 = 8;
 
@@ -184,6 +188,28 @@ impl Config {
     /// that app never gets it: "escAnywhere", on unless set.
     pub fn esc_anywhere(&self) -> bool {
         self.root.get("escAnywhere").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// The room between the panel and what sits beside it (the side buttons, the handles'
+    /// plates, the popup), in DIPs: "gap", 6 unless set; 0 joins them to the panel.
+    pub fn gap(&self) -> f32 {
+        self.root.get("gap").and_then(Value::as_u64).map_or(6, |gap| gap.min(GAP_MAX)) as f32
+    }
+
+    /// The room for one kind of part (`key` "buttonGap", "handleGap" or "popupGap"), or the
+    /// common gap when it has none of its own.
+    pub fn gap_for(&self, key: &str) -> f32 {
+        self.root
+            .get(key)
+            .and_then(Value::as_u64)
+            .filter(|&gap| gap <= GAP_MAX)
+            .map_or_else(|| self.gap(), |gap| gap as f32)
+    }
+
+    /// Whether the panel's corners next to a part with room between them are square, as they
+    /// always are where a part is joined: "squareJoins", on unless set.
+    pub fn square_joins(&self) -> bool {
+        self.root.get("squareJoins").and_then(Value::as_bool).unwrap_or(true)
     }
 
     /// Whether a round button outside the input row opens the page in the browser, or the
@@ -516,6 +542,11 @@ impl Config {
     /// set, 0 for never.
     pub fn ai_sleep_minutes(&self) -> u64 {
         self.root.get("aiSleepMinutes").and_then(Value::as_u64).map_or(15, |n| n.min(24 * 60))
+    }
+
+    /// A whole number setting as it's stored, if it is.
+    pub fn number_of(&self, key: &str) -> Option<u64> {
+        self.root.get(key).and_then(Value::as_u64)
     }
 
     pub fn set_number(&mut self, key: &str, value: u64) {

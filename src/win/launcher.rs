@@ -457,7 +457,7 @@ impl Launcher {
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
         let answer = self.answer_height();
-        let gap = if answer > 0.0 { ANSWER_GAP + answer } else { 0.0 };
+        let gap = if answer > 0.0 { reveal::popup_gap() + answer } else { 0.0 };
         (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
     }
 
@@ -478,10 +478,11 @@ impl Launcher {
         // On a whole pixel, where the cursor can stay.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
         // on from there either.
-        let room = (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
-            .max(ANSWER_MIN)
-            - HANDLE_HEIGHT
-            + drag.lift_from;
+        let room =
+            (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - reveal::popup_gap())
+                .max(ANSWER_MIN)
+                - HANDLE_HEIGHT
+                + drag.lift_from;
         let limit = (spot.work_height - zone).min(drag.from + room - drag.height);
         let limit = (limit * spot.scale).round() / spot.scale;
         // A drag that starts with the launcher lifted starts on the line: moving up lowers it.
@@ -790,8 +791,9 @@ impl Launcher {
     /// something to show; nothing while the answer is only on its way. It fits the text, up to
     /// the screen's bottom, or takes the height its handle was dragged to; a page takes it all.
     fn answer_height(&self) -> f32 {
-        let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
-            .max(ANSWER_MIN);
+        let room =
+            (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - reveal::popup_gap())
+                .max(ANSWER_MIN);
         let natural = if self.page.is_some() {
             room
         } else {
@@ -849,7 +851,7 @@ impl Launcher {
         if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
             return None;
         }
-        let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
         let height = INPUT_HEIGHT + self.input_extra;
         let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
@@ -880,7 +882,7 @@ impl Launcher {
         Some(
             div()
                 .absolute()
-                .right(px(reveal::margin() - reveal::STICK_GAP - stick))
+                .right(px(reveal::margin() - reveal::button_gap() - stick))
                 .top(px(reveal::MARGIN_TOP + self.deck_height()))
                 .child(button)
                 .into_any_element(),
@@ -895,7 +897,7 @@ impl Launcher {
         if config.stay_open() != "always" {
             return None;
         }
-        let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
         let height = INPUT_HEIGHT + self.input_extra;
         let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
@@ -914,7 +916,7 @@ impl Launcher {
         Some(
             div()
                 .absolute()
-                .left(px(reveal::margin() - reveal::STICK_GAP - stick))
+                .left(px(reveal::margin() - reveal::button_gap() - stick))
                 .top(px(reveal::MARGIN_TOP + self.deck_height()))
                 .child(button)
                 .into_any_element(),
@@ -2630,6 +2632,8 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Gaps changed in Settings show at once.
+        reveal::set_gaps(&Store::get(cx).config);
         let theme = cx.theme().clone();
         let chip = self.chip_item().map(|item| {
             div()
@@ -2673,16 +2677,22 @@ impl Render for Launcher {
         let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
         let input_at_bottom =
             (self.rows.is_empty() || self.reply.is_some()) && self.hint.is_none() && self.status.is_none();
-        let esc_shows = Store::get(cx).config.stay_open() == "always";
+        let config = &Store::get(cx).config;
+        let esc_shows = config.stay_open() == "always";
+        let open_shows = config.open_button() && answer_below;
+        // Joined parts always meet square; parts with room between meet square if so set.
+        let (square_popup, square_buttons) =
+            (config.square_joins() || reveal::popup_gap() < 0.0, config.square_joins() || reveal::button_gap() < 0.0);
+        let popup_joins = answer_below && square_popup;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
         let panel_radii = [
             r,
             r,
-            if answer_below { 0.0 } else { r },
-            if answer_below || (esc_shows && input_at_bottom) { 0.0 } else { r },
+            if popup_joins || (square_buttons && open_shows && input_at_bottom) { 0.0 } else { r },
+            if popup_joins || (square_buttons && esc_shows && input_at_bottom) { 0.0 } else { r },
         ];
-        let answer_radii = [0.0, 0.0, r, r];
+        let answer_radii = if square_popup { [0.0, 0.0, r, r] } else { [r; 4] };
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
             // a light one.
@@ -3067,7 +3077,6 @@ impl Render for Launcher {
 }
 
 /// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
-const ANSWER_GAP: f32 = 10.0;
 pub const PANEL_RADIUS: f32 = 12.0;
 /// How long the glow lingers once an answer is written, then fades.
 const GLOW_END: Duration = Duration::from_millis(1600);
@@ -3281,7 +3290,7 @@ fn answer_panel(
     smoothing: f32,
 ) -> gpui::AnyElement {
     div()
-        .mt(px(ANSWER_GAP))
+        .mt(px(reveal::popup_gap()))
         .flex_1()
         .min_h_0()
         .flex()
@@ -3355,9 +3364,8 @@ struct Plate {
     border: gpui::Hsla,
 }
 
-/// How big a handle's plate is, in DIPs; a gap of `reveal::STICK_GAP` keeps it off the panel.
+/// How wide a handle's plate is, in DIPs; it's as tall as the room the handle's gap leaves.
 const PLATE_WIDTH: f32 = 96.0;
-const PLATE_HEIGHT: f32 = reveal::MARGIN_TOP - reveal::STICK_GAP;
 
 /// A handle's bar, lighter under the mouse anywhere in `group`, on its plate if it has one; it
 /// fills the handle's height then, its flat side toward the panel.
@@ -3368,7 +3376,7 @@ fn handle_bar(group: &'static str, color: gpui::Hsla, hover: gpui::Hsla, plate: 
         Some(plate) => div()
             .relative()
             .w(px(PLATE_WIDTH))
-            .h(px(PLATE_HEIGHT))
+            .h(px(reveal::MARGIN_TOP - reveal::handle_gap()))
             .flex()
             .items_center()
             .justify_center()

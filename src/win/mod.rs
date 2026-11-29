@@ -183,6 +183,7 @@ pub fn run() {
                             let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
                             let (height, at) = cx.update(|cx| {
                                 let config = &Store::get(cx).config;
+                                reveal::set_gaps(config);
                                 reveal::set_stick_out(
                                     (config.stay_open() == "always" || config.open_button())
                                         .then(|| config.esc_stick_out()),

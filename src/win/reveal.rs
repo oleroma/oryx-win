@@ -32,8 +32,42 @@ pub const WIDTH_MIN: f32 = 420.0;
 const MARGIN: f32 = 32.0;
 /// The see-through room at the sides now: wider when a button sticks out from the panel.
 static SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MARGIN.to_bits());
-/// Room between the panel and a button that sticks out from it, in DIPs.
-pub const STICK_GAP: f32 = 6.0;
+/// Room between the panel and the side buttons, the handles' plates and the popup, in DIPs, as
+/// laid out: a part joined to the panel (a gap of 0) overlaps it by its border, so the two share
+/// one line.
+static GAPS: [std::sync::atomic::AtomicU32; 3] = [
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+];
+
+/// Takes the gaps from the settings.
+pub fn set_gaps(config: &oryx_win::config::Config) {
+    for (slot, key) in GAPS.iter().zip(["buttonGap", "handleGap", "popupGap"]) {
+        let gap = config.gap_for(key);
+        let laid = if gap <= 0.0 { -1.0f32 } else { gap };
+        slot.store(laid.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn gap(i: usize) -> f32 {
+    f32::from_bits(GAPS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Room between the panel and a side button; -1 when joined.
+pub fn button_gap() -> f32 {
+    gap(0)
+}
+
+/// Room between the panel and a handle's plate; -1 when joined.
+pub fn handle_gap() -> f32 {
+    gap(1)
+}
+
+/// Room between the panel and the popup; -1 when joined.
+pub fn popup_gap() -> f32 {
+    gap(2)
+}
 
 /// The see-through room at each side of the panel, in DIPs.
 pub fn margin() -> f32 {
@@ -42,7 +76,7 @@ pub fn margin() -> f32 {
 
 /// Makes room at the sides for a button sticking out `stick` DIPs from the panel, or none.
 pub fn set_stick_out(stick: Option<f32>) {
-    let side = stick.map_or(MARGIN, |stick| MARGIN.max(STICK_GAP + stick + 8.0));
+    let side = stick.map_or(MARGIN, |stick| MARGIN.max(button_gap().max(0.0) + stick + 8.0));
     SIDE.store(side.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 pub const MARGIN_TOP: f32 = 24.0;

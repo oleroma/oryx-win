@@ -398,6 +398,14 @@ fn number_choice(
     .description(description.to_string())
 }
 
+/// A part's own gap as its dropdown shows it: 1000 when it takes the common one.
+fn own_gap(config: &Config, key: &str) -> u64 {
+    match config.number_of(key) {
+        Some(gap) if gap <= oryx_win::config::GAP_MAX => gap,
+        _ => 1000,
+    }
+}
+
 /// When and how the launcher answers while a question is typed.
 fn as_you_type_items() -> Vec<SettingItem> {
     let mode = SettingItem::new(
@@ -1713,7 +1721,40 @@ impl SettingsWindow {
             items.push(SettingItem::new(knob.title, field).description(knob.description));
         }
         items.push(plates);
-        SettingGroup::new().title("Corners").items(items)
+        let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];
+        items.push(number_choice(
+            "Gaps",
+            "Room between the panel and what sits beside it: the side buttons, the handles' plates, and the popup. \
+             Joined puts them right against the panel, sharing its border.",
+            &joined,
+            |config| config.gap() as u64,
+            "gap",
+        ));
+        let own = |title: &str, description: &str, key: &'static str, get: fn(&Config) -> u64| {
+            let mut choices = vec![("1000", "Same as the gaps")];
+            choices.extend(joined);
+            number_choice(title, description, &choices, get, key)
+        };
+        items.push(own(
+            "Side buttons' gap",
+            "Room between the panel and the esc and open buttons.",
+            "buttonGap",
+            |config| own_gap(config, "buttonGap"),
+        ));
+        items.push(own("Handles' gap", "Room between the panels and the handles' plates.", "handleGap", |config| {
+            own_gap(config, "handleGap")
+        }));
+        items.push(own("Popup's gap", "Room between the launcher and the popup under it.", "popupGap", |config| {
+            own_gap(config, "popupGap")
+        }));
+        items.push(switch(
+            "Square corners where parts meet",
+            "With room between them, the panel's corner next to a side button, and the corners where the launcher \
+             and the popup face each other, are square. Joined parts always meet square.",
+            Config::square_joins,
+            "squareJoins",
+        ));
+        SettingGroup::new().title("Corners and gaps").items(items)
     }
 
     /// The glow's settings, with a preview that shows it as it's set.
