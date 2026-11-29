@@ -3487,8 +3487,11 @@ impl Launcher {
                     (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
                 });
                 let shown = if chosen { 1.0 } else { near_tab };
-                let clear = chosen
-                    || (outline.left + centre.0 - half >= inside.0 && outline.left + centre.0 + half <= inside.1);
+                // Cut a DIP inside where the end fades start: their first screen pixel is only
+                // partly covered, and a pill under it showed through as a thin line.
+                let cut = (inside.0 + 1.0, inside.1 - 1.0);
+                let clear =
+                    chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
@@ -3547,7 +3550,7 @@ impl Launcher {
                 if clear {
                     cell.into_any_element()
                 } else {
-                    super::shape::between(inside.0, inside.1, cell).into_any_element()
+                    super::shape::between(cut.0, cut.1, cell).into_any_element()
                 }
             }));
             line.child(cells)
