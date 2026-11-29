@@ -298,6 +298,58 @@ pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, leng
     })
 }
 
+/// A tab rising out of the straight top edge of `body` (a clockwise polygon whose top edge
+/// lies at `top`), as a browser's tab rises out of its toolbar: from `left` to `right`, up to
+/// `tab_top`, its top corners `round` round, meeting the edge in curves `fillet` round that
+/// bend the other way. One outline for both, clockwise. Where the tab doesn't fit across the
+/// edge, it's narrowed to fit; with no top edge, `body` comes back as it is.
+pub fn with_tab(
+    body: &[Point],
+    top: f32,
+    (left, right, tab_top): (f32, f32, f32),
+    round: f32,
+    fillet: f32,
+) -> Vec<Point> {
+    let n = body.len();
+    let Some(at) = (0..n).find(|&i| {
+        let (a, b) = (body[i], body[(i + 1) % n]);
+        (a.1 - top).abs() < 0.01 && (b.1 - top).abs() < 0.01 && b.0 > a.0 + 0.5
+    }) else {
+        return body.to_vec();
+    };
+    let (edge_left, edge_right) = (body[at].0, body[(at + 1) % n].0);
+    let (left, right) = (left.max(edge_left), right.min(edge_right));
+    let high = top - tab_top;
+    if right - left < 1.0 || high < 0.5 {
+        return body.to_vec();
+    }
+    let round = round.min((right - left) / 2.0).min(high).max(0.0);
+    // The bends into the edge, narrower where the tab nears the edge's ends.
+    let fillet_left = fillet.min(left - edge_left).min(high - round).max(0.0);
+    let fillet_right = fillet.min(edge_right - right).min(high - round).max(0.0);
+    let arc = |centre: Point, radius: f32, from: f32, to: f32, out: &mut Vec<Point>| {
+        const STEPS: usize = 12;
+        for i in 0..=STEPS {
+            let turn = from + (to - from) * i as f32 / STEPS as f32;
+            out.push((centre.0 + radius * turn.cos(), centre.1 + radius * turn.sin()));
+        }
+    };
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let mut tab = Vec::new();
+    // Up out of the edge on the left, bending the other way.
+    arc((left - fillet_left, top - fillet_left), fillet_left, FRAC_PI_2, 0.0, &mut tab);
+    // The top corners.
+    arc((left + round, tab_top + round), round, PI, PI + FRAC_PI_2, &mut tab);
+    arc((right - round, tab_top + round), round, -FRAC_PI_2, 0.0, &mut tab);
+    // Down into the edge on the right.
+    arc((right + fillet_right, top - fillet_right), fillet_right, PI, FRAC_PI_2, &mut tab);
+    let mut out = Vec::with_capacity(n + tab.len());
+    out.extend_from_slice(&body[..=at]);
+    out.extend(tab);
+    out.extend_from_slice(&body[at + 1..]);
+    out
+}
+
 /// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
 /// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
 pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
@@ -496,5 +548,22 @@ mod tests {
                 assert!(x > 0.0 && x < 200.0 && y > 0.0 && y < 100.0);
             }
         }
+    }
+
+    #[test]
+    fn a_tab_rises_out_of_the_top_edge() {
+        let body = vec![(0.0, 50.0), (200.0, 50.0), (200.0, 100.0), (0.0, 100.0)];
+        let tabbed = super::with_tab(&body, 50.0, (60.0, 120.0, 10.0), 20.0, 8.0);
+        assert!(tabbed.len() > body.len());
+        let highest = tabbed.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!((highest - 10.0).abs() < 0.01);
+        // Nothing of the tab reaches outside its own span and fillets.
+        for &(x, y) in &tabbed {
+            if y < 50.0 - 0.01 {
+                assert!((52.0 - 0.01..=128.0 + 0.01).contains(&x), "{x},{y}");
+            }
+        }
+        // No tab without a top edge to rise from.
+        assert_eq!(super::with_tab(&body, 40.0, (60.0, 120.0, 10.0), 20.0, 8.0), body);
     }
 }

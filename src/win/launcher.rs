@@ -62,6 +62,10 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
+/// The deepest the chosen tab's shadow on its neighbours reaches, in DIPs.
+const TAB_SHADOW_MAX: f32 = 12.0;
+/// How round the bends are where the chosen item's tab meets the input, in DIPs.
+const TAB_FILLET: f32 = 8.0;
 /// How much wider a deck pill is for its label, right of the icon, in DIPs.
 const PILL_LABEL_WIDTH: f32 = 84.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
@@ -358,6 +362,9 @@ pub struct Launcher {
     rising: bool,
     /// A rise for new lines of the prompt, waiting for the window to be held still.
     rise: Option<Rise>,
+    /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
+    /// in DIPs from the panel's top-left. Its tab rises from the input to there.
+    tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
     lag_task: Option<Task<()>>,
     /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
     /// screen's; past them it scrolls, under the shade at the input's top.
@@ -580,6 +587,7 @@ impl Launcher {
             input_lag: 0.0,
             rising: false,
             rise: None,
+            tab_at: Default::default(),
             lag_task: None,
             input_lines: INPUT_LINES,
             input_capped: false,
@@ -933,6 +941,31 @@ impl Launcher {
         if self.rising && self.rise.is_none() && self.input_lag <= 0.0 {
             self.rising = false;
             self.close_frame(cx);
+        }
+    }
+
+    /// The frame the chosen item's tab makes with the input and the popup under it, in the
+    /// shape's DIPs: the shape below the deck, with the tab rising out of it to the chosen
+    /// pill. Without a chosen item, just the part below the deck.
+    fn tab_frame(&self, radii: [f32; 4], smoothing: f32) -> Vec<(f32, f32)> {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        if w <= 0.0 || h <= 0.0 {
+            return Vec::new();
+        }
+        let (start, segments) = oryx_win::shape::outline_corners(w, h, radii, smoothing);
+        let shape = oryx_win::shape::points(start, &segments, 32);
+        let body_top = 1.0 + self.deck_height();
+        if body_top <= 1.5 {
+            return shape;
+        }
+        let body = oryx_win::shape::band(&shape, body_top, h);
+        match self.tab_at.get() {
+            Some(tab) => {
+                let round = self.deck_look.cell_height() / 2.0 - PILL_GAP / 2.0;
+                oryx_win::shape::with_tab(&body, body_top, tab, round, TAB_FILLET)
+            }
+            None => body,
         }
     }
 
@@ -3256,6 +3289,7 @@ impl Launcher {
         // sight once they'd reach past it.
         let fade_over = Store::get(cx).config.edge_shadow_depth().max(4.0);
         let reach = look.tile / 2.0 + look.room / 2.0;
+        self.tab_at.set(None);
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
@@ -3289,6 +3323,11 @@ impl Launcher {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
                 let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                if chosen {
+                    let half = look.cell_width() / 2.0 - PILL_GAP / 2.0;
+                    let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
+                    self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
+                }
                 let shown = if outline.width > 0.0 {
                     ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
                 } else {
@@ -3296,10 +3335,11 @@ impl Launcher {
                 };
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
+                // The chosen one is the tab's top, filled by the tab.
                 let pill = super::shape::fill(
                     [look.cell_height() / 2.0 - PILL_GAP / 2.0; 4],
                     look.smoothing,
-                    if chosen { theme.accent } else { theme.secondary },
+                    if chosen { gpui::transparent_black() } else { theme.secondary },
                 );
                 div()
                     .id(("deck", index))
@@ -3322,7 +3362,6 @@ impl Launcher {
                             .when(chosen && self.pinned, |this| {
                                 this.border_2().border_color(theme.ring).rounded(px(look.cell_height() / 2.0))
                             })
-                            .when(chosen, |this| this.text_color(theme.accent_foreground))
                             .child(self.item_icon(item, look.tile, cx))
                             .when(labels, |this| {
                                 this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
@@ -3361,8 +3400,6 @@ impl Launcher {
                 .flex_none()
                 .w_full()
                 .py(px(pad))
-                .border_b_1()
-                .border_color(theme.border)
                 .relative()
                 .child(div().w_full().flex().flex_col().children(rows))
                 .children(wheel_catcher(cx, Wheel::Deck))
@@ -3478,6 +3515,22 @@ impl Render for Launcher {
                 super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black())
             }
         };
+        // The chosen item's tab and the input and popup under it, as one frame: drawn over the
+        // deck's darker strip, and its edge is where the glow shines in from.
+        let frame = self.tab_frame(shape_radii, smoothing);
+        let strip = {
+            let bg = cx.theme().background;
+            if cx.theme().mode.is_dark() {
+                gpui::Hsla { l: bg.l * 0.5, ..bg }
+            } else {
+                gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
+            }
+        };
+        let frame_glow = {
+            let shift = (outline.left, outline.top - self.root_y());
+            let placed = frame.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
+            super::shape::polygon_glow(placed, glow.light_layers())
+        };
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
             // a light one.
@@ -3545,7 +3598,9 @@ impl Render for Launcher {
                 .child(canvas)
                 .into_any_element()
         });
-        let panel_glow = if answer_below { glow.off() } else { glow };
+        // The glow shines in from the frame's edge, drawn over both panels as one, so the
+        // panels' own lights stay off.
+        let panel_glow = glow.off();
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
@@ -3817,15 +3872,26 @@ impl Render for Launcher {
                     .overflow_hidden()
                     .relative()
                     .p(px(1.0))
-                    .child(super::shape::part(
-                        shape_radii,
-                        smoothing,
+                    .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
+                    // The chosen item's tab with the input under it: one frame, the popup's
+                    // colour, standing out of the deck's strip.
+                    .child(super::shape::polygon_part(
+                        oryx_win::shape::band(&frame, 0.0, outline.panel),
                         theme.background,
                         theme.border,
-                        outline.panel_cut(),
                     ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
+                    // The chosen tab's shadow on the pills beside it.
+                    .when(self.tab_at.get().is_some(), |this| {
+                        let config = &Store::get(cx).config;
+                        this.child(super::shape::outer_shadow(
+                            frame.clone(),
+                            1.0 + self.deck_height(),
+                            config.edge_shadow().max(0.2),
+                            config.edge_shadow_depth().min(TAB_SHADOW_MAX),
+                        ))
+                    })
                     .child(
                         div()
                             .relative()
@@ -3979,7 +4045,7 @@ impl Render for Launcher {
                     .into_any_element();
                 // Over a page the page draws the light itself; drawn here too, it showed as a
                 // second ring around the page's edge.
-                let glow = if self.page.is_some() { glow.off() } else { glow };
+                let glow = glow.off();
                 this.child(answer_panel(
                     answer,
                     glow,
@@ -3993,6 +4059,7 @@ impl Render for Launcher {
                     measure(self.laid_out.clone(), 4),
                 ))
             })
+            .child(frame_glow)
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
@@ -4153,6 +4220,12 @@ impl GlowFrame {
         let layers = self.layers();
         let layers = if self.on_light { oryx_win::glow::on_light(&layers) } else { layers };
         inner_light(&layers, radii)
+    }
+
+    /// The light's layers as `light` draws them: deep colour in the light theme.
+    fn light_layers(self) -> Vec<oryx_win::glow::Layer> {
+        let layers = self.layers();
+        if self.on_light { oryx_win::glow::on_light(&layers) } else { layers }
     }
 
     fn off(self) -> GlowFrame {
