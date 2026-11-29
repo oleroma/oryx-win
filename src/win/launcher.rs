@@ -497,7 +497,10 @@ impl Launcher {
         // prompt wraps (Settings → Look).
         let input = cx.new(|cx| {
             let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
-            if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) }
+            let mut input = if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) };
+            // No scrollbar: a long prompt scrolls under the deck's shadow instead.
+            input.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
+            input
         });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
