@@ -2384,7 +2384,7 @@ impl Launcher {
         self.page = Some((url.clone(), typed));
         let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4] };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
@@ -2638,7 +2638,7 @@ impl Render for Launcher {
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
             gpui::canvas(
-                |bounds, window, _| {
+                move |bounds, window, _| {
                     let scale = window.scale_factor();
                     let inset = PAGE_INSET;
                     super::page::place(super::page::Bounds {
