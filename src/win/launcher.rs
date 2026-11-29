@@ -364,6 +364,12 @@ pub struct Launcher {
     input_lines: usize,
     /// Whether the prompt has more lines than fit, so it scrolls.
     input_capped: bool,
+    /// How tall the input row is while a popup shows, in DIPs: set as the popup opens to what
+    /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
+    /// it instead of taking room from the popup. 0 while no popup shows.
+    split: f32,
+    /// A drag of the split between the input and the popup.
+    split_drag: Option<SplitDrag>,
     /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
     /// panel's top where it is instead of bringing it back down.
     input_capping: bool,
@@ -573,6 +579,8 @@ impl Launcher {
             input_lines: INPUT_LINES,
             input_capped: false,
             input_capping: false,
+            split: 0.0,
+            split_drag: None,
             wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
@@ -793,6 +801,12 @@ impl Launcher {
                 return;
             }
             this.input_extra = extra;
+            // Beside a popup the prompt scrolls in the room the split gives it.
+            if this.split > 0.0 {
+                this.cap_input_to_split(cx);
+                cx.notify();
+                return;
+            }
             let Some(spot) =
                 reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none() && this.held.is_none())
             else {
@@ -836,6 +850,72 @@ impl Launcher {
             this.put(spot.left, top, cx);
             cx.notify();
         });
+    }
+
+    /// Whether a popup shows under the panel, or is about to: an answer, a page, or the card.
+    fn popup_open(&self) -> bool {
+        self.page.is_some() || self.reply.is_some() || self.card_height() > 0.0
+    }
+
+    /// The input row's height: the prompt's lines, or the room the split gives it beside a
+    /// popup.
+    fn input_row(&self) -> f32 {
+        if self.split > 0.0 { self.split.max(INPUT_HEIGHT) } else { INPUT_HEIGHT + self.input_extra }
+    }
+
+    /// As a popup opens, the input row keeps the room the prompt took, and the popup gets the
+    /// rest however the prompt grows; as it closes, the prompt grows the panel again.
+    fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup_open() {
+            if self.split <= 0.0 {
+                self.split = INPUT_HEIGHT + self.input_extra;
+                self.input_lag = 0.0;
+                self.lag_task = None;
+                cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
+            }
+        } else if self.split > 0.0 && self.split_drag.is_none() {
+            self.split = 0.0;
+            self.input_capped = false;
+            cx.defer_in(window, |this, _, cx| {
+                this.input_lines = INPUT_LINES;
+                if Store::get(cx).config.wrap_prompts() {
+                    this.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
+                }
+            });
+        }
+    }
+
+    /// The prompt grows to as many lines as the split's room holds, then scrolls.
+    fn cap_input_to_split(&mut self, cx: &mut Context<Self>) {
+        if self.split <= 0.0 {
+            return;
+        }
+        let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+        let room = self.split.max(INPUT_HEIGHT);
+        let fits = (1 + ((room - INPUT_HEIGHT) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
+        self.input_capped = INPUT_HEIGHT + self.input_extra >= room - 0.5 && self.input_extra > 0.0;
+        if fits != self.input_lines {
+            self.input_lines = fits;
+            if Store::get(cx).config.wrap_prompts() {
+                self.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+            }
+        }
+    }
+
+    /// Follows a drag of the split between the input and the popup: the split follows the
+    /// cursor, the input row taking the room the popup gives up; the deck and the popup's
+    /// bottom stay where they are.
+    fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let most = (drag.room + drag.popup - ANSWER_MIN).max(INPUT_HEIGHT);
+        let room = (drag.room + spot.cursor - drag.from).clamp(INPUT_HEIGHT, most);
+        if (room - self.split).abs() < 0.01 {
+            return;
+        }
+        self.split = room;
+        self.answer_size = (drag.popup - (room - drag.room)).max(ANSWER_MIN);
+        self.cap_input_to_split(cx);
+        cx.notify();
     }
 
     /// Slides the panel's top, and the deck, up to where the prompt's new line put it, from
@@ -1054,6 +1134,7 @@ impl Launcher {
                         this.end_move(cx);
                         this.end_widen(cx);
                         this.end_round(cx);
+                        this.split_drag = None;
                         return false;
                     }
                     if let Some(round) = this.rounding {
@@ -1064,6 +1145,8 @@ impl Launcher {
                         this.move_launcher(moving, cx);
                     } else if let Some(drag) = this.resizing {
                         this.drag_answer(drag, window, cx);
+                    } else if let Some(split) = this.split_drag {
+                        this.drag_split(split, cx);
                     } else {
                         return false;
                     }
@@ -1125,7 +1208,7 @@ impl Launcher {
 
     /// The main panel's height: the input, the deck, and the results.
     fn panel_height(&self) -> f32 {
-        let mut height = INPUT_HEIGHT + self.input_extra;
+        let mut height = self.input_row();
         let lines = if self.reply.is_some() || self.page.is_some() {
             0
         } else if self.hint.is_some() {
@@ -1165,7 +1248,7 @@ impl Launcher {
     }
 
     fn side_button_top(&self) -> f32 {
-        self.outline.top + 1.0 + self.deck_height() + self.input_extra - self.input_lag
+        self.outline.top + 1.0 + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
@@ -3214,6 +3297,7 @@ impl Render for Launcher {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
+        self.follow_popup_split(window, cx);
         self.outline = self.measure_outline(window, cx);
         let theme = cx.theme().clone();
         // The chip sits on the input's bottom line, the one that stays put while a wrapped
@@ -3287,6 +3371,7 @@ impl Render for Launcher {
         let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
         let round = outline.round();
         let lag = self.input_lag;
+        let split_room = self.split > 0.0;
         // Room at the input row's ends: enough that the chip and the text clear the curve beside
         // the line they sit on, however round the corners are.
         let row_pad = {
@@ -3374,6 +3459,11 @@ impl Render for Launcher {
         let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
         let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
         let move_handle = move_handle(border, muted, top_plate, lag, cx);
+        let split = (split_room && outline.popup > 0.0).then(|| {
+            let middle =
+                (outline.left + outline.width / 2.0, outline.top + outline.panel + outline.gap / 2.0 - self.root_y());
+            split_handle(middle, border, muted, cx)
+        });
         // The side buttons may sit in the panel's box beside a round corner: the window keeps
         // their shapes when it's cut to the panels', and they're drawn over the panel.
         let (open_button, open_shape) = self.open_button(cx).unzip();
@@ -3632,7 +3722,8 @@ impl Render for Launcher {
                             .pr(px(row_pad.1))
                             // While the panel's top slides up to a new line, the row shows only
                             // what's below the deck, the new line still in the deck's shade.
-                            .when(lag > 0.0, |row| row.h(px(INPUT_HEIGHT + self.input_extra - lag)).overflow_hidden())
+                            .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
+                            .when(lag > 0.0 && !split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
                             .children(chip)
                             .child(
                                 div()
@@ -3795,6 +3886,7 @@ impl Render for Launcher {
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
             .children(sides)
+            .children(split)
             .children(corners)
     }
 }
@@ -4265,6 +4357,72 @@ fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> 
 
 /// How wide the grip along each side of the panel is, in DIPs, half outside the panel.
 const SIDE_GRIP: f32 = 6.0;
+
+/// A drag of the split between the input and the popup, in DIPs: where the cursor started, and
+/// the input row's and the popup's heights then.
+#[derive(Clone, Copy, Debug)]
+struct SplitDrag {
+    from: f32,
+    room: f32,
+    popup: f32,
+}
+
+/// The handle on the split between the input and the popup, centred on the gap at `middle`
+/// (in the launcher's box): dragging it gives one the room the other gives up; a double click
+/// fits the input to the prompt again.
+fn split_handle(
+    middle: (f32, f32),
+    color: gpui::Hsla,
+    hover: gpui::Hsla,
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
+    div()
+        .id("split-handle")
+        .group("split-handle")
+        .absolute()
+        .left(px(middle.0 - SPLIT_GRIP_WIDTH / 2.0))
+        .top(px(middle.1 - SPLIT_GRIP_HEIGHT / 2.0))
+        .w(px(SPLIT_GRIP_WIDTH))
+        .h(px(SPLIT_GRIP_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(gpui::CursorStyle::ResizeUpDown)
+        .child(
+            div()
+                .w(px(48.0))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(color)
+                .group_hover("split-handle", move |style| style.bg(hover)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let popup = this.answer_height() - HANDLE_HEIGHT;
+                if event.click_count >= 2 {
+                    this.split_drag = None;
+                    let room = (INPUT_HEIGHT + this.input_extra).max(INPUT_HEIGHT);
+                    let most = (this.split + popup - ANSWER_MIN).max(INPUT_HEIGHT);
+                    let room = room.min(most);
+                    this.answer_size = (popup - (room - this.split)).max(ANSWER_MIN);
+                    this.split = room;
+                    this.cap_input_to_split(cx);
+                    cx.notify();
+                    return;
+                }
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                this.split_drag = Some(SplitDrag { from: spot.cursor, room: this.input_row(), popup });
+                this.follow_drag(window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// The split handle's grip, in DIPs: wide, and taller than the gap so it's easy to catch.
+const SPLIT_GRIP_WIDTH: f32 = 96.0;
+const SPLIT_GRIP_HEIGHT: f32 = 12.0;
 
 /// A drag of one of the panel's sides, in DIPs from the work area's left: where the cursor
 /// started and was last, the panel's width and the window's middle then, and which side.
