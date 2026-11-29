@@ -301,6 +301,29 @@ fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'stati
     .description(description.to_string())
 }
 
+/// A dropdown of numbers for the setting `key`, shown with their labels.
+fn number_choice(
+    title: &str,
+    description: &str,
+    choices: &[(&'static str, &'static str)],
+    get: fn(&Config) -> u64,
+    key: &'static str,
+) -> SettingItem {
+    SettingItem::new(
+        title.to_string(),
+        SettingField::dropdown(
+            options(choices.iter().copied()),
+            move |cx: &App| get(&Store::get(cx).config).to_string().into(),
+            move |value: SharedString, cx: &mut App| {
+                if let Ok(value) = value.parse() {
+                    save(cx, |config| config.set_number(key, value));
+                }
+            },
+        ),
+    )
+    .description(description.to_string())
+}
+
 /// When and how the launcher answers while a question is typed.
 fn as_you_type_items() -> Vec<SettingItem> {
     let mode = SettingItem::new(
@@ -1487,13 +1510,49 @@ impl SettingsWindow {
         );
         let shake = switch(
             "Shake to center",
-            "While dragging, a quick shake left and right puts the launcher back in the middle.",
+            "While dragging either handle, a quick shake left and right puts the launcher back in its place.",
             Config::shake_centers,
             "shakeCenters",
         );
+        let shake_swing = number_choice(
+            "Shake: each swing at least",
+            "How far the mouse goes each way for a swing to count. Wider means a drag that wobbles never counts.",
+            &[("15", "15 px"), ("30", "30 px"), ("50", "50 px"), ("80", "80 px"), ("120", "120 px")],
+            |config| config.shake_rules().swing.round() as u64,
+            "shakeSwing",
+        );
+        let shake_turns = number_choice(
+            "Shake: turns",
+            "How many times the mouse changes direction: 4 is left, right, left, right.",
+            &[("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("6", "6")],
+            |config| config.shake_rules().turns as u64,
+            "shakeTurns",
+        );
+        let shake_time = number_choice(
+            "Shake: within",
+            "How quickly all the turns must come. Shorter means only a really rapid shake counts.",
+            &[
+                ("500", "Half a second"),
+                ("700", "0.7 seconds"),
+                ("900", "0.9 seconds"),
+                ("1300", "1.3 seconds"),
+                ("2000", "2 seconds"),
+            ],
+            |config| config.shake_rules().within,
+            "shakeTime",
+        );
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, labels, show_on, stay]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, push, side, shake]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, push, side]))
+            .group(
+                SettingGroup::new()
+                    .title("Moving the launcher")
+                    .description(
+                        "Drag the handle above the launcher to put it anywhere on its display; it opens there from then \
+                         on. Double-click the handle to put it back.",
+                    )
+                    .items([shake, shake_swing, shake_turns, shake_time]),
+            )
             .group(self.glow_group())
     }
 

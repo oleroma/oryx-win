@@ -211,6 +211,8 @@ pub struct Launcher {
     resize_task: Option<Task<()>>,
     /// How far dragging the handle has lifted the launcher above its place, until it shows again.
     lift: f32,
+    /// A drag of the handle above the panel, which moves the whole launcher.
+    moving: Option<Move>,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
@@ -388,6 +390,7 @@ impl Launcher {
             resizing: None,
             resize_task: None,
             lift: 0.0,
+            moving: None,
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
@@ -447,6 +450,7 @@ impl Launcher {
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
         let (slides, shakes) = (config.side_drag(), config.shake_centers());
+        let was = self.desired_height();
         // On a whole pixel, where the cursor can stay.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
         // on from there either.
@@ -499,6 +503,9 @@ impl Launcher {
         self.max_height = drag.max_height + push.lift;
         self.lift = push.lift;
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
+        if self.page.is_some() {
+            super::page::stretch((self.desired_height() - was) * spot.scale);
+        }
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
         if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
@@ -509,6 +516,65 @@ impl Launcher {
         cx.notify();
     }
 
+    /// Follows a drag of the handle above the panel: the whole launcher, with its answer, goes
+    /// where the mouse takes it on its display, and opens there from then on. A quick shake
+    /// puts it back in its place. The answer's handle then works the same from wherever it is.
+    fn move_launcher(&mut self, mut moving: Move, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor - moving.last.1).abs() < 0.01 && (spot.cursor_x - moving.last.0).abs() < 0.01 {
+            return;
+        }
+        moving.last = (spot.cursor_x, spot.cursor);
+        let config = &Store::get(cx).config;
+        let (left, top) = if moving.home {
+            (spot.middle(), spot.home_top())
+        } else if config.shake_centers() && moving.shake.moved(spot.cursor_x, moving.began.elapsed().as_millis() as u64)
+        {
+            // Back in its place, where it stays until the button is let go.
+            moving.home = true;
+            (spot.middle(), spot.home_top())
+        } else {
+            let panel = reveal::MARGIN_TOP + self.panel_height() + reveal::MARGIN_BOTTOM;
+            (
+                oryx_win::drag::keep_in(
+                    moving.left + spot.cursor_x - moving.from.0,
+                    spot.width,
+                    spot.work_width,
+                    reveal::MARGIN,
+                ),
+                oryx_win::drag::between(
+                    moving.top + spot.cursor - moving.from.1,
+                    panel,
+                    spot.work_height,
+                    reveal::MARGIN_TOP,
+                    0.0,
+                ),
+            )
+        };
+        self.moving = Some(moving);
+        // Where it is now is its place: nothing is lifted, and the answer has the room below it.
+        self.lift = 0.0;
+        let was = self.desired_height();
+        self.max_height = reveal::max_height_for(top, spot.work_height);
+        if self.page.is_some() {
+            super::page::stretch((self.desired_height() - was) * spot.scale);
+        }
+        reveal::set_spot(self.hwnd(), left, top, self.desired_height());
+        cx.notify();
+    }
+
+    /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
+    fn end_move(&mut self, cx: &mut Context<Self>) {
+        if self.moving.take().is_some()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            Store::update_config(cx, |config| {
+                config.set_side_shift(spot.left - spot.middle());
+                config.set_top_shift(spot.top - spot.home_top());
+            });
+        }
+    }
+
     /// Follows the mouse while the handle is held, by asking Windows where the cursor is and
     /// whether the button is still down. The window's own mouse events stop when the cursor
     /// outruns the window or crosses a page in the popup, which left the drag stuck.
@@ -517,12 +583,18 @@ impl Launcher {
             loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
                 let dragging = this.update_in(cx, |this, window, cx| {
-                    let Some(drag) = this.resizing else { return false };
                     if !reveal::main_button_down() || !this.visible() {
                         this.end_resize(cx);
+                        this.end_move(cx);
                         return false;
                     }
-                    this.drag_answer(drag, window, cx);
+                    if let Some(moving) = this.moving {
+                        this.move_launcher(moving, cx);
+                    } else if let Some(drag) = this.resizing {
+                        this.drag_answer(drag, window, cx);
+                    } else {
+                        return false;
+                    }
                     true
                 });
                 if !matches!(dragging, Ok(true)) {
@@ -1948,6 +2020,7 @@ impl Launcher {
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         self.max_height = shown.max_height;
         self.lift = 0.0;
+        self.moving = None;
         if self.resizing.take().is_some() {
             hold::stop();
         }
@@ -2466,6 +2539,8 @@ impl Render for Launcher {
                 }),
             )
             .children(answer_after_text)
+            .child(move_handle(theme.border, theme.muted_foreground, cx))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2596,7 +2671,10 @@ impl Render for Launcher {
                                     from_x: spot.cursor_x,
                                     left: spot.left,
                                     last_x: spot.cursor_x,
-                                    shake: oryx_win::drag::Shake::from(spot.cursor_x),
+                                    shake: oryx_win::drag::Shake::from(
+                                        spot.cursor_x,
+                                        Store::get(cx).config.shake_rules(),
+                                    ),
                                     centered: false,
                                     began: std::time::Instant::now(),
                                 };
@@ -2888,6 +2966,74 @@ fn render_image(icon: IconPixels) -> Arc<RenderImage> {
 /// The exchange rates when currency conversion is on and they have been fetched.
 fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::Rates>> {
     if config.currency_conversion() { rates::current() } else { None }
+}
+
+/// The handle above the panel, in the see-through room over it: dragging it moves the whole
+/// launcher, and a double click puts it back in its place.
+fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+    div()
+        .id("move-handle")
+        .group("move-handle")
+        .absolute()
+        .top_0()
+        .left(px(reveal::MARGIN))
+        .right(px(reveal::MARGIN))
+        .h(px(reveal::MARGIN_TOP))
+        .flex()
+        .justify_center()
+        .items_center()
+        .cursor(gpui::CursorStyle::OpenHand)
+        .child(
+            div().w(px(48.0)).h(px(4.0)).rounded(px(2.0)).bg(color).group_hover("move-handle", |style| style.bg(hover)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                if event.click_count >= 2 {
+                    this.moving = None;
+                    this.lift = 0.0;
+                    Store::update_config(cx, |config| {
+                        config.set_side_shift(0.0);
+                        config.set_top_shift(0.0);
+                    });
+                    let top = spot.home_top();
+                    this.max_height = reveal::max_height_for(top, spot.work_height);
+                    reveal::set_spot(this.hwnd(), spot.middle(), top, this.desired_height());
+                    cx.notify();
+                    return;
+                }
+                if this.resizing.take().is_some() {
+                    hold::stop();
+                }
+                this.moving = Some(Move {
+                    from: (spot.cursor_x, spot.cursor),
+                    left: spot.left,
+                    top: spot.top,
+                    last: (spot.cursor_x, spot.cursor),
+                    shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
+                    home: false,
+                    began: std::time::Instant::now(),
+                });
+                this.follow_drag(window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
+/// cursor and the window started, and where the cursor was last.
+#[derive(Clone, Copy, Debug)]
+struct Move {
+    from: (f32, f32),
+    left: f32,
+    top: f32,
+    last: (f32, f32),
+    shake: oryx_win::drag::Shake,
+    /// Shaken back to its place, where it stays for the rest of the drag.
+    home: bool,
+    began: std::time::Instant,
 }
 
 /// How far the mouse moves sideways in a drag of the handle before the launcher follows, in

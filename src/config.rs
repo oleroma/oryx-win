@@ -117,16 +117,46 @@ impl Config {
         self.root.get("shakeCenters").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// What counts as the shake that puts the launcher back in the middle: how far each swing
+    /// goes ("shakeSwing", DIPs), how many turns ("shakeTurns") within how long ("shakeTime", ms).
+    pub fn shake_rules(&self) -> crate::drag::Rules {
+        let base = crate::drag::Rules::default();
+        let number = |key: &str| self.root.get(key).and_then(Value::as_u64);
+        crate::drag::Rules {
+            swing: number("shakeSwing").map_or(base.swing, |swing| swing.clamp(10, 300) as f32),
+            turns: number("shakeTurns")
+                .map_or(base.turns, |turns| turns.clamp(2, crate::drag::MAX_TURNS as u64) as usize),
+            within: number("shakeTime").map_or(base.within, |time| time.clamp(200, 5000)),
+        }
+    }
+
     /// How far the launcher was dragged sideways from the middle of its display, in DIPs.
     pub fn side_shift(&self) -> f32 {
-        self.root.get("sideShift").and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
+        self.shift("sideShift")
+    }
+
+    /// How far the launcher was dragged down from its place, in DIPs; up is less than 0.
+    pub fn top_shift(&self) -> f32 {
+        self.shift("topShift")
+    }
+
+    fn shift(&self, key: &str) -> f32 {
+        self.root.get(key).and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
     }
 
     pub fn set_side_shift(&mut self, shift: f32) {
+        self.set_shift("sideShift", shift);
+    }
+
+    pub fn set_top_shift(&mut self, shift: f32) {
+        self.set_shift("topShift", shift);
+    }
+
+    fn set_shift(&mut self, key: &str, shift: f32) {
         if shift.abs() < 0.5 {
-            self.root.remove("sideShift");
+            self.root.remove(key);
         } else {
-            self.root.insert("sideShift".into(), Value::from(i64::from(shift.round() as i32)));
+            self.root.insert(key.into(), Value::from(i64::from(shift.round() as i32)));
         }
     }
 

@@ -180,7 +180,8 @@ pub fn run() {
                                 let config = &Store::get(cx).config;
                                 let at = reveal::Place {
                                     on: reveal::Screen::named(config.show_on()),
-                                    shift: if config.side_drag() { config.side_shift() } else { 0.0 },
+                                    shift: config.side_shift(),
+                                    drop: config.top_shift(),
                                 };
                                 (launcher.read(cx).desired_height(), at)
                             });

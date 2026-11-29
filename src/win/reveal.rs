@@ -165,11 +165,19 @@ impl Screen {
     }
 }
 
-/// Where the launcher opens: on which display, and how far sideways from its middle, in DIPs.
+/// Where the launcher opens: on which display, and how far sideways from its middle and down
+/// from its place, in DIPs.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub on: Screen,
     pub shift: f32,
+    pub drop: f32,
+}
+
+/// The tallest the window may be with its top `top` DIPs down a work area `work_height` tall:
+/// a share of the work area, and no further than its bottom.
+pub fn max_height_for(top: f32, work_height: f32) -> f32 {
+    (work_height * MAX_HEIGHT).min(work_height - top).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
 }
 
 fn monitor_at_cursor() -> Option<HMONITOR> {
@@ -204,17 +212,9 @@ fn monitor_for(on: Screen) -> Option<(RECT, f32, u32)> {
     }
 }
 
-/// The height limit on the window's current monitor, in DIPs.
-fn current_max_height(hwnd: HWND) -> f32 {
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return 600.0;
-        }
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        (info.rcWork.bottom - info.rcWork.top) as f32 * MAX_HEIGHT / scale
-    }
+/// The height limit for the window where it is now, in DIPs.
+pub fn current_max_height(hwnd: HWND) -> f32 {
+    spot(hwnd).map_or(600.0, |spot| max_height_for(spot.top, spot.work_height))
 }
 
 /// Whether the cursor is on another monitor than the window.
@@ -249,6 +249,11 @@ impl Spot {
     /// The window's left when it's in the middle of its display.
     pub fn middle(&self) -> f32 {
         (self.work_width - self.width) / 2.0
+    }
+
+    /// The window's top in its own place on its display.
+    pub fn home_top(&self) -> f32 {
+        self.work_height * TOP - MARGIN_TOP
     }
 }
 
@@ -340,14 +345,18 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     };
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
-    let max_height = work_h * MAX_HEIGHT / scale;
     let w = ((WIDTH + MARGIN * 2.0) * scale).round().min(work_w) as i32;
+    // Its place, or as far down or up from it as it was dragged, as far as this display has
+    // room for the panel.
+    let home = work_h / scale * TOP - MARGIN_TOP;
+    let top = oryx_win::drag::between(home + at.drop, height, work_h / scale, MARGIN_TOP, 0.0);
+    let max_height = max_height_for(top, work_h / scale);
     let h = (height.min(max_height) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
     let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, MARGIN);
     let x = work.left + (left * scale).round() as i32;
-    let y = work.top + (work_h * TOP - MARGIN_TOP * scale).round() as i32;
+    let y = work.top + (top * scale).round() as i32;
     unsafe {
         // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
         // the second call then sets the exact size.
