@@ -19,7 +19,7 @@ use gpui::{
     canvas, div, point, px,
 };
 use oryx_win::raster::{self, Picture, Rgba};
-use oryx_win::shape::{Point, band, outline_corners, points};
+use oryx_win::shape::{Point, outline_corners, points};
 
 /// How many points each curve of a shape is drawn with: on the largest corners, under a
 /// hundredth of a pixel off the true curve.
@@ -264,39 +264,34 @@ pub struct Cut {
     pub height: f32,
 }
 
-/// The polygon of a `width` by `cut.height` shape with corners `radii`, cut to the band the
-/// part `part_height` tall takes, with the part's top at 0.
-fn cut_polygon(width: f32, part_height: f32, cut: Cut, radii: [f32; 4], smoothing: f32) -> Vec<Point> {
+/// The whole `width` by `cut.height` shape with corners `radii`, from the part's top left: it
+/// runs on past the part's top and bottom where the part was cut from more of it, so the part
+/// shows just its own stretch, with no edge along the cut. The parts of one shape draw as one.
+fn cut_polygon(width: f32, cut: Cut, radii: [f32; 4], smoothing: f32) -> Vec<Point> {
     if width <= 0.0 || cut.height <= 0.0 {
         return Vec::new();
     }
     let (start, segments) = outline_corners(width, cut.height, radii, smoothing);
-    let polygon: Vec<Point> =
-        points(start, &segments, PER_CURVE).into_iter().map(|(x, y)| (x, y - cut.top)).collect();
-    let cut_above = cut.top > 0.5;
-    let cut_below = cut.top + part_height < cut.height - 0.5;
-    band(&polygon, if cut_above { 0.0 } else { f32::MIN }, if cut_below { part_height } else { f32::MAX })
+    points(start, &segments, PER_CURVE).into_iter().map(|(x, y)| (x, y - cut.top)).collect()
 }
 
-/// A part of a panel cut from a taller shape (see `Cut`), filling its parent: filled, with its
-/// border round it and along the cut.
+/// A part of a panel cut from a taller shape (see `Cut`), filling its parent: filled, with the
+/// shape's border round it, and none along the cut, so the parts read as one.
 pub fn part(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla, cut: Cut) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
-        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let shape = cut_polygon(width, height, cut, radii, smoothing);
+        let shape = cut_polygon(f32::from(bounds.size.width), cut, radii, smoothing);
         paint_panel(window, cx, bounds, &shape, fill, Some(border));
     })
 }
 
 /// The shade inside a part's edge, over what's in it: darkest at the edge, fading out over
-/// `depth` DIPs as light falling off does, along the cut too. `strength` 0 draws none.
+/// `depth` DIPs as light falling off does; none along the cut. `strength` 0 draws none.
 pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f32, color: Hsla) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if strength <= 0.0 || depth <= 0.0 || color.a <= 0.0 {
             return;
         }
-        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let shape = cut_polygon(width, height, cut, radii, smoothing);
+        let shape = cut_polygon(f32::from(bounds.size.width), cut, radii, smoothing);
         if shape.len() < 3 {
             return;
         }
@@ -502,10 +497,10 @@ mod tests {
     }
 
     #[test]
-    fn cut_parts_end_straight_at_the_cut() {
+    fn cut_parts_run_on_past_the_cut() {
         let cut = Cut { top: 40.0, height: 100.0 };
-        let part = cut_polygon(200.0, 30.0, cut, [20.0; 4], 0.6);
-        assert!(part.iter().all(|&(_, y)| (-1e-3..=30.0 + 1e-3).contains(&y)));
-        assert_eq!(oryx_win::shape::span_at(&part, 15.0), Some((0.0, 200.0)));
+        let part = cut_polygon(200.0, cut, [20.0; 4], 0.6);
+        let (top, bottom) = part.iter().fold((f32::MAX, f32::MIN), |(t, b), p| (t.min(p.1), b.max(p.1)));
+        assert!((top + 40.0).abs() < 1e-3 && (bottom - 60.0).abs() < 1e-3, "{top} {bottom}");
     }
 }

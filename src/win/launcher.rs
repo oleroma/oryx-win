@@ -3575,9 +3575,8 @@ impl Render for Launcher {
         // page, which GPUI can't draw on, the page draws the same light itself.
         // Where the answer sits right under the panel, the two meet square.
         let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
-        let config = &Store::get(cx).config;
-        let square_popup = config.square_joins() || reveal::popup_gap() < 0.0;
-        let popup_joins = answer_below && square_popup;
+        // The popup is one shape with the panel, so they always meet square.
+        let popup_joins = answer_below;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
         // A narrow popup asks sites for their phone pages, if set to.
@@ -3983,8 +3982,9 @@ impl Render for Launcher {
                     .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
                     // The chosen item's tab with the input under it: one frame, the popup's
                     // colour, standing out of the deck's strip.
+                    // It runs on into the popup, so no edge is drawn where the two meet.
                     .child(super::shape::polygon_part(
-                        oryx_win::shape::band(&frame, 0.0, outline.panel),
+                        frame.clone(),
                         theme.background,
                         theme.border,
                     ))

@@ -1799,13 +1799,10 @@ impl SettingsWindow {
         items.push(own("Handles' gap", "Room between the panels and the handles' plates.", "handleGap", |config| {
             own_gap(config, "handleGap")
         }));
-        items.push(own("Popup's gap", "Room between the launcher and the popup under it.", "popupGap", |config| {
-            own_gap(config, "popupGap")
-        }));
         items.push(switch(
             "Square corners where parts meet",
-            "With room between them, the panel's corner next to a side button, and the corners where the launcher \
-             and the popup face each other, are square. Joined parts always meet square.",
+            "With room between them, the panel's corner next to a side button is square. Joined parts always \
+             meet square.",
             Config::square_joins,
             "squareJoins",
         ));

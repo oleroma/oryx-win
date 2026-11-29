@@ -202,7 +202,7 @@ impl Config {
         self.root.get("gap").and_then(Value::as_u64).map_or(6, |gap| gap.min(GAP_MAX)) as f32
     }
 
-    /// The room for one kind of part (`key` "buttonGap", "handleGap" or "popupGap"), or the
+    /// The room for one kind of part (`key` "buttonGap" or "handleGap"), or the
     /// common gap when it has none of its own.
     pub fn gap_for(&self, key: &str) -> f32 {
         self.root
