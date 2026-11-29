@@ -213,6 +213,8 @@ pub struct Launcher {
     lift: f32,
     /// A drag of the handle above the panel, which moves the whole launcher.
     moving: Option<Move>,
+    /// A drag of one of the panel's sides, which widens or narrows it about its middle.
+    widening: Option<Widen>,
     /// The wheel's movement counted out into item steps.
     wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
@@ -393,6 +395,7 @@ impl Launcher {
             resize_task: None,
             lift: 0.0,
             moving: None,
+            widening: None,
             wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
@@ -566,6 +569,36 @@ impl Launcher {
         cx.notify();
     }
 
+    /// Follows a drag of one of the panel's sides: the other side moves as much the other way,
+    /// so the launcher widens or narrows about its middle.
+    fn widen(&mut self, mut widen: Widen, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor_x - widen.last).abs() < 0.01 {
+            return;
+        }
+        widen.last = spot.cursor_x;
+        self.widening = Some(widen);
+        let most = (spot.work_width - reveal::MARGIN * 2.0).max(reveal::WIDTH_MIN);
+        let panel = (widen.width + 2.0 * widen.side * (spot.cursor_x - widen.from)).clamp(reveal::WIDTH_MIN, most);
+        let width = panel + reveal::MARGIN * 2.0;
+        let left = oryx_win::drag::keep_in(widen.middle - width / 2.0, width, spot.work_width, reveal::MARGIN);
+        reveal::set_left_and_width(self.hwnd(), left, width);
+        cx.notify();
+    }
+
+    /// Ends a drag of a side, keeping the width for the next time it opens.
+    fn end_widen(&mut self, cx: &mut Context<Self>) {
+        if self.widening.take().is_some()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            let width = (spot.width - reveal::MARGIN * 2.0).round().max(reveal::WIDTH_MIN) as u64;
+            Store::update_config(cx, |config| {
+                config.set_number("panelWidth", width);
+                config.set_side_shift(spot.left - spot.middle());
+            });
+        }
+    }
+
     /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
     fn end_move(&mut self, cx: &mut Context<Self>) {
         if self.moving.take().is_some()
@@ -589,9 +622,12 @@ impl Launcher {
                     if !reveal::main_button_down() || !this.visible() {
                         this.end_resize(cx);
                         this.end_move(cx);
+                        this.end_widen(cx);
                         return false;
                     }
-                    if let Some(moving) = this.moving {
+                    if let Some(widen) = this.widening {
+                        this.widen(widen, cx);
+                    } else if let Some(moving) = this.moving {
                         this.move_launcher(moving, cx);
                     } else if let Some(drag) = this.resizing {
                         this.drag_answer(drag, window, cx);
@@ -2098,6 +2134,7 @@ impl Launcher {
         self.max_height = shown.max_height;
         self.lift = 0.0;
         self.moving = None;
+        self.widening = None;
         if self.resizing.take().is_some() {
             hold::stop();
         }
@@ -2529,6 +2566,7 @@ impl Render for Launcher {
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let move_handle = move_handle(border, muted, cx);
         let open_button = self.open_button(cx);
+        let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
         let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
@@ -2657,6 +2695,7 @@ impl Render for Launcher {
             .children(answer_after_text)
             .child(move_handle)
             .children(open_button)
+            .children(sides)
             .children(esc_button)
             .relative()
             .size_full()
@@ -3147,6 +3186,68 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
             }),
         )
         .into_any_element()
+}
+
+/// A strip along one of the panel's sides, `side` -1 for the left and 1 for the right:
+/// dragging it widens or narrows the launcher about its middle; a double click puts the width
+/// back.
+fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+    let strip = div()
+        .id(if side < 0.0 { "side-left" } else { "side-right" })
+        .absolute()
+        .top(px(reveal::MARGIN_TOP))
+        .h(px(panel_height))
+        .w(px(SIDE_GRIP))
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                if event.click_count >= 2 {
+                    this.widening = None;
+                    Store::update_config(cx, |config| config.set_number("panelWidth", reveal::WIDTH as u64));
+                    let width = reveal::WIDTH + reveal::MARGIN * 2.0;
+                    let left = oryx_win::drag::keep_in(
+                        spot.left + spot.width / 2.0 - width / 2.0,
+                        width,
+                        spot.work_width,
+                        reveal::MARGIN,
+                    );
+                    reveal::set_left_and_width(this.hwnd(), left, width);
+                    cx.notify();
+                    return;
+                }
+                this.widening = Some(Widen {
+                    from: spot.cursor_x,
+                    last: spot.cursor_x,
+                    width: spot.width - reveal::MARGIN * 2.0,
+                    middle: spot.left + spot.width / 2.0,
+                    side,
+                });
+                this.follow_drag(window, cx);
+            }),
+        );
+    let strip = if side < 0.0 {
+        strip.left(px(reveal::MARGIN - SIDE_GRIP / 2.0))
+    } else {
+        strip.right(px(reveal::MARGIN - SIDE_GRIP / 2.0))
+    };
+    strip.into_any_element()
+}
+
+/// How wide the grip along each side of the panel is, in DIPs, half outside the panel.
+const SIDE_GRIP: f32 = 6.0;
+
+/// A drag of one of the panel's sides, in DIPs from the work area's left: where the cursor
+/// started and was last, the panel's width and the window's middle then, and which side.
+#[derive(Clone, Copy, Debug)]
+struct Widen {
+    from: f32,
+    last: f32,
+    width: f32,
+    middle: f32,
+    side: f32,
 }
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the

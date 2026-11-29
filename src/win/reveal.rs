@@ -25,6 +25,8 @@ use windows::core::BOOL;
 
 /// The panel's width in DIPs, and how far down the work area the window's top sits.
 pub const WIDTH: f32 = 680.0;
+/// The narrowest the panel may be dragged, in DIPs.
+pub const WIDTH_MIN: f32 = 420.0;
 /// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
 /// below. The window is that much bigger than the panel.
 pub const MARGIN: f32 = 32.0;
@@ -172,6 +174,8 @@ pub struct Place {
     pub on: Screen,
     pub shift: f32,
     pub drop: f32,
+    /// The panel's width, in DIPs.
+    pub width: f32,
 }
 
 /// The tallest the window may be with its top `top` DIPs down a work area `work_height` tall:
@@ -329,6 +333,31 @@ pub fn spot(hwnd: HWND) -> Option<Spot> {
     }
 }
 
+/// Moves the window's left to `left` DIPs from its work area's left and makes it `width` DIPs
+/// wide, keeping its top and height.
+pub fn set_left_and_width(hwnd: HWND, left: f32, width: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let x = info.rcWork.left + (left * scale).round() as i32;
+        let w = (width * scale).round() as i32;
+        _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            window.top,
+            w,
+            window.bottom - window.top,
+            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
+    }
+}
+
 /// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
 /// `height` DIPs tall, in one step, so its bottom doesn't jump.
 pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
@@ -364,7 +393,7 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     };
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
-    let w = ((WIDTH + MARGIN * 2.0) * scale).round().min(work_w) as i32;
+    let w = ((at.width.max(WIDTH_MIN) + MARGIN * 2.0) * scale).round().min(work_w) as i32;
     // Its place, or as far down or up from it as it was dragged, as far as this display has
     // room for the panel.
     let home = work_h / scale * TOP - MARGIN_TOP;

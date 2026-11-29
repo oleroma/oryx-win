@@ -123,6 +123,11 @@ impl Config {
         self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
+    pub fn panel_width(&self) -> f32 {
+        self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32
+    }
+
     /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
     /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
     pub fn corner_smoothing(&self) -> f32 {

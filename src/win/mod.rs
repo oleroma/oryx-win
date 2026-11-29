@@ -183,6 +183,7 @@ pub fn run() {
                                     on: reveal::Screen::named(config.show_on()),
                                     shift: config.side_shift(),
                                     drop: config.top_shift(),
+                                    width: config.panel_width(),
                                 };
                                 (launcher.read(cx).desired_height(), at)
                             });
