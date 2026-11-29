@@ -46,13 +46,6 @@ pub struct Look {
     pub border: Option<Hsla>,
 }
 
-impl Look {
-    /// A circle, or a pill, for these colours.
-    pub fn round(smoothing: f32, fill: Hsla, hover: Hsla, border: Option<Hsla>) -> Self {
-        Self { radii: [f32::MAX; 4], smoothing, fill, hover, border }
-    }
-}
-
 /// The shape painted to fill its parent, with its border.
 fn backdrop(look: Look, fill: Hsla) -> impl IntoElement {
     canvas(

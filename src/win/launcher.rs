@@ -567,15 +567,20 @@ impl Launcher {
                 reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone),
             )
         };
-        self.moving = Some(moving);
-        // The bottom staying put: the popup gets as much shorter or longer as the top moved.
-        if let Some(answer) = moving.answer {
-            self.answer_size = (answer + moving.top - top).max(ANSWER_MIN);
-        }
         // Where it is now is its place: nothing is lifted, and the answer has the room below it.
         self.lift = 0.0;
         let was = self.desired_height();
         self.max_height = reveal::max_height_for(top, spot.work_height, zone);
+        // Squeezed at the bottom margin, the popup keeps the shorter length when moving sets it,
+        // so moving back up moves it as it is.
+        if let Some(answer) = moving.answer {
+            let shown = self.answer_height() - HANDLE_HEIGHT;
+            if shown < answer - 0.5 {
+                self.answer_size = shown.max(ANSWER_MIN);
+                moving.answer = Some(self.answer_size);
+            }
+        }
+        self.moving = Some(moving);
         if self.page.is_some() {
             super::page::stretch((self.desired_height() - was) * spot.scale);
         }
@@ -798,27 +803,32 @@ impl Launcher {
         if deck_rows > 0 { deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0 } else { 0.0 }
     }
 
-    /// The round button outside the input row's end, while a page or an answer shows: it opens
-    /// the page in the browser, as Return does, or the answer in the answer window.
+    /// The button outside the input row's end, while a page or an answer shows: the esc button
+    /// mirrored, a half pill round on the right. It opens the page in the browser, as Return
+    /// does, or the answer in the answer window.
     fn open_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let config = &Store::get(cx).config;
         let page = self.page.is_some();
         if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
             return None;
         }
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
+        let height = INPUT_HEIGHT + self.input_extra;
+        let round = height / 2.0;
         let theme = cx.theme();
-        let look = super::shape::Look::round(
-            config.corner_smoothing(),
-            theme.background,
-            theme.secondary_hover,
-            Some(theme.border),
-        );
+        let look = super::shape::Look {
+            radii: [0.0, round, round, 0.0],
+            smoothing: config.corner_smoothing(),
+            fill: theme.background,
+            hover: theme.secondary_hover,
+            border: Some(theme.border),
+        };
         let (icon, tip) = if page {
             (IconName::ExternalLink, "Open in the browser")
         } else {
             (IconName::Maximize, "Open in the answer window")
         };
-        let button = super::shape::button("open-button", OPEN_BUTTON, OPEN_BUTTON, look)
+        let button = super::shape::button("open-button", stick, height, look)
             .cursor_pointer()
             .child(Icon::new(icon).small().text_color(theme.muted_foreground))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
@@ -833,8 +843,8 @@ impl Launcher {
         Some(
             div()
                 .absolute()
-                .right(px((reveal::margin() - OPEN_BUTTON) / 2.0))
-                .top(px(reveal::MARGIN_TOP + self.deck_height() + (INPUT_HEIGHT - OPEN_BUTTON) / 2.0))
+                .right(px(reveal::margin() - reveal::STICK_GAP - stick))
+                .top(px(reveal::MARGIN_TOP + self.deck_height()))
                 .child(button)
                 .into_any_element(),
         )
@@ -3328,7 +3338,7 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                     shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
                     home: false,
                     began: std::time::Instant::now(),
-                    answer: (Store::get(cx).config.move_keeps_bottom() && this.answer_height() > 0.0)
+                    answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
                 this.follow_drag(window, cx);
@@ -3411,8 +3421,8 @@ struct Move {
     /// Shaken back to its place, where it stays for the rest of the drag.
     home: bool,
     began: std::time::Instant,
-    /// The popup's length when the move began, while one shows and the bottom is to stay put
-    /// (Settings → Look): moving down shortens it, moving up lengthens it.
+    /// The popup's length, while one shows and moving sets it (Settings → Look): it only gets
+    /// shorter, as the bottom margin squeezes it.
     answer: Option<f32>,
 }
 
@@ -3459,7 +3469,6 @@ const INPUT_LINES: usize = 8;
 const INPUT_PAD: f32 = 4.0;
 
 /// The round open button's size, in DIPs: it fits in the see-through room beside the panel.
-const OPEN_BUTTON: f32 = 26.0;
 
 /// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
 /// DIPs, so a drag meant up or down doesn't nudge it.

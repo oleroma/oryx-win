@@ -1518,9 +1518,9 @@ impl SettingsWindow {
             "cornerSmoothing",
         );
         let esc_stick = number_choice(
-            "Esc button sticks out",
-            "Staying open until Esc, the esc button sits beside the input row as a half pill; this is how far it reaches \
-             out from the launcher's side.",
+            "Side buttons stick out",
+            "The esc button (staying open until Esc) and the open button sit beside the input row as half pills; this \
+             is how far they reach out from the launcher's sides.",
             &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
             |config| config.esc_stick_out() as u64,
             "escStickOut",
@@ -1548,12 +1548,12 @@ impl SettingsWindow {
             "sideDrag",
         );
         let keep_bottom = switch(
-            "Moving keeps the popup's bottom",
-            "On: dragging the handle above the launcher leaves the popup's bottom where it is, so moving down shortens \
-             the popup and moving up lengthens it, and that length is kept. Off: the popup keeps its length and moves \
-             along, shortening only at the bottom margin.",
-            Config::move_keeps_bottom,
-            "moveKeepsBottom",
+            "Moving sets the popup's length",
+            "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens \
+             the popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup \
+             grows back to the length its own handle set.",
+            Config::move_sets_height,
+            "moveSetsHeight",
         );
         let shake = switch(
             "Shake to center",
