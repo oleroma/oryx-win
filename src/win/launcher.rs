@@ -62,6 +62,10 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
+/// How much dimmer each pill is, a pill further from the chosen tab, and the dimmest they get.
+const PILL_FADE_STEP: f32 = 0.18;
+const PILL_FADE_LEAST: f32 = 0.3;
+
 /// The deepest the chosen tab's shadow on its neighbours reaches, in DIPs.
 const TAB_SHADOW_MAX: f32 = 12.0;
 /// How round the bends are where the chosen item's tab meets the input, in DIPs.
@@ -122,11 +126,6 @@ impl Outline {
             .filter(|&(_, y)| y < 0.01)
             .map(|(x, _)| x)
             .fold(self.width / 2.0, f32::min)
-    }
-
-    /// How far inside the whole shape a point of the panel is, negative outside.
-    fn depth(self, at: (f32, f32)) -> f32 {
-        oryx_win::shape::depth_inside(self.width, self.height(), self.round(), at)
     }
 }
 
@@ -3399,10 +3398,16 @@ impl Launcher {
         let labels = look.labels;
         let pad = look.pad;
         let outline = self.outline;
-        // Items the corners' curve comes near go into the shade along the edge, and out of
-        // sight once they'd reach past it.
-        let fade_over = Store::get(cx).config.edge_shadow_depth().max(4.0);
-        let reach = look.tile / 2.0 + look.room / 2.0;
+        // Pills further from the chosen tab fade, so the eye stays on it; at the panel's edge
+        // they go on under the frame, into the shade along it, which is drawn over them.
+        let tab_x = self
+            .deck_rows()
+            .iter()
+            .any(|row| row.iter().any(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id)))
+            .then(|| {
+                let first = 1.0 + pad + look.cell_width() / 2.0;
+                outline.attach().clamp(first, (outline.width - first).max(first))
+            });
         self.tab_at.set(None);
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
@@ -3442,11 +3447,10 @@ impl Launcher {
                     let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                     self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
                 }
-                let shown = if outline.width > 0.0 {
-                    ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                let shown = tab_x.map_or(1.0, |tab_x| {
+                    let away = ((centre.0 - tab_x).abs() / look.cell_width()).round().max(1.0) - 1.0;
+                    (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
+                });
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
@@ -3624,8 +3628,18 @@ impl Render for Launcher {
         let shade = {
             let config = &Store::get(cx).config;
             let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
+            let border = cx.theme().border;
+            // The border is drawn again over what's in the panel, so pills going on past the
+            // edge go under it.
             move |cut: super::shape::Cut| {
-                super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black())
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black()))
+                    .child(super::shape::part(shape_radii, smoothing, gpui::transparent_black(), border, cut))
+                    .into_any_element()
             }
         };
         // The chosen item's tab and the input and popup under it, as one frame: drawn over the

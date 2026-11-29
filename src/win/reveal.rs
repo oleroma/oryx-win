@@ -648,7 +648,9 @@ fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
 /// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
 /// DIPs in the window), even where they're in a part's box.
 /// How far outside the panels' drawn edge the window's cut runs, in DIPs.
-const EDGE_ROOM: f32 = 1.5;
+// One DIP: past half a pixel out, nothing of the edge's smoothing is drawn, and what goes on
+// under the edge (the deck's pills) shows past it no further.
+const EDGE_ROOM: f32 = 1.0;
 
 /// Only the launcher's own box, `span` (its top and bottom in DIPs in the window), is kept: the
 /// window around it lets the mouse through to what's under it.
