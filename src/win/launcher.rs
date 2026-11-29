@@ -167,6 +167,13 @@ impl DeckLook {
     fn cell_height(self) -> f32 {
         self.tile + self.room * 2.0
     }
+
+    /// A pill's and the tab's corner radius: the icon tile's, as far out as the pill's edge is
+    /// from the tile, so the tile's corner and the pill's share one centre.
+    fn pill_round(self) -> f32 {
+        let inset = self.room - PILL_GAP / 2.0;
+        (self.tile * self.round + inset).min(self.cell_height() / 2.0 - PILL_GAP / 2.0)
+    }
 }
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
@@ -1023,7 +1030,7 @@ impl Launcher {
         let body = oryx_win::shape::band(&shape, body_top, h);
         match self.tab_at.get() {
             Some(tab) => {
-                let round = self.deck_look.cell_height() / 2.0 - PILL_GAP / 2.0;
+                let round = self.deck_look.pill_round();
                 oryx_win::shape::with_tab(&body, body_top, tab, round, TAB_FILLET)
             }
             None => body,
@@ -3432,7 +3439,7 @@ impl Launcher {
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
                 let pill = super::shape::fill(
-                    [look.cell_height() / 2.0 - PILL_GAP / 2.0; 4],
+                    [look.pill_round(); 4],
                     look.smoothing,
                     if chosen { gpui::transparent_black() } else { theme.secondary },
                 );
@@ -3455,7 +3462,7 @@ impl Launcher {
                             .px(px(look.room - PILL_GAP / 2.0))
                             .child(pill)
                             .when(chosen && self.pinned, |this| {
-                                this.border_2().border_color(theme.ring).rounded(px(look.cell_height() / 2.0))
+                                this.border_2().border_color(theme.ring).rounded(px(look.pill_round()))
                             })
                             .child(self.item_icon(item, look.tile, cx))
                             .when(labels, |this| {
