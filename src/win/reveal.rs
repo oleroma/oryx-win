@@ -465,6 +465,7 @@ pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
         if (x, y, h) == (window.left, window.top, window.bottom - window.top) {
             return;
         }
+        shift_clip(hwnd, window.left - x, window.top - y);
         _ = SetWindowPos(
             hwnd,
             None,
@@ -478,12 +479,18 @@ pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
     }
 }
 
-/// Places the window on its display, `height` DIPs tall, and shows it without activating it.
-/// Returns the height limit for that display, in DIPs.
-pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
+/// Places the window on its display and shows it without activating it: from as high as the
+/// launcher may ever rise, the push zone's line near the screen's top, down to as low as it may
+/// reach, so the launcher grows and shrinks inside it, only drawn, and the window never moves
+/// or resizes under it while it's open: each time it did, Windows showed the last frame where
+/// the window went for a moment, and the whole launcher blipped. The window's cut keeps the
+/// room around the launcher see-through and lets the mouse through it.
+/// Returns the launcher's height limit for that display, in DIPs, and where the window's top
+/// and the launcher's are.
+pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> (f32, Option<(f32, f32)>) {
     let Some((work, scale, dpi)) = monitor_for(at.on) else {
         unsafe { _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA) };
-        return 600.0;
+        return (600.0, None);
     };
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
@@ -494,12 +501,13 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     let zone = work_h / scale * at.zone;
     let top = keep_top(home + at.drop, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone);
     let max_height = max_height_for(top, work_h / scale, zone);
-    let h = (height.min(max_height) * scale).round() as i32;
+    let highest = keep_top(f32::MIN / 4.0, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone).min(top);
+    let h = (max_height_for(highest, work_h / scale, zone) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
     let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, margin());
     let x = work.left + (left * scale).round() as i32;
-    let y = work.top + (top * scale).round() as i32;
+    let y = work.top + (highest * scale).round() as i32;
     unsafe {
         // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
         // the second call then sets the exact size.
@@ -508,7 +516,9 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
         }
         _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     }
-    max_height
+    // Where it lands in whole pixels.
+    let highest = (highest * scale).round() / scale;
+    (max_height, Some((highest, top)))
 }
 
 /// Brings the window to the front with keyboard focus. Windows may refuse, so this checks, tries
@@ -567,20 +577,23 @@ pub struct Shown {
     pub in_front: bool,
     /// The tallest the window may be on its monitor, in DIPs.
     pub max_height: f32,
+    /// Shown from hidden: the window's top and the launcher's in it, in DIPs from the work
+    /// area's top.
+    pub frame: Option<(f32, f32)>,
 }
 
 /// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
 /// update, because Windows delivers the resulting messages to GPUI's window synchronously.
 pub fn begin_show(hwnd: HWND, height: f32, at: Place, heard: Instant, by: &'static str) -> Shown {
     let cloaked = !is_visible(hwnd);
-    let max_height = if cloaked {
+    let (max_height, frame) = if cloaked {
         set_cloaked(hwnd, true);
         place_and_show(hwnd, height, at)
     } else {
-        current_max_height(hwnd, at.zone)
+        (current_max_height(hwnd, at.zone), None)
     };
     let in_front = bring_to_front(hwnd);
-    Shown { heard, by, cloaked, in_front, max_height }
+    Shown { heard, by, cloaked, in_front, max_height, frame }
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -608,6 +621,30 @@ thread_local! {
     static CLIP: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Moves the window's cut by `dx`, `dy` pixels before the window itself moves the other way,
+/// so the cut stays on what's drawn, which keeps its place on the screen: otherwise, until the
+/// next clip, the cut sits where the panels were in the window and chops them for a frame.
+fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, OffsetRgn, RGN_ERROR, SetWindowRgn,
+    };
+    if (dx, dy) == (0, 0) {
+        return;
+    }
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if GetWindowRgn(hwnd, region) == RGN_ERROR {
+            _ = DeleteObject(region.into());
+            return;
+        }
+        OffsetRgn(region, dx, dy);
+        // The window owns the region from here on.
+        SetWindowRgn(hwnd, Some(region), false);
+    }
+    // The next clip sets the cut again even if it's the same as before, now in the moved window.
+    CLIP.with(|c| c.borrow_mut().clear());
+}
+
 /// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its
 /// outline isn't drawn and lets the mouse through, so the panels' contents end at their round
 /// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
@@ -615,7 +652,9 @@ thread_local! {
 /// How far outside the panels' drawn edge the window's cut runs, in DIPs.
 const EDGE_ROOM: f32 = 1.5;
 
-pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
+/// Only the launcher's own box, `span` (its top and bottom in DIPs in the window), is kept: the
+/// window around it lets the mouse through to what's under it.
+pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32, f32)) {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
@@ -636,7 +675,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
         }
         let (dx, dy) = (origin.x - corner.left, origin.y - corner.top);
         let px = |v: f32| (v * scale).round() as i32;
-        let mut key = vec![client.right, client.bottom, dx, dy];
+        let mut key = vec![client.right, client.bottom, dx, dy, px(span.0), px(span.1)];
         let polygons: Vec<(RECT, Vec<POINT>)> = parts
             .iter()
             .filter(|part| part.outline.len() >= 3 && part.width > 0.0 && part.height > 0.0)
@@ -679,7 +718,12 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
             return;
         }
         CLIP.with(|c| *c.borrow_mut() = key);
-        let all = CreateRectRgn(0, 0, corner.right - corner.left, corner.bottom - corner.top);
+        let all = CreateRectRgn(
+            0,
+            (px(span.0) + dy).max(0),
+            corner.right - corner.left,
+            (px(span.1) + dy).min(corner.bottom - corner.top),
+        );
         for (rect, points) in &polygons {
             let outside = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
             let inside = CreatePolygonRgn(points, WINDING);

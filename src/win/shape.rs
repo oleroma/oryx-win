@@ -304,3 +304,133 @@ pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
         )
         .into_any_element()
 }
+
+/// A shape of its own over the whole of its parent, `polygon` in the parent's DIPs: filled,
+/// with a border just inside its edge.
+pub fn polygon_part(polygon: Vec<Point>, fill: Hsla, border: Hsla) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    if let Some(path) = polygon_path(bounds, &polygon, None) {
+                        window.paint_path(path, fill);
+                    }
+                    let edge = oryx_win::shape::grow(&polygon, -0.5);
+                    if let Some(path) = polygon_path(bounds, &edge, Some(1.0)) {
+                        window.paint_path(path, border);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Light shining inward from the edge of `polygon` (in the parent's DIPs), over the whole of
+/// its parent: each layer as an inset shadow would be, full over its spread and fading out
+/// over its blur, drawn as rings following the edge, so it follows any shape.
+pub fn polygon_glow(polygon: Vec<Point>, layers: Vec<oryx_win::glow::Layer>) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    if polygon.len() < 3 {
+                        return;
+                    }
+                    for layer in &layers {
+                        let [r, g, b, a] = layer.color;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let (spread, blur) = (layer.spread.max(0.0), layer.blur.max(0.0));
+                        let reach = (spread + blur).min(GLOW_REACH);
+                        // About 16 rings at most, each as wide as its step.
+                        let step = (reach / 16.0).max(1.0);
+                        let mut into = step / 2.0;
+                        while into < reach {
+                            let fade = if into <= spread {
+                                1.0
+                            } else {
+                                (1.0 - (into - spread) / blur.max(1.0)).max(0.0).powi(2)
+                            };
+                            let alpha = a * fade;
+                            if alpha > 0.003 {
+                                let ring = oryx_win::shape::grow(&polygon, -into);
+                                if let Some(path) = polygon_path(bounds, &ring, Some(step)) {
+                                    window.paint_path(path, gpui::Rgba { r, g, b, a: alpha });
+                                }
+                            }
+                            into += step;
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// The deepest the glow reaches in from the edge, in DIPs.
+const GLOW_REACH: f32 = 60.0;
+
+/// The shadow a shape casts outward onto what's around it, over the whole of its parent:
+/// `polygon` in the parent's DIPs, only above `above`, darkest at its edge and falling off as
+/// the square of the way out over `depth` DIPs.
+pub fn outer_shadow(polygon: Vec<Point>, above: f32, strength: f32, depth: f32) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    if polygon.len() < 3 || strength <= 0.0 || depth <= 0.0 {
+                        return;
+                    }
+                    let step = (depth / 12.0).max(1.0);
+                    let at = |&(x, y): &Point| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                    let mut out = step / 2.0;
+                    while out < depth {
+                        let alpha = strength * (1.0 - out / depth).powi(2);
+                        let ring = oryx_win::shape::grow(&polygon, out);
+                        // Only the stretches above the line, each its own open line.
+                        let mut runs: Vec<Vec<Point>> = vec![Vec::new()];
+                        for p in ring.iter().chain(ring.first()) {
+                            if p.1 < above {
+                                if let Some(run) = runs.last_mut() {
+                                    run.push(*p);
+                                }
+                            } else if runs.last().is_some_and(|run| !run.is_empty()) {
+                                runs.push(Vec::new());
+                            }
+                        }
+                        for run in runs.iter().filter(|run| run.len() >= 2) {
+                            let mut path = PathBuilder::stroke(px(step));
+                            path.move_to(at(&run[0]));
+                            for p in &run[1..] {
+                                path.line_to(at(p));
+                            }
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, gpui::black().opacity(alpha));
+                            }
+                        }
+                        out += step;
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
