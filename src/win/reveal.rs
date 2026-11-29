@@ -612,6 +612,9 @@ thread_local! {
 /// outline isn't drawn and lets the mouse through, so the panels' contents end at their round
 /// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
 /// DIPs in the window), even where they're in a part's box.
+/// How far outside the panels' drawn edge the window's cut runs, in DIPs.
+const EDGE_ROOM: f32 = 1.5;
+
 pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
@@ -647,8 +650,9 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
                 // A polygon's region leaves out its right and bottom edges' pixels: those sides
                 // go one further, so the border there isn't cut off.
                 let (mid_x, mid_y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
-                let points = part
-                    .outline
+                // Just outside the drawn edge: the cut is whole pixels, so on the curve it would
+                // chop the edge's soft last pixel into steps; out here it only cuts what's clear.
+                let points = oryx_win::shape::grow(&part.outline, EDGE_ROOM)
                     .iter()
                     .map(|&(x, y)| {
                         let (x, y) = (px(x) + dx, px(y) + dy);

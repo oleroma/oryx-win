@@ -267,6 +267,46 @@ impl Corner {
     }
 }
 
+/// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
+/// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
+pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
+    let n = polygon.len();
+    if n < 3 || by == 0.0 {
+        return polygon.to_vec();
+    }
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    // Outward is to the right of each edge when the points go round clockwise in y-down terms
+    // (positive area), to the left otherwise.
+    let side = if area > 0.0 { 1.0 } else { -1.0 };
+    let normal = |a: Point, b: Point| -> Option<Point> {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        (length > 1e-4).then(|| (side * dy / length, -side * dx / length))
+    };
+    (0..n)
+        .map(|i| {
+            let here = polygon[i];
+            let before = (1..n).map(|k| polygon[(i + n - k) % n]).find(|p| normal(*p, here).is_some());
+            let after = (1..n).map(|k| polygon[(i + k) % n]).find(|p| normal(here, *p).is_some());
+            let (Some(before), Some(after)) = (before, after) else { return here };
+            let (Some(a), Some(b)) = (normal(before, here), normal(here, after)) else { return here };
+            let (mx, my) = (a.0 + b.0, a.1 + b.1);
+            let cos = (mx * a.0 + my * a.1) / (mx * mx + my * my).sqrt().max(1e-4);
+            let length = (mx * mx + my * my).sqrt();
+            if length < 1e-4 || cos < 0.2 {
+                return (here.0 + a.0 * by, here.1 + a.1 * by);
+            }
+            let reach = by / cos;
+            (here.0 + mx / length * reach, here.1 + my / length * reach)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +434,23 @@ mod tests {
         let along = along_corners(&polygon, 200.0, 100.0, 10.0);
         for corner in 0..4 {
             assert!(along.iter().filter(|(_, c)| *c == corner).count() >= 4);
+        }
+    }
+
+    #[test]
+    fn grow_moves_every_side_out() {
+        for square in [
+            vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            vec![(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)],
+        ] {
+            let grown = super::grow(&square, 1.0);
+            let xs: Vec<f32> = grown.iter().map(|p| p.0).collect();
+            let ys: Vec<f32> = grown.iter().map(|p| p.1).collect();
+            let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+            assert!(close(xs.iter().cloned().fold(f32::MAX, f32::min), -1.0));
+            assert!(close(xs.iter().cloned().fold(f32::MIN, f32::max), 11.0));
+            assert!(close(ys.iter().cloned().fold(f32::MAX, f32::min), -1.0));
+            assert!(close(ys.iter().cloned().fold(f32::MIN, f32::max), 11.0));
         }
     }
 }
