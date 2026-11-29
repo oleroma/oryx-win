@@ -9,6 +9,9 @@
 //! Remaps that open an app are registered as Windows hotkeys from this thread instead, which
 //! costs typing nothing either; only one Windows won't give out (such as one it keeps for
 //! itself) falls back to the hook.
+//!
+//! The same hook counts rapid taps of the launcher hotkey, a shortcut of their own (see
+//! `oryx_win::taps`); it's on while that shortcut is.
 
 use super::shell::{self, ShellEvent};
 use oryx_win::remap::{Action, Engine, Out, RemapEntry, Signal, Verdict};
@@ -21,9 +24,9 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MAPVK_VK_TO_VSC_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, MapVirtualKeyW, RegisterHotKey,
-    SendInput, UnregisterHotKey, VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, MapVirtualKeyW,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -37,6 +40,14 @@ const WM_APP_RECORD: u32 = WM_APP + 2;
 const RECORD_TIMEOUT_MS: u32 = 15_000;
 
 static THREAD: AtomicU32 = AtomicU32::new(0);
+/// Taps of the hotkey that make a shortcut: how many (0 when off), how soon each must follow,
+/// the key, and the modifiers held meanwhile (1 Alt, 2 Ctrl, 4 Shift, 8 Win).
+static TAPS_NEEDED: AtomicU32 = AtomicU32::new(0);
+static TAPS_GAP: AtomicU32 = AtomicU32::new(250);
+static TAPS_KEY: AtomicU32 = AtomicU32::new(0x20);
+static TAPS_MODS: AtomicU32 = AtomicU32::new(1);
+/// Turn the tap shortcut's hook on or off as `TAPS_NEEDED` says.
+const WM_APP_TAPS: u32 = WM_APP + 3;
 static PENDING: Mutex<Option<Vec<RemapEntry>>> = Mutex::new(None);
 
 struct State {
@@ -49,6 +60,7 @@ struct State {
     /// Each key's scan code, and whether it's an extended key, for the keys sent.
     scan: [(u16, bool); 256],
     record_timer: usize,
+    taps: oryx_win::taps::Taps,
 }
 
 thread_local! {
@@ -59,6 +71,7 @@ thread_local! {
         hook: None,
         scan: [(0, false); 256],
         record_timer: 0,
+        taps: oryx_win::taps::Taps::default(),
     });
 }
 
@@ -80,6 +93,19 @@ pub fn start(entries: Vec<RemapEntry>) {
 pub fn set(entries: Vec<RemapEntry>) {
     *PENDING.lock().unwrap() = Some(entries);
     post(WM_APP_TABLE, 0);
+}
+
+/// Sets the shortcut of rapid taps of the hotkey's key with its modifiers held: `needed` taps
+/// (0 turns it off), each within `gap` milliseconds of the last. It arrives as
+/// `ShellEvent::SpaceTaps`.
+pub fn set_taps(needed: u32, gap: u32, hotkey: oryx_win::hotkey::Hotkey) {
+    let mods =
+        u32::from(hotkey.alt) | u32::from(hotkey.ctrl) << 1 | u32::from(hotkey.shift) << 2 | u32::from(hotkey.win) << 3;
+    TAPS_KEY.store(u32::from(hotkey.vk), Ordering::Release);
+    TAPS_MODS.store(mods, Ordering::Release);
+    TAPS_NEEDED.store(needed, Ordering::Release);
+    TAPS_GAP.store(gap, Ordering::Release);
+    post(WM_APP_TAPS, 0);
 }
 
 /// Takes the next shortcut pressed for settings instead of passing it on; it arrives as
@@ -118,6 +144,7 @@ fn run(ready: std::sync::mpsc::Sender<u32>) {
         match msg.message {
             WM_APP_TABLE => swap_table(),
             WM_APP_RECORD => set_recording(msg.wParam.0 != 0),
+            WM_APP_TAPS => sync_hook(),
             WM_HOTKEY => open_app(msg.wParam.0.wrapping_sub(1)),
             WM_TIMER => {
                 let ours = STATE.with_borrow(|s| s.record_timer == msg.wParam.0 && s.engine.recording());
@@ -194,7 +221,10 @@ fn set_recording(on: bool) {
 /// Installs the hook when there's work for it and removes it when there's none.
 fn sync_hook() {
     STATE.with_borrow_mut(|state| {
-        let needed = state.engine.has_remaps() || state.engine.recording() || state.engine.busy();
+        let needed = state.engine.has_remaps()
+            || state.engine.recording()
+            || state.engine.busy()
+            || TAPS_NEEDED.load(Ordering::Acquire) > 0;
         match (needed, state.hook) {
             (true, None) => {
                 let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
@@ -225,14 +255,27 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
             let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let mut out = Out::new();
             let mut signal = None;
+            let mut tapped = false;
             let verdict = STATE.with(|state| {
                 let Ok(mut state) = state.try_borrow_mut() else { return Verdict::Pass };
+                let needed = TAPS_NEEDED.load(Ordering::Relaxed);
+                if needed > 0 {
+                    let vk = key.vkCode;
+                    let modifier = matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+                    let ours =
+                        vk == TAPS_KEY.load(Ordering::Relaxed) && modifiers_held(TAPS_MODS.load(Ordering::Relaxed));
+                    let gap = TAPS_GAP.load(Ordering::Relaxed);
+                    tapped = state.taps.on_key(ours, modifier, down, key.time, needed, gap);
+                }
                 let verdict = state.engine.on_key(key.vkCode as u16, down, &mut out, &mut signal);
                 if !out.keys().is_empty() {
                     send(&out, &state.scan);
                 }
                 verdict
             });
+            if tapped {
+                shell::send(ShellEvent::SpaceTaps);
+            }
             match signal {
                 Some(Signal::Recorded(keys)) => shell::send(ShellEvent::Recorded(Some(keys))),
                 Some(Signal::Cancelled) => shell::send(ShellEvent::Recorded(None)),
@@ -245,6 +288,16 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Whether exactly these modifiers are held (1 Alt, 2 Ctrl, 4 Shift, 8 Win).
+fn modifiers_held(mods: u32) -> bool {
+    let held = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
+    let now = u32::from(held(VK_MENU))
+        | u32::from(held(VK_CONTROL)) << 1
+        | u32::from(held(VK_SHIFT)) << 2
+        | u32::from(held(VK_LWIN) || held(VK_RWIN)) << 3;
+    now == mods
 }
 
 /// Sends the engine's keys in one go, with scan codes, so games that read those get them too.

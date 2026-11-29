@@ -1,0 +1,616 @@
+//! Oryx's buttons and panels: rounded rectangles and their cut parts, drawn so their corners
+//! blend into their sides (see `oryx_win::shape`). Equal sides and a radius of half a side make
+//! a circle; other sides and radii morph it into any rounded rectangle.
+//!
+//! The shapes are drawn into pictures at the screen's own pixels (see `oryx_win::raster`), not
+//! as GPU paths: GPUI smooths a path's edge with four samples a pixel, which leaves a curved
+//! border stepped, more so on some GPUs. A picture's edge is smooth with every shade, the same
+//! on every GPU, and its straight sides fall on whole pixels. Pictures are kept while their
+//! shape stays the same, so an unchanged frame draws nothing new.
+
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyWindowHandle, App, Bounds, Corners, Div, ElementId, Hsla, Pixels, RenderImage, SharedString, Stateful, Window,
+    canvas, div, point, px,
+};
+use oryx_win::raster::{self, Picture, Rgba};
+use oryx_win::shape::{Point, outline_corners, points};
+
+/// How many points each curve of a shape is drawn with: on the largest corners, under a
+/// hundredth of a pixel off the true curve.
+const PER_CURVE: usize = 16;
+
+/// A box's place in whole screen pixels: what GPUI draws a picture into, so the picture's
+/// pixels land one to one on the screen's.
+#[derive(Clone, Copy, Debug)]
+struct Snapped {
+    /// The box in DIPs, moved and sized to whole pixels.
+    bounds: Bounds<Pixels>,
+    width: u32,
+    height: u32,
+    /// Pixels per DIP across and down: the screen's scale, stretched a hair so the shape's
+    /// sides land on the box's pixel edges.
+    x_scale: f32,
+    y_scale: f32,
+    /// One DIP's line, in whole pixels: GPUI's own rounding for borders.
+    hairline: f32,
+}
+
+impl Snapped {
+    fn new(window: &Window, bounds: Bounds<Pixels>) -> Option<Self> {
+        let scale = window.scale_factor();
+        let (left, top) = ((f32::from(bounds.origin.x) * scale).round(), (f32::from(bounds.origin.y) * scale).round());
+        let (width_dips, height_dips) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let right = ((f32::from(bounds.origin.x) + width_dips) * scale).round();
+        let bottom = ((f32::from(bounds.origin.y) + height_dips) * scale).round();
+        let (width, height) = (right - left, bottom - top);
+        if width < 1.0 || height < 1.0 || width_dips <= 0.0 || height_dips <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            bounds: Bounds::from_corners(
+                point(px(left / scale), px(top / scale)),
+                point(px(right / scale), px(bottom / scale)),
+            ),
+            width: width as u32,
+            height: height as u32,
+            x_scale: width / width_dips,
+            y_scale: height / height_dips,
+            hairline: hairline(scale),
+        })
+    }
+
+    /// The box from `left`, `top` to `right`, `bottom` (DIPs from the top left of `parent`),
+    /// at the screen's own scale, and where the parent's top left falls in its pixels.
+    fn around(
+        window: &Window,
+        parent: Bounds<Pixels>,
+        (left, top, right, bottom): (f32, f32, f32, f32),
+    ) -> Option<(Self, Point)> {
+        let room = Bounds::from_corners(
+            point(parent.origin.x + px(left), parent.origin.y + px(top)),
+            point(parent.origin.x + px(right), parent.origin.y + px(bottom)),
+        );
+        let snapped = Self::new(window, room)?;
+        let scale = window.scale_factor();
+        let origin = (
+            f32::from(parent.origin.x - snapped.bounds.origin.x) * scale,
+            f32::from(parent.origin.y - snapped.bounds.origin.y) * scale,
+        );
+        Some((Self { x_scale: scale, y_scale: scale, ..snapped }, origin))
+    }
+
+    /// `polygon`, in DIPs from a point `origin` pixels from the box's top left, in the
+    /// picture's pixels.
+    fn place_from(&self, origin: Point, polygon: &[Point]) -> Vec<Point> {
+        polygon.iter().map(|&(x, y)| (origin.0 + x * self.x_scale, origin.1 + y * self.y_scale)).collect()
+    }
+
+    /// `polygon`, in DIPs from the box's top left, in the picture's pixels.
+    fn place(&self, polygon: &[Point]) -> Vec<Point> {
+        polygon.iter().map(|&(x, y)| (x * self.x_scale, y * self.y_scale)).collect()
+    }
+}
+
+/// A line one DIP wide in whole pixels, at least one: 1.5 rounds down, as GPUI rounds borders.
+fn hairline(scale: f32) -> f32 {
+    let pixels = if (scale.fract() - 0.5).abs() < 1e-4 { scale.floor() } else { scale.round() };
+    pixels.max(1.0)
+}
+
+fn rgba(color: Hsla) -> Rgba {
+    let c = gpui::Rgba::from(color);
+    Rgba { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+/// A picture drawn lately in one window.
+struct Kept {
+    window: AnyWindowHandle,
+    key: u64,
+    image: Arc<RenderImage>,
+    bytes: usize,
+    used: Instant,
+}
+
+thread_local! {
+    static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many bytes of pictures a window keeps at most, beyond those in use.
+const KEEP_BYTES: usize = 48 << 20;
+/// A picture used this recently may still be on screen, so it's never let go.
+const IN_USE: Duration = Duration::from_millis(250);
+
+/// The picture for `key` in this window, drawn by `draw` unless it's kept from before.
+fn picture(window: &mut Window, cx: &App, key: u64, draw: impl FnOnce() -> Picture) -> Option<Arc<RenderImage>> {
+    let handle = window.window_handle();
+    let now = Instant::now();
+    if let Some(image) = KEPT.with(|kept| {
+        kept.borrow_mut().iter_mut().find(|k| k.window == handle && k.key == key).map(|k| {
+            k.used = now;
+            k.image.clone()
+        })
+    }) {
+        return Some(image);
+    }
+    let picture = draw();
+    if picture.width == 0 || picture.height == 0 || picture.is_clear() {
+        return None;
+    }
+    let bytes = picture.bgra.len();
+    let buffer = image::RgbaImage::from_raw(picture.width, picture.height, picture.bgra)?;
+    let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+    let open = cx.windows();
+    let mut gone = Vec::new();
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        // A closed window's pictures went with it.
+        kept.retain(|k| open.contains(&k.window));
+        kept.push(Kept { window: handle, key, image: image.clone(), bytes, used: now });
+        // Over the budget, the ones left unused longest go first, from this window's atlas.
+        let mut total: usize = kept.iter().filter(|k| k.window == handle).map(|k| k.bytes).sum();
+        while total > KEEP_BYTES {
+            let Some(oldest) = kept
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| k.window == handle && now.duration_since(k.used) > IN_USE)
+                .min_by_key(|(_, k)| k.used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let k = kept.swap_remove(oldest);
+            total -= k.bytes;
+            gone.push(k.image);
+        }
+    });
+    for image in gone {
+        if let Err(err) = window.drop_image(image) {
+            log::warn!("shape: couldn't let go of a picture: {err}");
+        }
+    }
+    Some(image)
+}
+
+/// A key for a picture from everything it's drawn from.
+fn key(kind: &str, snapped: &Snapped, polygon: &[Point], numbers: &[f32]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut hasher);
+    (snapped.width, snapped.height).hash(&mut hasher);
+    for &(x, y) in polygon {
+        (x.to_bits(), y.to_bits()).hash(&mut hasher);
+    }
+    for n in numbers {
+        n.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn colour_numbers(color: Rgba) -> [f32; 4] {
+    [color.r, color.g, color.b, color.a]
+}
+
+/// Draws `polygon` (in DIPs from the top left of `bounds`) filled, with a `border` one DIP
+/// wide just inside its edge.
+fn paint_panel(
+    window: &mut Window,
+    cx: &App,
+    bounds: Bounds<Pixels>,
+    polygon: &[Point],
+    fill: Hsla,
+    border: Option<Hsla>,
+) {
+    let border = border.filter(|b| b.a > 0.0);
+    if polygon.len() < 3 || (fill.a <= 0.0 && border.is_none()) {
+        return;
+    }
+    let Some(snapped) = Snapped::new(window, bounds) else { return };
+    let polygon = snapped.place(polygon);
+    let (fill, border) = (rgba(fill), border.map_or(Rgba::default(), rgba));
+    let numbers: Vec<f32> =
+        colour_numbers(fill).into_iter().chain(colour_numbers(border)).chain([snapped.hairline]).collect();
+    let key = key("panel", &snapped, &polygon, &numbers);
+    let image = picture(window, cx, key, || {
+        raster::panel(&polygon, snapped.width, snapped.height, snapped.hairline, fill, border)
+    });
+    paint_image(window, snapped.bounds, image);
+}
+
+fn paint_image(window: &mut Window, bounds: Bounds<Pixels>, image: Option<Arc<RenderImage>>) {
+    if let Some(image) = image
+        && let Err(err) = window.paint_image(bounds, bounds, Corners::default(), image, 0, false)
+    {
+        log::warn!("shape: couldn't draw: {err}");
+    }
+}
+
+/// The polygon of a rounded rectangle over `bounds`, with corners of `radii` (top left, top
+/// right, bottom right, bottom left), in DIPs from its top left.
+fn rounded(bounds: Bounds<Pixels>, radii: [f32; 4], smoothing: f32) -> Vec<Point> {
+    let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if width <= 0.0 || height <= 0.0 {
+        return Vec::new();
+    }
+    let (start, segments) = outline_corners(width, height, radii, smoothing);
+    points(start, &segments, PER_CURVE)
+}
+
+/// A panel's background, filling its parent: the shape filled, with a border line round it.
+/// With a clear fill, only the border shows, so what's under it (a page) shows through.
+pub fn surface(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        paint_panel(window, cx, bounds, &rounded(bounds, radii, smoothing), fill, Some(border))
+    })
+}
+
+/// The shape filled with `color`, filling its parent, behind what's in it.
+pub fn fill(radii: [f32; 4], smoothing: f32, color: Hsla) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        paint_panel(window, cx, bounds, &rounded(bounds, radii, smoothing), color, None)
+    })
+}
+
+/// A canvas filling its parent, painting with `paint`.
+fn over_parent(paint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| paint(bounds, window, cx)).size_full())
+        .into_any_element()
+}
+
+/// Where a part sits in the shape it's cut from: `top` DIPs down from the shape's top, in a
+/// shape `height` DIPs tall and as wide as the part. A part that's the whole shape has a top of
+/// 0 and its own height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    pub top: f32,
+    pub height: f32,
+}
+
+/// The whole `width` by `cut.height` shape with corners `radii`, from the part's top left: it
+/// runs on past the part's top and bottom where the part was cut from more of it, so the part
+/// shows just its own stretch, with no edge along the cut. The parts of one shape draw as one.
+fn cut_polygon(width: f32, cut: Cut, radii: [f32; 4], smoothing: f32) -> Vec<Point> {
+    if width <= 0.0 || cut.height <= 0.0 {
+        return Vec::new();
+    }
+    let (start, segments) = outline_corners(width, cut.height, radii, smoothing);
+    points(start, &segments, PER_CURVE).into_iter().map(|(x, y)| (x, y - cut.top)).collect()
+}
+
+/// A part of a panel cut from a taller shape (see `Cut`), filling its parent: filled, with the
+/// shape's border round it, and none along the cut, so the parts read as one.
+pub fn part(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla, cut: Cut) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        let shape = cut_polygon(f32::from(bounds.size.width), cut, radii, smoothing);
+        paint_panel(window, cx, bounds, &shape, fill, Some(border));
+    })
+}
+
+/// The shade inside a part's edge, over what's in it: darkest at the edge, fading out over
+/// `depth` DIPs as light falling off does; none along the cut. `strength` 0 draws none.
+pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f32, color: Hsla) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        if strength <= 0.0 || depth <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let shape = cut_polygon(f32::from(bounds.size.width), cut, radii, smoothing);
+        if shape.len() < 3 {
+            return;
+        }
+        let Some(snapped) = Snapped::new(window, bounds) else { return };
+        let polygon = snapped.place(&shape);
+        let (color, depth) = (rgba(color), depth * snapped.x_scale);
+        let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([strength, depth, snapped.hairline]).collect();
+        let key = key("shade", &snapped, &polygon, &numbers);
+        let image = picture(window, cx, key, || {
+            raster::shade(&polygon, snapped.width, snapped.height, snapped.hairline, depth, strength, color)
+        });
+        paint_image(window, snapped.bounds, image);
+    })
+}
+
+/// A well shaped `polygon` (in its parent's DIPs, over the whole parent): filled, and with
+/// the shade `shadow` (strength, depth in DIPs) cast into it over its top when given.
+pub fn polygon_well(polygon: Vec<Point>, fill: Hsla, shadow: Option<(f32, f32)>) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        if polygon.len() < 3 {
+            return;
+        }
+        paint_panel(window, cx, bounds, &polygon, fill, None);
+        let Some((strength, depth)) = shadow.filter(|(s, d)| *s > 0.0 && *d > 0.0) else { return };
+        let Some(snapped) = Snapped::new(window, bounds) else { return };
+        let placed = snapped.place(&polygon);
+        let depth = depth * snapped.x_scale;
+        let color = rgba(gpui::black());
+        let key = key("top-shade", &snapped, &placed, &[strength, depth]);
+        let image = picture(window, cx, key, || {
+            raster::top_shade(&placed, snapped.width, snapped.height, depth, strength, color)
+        });
+        paint_image(window, snapped.bounds, image);
+    })
+}
+
+/// How a button looks: its corners, its fill and the fill under the mouse, and its border.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    /// How the corners blend into the sides, 0 to 1 (Settings → Look).
+    pub smoothing: f32,
+    pub fill: Hsla,
+    pub hover: Hsla,
+    pub border: Option<Hsla>,
+}
+
+/// A button `width` by `height` DIPs shaped as `polygon` (in its own DIPs from its top left),
+/// its content in the middle: filled, with its border, `hover` under the mouse.
+pub fn polygon_button(id: &'static str, width: f32, height: f32, polygon: Vec<Point>, look: Look) -> Stateful<Div> {
+    let group = SharedString::from(format!("shape-{id}"));
+    let backdrop = move |polygon: Vec<Point>, fill: Hsla| {
+        canvas(
+            |_, _, _| {},
+            move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
+                paint_panel(window, cx, bounds, &polygon, fill, look.border)
+            },
+        )
+        .size_full()
+    };
+    div()
+        .id(ElementId::Name(id.into()))
+        .group(group.clone())
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().absolute().top_0().left_0().size_full().child(backdrop(polygon.clone(), look.fill)))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .opacity(0.0)
+                .group_hover(group, |style| style.opacity(1.0))
+                .child(backdrop(polygon, look.hover)),
+        )
+}
+
+/// Open lines over the whole of its parent, each `(points, colour)` in the parent's DIPs,
+/// `width` wide with round ends; it takes no clicks.
+pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        for (line, color) in &lines {
+            if line.is_empty() || color.a <= 0.0 {
+                continue;
+            }
+            // Each line gets a picture just big enough for it.
+            let pad = width / 2.0 + 1.0;
+            let (left, top, right, bottom) = extent(line);
+            let Some((snapped, origin)) =
+                Snapped::around(window, bounds, (left - pad, top - pad, right + pad, bottom + pad))
+            else {
+                continue;
+            };
+            let placed = snapped.place_from(origin, line);
+            let (color, line_width) = (rgba(*color), width * snapped.x_scale);
+            let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([line_width]).collect();
+            let key = key("line", &snapped, &placed, &numbers);
+            let image =
+                picture(window, cx, key, || raster::line(&placed, snapped.width, snapped.height, line_width, color));
+            paint_image(window, snapped.bounds, image);
+        }
+    })
+}
+
+/// The left, top, right and bottom of `points`.
+fn extent(points: &[Point]) -> (f32, f32, f32, f32) {
+    points.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+        (l.min(x), t.min(y), r.max(x), b.max(y))
+    })
+}
+
+/// A shape of its own over the whole of its parent, `polygon` in the parent's DIPs: filled,
+/// with a border just inside its edge.
+pub fn polygon_part(polygon: Vec<Point>, fill: Hsla, border: Hsla) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| paint_panel(window, cx, bounds, &polygon, fill, Some(border)))
+}
+
+/// The deepest the glow reaches in from the edge, in DIPs.
+const GLOW_REACH: f32 = 60.0;
+
+/// How far the glow's depth is smoothed where edges meet (see `raster::smooth_depths`), in DIPs.
+const GLOW_ROUNDING: f32 = 6.0;
+
+/// A shape's distance field and its smoothed depths.
+type Fields = Arc<(Vec<f32>, Vec<f32>)>;
+
+thread_local! {
+    /// The distance fields made lately, so a glow that changes every frame (it shimmers and
+    /// eases) only works out its shape's again when the shape changes.
+    static FIELDS: RefCell<Vec<(u64, Fields)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The signed distance field of `polygon` in a `snapped` picture and its smoothed depths, made
+/// once per shape.
+fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fields {
+    let key = key("field", snapped, polygon, &[reach, rounding as f32]);
+    FIELDS.with(|fields| {
+        let mut fields = fields.borrow_mut();
+        if let Some(at) = fields.iter().position(|(k, _)| *k == key) {
+            let found = fields.remove(at);
+            fields.push(found.clone());
+            return found.1;
+        }
+        let field = raster::signed_field(polygon, snapped.width, snapped.height, reach);
+        let depths = raster::smooth_depths(&field, snapped.width, snapped.height, rounding);
+        let made = Arc::new((field, depths));
+        fields.push((key, made.clone()));
+        if fields.len() > 4 {
+            fields.remove(0);
+        }
+        made
+    })
+}
+
+/// Light shining inward from the edge of `polygon` (in the parent's DIPs), over the whole of
+/// its parent: each layer as an inset shadow would be, full over its spread and fading out
+/// over its blur, so it follows any shape.
+///
+/// Only the stretch of it from `band`'s top to its bottom is lit when given: the rest of the
+/// shape is left dark, with no edge along the band's ends. `flicker` is how unevenly it burns
+/// along the rim and the seconds it has drifted for.
+pub fn polygon_glow(
+    polygon: Vec<Point>,
+    band: Option<(f32, f32)>,
+    layers: Vec<oryx_win::glow::Layer>,
+    (flicker, time): (f32, f32),
+) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
+            return;
+        }
+        let (left, top, right, bottom) = extent(&polygon);
+        let (top, bottom) = band.map_or((top, bottom), |(from, to)| (top.max(from), bottom.min(to)));
+        if bottom <= top {
+            return;
+        }
+        let Some((snapped, origin)) = Snapped::around(window, bounds, (left, top, right, bottom)) else { return };
+        let placed = snapped.place_from(origin, &polygon);
+        let scale = snapped.x_scale;
+        let lights: Vec<raster::Light> = layers
+            .iter()
+            .filter(|l| l.color[3] > 0.0)
+            .map(|l| raster::Light {
+                spread: l.spread * scale,
+                blur: l.blur * scale,
+                color: Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
+            })
+            .collect();
+        let reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
+        // Patches of a few dozen DIPs, placed in the window, so they hold still as the
+        // picture's box changes.
+        let flicker = raster::Flicker {
+            amount: flicker,
+            size: FLICKER_SIZE * scale,
+            time: if flicker > 0.0 { time } else { 0.0 },
+        };
+        let numbers: Vec<f32> = lights
+            .iter()
+            .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
+            .chain([reach, flicker.amount, flicker.time])
+            .collect();
+        let key = key("glow", &snapped, &placed, &numbers);
+        let image = picture(window, cx, key, || {
+            let rounding = (GLOW_ROUNDING * scale).round() as u32;
+            let made = fields(&snapped, &placed, GLOW_REACH * scale + rounding as f32 * 2.0 + 1.0, rounding);
+            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, flicker)
+        });
+        paint_image(window, snapped.bounds, image);
+    })
+}
+
+/// How big the flicker's brighter and dimmer patches are, in DIPs.
+const FLICKER_SIZE: f32 = 36.0;
+
+/// A shape, in its parent's DIPs, and the layers of the light glowing from behind it.
+pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);
+
+/// Light glowing out from behind each of `spots`, a shape (in the parent's DIPs) with its
+/// light's layers, over the whole of its parent: put it behind the shapes it lights.
+pub fn halos(spots: Vec<Halo>) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        for (polygon, layers) in &spots {
+            if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
+                continue;
+            }
+            let reach_dips =
+                layers.iter().map(|l| l.spread.max(0.0) + l.blur.max(0.0)).fold(0.0, f32::max).min(HALO_REACH);
+            let (left, top, right, bottom) = extent(polygon);
+            let room = (left - reach_dips, top - reach_dips, right + reach_dips, bottom + reach_dips);
+            let Some((snapped, origin)) = Snapped::around(window, bounds, room) else { continue };
+            let placed = snapped.place_from(origin, polygon);
+            let scale = snapped.x_scale;
+            let lights: Vec<raster::Light> = layers
+                .iter()
+                .filter(|l| l.color[3] > 0.0)
+                .map(|l| raster::Light {
+                    spread: l.spread * scale,
+                    blur: l.blur * scale,
+                    color: Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
+                })
+                .collect();
+            let reach = reach_dips * scale;
+            let numbers: Vec<f32> = lights
+                .iter()
+                .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
+                .chain([reach])
+                .collect();
+            let key = key("halo", &snapped, &placed, &numbers);
+            let image = picture(window, cx, key, || {
+                let field = raster::signed_field(&placed, snapped.width, snapped.height, reach + 1.0);
+                raster::halo(&field, snapped.width, snapped.height, &lights, reach)
+            });
+            paint_image(window, snapped.bounds, image);
+        }
+    })
+}
+
+/// The furthest a halo reaches out from behind its shape, in DIPs.
+const HALO_REACH: f32 = 16.0;
+
+/// The shadow a shape casts outward onto what's around it, over the whole of its parent:
+/// `polygon` in the parent's DIPs, only above `above`, darkest at its edge and falling off as
+/// the square of the way out over `depth` DIPs.
+pub fn outer_shadow(polygon: Vec<Point>, above: f32, strength: f32, depth: f32) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        if polygon.len() < 3 || strength <= 0.0 || depth <= 0.0 {
+            return;
+        }
+        let (left, top, right, bottom) = extent(&polygon);
+        let room = (left - depth, top - depth, right + depth, (bottom + depth).min(above));
+        let Some((snapped, origin)) = Snapped::around(window, bounds, room) else { return };
+        let placed = snapped.place_from(origin, &polygon);
+        let scale = snapped.x_scale;
+        let (above, depth) = (origin.1 + above * scale, depth * scale);
+        let key = key("outer shadow", &snapped, &placed, &[above, strength, depth]);
+        let image = picture(window, cx, key, || {
+            let field = raster::signed_field(&placed, snapped.width, snapped.height, depth + 1.0);
+            raster::outer_shadow(&field, snapped.width, snapped.height, above, strength, depth)
+        });
+        paint_image(window, snapped.bounds, image);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dip_line_rounds_as_gpui_does() {
+        assert_eq!(hairline(1.0), 1.0);
+        assert_eq!(hairline(1.25), 1.0);
+        assert_eq!(hairline(1.5), 1.0);
+        assert_eq!(hairline(1.75), 2.0);
+        assert_eq!(hairline(2.0), 2.0);
+        assert_eq!(hairline(2.5), 2.0);
+        assert_eq!(hairline(0.5), 1.0);
+    }
+
+    #[test]
+    fn cut_parts_run_on_past_the_cut() {
+        let cut = Cut { top: 40.0, height: 100.0 };
+        let part = cut_polygon(200.0, cut, [20.0; 4], 0.6);
+        let (top, bottom) = part.iter().fold((f32::MAX, f32::MIN), |(t, b), p| (t.min(p.1), b.max(p.1)));
+        assert!((top + 40.0).abs() < 1e-3 && (bottom - 60.0).abs() < 1e-3, "{top} {bottom}");
+    }
+}

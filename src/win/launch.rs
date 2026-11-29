@@ -29,6 +29,23 @@ pub fn open(target: &str) {
     let _ = sender.send(target.to_string());
 }
 
+/// Opens `target` behind Oryx: the app it goes to (a browser, for a new tab) may not take the
+/// front for a moment, so the launcher stays up. Any click or Alt undoes the lock early.
+pub fn open_behind(target: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{LSFW_LOCK, LSFW_UNLOCK, LockSetForegroundWindow};
+    unsafe { _ = LockSetForegroundWindow(LSFW_LOCK) };
+    let target = target.to_string();
+    let spawned = std::thread::Builder::new().name("oryx-open-behind".into()).spawn(move || {
+        super::scan::init_com();
+        shell_execute(&target);
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        unsafe { _ = LockSetForegroundWindow(LSFW_UNLOCK) };
+    });
+    if spawned.is_err() {
+        unsafe { _ = LockSetForegroundWindow(LSFW_UNLOCK) };
+    }
+}
+
 fn shell_execute(target: &str) {
     let file = HSTRING::from(target);
     let mut info = SHELLEXECUTEINFOW {

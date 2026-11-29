@@ -21,17 +21,28 @@ use windows::core::{PCWSTR, w};
 /// What the shell thread tells the launcher.
 #[derive(Debug)]
 pub enum ShellEvent {
+    /// Space was tapped quickly the set number of times.
+    SpaceTaps,
     /// The hotkey: show the launcher, or hide it when it's in front. Carries when it was heard.
     Toggle(Instant),
     /// Tray click, tray "Open", or a second instance started by the user.
     Show(Instant),
     OpenSettings,
+    /// The tray icon was double-clicked: open what the settings say.
+    TrayDoubleClick,
     Rescan,
+    /// Tray "Unload AI models": frees the memory the models hold.
+    UnloadModels,
+    /// Tray "Stop AI server": closes llama-server, freeing the GPUs.
+    StopServer,
     SetAutostart(bool),
     /// The hotkey couldn't be registered: another app holds it.
     HotkeyTaken(Hotkey),
     /// A new build waits next to the exe (from the update thread).
     Update,
+    /// Esc pressed in another app while the launcher shows: Oryx took it, to close the popup
+    /// or the launcher.
+    Escape,
     /// A shortcut pressed for the settings page; None when recording was cancelled or timed out.
     Recorded(Option<Hotkey>),
     /// A remap's shortcut was pressed: open its app.
@@ -50,7 +61,17 @@ const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_SHARE: u32 = WM_APP + 4;
 /// Registers the hotkey in `NEW_HOTKEY` in place of the current one.
 const WM_APP_HOTKEY: u32 = WM_APP + 5;
+/// The launcher showed or hid: Esc is taken or let go.
+const WM_APP_LAUNCHER: u32 = WM_APP + 6;
+const ESC_ID: i32 = 2;
+/// Checks which window is in front while the launcher shows.
+const ESC_TIMER: usize = 3;
+static LAUNCHER_SHOWN: AtomicBool = AtomicBool::new(false);
+static ESC_TAKEN: AtomicBool = AtomicBool::new(false);
 static NEW_HOTKEY: std::sync::Mutex<Option<Hotkey>> = std::sync::Mutex::new(None);
+/// When the tray icon was last double-clicked; the click that ends a double-click doesn't also
+/// count as a click.
+static TRAY_DOUBLE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
@@ -60,6 +81,8 @@ const MENU_SETTINGS: usize = 2;
 const MENU_RESCAN: usize = 3;
 const MENU_AUTOSTART: usize = 4;
 const MENU_QUIT: usize = 5;
+const MENU_UNLOAD: usize = 6;
+const MENU_STOP_AI: usize = 7;
 /// Running timers take the ids from here up.
 const MENU_TIMERS: usize = 100;
 
@@ -72,6 +95,51 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 static WINDOW: OnceLock<isize> = OnceLock::new();
 static SHARE_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+
+/// Tells the shell the launcher showed or hid, and whether Esc pressed in other apps meanwhile
+/// is Oryx's (Settings → Look): taken only while the launcher shows and another app is in
+/// front, and let go as soon as it hides.
+pub fn launcher_shown(shown: bool) {
+    LAUNCHER_SHOWN.store(shown, Ordering::Relaxed);
+    if let Some(&hwnd) = WINDOW.get() {
+        unsafe { _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_LAUNCHER, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Takes Esc while the launcher shows behind another app's window, and lets it go otherwise.
+fn follow_esc(hwnd: HWND) {
+    let shown = LAUNCHER_SHOWN.load(Ordering::Relaxed);
+    let want = shown && !front_is_ours();
+    if want != ESC_TAKEN.load(Ordering::Relaxed) {
+        if want {
+            match unsafe { RegisterHotKey(Some(hwnd), ESC_ID, MOD_NOREPEAT, 0x1B) } {
+                Ok(()) => ESC_TAKEN.store(true, Ordering::Relaxed),
+                Err(err) => log::warn!("esc: couldn't take it: {err}"),
+            }
+        } else {
+            unsafe { _ = UnregisterHotKey(Some(hwnd), ESC_ID) };
+            ESC_TAKEN.store(false, Ordering::Relaxed);
+        }
+    }
+    unsafe {
+        if shown {
+            _ = SetTimer(Some(hwnd), ESC_TIMER, 150, None);
+        } else {
+            _ = KillTimer(Some(hwnd), ESC_TIMER);
+        }
+    }
+}
+
+/// Whether the window in front is one of Oryx's own, which hear Esc themselves.
+fn front_is_ours() -> bool {
+    let front = unsafe { GetForegroundWindow() };
+    if front.0.is_null() {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(front, Some(&mut pid)) };
+    pid == std::process::id()
+}
 
 /// Sends an event to the app as if the tray had, from any thread.
 pub fn send(event: ShellEvent) {
@@ -325,6 +393,8 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open"));
         _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings"));
         _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Rescan apps"));
+        _ = AppendMenuW(menu, MF_STRING, MENU_UNLOAD, w!("Unload AI models"));
+        _ = AppendMenuW(menu, MF_STRING, MENU_STOP_AI, w!("Stop AI server"));
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let timers = super::timers::running();
         for (i, (_, text)) in timers.iter().enumerate() {
@@ -348,6 +418,8 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             MENU_OPEN => send(ShellEvent::Show(Instant::now())),
             MENU_SETTINGS => send(ShellEvent::OpenSettings),
             MENU_RESCAN => send(ShellEvent::Rescan),
+            MENU_UNLOAD => send(ShellEvent::UnloadModels),
+            MENU_STOP_AI => send(ShellEvent::StopServer),
             MENU_AUTOSTART => send(ShellEvent::SetAutostart(!autostart)),
             MENU_QUIT => send(ShellEvent::Quit),
             n if n >= MENU_TIMERS => {
@@ -363,6 +435,9 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => send(ShellEvent::Toggle(Instant::now())),
+        WM_HOTKEY if wparam.0 == ESC_ID as usize => send(ShellEvent::Escape),
+        WM_APP_LAUNCHER => follow_esc(hwnd),
+        WM_TIMER if wparam.0 == ESC_TIMER => follow_esc(hwnd),
         WM_APP_SHOW => send(ShellEvent::Show(Instant::now())),
         WM_APP_QUIT => send(ShellEvent::Quit),
         WM_APP_SHARE => show_share(hwnd),
@@ -382,7 +457,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (wparam.0 & 0xFFFF) as i16 as i32;
             let y = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             match event {
-                NIN_SELECT | NIN_KEYSELECT => send(ShellEvent::Show(Instant::now())),
+                NIN_SELECT | NIN_KEYSELECT => {
+                    let after_double = TRAY_DOUBLE.lock().unwrap().is_some_and(|at| at.elapsed().as_millis() < 700);
+                    if !after_double {
+                        send(ShellEvent::Show(Instant::now()));
+                    }
+                }
+                WM_LBUTTONDBLCLK => {
+                    *TRAY_DOUBLE.lock().unwrap() = Some(Instant::now());
+                    send(ShellEvent::TrayDoubleClick);
+                }
                 WM_CONTEXTMENU => show_menu(hwnd, x, y),
                 _ => {}
             }

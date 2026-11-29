@@ -1,23 +1,35 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
+mod ai;
+mod answer_window;
+mod answers;
 mod assets;
 mod autostart;
 mod catalog;
 mod command;
 mod file_icon;
+mod gpu_load;
 mod handoff;
+mod hold;
+mod http;
 mod instance;
+mod kiwix;
 mod launch;
 mod launcher;
 mod logger;
+mod meaning;
 mod open_app;
+mod page;
 mod paths;
 mod rates;
 mod remapper;
 mod reveal;
 mod scan;
 mod settings_window;
+mod shape;
 mod shell;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod store;
 mod suggest;
 mod timers;
@@ -40,6 +52,12 @@ pub fn run() {
     if std::env::args().any(|arg| arg == "--scan") {
         logger::init(&paths::log_dir());
         catalog::scan_process();
+        return;
+    }
+    #[cfg(feature = "snapshot")]
+    if let Some(at) = std::env::args().position(|arg| arg == "--snapshot") {
+        let dir = std::env::args().nth(at + 1).unwrap_or_else(|| "snapshots".into());
+        snapshot::run(std::path::PathBuf::from(dir));
         return;
     }
     let start = if std::env::args().any(|arg| arg == "--quit") {
@@ -70,11 +88,12 @@ pub fn run() {
     autostart::sync(config.autostart());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-    if start == Start::Show {
+    if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
     remapper::start(config.active_remaps());
+    apply_taps(&config);
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
@@ -109,8 +128,50 @@ pub fn run() {
             .detach();
             let mut app = AppState { shell, scanner, last_scan: Instant::now() };
             update::start();
+            // Downloads stopped by the last restart go on.
+            let config = &Store::get(cx).config;
+            let orphans = kiwix::orphans(&kiwix::sources_dir(config), &config.sources());
+            if !orphans.is_empty() {
+                log::info!("kiwix: {} unfinished downloads back on the list", orphans.len());
+                Store::update_config(cx, |config| {
+                    let mut list = config.sources();
+                    list.extend(orphans);
+                    config.set_sources(&list);
+                });
+            }
+            kiwix::resume_downloads(&Store::get(cx).config.sources());
+            if std::env::args().any(|arg| arg == update::SETTINGS_ARG) {
+                open_settings(cx);
+            }
+            ai::watch_games(ai::Setup::from(&Store::get(cx).config));
+            if Store::get(cx).config.ai_load() == "start" {
+                ai::preload(ai::Setup::from(&Store::get(cx).config));
+            }
             cx.spawn(async move |cx| {
+                // The hotkey's last press: presses that follow within the taps' gap are taps
+                // toward the taps shortcut, so they don't hide the launcher again.
+                let mut last_toggle: Option<Instant> = None;
                 while let Some(event) = events.next().await {
+                    if let ShellEvent::Toggle(heard) = event {
+                        let (taps, gap) = cx.update(|cx| {
+                            let config = &Store::get(cx).config;
+                            (config.space_taps() != "off", config.space_tap_gap())
+                        });
+                        let tapping = taps
+                            && last_toggle
+                                .is_some_and(|last| heard.duration_since(last).as_millis() <= u128::from(gap));
+                        last_toggle = Some(heard);
+                        if tapping {
+                            continue;
+                        }
+                    }
+                    if let ShellEvent::Escape = event {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.escape(w, cx)));
+                        continue;
+                    }
+                    if let ShellEvent::SpaceTaps = event {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
+                    }
                     // Showing is done here, between GPUI updates: the Win32 calls make Windows send
                     // GPUI's window messages synchronously, which must find GPUI's state free.
                     let shown = match event {
@@ -120,14 +181,36 @@ pub fn run() {
                         }
                         ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
                             let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
-                            let height = cx.update(|cx| launcher.read(cx).desired_height());
-                            let shown = reveal::begin_show(hwnd, height, heard, by);
+                            let (height, at) = cx.update(|cx| {
+                                let config = &Store::get(cx).config;
+                                reveal::set_gaps(config);
+                                reveal::set_stick_out(
+                                    (config.stay_open() == "always" || config.open_button())
+                                        .then(|| config.esc_stick_out()),
+                                );
+                                let at = reveal::Place {
+                                    on: reveal::Screen::named(config.show_on()),
+                                    shift: config.side_shift(),
+                                    drop: config.top_shift(),
+                                    width: config.panel_width(),
+                                    zone: config.push_zone() as f32 / 100.0,
+                                };
+                                (launcher.read(cx).desired_height(), at)
+                            });
+                            let shown = reveal::begin_show(hwnd, height, at, heard, by);
                             app.rescan_if_stale();
                             shown
                         }
-                        // Not while the launcher or the settings window is open; asked again in a few seconds.
+                        // Not while the launcher is open (asked again in a couple of seconds),
+                        // unless it's kept open until Esc and left alone a while: then the new
+                        // Oryx opens it again, as it does an open settings window.
                         ShellEvent::Update => {
-                            if !reveal::is_visible(hwnd) && !cx.update(settings_window::is_open) && update::apply() {
+                            let (settings, pinned) = cx.update(|cx| {
+                                (settings_window::is_open(cx), Store::get(cx).config.stay_open() == "always")
+                            });
+                            let visible = reveal::is_visible(hwnd);
+                            let idle = pinned && update::idle() >= update::IDLE_FOR && !reveal::main_button_down();
+                            if (!visible || idle) && update::apply(settings, visible) {
                                 cx.update(|cx| app.handle(ShellEvent::Quit, cx));
                             }
                             continue;
@@ -155,8 +238,17 @@ impl AppState {
     fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
             // Handled by the event loop.
-            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update | ShellEvent::Escape => {}
             ShellEvent::OpenSettings => open_settings(cx),
+            ShellEvent::SpaceTaps => {
+                if Store::get(cx).config.space_taps() != "off" {
+                    open_settings(cx);
+                }
+            }
+            ShellEvent::TrayDoubleClick => match Store::get(cx).config.tray_double_click() {
+                "launcher" => shell::send(ShellEvent::Show(Instant::now())),
+                _ => open_settings(cx),
+            },
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(entry) => {
                 for app in &entry.apps {
@@ -181,6 +273,8 @@ impl AppState {
                     });
                 }
             }
+            ShellEvent::UnloadModels => ai::unload_now(ai::Setup::from(&Store::get(cx).config)),
+            ShellEvent::StopServer => ai::stop_now(ai::Setup::from(&Store::get(cx).config), true),
             ShellEvent::Rescan => {
                 self.last_scan = Instant::now();
                 self.scanner.rescan();
@@ -244,4 +338,10 @@ pub fn open_path(path: &std::path::Path) {
             ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL)
         };
     });
+}
+
+/// Turns the shortcut of rapid Space taps on, off or to new counts, as the config says.
+pub fn apply_taps(config: &oryx_win::config::Config) {
+    let needed = if config.space_taps() == "off" { 0 } else { config.space_tap_count() };
+    remapper::set_taps(needed, config.space_tap_gap(), config.hotkey());
 }

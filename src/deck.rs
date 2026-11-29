@@ -29,10 +29,12 @@ pub enum ItemKind {
     Settings,
     /// Starts a screen snip.
     Screenshot,
+    /// Answers the text with the local model; the template is extra instruction for it.
+    Ask,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 9] = [
+    pub const ALL: [ItemKind; 10] = [
         ItemKind::App,
         ItemKind::Terminal,
         ItemKind::Link,
@@ -42,6 +44,7 @@ impl ItemKind {
         ItemKind::Timer,
         ItemKind::Settings,
         ItemKind::Screenshot,
+        ItemKind::Ask,
     ];
 
     /// The name kept in the config file.
@@ -56,6 +59,7 @@ impl ItemKind {
             ItemKind::Timer => "timer",
             ItemKind::Settings => "settings",
             ItemKind::Screenshot => "screenshot",
+            ItemKind::Ask => "ask",
         }
     }
 
@@ -125,6 +129,57 @@ impl DeckItem {
 
     pub fn takes_text(&self) -> bool {
         self.kind().is_none_or(ItemKind::takes_text)
+    }
+
+    /// Ask items: the model this item asks, by the server's name; None follows Settings → AI.
+    pub fn model(&self) -> Option<&str> {
+        self.extra.get("model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        if model.trim().is_empty() {
+            self.extra.remove("model");
+        } else {
+            self.extra.insert("model".into(), Value::from(model.trim()));
+        }
+    }
+
+    /// Link items: whether the page shows in the answer popup first, instead of the browser.
+    /// Link items: whether this one opens in the answer popup first (Some(true)), in the
+    /// browser (Some(false)), or as Settings → Look says for every website (None).
+    pub fn popup(&self) -> Option<bool> {
+        self.extra.get("popup").and_then(Value::as_bool)
+    }
+
+    pub fn set_popup(&mut self, popup: Option<bool>) {
+        match popup {
+            Some(on) => _ = self.extra.insert("popup".into(), Value::Bool(on)),
+            None => _ = self.extra.remove("popup"),
+        }
+    }
+
+    /// Whether this item opens in the answer popup first, given the setting for every website.
+    pub fn opens_in_popup(&self, every: bool) -> bool {
+        self.kind() == Some(ItemKind::Link) && self.popup().unwrap_or(every)
+    }
+
+    /// Ask items: how this item uses the sources. "on" searches them and may still answer from
+    /// the model's own knowledge, "only" answers only from them, "off" asks the model alone, and
+    /// "" follows Settings → Sources.
+    pub fn sources(&self) -> &str {
+        match self.extra.get("sources").and_then(Value::as_str) {
+            Some("on") => "on",
+            Some("only") => "only",
+            Some("off") => "off",
+            _ => "",
+        }
+    }
+
+    pub fn set_sources(&mut self, sources: &str) {
+        match sources {
+            "on" | "only" | "off" => _ = self.extra.insert("sources".into(), Value::from(sources)),
+            _ => _ = self.extra.remove("sources"),
+        }
     }
 }
 
@@ -329,7 +384,9 @@ pub fn icon_app(item: &DeckItem) -> Option<&str> {
 
 /// The text drawn when no picture shows: the item's glyph, or its name's first letter.
 pub fn glyph(item: &DeckItem) -> String {
-    if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
+    if item.icon.is_empty() && item.kind() == Some(ItemKind::Ask) {
+        "✨".into()
+    } else if item.icon.is_empty() || item.icon.starts_with("app:") || item.icon.starts_with("file:") {
         item.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
     } else {
         item.icon.clone()

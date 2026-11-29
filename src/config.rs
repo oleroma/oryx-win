@@ -6,6 +6,13 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+/// The widest gap between the panel and the parts beside it, in DIPs; a part's own gap above
+/// it means it takes the common one.
+pub const GAP_MAX: u64 = 40;
+
+/// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
+pub const PANEL_RADIUS_MIN: u64 = 8;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// The whole file, so saving never drops a field this version doesn't know.
@@ -93,8 +100,256 @@ impl Config {
     }
 
     /// Names under the deck's icons. On unless turned off.
+    /// Whether the launcher stays open when another window is clicked: "" closes it,
+    /// "display" keeps it when the click is on another display, "always" keeps it until Esc.
+    pub fn stay_open(&self) -> &str {
+        let mode = self.root.get("stayOpen").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
+    }
+
+    /// Which display the launcher opens on: the one with the cursor (""), the "main" one, or
+    /// the one with the "window" in use.
+    pub fn show_on(&self) -> &str {
+        let on = self.root.get("showOn").and_then(Value::as_str);
+        on.filter(|on| matches!(*on, "main" | "window")).unwrap_or_default()
+    }
+
+    /// Whether dragging the answer's handle sideways moves the launcher.
+    pub fn side_drag(&self) -> bool {
+        self.root.get("sideDrag").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether the mouse wheel steps through the deck's items and the results one notch at a
+    /// time, as Tab and the arrow keys do, instead of scrolling them.
+    pub fn wheel_steps(&self) -> bool {
+        self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether a long prompt wraps onto more lines at the panel's width, growing upward,
+    /// instead of running on along one line.
+    pub fn wrap_prompts(&self) -> bool {
+        self.root.get("wrapPrompts").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How far the esc button sticks out from the panel's side, in DIPs: 44 unless set.
+    pub fn esc_stick_out(&self) -> f32 {
+        self.root.get("escStickOut").and_then(Value::as_u64).map_or(44, |stick| stick.clamp(20, 160)) as f32
+    }
+
+    /// Whether the popup's length the top handle squeezes at the bottom margin is kept, so
+    /// moving back up moves the shorter popup; otherwise it grows back to the length its own
+    /// handle set.
+    pub fn move_sets_height(&self) -> bool {
+        self.root.get("moveSetsHeight").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
+    pub fn panel_width(&self) -> f32 {
+        self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32
+    }
+
+    /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
+    /// smoothest blend): "cornerSmoothing" in percent, 0 unless set: plain circular corners,
+    /// with the blend to opt into.
+    pub fn corner_smoothing(&self) -> f32 {
+        self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
+    /// set. Never so small a corner is hard to grab, nor more than half the screen.
+    pub fn panel_radius(&self) -> f32 {
+        self.root.get("panelRadius").and_then(Value::as_u64).map_or(12, |radius| radius.clamp(PANEL_RADIUS_MIN, 2000))
+            as f32
+    }
+
+    /// How the launcher's and the popup's corners blend into their sides, 0 to 1:
+    /// "panelSmoothing" in percent, 0 (plain circular corners) unless set.
+    pub fn panel_smoothing(&self) -> f32 {
+        self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How dark the shadow along the panels' inside edge is, 0 to 1: "edgeShadow" in
+    /// percent, 35 unless set. Deck items going near the edge fade into it.
+    pub fn edge_shadow(&self) -> f32 {
+        self.root.get("edgeShadow").and_then(Value::as_u64).map_or(35, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How far in from the edge that shadow reaches, in DIPs: "edgeShadowDepth", 14 unless set.
+    pub fn edge_shadow_depth(&self) -> f32 {
+        self.root.get("edgeShadowDepth").and_then(Value::as_u64).map_or(14, |n| n.clamp(2, 60)) as f32
+    }
+
+    /// How round the outer corners of the side buttons (esc, open) are, in DIPs:
+    /// "sideButtonRadius", 40 unless set; half the button's height or more is a half pill.
+    pub fn side_button_radius(&self) -> f32 {
+        self.root.get("sideButtonRadius").and_then(Value::as_u64).map_or(40, |radius| radius.min(200)) as f32
+    }
+
+    /// Whether the handles above the launcher and under the popup sit on half-pill plates, like
+    /// the side buttons: "handlePlates", on unless set.
+    pub fn handle_plates(&self) -> bool {
+        self.root.get("handlePlates").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether Esc closes the popup, then the launcher, even while another app is in front, so
+    /// that app never gets it: "escAnywhere", on unless set.
+    pub fn esc_anywhere(&self) -> bool {
+        self.root.get("escAnywhere").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// The room between the panel and what sits beside it (the side buttons, the handles'
+    /// plates, the popup), in DIPs: "gap", 0 (joined to the panel) unless set.
+    pub fn gap(&self) -> f32 {
+        self.root.get("gap").and_then(Value::as_u64).map_or(0, |gap| gap.min(GAP_MAX)) as f32
+    }
+
+    /// The room for one kind of part (`key` "buttonGap" or "handleGap"), or the
+    /// common gap when it has none of its own.
+    pub fn gap_for(&self, key: &str) -> f32 {
+        self.root
+            .get(key)
+            .and_then(Value::as_u64)
+            .filter(|&gap| gap <= GAP_MAX)
+            .map_or_else(|| self.gap(), |gap| gap as f32)
+    }
+
+    /// Whether the panel's corners next to a part with room between them are square, as they
+    /// always are where a part is joined: "squareJoins", on unless set.
+    pub fn square_joins(&self) -> bool {
+        self.root.get("squareJoins").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether a round button outside the input row opens the page in the browser, or the
+    /// answer in the answer window, while one shows.
+    pub fn open_button(&self) -> bool {
+        self.root.get("openButton").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How far the launcher was dragged sideways from the middle of its display, in DIPs.
+    pub fn side_shift(&self) -> f32 {
+        self.shift("sideShift")
+    }
+
+    /// How far the launcher was dragged down from its place, in DIPs; up is less than 0.
+    pub fn top_shift(&self) -> f32 {
+        self.shift("topShift")
+    }
+
+    fn shift(&self, key: &str) -> f32 {
+        self.root.get(key).and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
+    }
+
+    /// The pinned chip, kept between launches: its deck item's id and the text typed for it
+    /// ("pinnedChip").
+    pub fn pinned_chip(&self) -> Option<(String, String)> {
+        let pin = self.root.get("pinnedChip")?.as_object()?;
+        let id = pin.get("id")?.as_str()?.to_string();
+        let text = pin.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some((id, text))
+    }
+
+    /// Every pinned item with the text typed for it, by id ("pinnedChips").
+    pub fn pinned_chips(&self) -> Vec<(String, String)> {
+        let Some(pins) = self.root.get("pinnedChips").and_then(Value::as_object) else { return Vec::new() };
+        let mut pins: Vec<(String, String)> =
+            pins.iter().map(|(id, text)| (id.clone(), text.as_str().unwrap_or_default().to_string())).collect();
+        pins.sort();
+        pins
+    }
+
+    pub fn set_pinned_chips(&mut self, pins: &[(String, String)]) {
+        if pins.is_empty() {
+            self.root.remove("pinnedChips");
+        } else {
+            let map: Map<String, Value> =
+                pins.iter().map(|(id, text)| (id.clone(), Value::from(text.as_str()))).collect();
+            self.root.insert("pinnedChips".into(), Value::Object(map));
+        }
+    }
+
+    pub fn set_pinned_chip(&mut self, pin: Option<(&str, &str)>) {
+        match pin {
+            Some((id, text)) => {
+                let mut map = Map::new();
+                map.insert("id".into(), Value::from(id));
+                map.insert("text".into(), Value::from(text));
+                self.root.insert("pinnedChip".into(), Value::Object(map));
+            }
+            None => {
+                self.root.remove("pinnedChip");
+            }
+        }
+    }
+
+    pub fn set_side_shift(&mut self, shift: f32) {
+        self.set_shift("sideShift", shift);
+    }
+
+    pub fn set_top_shift(&mut self, shift: f32) {
+        self.set_shift("topShift", shift);
+    }
+
+    fn set_shift(&mut self, key: &str, shift: f32) {
+        if shift.abs() < 0.5 {
+            self.root.remove(key);
+        } else {
+            self.root.insert(key.into(), Value::from(i64::from(shift.round() as i32)));
+        }
+    }
+
+    /// How round the deck's icon tiles are, as a share of their side, 0 to 0.5 (a circle):
+    /// "tileRadius" in percent, 25 unless set.
+    pub fn tile_radius(&self) -> f32 {
+        self.root.get("tileRadius").and_then(Value::as_u64).map_or(25, |percent| percent.min(50)) as f32 / 100.0
+    }
+
+    /// How the icon tiles' corners blend into their sides, 0 to 1: "tileSmoothing" in percent, 0
+    /// (plain circular corners) unless set.
+    pub fn tile_smoothing(&self) -> f32 {
+        self.root.get("tileSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// The deck's icon tiles' side, in DIPs: "tileSize", 30 unless set.
+    pub fn tile_size(&self) -> f32 {
+        self.root.get("tileSize").and_then(Value::as_u64).map_or(30, |size| size.clamp(20, 64)) as f32
+    }
+
+    /// The room around each icon tile inside its deck cell, where the chosen item's highlight
+    /// shows, in DIPs: "tileRoom", 7 unless set.
+    pub fn tile_room(&self) -> f32 {
+        self.root.get("tileRoom").and_then(Value::as_u64).map_or(7, |room| room.min(24)) as f32
+    }
+
+    /// Whether the chosen item's chip in the input shows its name beside its icon: "chipLabel",
+    /// on unless set.
+    pub fn chip_label(&self) -> bool {
+        self.root.get("chipLabel").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     pub fn deck_labels(&self) -> bool {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How the popup's inner glow looks: "glowBrightness", "glowShimmer", "glowBurn" and "glowFlicker" in
+    /// percent, "glowDepth" in DIPs; the defaults are a slight neon light, crisp and smooth.
+    pub fn glow_style(&self) -> crate::glow::Style {
+        let default = crate::glow::Style::default();
+        let percent = |key: &str, or: f32| self.root.get(key).and_then(Value::as_u64).map_or(or, |n| n as f32 / 100.0);
+        crate::glow::Style {
+            brightness: percent("glowBrightness", default.brightness),
+            depth: self.root.get("glowDepth").and_then(Value::as_u64).map_or(default.depth, |n| n as f32),
+            shimmer: percent("glowShimmer", default.shimmer),
+            burn: percent("glowBurn", default.burn),
+            flicker: percent("glowFlicker", default.flicker),
+        }
+        .clamped()
+    }
+
+    /// Puts the glow back to its defaults.
+    pub fn reset_glow(&mut self) {
+        for key in ["glowBrightness", "glowDepth", "glowShimmer", "glowBurn", "glowFlicker"] {
+            self.root.remove(key);
+        }
     }
 
     /// Light or dark: "light", "dark", or "system" (the default) to follow Windows.
@@ -103,6 +358,36 @@ impl Config {
             Some("light") => "light",
             Some("dark") => "dark",
             _ => "system",
+        }
+    }
+
+    /// What tapping the hotkey quickly a few times does, its modifier held (Alt, tapping Space
+    /// for Alt+Space): "settings" (the default) or "off".
+    pub fn space_taps(&self) -> &str {
+        match self.root.get("spaceTaps").and_then(Value::as_str) {
+            Some("off") => "off",
+            _ => "settings",
+        }
+    }
+
+    /// How many taps it takes, from 3 to 6; 4 unless set.
+    pub fn space_tap_count(&self) -> u32 {
+        self.root
+            .get("spaceTapCount")
+            .and_then(Value::as_u64)
+            .map_or(4, |n| (n as u32).clamp(crate::taps::FEWEST, crate::taps::MOST))
+    }
+
+    /// How soon each tap must follow the one before, in milliseconds; 250 unless set.
+    pub fn space_tap_gap(&self) -> u32 {
+        self.root.get("spaceTapGap").and_then(Value::as_u64).map_or(250, |n| (n as u32).clamp(100, 800))
+    }
+
+    /// What double-clicking the tray icon opens: "settings" (the default) or "launcher".
+    pub fn tray_double_click(&self) -> &str {
+        match self.root.get("trayDoubleClick").and_then(Value::as_str) {
+            Some("launcher") => "launcher",
+            _ => "settings",
         }
     }
 
@@ -224,6 +509,260 @@ impl Config {
         crate::remap::table(&self.active_remaps())
     }
 
+    /// The model server's address: llama-server's unless set, which Zed and other apps can use too.
+    pub fn ai_server(&self) -> String {
+        let text = self.root.get("aiServer").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() { crate::ai::DEFAULT_SERVER.to_string() } else { text.to_string() }
+    }
+
+    /// The model questions go to, by the server's name for it; None takes the one loaded or the first.
+    pub fn ai_model(&self) -> Option<String> {
+        let name = self.root.get("aiModel").and_then(Value::as_str)?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// The folder models are downloaded to and served from, when one is picked.
+    pub fn ai_models_dir(&self) -> Option<String> {
+        let dir = self.root.get("aiModelsDir").and_then(Value::as_str)?.trim();
+        (!dir.is_empty()).then(|| dir.to_string())
+    }
+
+    /// Whether Oryx starts llama-server when nothing answers at a local address. On unless turned off.
+    pub fn ai_run_server(&self) -> bool {
+        self.root.get("aiRunServer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// When the model loads: "ask" (the first question, the default), "show" (the launcher
+    /// opens) or "start" (Oryx starts).
+    pub fn ai_load(&self) -> &str {
+        match self.root.get("aiLoad").and_then(Value::as_str) {
+            Some("show") => "show",
+            Some("start") => "start",
+            _ => "ask",
+        }
+    }
+
+    /// The offline sources (ZIM files) in priority order, each on or off.
+    pub fn sources(&self) -> Vec<crate::kiwix::Source> {
+        let entries = self.root.get("sources").and_then(Value::as_array).into_iter().flatten();
+        entries.filter_map(|entry| serde_json::from_value(entry.clone()).ok()).collect()
+    }
+
+    pub fn set_sources(&mut self, sources: &[crate::kiwix::Source]) {
+        let entries = sources.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+        self.root.insert("sources".into(), Value::Array(entries));
+    }
+
+    /// The folder sources are downloaded to, when one is picked.
+    pub fn sources_dir(&self) -> Option<String> {
+        let dir = self.root.get("sourcesDir").and_then(Value::as_str)?.trim();
+        (!dir.is_empty()).then(|| dir.to_string())
+    }
+
+    /// What shows under the launcher while a question is typed: "answer" (a short answer from
+    /// the model; the default), "cited" (passages from the sources, then a short answer only
+    /// from them), "sources" (passages only) or "off". The old "memory" is an answer too.
+    pub fn ai_as_you_type(&self) -> &str {
+        match self.root.get("aiAsYouType").and_then(Value::as_str) {
+            Some("off") => "off",
+            Some("sources") => "sources",
+            Some("cited") => "cited",
+            _ => "answer",
+        }
+    }
+
+    /// Whether answers search the sources first and cite them. On unless turned off; it only
+    /// matters once there are sources. Each Ask item can change it.
+    pub fn ai_use_sources(&self) -> bool {
+        self.root.get("aiUseSources").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether the model may answer from its own knowledge when the sources don't have it.
+    /// On unless turned off ("Only answer from sources").
+    pub fn ai_from_memory(&self) -> bool {
+        self.root.get("aiFromMemory").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How many words typed text needs before it's answered as you type: 2 unless set, 1 to 8.
+    pub fn ai_min_words(&self) -> usize {
+        self.root.get("aiMinWords").and_then(Value::as_u64).map_or(2, |n| n.clamp(1, 8) as usize)
+    }
+
+    pub fn set_ai_min_words(&mut self, words: usize) {
+        self.root.insert("aiMinWords".into(), Value::from(words.clamp(1, 8) as u64));
+    }
+
+    /// How many models the server keeps loaded at once: 2 unless set, 1 to 4.
+    pub fn ai_models_max(&self) -> u64 {
+        self.root.get("aiModelsMax").and_then(Value::as_u64).map_or(2, |n| n.clamp(1, 4))
+    }
+
+    /// MiB of graphics memory kept free when a model loads, for the desktop and games: models
+    /// used least lately are unloaded to keep it. 2048 unless set, 512 to 6144.
+    pub fn ai_memory_margin(&self) -> u64 {
+        self.root.get("aiMemoryMargin").and_then(Value::as_u64).map_or(2048, |n| n.clamp(512, 6144))
+    }
+
+    /// Minutes unused after which a model is put to sleep, giving back its memory: 15 unless
+    /// set, 0 for never.
+    pub fn ai_sleep_minutes(&self) -> u64 {
+        self.root.get("aiSleepMinutes").and_then(Value::as_u64).map_or(15, |n| n.min(24 * 60))
+    }
+
+    /// A whole number setting as it's stored, if it is.
+    pub fn number_of(&self, key: &str) -> Option<u64> {
+        self.root.get(key).and_then(Value::as_u64)
+    }
+
+    pub fn set_number(&mut self, key: &str, value: u64) {
+        self.root.insert(key.into(), Value::from(value));
+    }
+
+    /// Where each model runs, for those not on the graphics card.
+    pub fn ai_places(&self) -> Vec<(String, crate::ai::Place)> {
+        let Some(places) = self.root.get("aiPlaces").and_then(Value::as_object) else { return Vec::new() };
+        let mut list: Vec<_> = places
+            .iter()
+            .filter_map(|(model, place)| Some((model.clone(), crate::ai::Place::parse(place.as_str()?))))
+            .filter(|(_, place)| *place != crate::ai::Place::Card)
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    /// Where every model runs: "" each where it's placed, "gpu" all on the graphics card
+    /// (the processor's stay), "igpu" all on the integrated graphics.
+    pub fn ai_gpus(&self) -> &str {
+        let mode = self.root.get("aiGpus").and_then(Value::as_str);
+        mode.filter(|mode| matches!(*mode, "gpu" | "igpu")).unwrap_or_default()
+    }
+
+    /// How much one other app must load the graphics card, in percent, for the card to count
+    /// as busy, so answers go to the integrated graphics; 0 never does.
+    pub fn ai_busy_load(&self) -> u64 {
+        self.root.get("aiBusyLoad").and_then(Value::as_u64).unwrap_or(30).min(100)
+    }
+
+    pub fn ai_place(&self, model: &str) -> crate::ai::Place {
+        self.ai_places().into_iter().find(|(m, _)| m == model).map(|(_, p)| p).unwrap_or_default()
+    }
+
+    pub fn set_ai_place(&mut self, model: &str, place: crate::ai::Place) {
+        let places = self.root.entry("aiPlaces").or_insert_with(|| Value::Object(Default::default()));
+        if !places.is_object() {
+            *places = Value::Object(Default::default());
+        }
+        let places = places.as_object_mut().expect("an object");
+        if place == crate::ai::Place::Card {
+            places.remove(model);
+        } else {
+            places.insert(model.into(), Value::from(place.key()));
+        }
+    }
+
+    /// The model that answers as you type, when it isn't the one picked for questions.
+    pub fn ai_quick_model(&self) -> Option<String> {
+        let name = self.root.get("aiQuickModel").and_then(Value::as_str)?.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// Whether asking another model the same thing passes on what the first one answered, for
+    /// it to check and build on. On unless turned off.
+    pub fn ai_pass_answer(&self) -> bool {
+        self.root.get("aiPassAnswer").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether website items open in the answer popup first, unless an item says otherwise.
+    /// Off unless turned on.
+    pub fn page_popup(&self) -> bool {
+        self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Below how wide, in DIPs, the page popup asks sites for their phone pages; 0 never does.
+    /// 560 unless set.
+    pub fn mobile_below(&self) -> u64 {
+        self.root.get("mobileBelow").and_then(Value::as_u64).map_or(560, |n| n.min(2000))
+    }
+
+    /// How long Tab waits on an assistant before it starts answering, in milliseconds, so
+    /// passing through the deck doesn't run every model. 400 unless set. Website pages show at
+    /// once: they're cheap to start and stop.
+    pub fn ask_delay(&self) -> u64 {
+        self.root.get("askDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
+    }
+
+    /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
+    /// How near the screen's bottom, in percent of the screen's height, dragging the answer's
+    /// handle starts pushing the whole launcher up; 0 never does. About 2 cm on a 27" screen.
+    pub fn push_zone(&self) -> u64 {
+        self.root.get("pushZone").and_then(Value::as_u64).unwrap_or(6).min(30)
+    }
+
+    pub fn answer_height(&self) -> u64 {
+        self.root.get("answerHeight").and_then(Value::as_u64).unwrap_or(0).min(4000)
+    }
+
+    /// Search by meaning's embedding model, which finds by what's meant rather than the words.
+    pub fn meaning_model(&self) -> String {
+        self.root
+            .get("meaningModel")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(crate::meaning::MODEL)
+            .to_string()
+    }
+
+    /// Where the embedding model runs: the integrated graphics unless placed elsewhere.
+    pub fn meaning_place(&self) -> crate::ai::Place {
+        match self.root.get("meaningPlace").and_then(Value::as_str) {
+            Some("gpu") => crate::ai::Place::Card,
+            Some("cpu") => crate::ai::Place::Processor,
+            _ => crate::ai::Place::Chip,
+        }
+    }
+
+    /// Whether the passages from the offline sources are picked by meaning. On unless turned
+    /// off; it works once the model is downloaded.
+    pub fn meaning_sources(&self) -> bool {
+        self.root.get("meaningSources").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether apps and Settings pages are found by meaning too. Off unless turned on.
+    pub fn meaning_apps(&self) -> bool {
+        self.root.get("meaningApps").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Whether answers as you type wait for text that matches no program. On unless turned off.
+    pub fn ai_only_without_matches(&self) -> bool {
+        self.root.get("aiOnlyWithoutMatches").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether an Ask item's chip names the model's version too ("Ask Alibaba Qwen 3.5"). On
+    /// unless turned off.
+    pub fn ai_show_version(&self) -> bool {
+        self.root.get("aiShowVersion").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether the instruction goes with questions. On unless turned off.
+    pub fn ai_instruction_on(&self) -> bool {
+        self.root.get("aiInstructionOn").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// What the model is told before each question; the default unless written, and nothing
+    /// when switched off.
+    pub fn ai_instruction(&self) -> String {
+        if !self.ai_instruction_on() {
+            return String::new();
+        }
+        self.ai_instruction_text()
+    }
+
+    /// The instruction as written, or the default.
+    pub fn ai_instruction_text(&self) -> String {
+        let text = self.root.get("aiInstruction").and_then(Value::as_str).unwrap_or("");
+        if text.trim().is_empty() { crate::ai::DEFAULT_INSTRUCTION.to_string() } else { text.to_string() }
+    }
+
     /// The Amazon store domain the user picked, like "it"; None follows the Windows region.
     pub fn amazon(&self) -> Option<String> {
         let domain = self.root.get("amazon").and_then(Value::as_str)?.trim().trim_start_matches("amazon.");
@@ -250,6 +789,21 @@ mod tests {
         assert!(!config.suggestions() && !config.suggestions_when_no_match() && !config.settings_search_row());
         assert!(!config.currency_conversion());
         assert_eq!(config.shell(), None);
+        assert_eq!(config.ai_server(), "http://127.0.0.1:8080");
+        assert_eq!((config.ai_model(), config.ai_models_dir()), (None, None));
+        assert!(config.ai_run_server());
+        assert_eq!(config.ai_load(), "ask");
+        assert_eq!(config.ai_instruction(), crate::ai::DEFAULT_INSTRUCTION);
+    }
+
+    #[test]
+    fn ai_instruction_can_be_rewritten_or_switched_off() {
+        let mut config = Config::parse(r#"{"aiInstruction": "Talk like a pirate.", "aiLoad": "nonsense"}"#).unwrap();
+        assert_eq!(config.ai_instruction(), "Talk like a pirate.");
+        assert_eq!(config.ai_load(), "ask");
+        config.set_flag("aiInstructionOn", false);
+        assert_eq!(config.ai_instruction(), "");
+        assert_eq!(config.ai_instruction_text(), "Talk like a pirate.");
     }
 
     #[test]
@@ -334,5 +888,30 @@ mod tests {
         let loaded = Config::load(&dir.join("config.json"));
         assert!(loaded.error.is_none() && loaded.broken_copy.is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_sources_in_order() {
+        let mut config = Config::default();
+        assert!(config.sources().is_empty());
+        assert!(config.ai_from_memory());
+        assert!(config.ai_use_sources());
+        assert_eq!(config.ai_as_you_type(), "answer");
+        assert_eq!(config.ai_min_words(), 2);
+        config.set_ai_min_words(30);
+        assert_eq!(config.ai_min_words(), 8);
+        assert_eq!((config.ai_models_max(), config.ai_memory_margin(), config.ai_sleep_minutes()), (2, 2048, 15));
+        config.set_ai_place("b/Two", crate::ai::Place::Processor);
+        config.set_ai_place("a/One", crate::ai::Place::Chip);
+        assert_eq!(config.ai_place("a/One"), crate::ai::Place::Chip);
+        config.set_ai_place("b/Two", crate::ai::Place::Card);
+        assert_eq!(config.ai_places(), [("a/One".to_string(), crate::ai::Place::Chip)]);
+        assert!(config.ai_pass_answer());
+        let sources = vec![
+            crate::kiwix::Source { file: r"D:\kiwix\a.zim".into(), on: true, url: "https://x/a.zim".into(), size: 5 },
+            crate::kiwix::Source { file: r"D:\kiwix\b.zim".into(), on: false, url: String::new(), size: 0 },
+        ];
+        config.set_sources(&sources);
+        assert_eq!(config.sources(), sources);
     }
 }

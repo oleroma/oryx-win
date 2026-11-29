@@ -34,9 +34,33 @@ pub fn site_icons_dir() -> PathBuf {
     local_dir().join("cache").join("sites")
 }
 
+/// The page view's browser data (WebView2): cookies and cache of the pages it shows.
+pub fn webview_dir() -> PathBuf {
+    local_dir().join("webview")
+}
+
 /// The last exchange rates fetched, for currency conversion.
 pub fn rates_cache() -> PathBuf {
     local_dir().join("cache").join("rates.json")
+}
+
+/// The vectors of apps and Settings pages for search by meaning.
+pub fn meaning_cache() -> PathBuf {
+    local_dir().join("cache").join("meaning.json")
+}
+
+/// Where Oryx keeps the llama.cpp it downloads, one folder per release.
+pub fn llama_dir() -> PathBuf {
+    local_dir().join("llama")
+}
+
+/// The default models folder: `D:\models` on a PC with a D: drive, else `models` in the user's folder.
+pub fn default_models_dir() -> PathBuf {
+    if std::path::Path::new("D:\\").is_dir() {
+        PathBuf::from("D:\\models")
+    } else {
+        known_dir("USERPROFILE").join("models")
+    }
 }
 
 pub fn launches_file() -> PathBuf {
