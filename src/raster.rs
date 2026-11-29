@@ -238,6 +238,42 @@ impl Flicker {
     }
 }
 
+/// A flicker worked out every few pixels and blended between them: its patches are dozens of
+/// pixels across, so that looks the same and spares the waves' work on every pixel.
+struct FlickerGrid {
+    /// Empty when the light is even.
+    values: Vec<f32>,
+    across: usize,
+}
+
+impl FlickerGrid {
+    const STEP: usize = 4;
+
+    fn new(flicker: Flicker, width: u32, height: u32) -> Self {
+        if flicker.amount <= 0.0 || flicker.size <= 0.0 {
+            return Self { values: Vec::new(), across: 0 };
+        }
+        let across = width as usize / Self::STEP + 2;
+        let down = height as usize / Self::STEP + 2;
+        let values = (0..across * down)
+            .map(|i| flicker.at(((i % across) * Self::STEP) as f32, ((i / across) * Self::STEP) as f32))
+            .collect();
+        Self { values, across }
+    }
+
+    fn at(&self, x: usize, y: usize) -> f32 {
+        if self.values.is_empty() {
+            return 1.0;
+        }
+        let (gx, gy) = (x / Self::STEP, y / Self::STEP);
+        let (tx, ty) = ((x % Self::STEP) as f32 / Self::STEP as f32, (y % Self::STEP) as f32 / Self::STEP as f32);
+        let value = |x: usize, y: usize| self.values[y * self.across + x];
+        let top = value(gx, gy) + (value(gx + 1, gy) - value(gx, gy)) * tx;
+        let bottom = value(gx, gy + 1) + (value(gx + 1, gy + 1) - value(gx, gy + 1)) * tx;
+        top + (bottom - top) * ty
+    }
+}
+
 /// Light shining inward from the edge of the shape `field` was made from (see `signed_field`),
 /// each of `lights` over the ones before it, reaching in at most `reach` pixels: by `depths`
 /// (see `smooth_depths`), cut off at the shape's own edge, burning unevenly by `flicker`.
@@ -251,13 +287,13 @@ pub fn glow(
     flicker: Flicker,
 ) -> Picture {
     let mut picture = Picture::new(width, height);
+    let patches = FlickerGrid::new(flicker, width, height);
     for (i, (&d, &inside)) in field.iter().zip(depths).enumerate().take(width as usize * height as usize) {
         let shown = coverage(d);
         if shown <= 0.0 || inside >= reach + 0.5 {
             continue;
         }
-        let (x, y) = ((i % width as usize) as f32, (i / width as usize) as f32);
-        let shown = shown * flicker.at(x, y);
+        let shown = shown * patches.at(i % width as usize, i / width as usize);
         let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
         for light in lights {
             let over = (light.alpha(inside) * shown).min(1.0);
@@ -446,6 +482,16 @@ fn to_segment_squared(p: Point, a: Point, b: Point) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flicker_blended_between_every_few_pixels_matches_the_flicker() {
+        let flicker = Flicker { amount: 0.6, size: 36.0, time: 3.7 };
+        let grid = FlickerGrid::new(flicker, 97, 53);
+        for (x, y) in [(0, 0), (1, 2), (50, 31), (96, 52), (95, 3)] {
+            assert!((grid.at(x, y) - flicker.at(x as f32, y as f32)).abs() < 0.02, "at {x}, {y}");
+        }
+        assert_eq!(FlickerGrid::new(Flicker::default(), 97, 53).at(5, 5), 1.0);
+    }
 
     #[test]
     fn keeping_inside_clears_what_is_outside_the_shape() {
