@@ -331,7 +331,8 @@ pub struct Launcher {
     /// A drag of the answer's handle.
     resizing: Option<Drag>,
     /// Follows the mouse while the handle is dragged.
-    resize_task: Option<Task<()>>,
+    /// Counts the drags followed, so a new one takes over from the one before.
+    drag_run: u64,
     /// How far dragging the handle has lifted the launcher above its place, until it shows again.
     lift: f32,
     /// A drag of the handle above the panel, which moves the whole launcher.
@@ -596,7 +597,7 @@ impl Launcher {
             status_timer: None,
             max_height: 600.0,
             resizing: None,
-            resize_task: None,
+            drag_run: 0,
             lift: 0.0,
             moving: None,
             widening: None,
@@ -1275,38 +1276,48 @@ impl Launcher {
     /// whether the button is still down. The window's own mouse events stop when the cursor
     /// outruns the window or crosses a page in the popup, which left the drag stuck.
     fn follow_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resize_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(8)).await;
-                let dragging = this.update_in(cx, |this, window, cx| {
-                    if !reveal::main_button_down() || !this.visible() {
-                        this.end_resize(cx);
-                        this.end_move(cx);
-                        this.end_widen(cx);
-                        this.end_round(cx);
-                        this.split_drag = None;
-                        return false;
-                    }
-                    if let Some(round) = this.rounding {
-                        this.round_corners(round, cx);
-                    } else if let Some(widen) = this.widening {
-                        this.widen(widen, cx);
-                    } else if let Some(moving) = this.moving {
-                        this.move_launcher(moving, cx);
-                    } else if let Some(drag) = this.resizing {
-                        this.drag_answer(drag, window, cx);
-                    } else if let Some(split) = this.split_drag {
-                        this.drag_split(split, cx);
-                    } else {
-                        return false;
-                    }
-                    true
-                });
-                if !matches!(dragging, Ok(true)) {
-                    break;
+        // A drag started again takes over from the one before.
+        self.drag_run += 1;
+        self.follow_drag_frame(self.drag_run, window, cx);
+    }
+
+    /// One step of the drag before each of the display's frames, so what's dragged moves once
+    /// a frame, in step with the screen, as long as the button is held.
+    fn follow_drag_frame(&mut self, run: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            _ = this.update(cx, |this, cx| {
+                if this.drag_run == run && this.drag_step(window, cx) {
+                    this.follow_drag_frame(run, window, cx);
                 }
-            }
-        }));
+            });
+        });
+    }
+
+    /// Moves what's being dragged to where the cursor is now; false once the drag is over.
+    fn drag_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !reveal::main_button_down() || !self.visible() {
+            self.end_resize(cx);
+            self.end_move(cx);
+            self.end_widen(cx);
+            self.end_round(cx);
+            self.split_drag = None;
+            return false;
+        }
+        if let Some(round) = self.rounding {
+            self.round_corners(round, cx);
+        } else if let Some(widen) = self.widening {
+            self.widen(widen, cx);
+        } else if let Some(moving) = self.moving {
+            self.move_launcher(moving, cx);
+        } else if let Some(drag) = self.resizing {
+            self.drag_answer(drag, window, cx);
+        } else if let Some(split) = self.split_drag {
+            self.drag_split(split, cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
