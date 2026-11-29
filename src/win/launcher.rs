@@ -3731,8 +3731,14 @@ impl Render for Launcher {
         } else {
             body_top + INPUT_WELL_INSET
         };
+        // The frame's bottom is as far in from the panel's bottom as its sides are from the
+        // panel's sides, so its bottom corners nest in the panel's: the input row runs a DIP
+        // past the panel's bottom, the panel's top border being counted in `body_top`.
+        let well_bottom = input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET + 1.0 };
         // The text stays in the frame's middle, on whole DIPs.
-        let input_lift = ((body_top + INPUT_WELL_INSET - well_top) / 2.0).floor().clamp(0.0, INPUT_PAD);
+        let input_lift = ((body_top + INPUT_WELL_INSET - well_top + if split_room { 0.0 } else { 1.0 }) / 2.0)
+            .floor()
+            .clamp(0.0, INPUT_PAD);
         let well = {
             // The tab is the chosen pill's own shape at its top, round as the pill.
             let round = self.deck_look.pill_round();
@@ -3744,7 +3750,7 @@ impl Render for Launcher {
             let fillet = round + PILL_GAP;
             oryx_win::shape::inset_tab_frame(
                 outline.width,
-                (well_top, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
+                (well_top, well_bottom),
                 self.tab_at.get(),
                 (radius, fillet),
                 round,
