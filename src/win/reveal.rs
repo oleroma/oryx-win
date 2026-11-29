@@ -465,6 +465,7 @@ pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
         if (x, y, h) == (window.left, window.top, window.bottom - window.top) {
             return;
         }
+        shift_clip(hwnd, window.left - x, window.top - y);
         _ = SetWindowPos(
             hwnd,
             None,
@@ -606,6 +607,30 @@ pub struct Clipped {
 thread_local! {
     /// The clip last given to the window, in its own pixels, so the same one isn't set again.
     static CLIP: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Moves the window's cut by `dx`, `dy` pixels before the window itself moves the other way,
+/// so the cut stays on what's drawn, which keeps its place on the screen: otherwise, until the
+/// next clip, the cut sits where the panels were in the window and chops them for a frame.
+fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
+    use windows::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetWindowRgn, OffsetRgn, RGN_ERROR, SetWindowRgn,
+    };
+    if (dx, dy) == (0, 0) {
+        return;
+    }
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        if GetWindowRgn(hwnd, region) == RGN_ERROR {
+            _ = DeleteObject(region.into());
+            return;
+        }
+        OffsetRgn(region, dx, dy);
+        // The window owns the region from here on.
+        SetWindowRgn(hwnd, Some(region), false);
+    }
+    // The next clip sets the cut again even if it's the same as before, now in the moved window.
+    CLIP.with(|c| c.borrow_mut().clear());
 }
 
 /// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its
