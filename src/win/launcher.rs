@@ -3568,9 +3568,10 @@ impl Launcher {
                         Some(tab_x) if angle < 180.0 => (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0),
                         _ => f32::MAX,
                     };
-                    // From where the shape's side is clear of its corners, so the fade's solid
-                    // end never shows past a curve.
-                    let (left, right) = (inside.0 - outline.left - 1.0, outline.left + outline.width - 1.0 - inside.1);
+                    // From the border's inner edge where the shape's side is clear of its
+                    // corners, the same line the pills are cut at: no sliver of a pill shows
+                    // between the fade and the border, and the border stays whole.
+                    let (left, right) = (inside.0 - outline.left, outline.left + outline.width - inside.1);
                     // Only as tall as the pills: higher up a corner curves in further.
                     let side = div()
                         .absolute()
