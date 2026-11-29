@@ -1343,6 +1343,10 @@ impl Launcher {
                 }
             });
             self.close_frame(cx);
+            // Moved lower, a prompt that stopped growing at the top margin grows again into
+            // the room the move made, rising until it reaches the margin once more.
+            let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+            self.cap_input_lines(top, &spot, line, cx);
         }
     }
 
