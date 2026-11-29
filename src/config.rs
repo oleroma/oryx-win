@@ -198,9 +198,9 @@ impl Config {
     }
 
     /// The room between the panel and what sits beside it (the side buttons, the handles'
-    /// plates, the popup), in DIPs: "gap", 6 unless set; 0 joins them to the panel.
+    /// plates, the popup), in DIPs: "gap", 0 (joined to the panel) unless set.
     pub fn gap(&self) -> f32 {
-        self.root.get("gap").and_then(Value::as_u64).map_or(6, |gap| gap.min(GAP_MAX)) as f32
+        self.root.get("gap").and_then(Value::as_u64).map_or(0, |gap| gap.min(GAP_MAX)) as f32
     }
 
     /// The room for one kind of part (`key` "buttonGap" or "handleGap"), or the

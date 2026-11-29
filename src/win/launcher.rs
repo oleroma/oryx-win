@@ -854,7 +854,7 @@ impl Launcher {
             // with the new line under its shadow, then slides up just enough to show it, a row
             // at a time, up to the top margin. Beside a popup the input row grows the same way,
             // into the room a dragged split leaves it first; the popup keeps its size.
-            let grow = if split > 0.0 { INPUT_HEIGHT + extra - split } else { by };
+            let grow = if split > 0.0 { INPUT_HEIGHT + extra + SPLIT_ROOM - split } else { by };
             if by > 0.0
                 && grow > 0.5
                 && let Some(spot) = spot
@@ -984,7 +984,7 @@ impl Launcher {
     /// grows to its full height, never scrolling inside itself.
     fn cap_input_lines(&mut self, _top: f32, _spot: &reveal::Spot, _line: f32, cx: &mut Context<Self>) {
         let measured = (self.input_measured.get() - INPUT_HEIGHT).max(0.0);
-        let room = if self.split > 0.0 { self.split.max(INPUT_HEIGHT) - INPUT_HEIGHT } else { self.input_extra };
+        let room = if self.split > 0.0 { (self.split - INPUT_HEIGHT - SPLIT_ROOM).max(0.0) } else { self.input_extra };
         self.input_capped = measured > room + 0.5;
         if self.input_lines != INPUT_LINES {
             self.input_lines = INPUT_LINES;
@@ -1067,7 +1067,7 @@ impl Launcher {
     fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup_open() {
             if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + self.input_extra;
+                self.split = INPUT_HEIGHT + self.input_extra + SPLIT_ROOM;
                 self.input_lag = 0.0;
                 self.lag_task = None;
                 cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
@@ -1102,7 +1102,7 @@ impl Launcher {
     /// bottom stay where they are.
     fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
         let Some(spot) = self.spot() else { return };
-        let least = INPUT_HEIGHT;
+        let least = INPUT_HEIGHT + SPLIT_ROOM;
         let most = (drag.room + drag.popup - ANSWER_MIN).max(least);
         let room = (drag.room + spot.cursor - drag.from).clamp(least, most);
         if (room - self.split).abs() < 0.01 {
@@ -3719,7 +3719,7 @@ impl Render for Launcher {
             let radius = (round - INPUT_WELL_INSET).max(2.0);
             oryx_win::shape::inset_tab_frame(
                 outline.width,
-                (body_top + INPUT_WELL_INSET, input_bottom - INPUT_WELL_INSET),
+                (body_top + INPUT_WELL_INSET, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
                 self.tab_at.get(),
                 radius,
                 round,
@@ -3843,7 +3843,7 @@ impl Render for Launcher {
         let move_handle = move_handle(border, muted, top_plate, lag, cx);
         let split = (split_room && outline.popup > 0.0).then(|| {
             let middle =
-                (outline.left + outline.width / 2.0, outline.top + outline.panel + outline.gap / 2.0 - self.root_y());
+                (outline.left + outline.width / 2.0, outline.top + outline.panel - SPLIT_ROOM / 2.0 - self.root_y());
             split_handle(middle, border, muted, cx)
         });
         // The side buttons may sit in the panel's box beside a round corner: the window keeps
@@ -4135,6 +4135,8 @@ impl Render for Launcher {
                             .py(px(INPUT_PAD))
                             .pl(px(row_pad.0))
                             .pr(px(row_pad.1))
+                            // Beside a popup, the split's bar has room of its own under the text.
+                            .when(split_room, |row| row.pb(px(INPUT_PAD + SPLIT_ROOM)))
                             // While the panel's top slides up to a new line, the row shows only
                             // what's below the deck, the new line still in the deck's shade.
                             .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
@@ -4879,7 +4881,7 @@ fn split_handle(
                 let popup = this.answer_height() - HANDLE_HEIGHT;
                 if event.click_count >= 2 {
                     this.split_drag = None;
-                    let least = INPUT_HEIGHT;
+                    let least = INPUT_HEIGHT + SPLIT_ROOM;
                     let room = least + this.input_extra;
                     let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
@@ -4896,6 +4898,10 @@ fn split_handle(
         )
         .into_any_element()
 }
+
+/// The room between the input's frame and a popup under it, in DIPs: the split's bar with
+/// room above and below it.
+const SPLIT_ROOM: f32 = 16.0;
 
 /// The split handle's grip, in DIPs: wide, and taller than the gap so it's easy to catch.
 const SPLIT_GRIP_WIDTH: f32 = 96.0;
