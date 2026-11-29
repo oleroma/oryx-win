@@ -390,6 +390,10 @@ pub struct Launcher {
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
+    /// The shape the last frame was planned with, and how many times a frame came out
+    /// otherwise, for the log.
+    planned: Outline,
+    missed: u32,
     /// The lag the deck started sliding up from, and when.
     lag_from: Option<(f32, std::time::Instant)>,
     /// Whether the prompt has more lines than the row has room for, the first ones under the
@@ -440,7 +444,8 @@ pub struct Launcher {
     glow_was: Glow,
     glow_changed: std::time::Instant,
     /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
-    glow_ticker: Option<Task<()>>,
+    /// Whether the glow shows, its frames following the display's.
+    glow_running: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -614,6 +619,8 @@ impl Launcher {
             clip_span_task: None,
             tab_at: Default::default(),
             pin_spots: Default::default(),
+            planned: Outline::default(),
+            missed: 0,
             lag_from: None,
             prompt_logged: Default::default(),
             input_capped: false,
@@ -640,7 +647,7 @@ impl Launcher {
             glow_now: Glow::Off,
             glow_was: Glow::Off,
             glow_changed: std::time::Instant::now(),
-            glow_ticker: None,
+            glow_running: false,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -1132,22 +1139,57 @@ impl Launcher {
         cx.foreground_executor().spawn(async move { reveal::set_left(HWND(hwnd as _), left) }).detach();
     }
 
-    /// The panel and popup's shape for this frame.
-    /// Where the panels were really laid out last is used, so everything drawn and cut to
-    /// their shape lines up with them; until they have been, where they should go.
-    fn measure_outline(&self, window: &Window, cx: &App) -> Outline {
+    /// The panel and popup's shape for this frame, from the same numbers the frame is laid out
+    /// by, so everything drawn and cut to the shape is where the panels are in this very frame.
+    /// Where the last frame wasn't laid out as planned (the window not yet the launcher's
+    /// size, say), it goes by where the panels were really laid out then, a frame behind.
+    fn measure_outline(&mut self, window: &Window, cx: &App) -> Outline {
         let popup = self.answer_height();
         let [left, top, width, panel, popup_top, popup_height] = self.laid_out.get();
+        let room = self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM;
+        let whole = self.panel_height().min(room);
+        let lag = self.input_lag;
         let mut outline = Outline {
             left: reveal::margin(),
-            top: reveal::MARGIN_TOP + self.frame.map_or(0.0, |frame| self.frame_top - frame),
+            top: reveal::MARGIN_TOP + self.root_y() + lag,
             width: f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
-            panel: self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM),
+            panel: whole - lag,
             gap: reveal::popup_gap(),
-            popup: if popup > 0.0 { popup - HANDLE_HEIGHT } else { 0.0 },
+            popup: if popup > 0.0 {
+                (self.desired_height()
+                    - reveal::MARGIN_TOP
+                    - reveal::MARGIN_BOTTOM
+                    - whole
+                    - reveal::popup_gap()
+                    - HANDLE_HEIGHT)
+                    .max(0.0)
+            } else {
+                0.0
+            },
             radius: self.corner_radius(cx),
             smoothing: Store::get(cx).config.panel_smoothing(),
         };
+        // What the last frame was planned as, against how it came out.
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        let was = self.planned;
+        let as_planned = self.frame.is_some()
+            && near(was.left, left)
+            && near(was.top, top)
+            && near(was.width, width)
+            && near(was.panel, panel)
+            && (was.popup <= 0.0 || (near(was.top + was.panel + was.gap, popup_top) && near(was.popup, popup_height)));
+        self.planned = outline;
+        if as_planned {
+            return outline;
+        }
+        if self.frame.is_some() && width > 0.0 && self.missed < 40 {
+            self.missed += 1;
+            log::info!(
+                target: "oryx::outline",
+                "planned {:?}, laid out {left} {top} {width} {panel} popup {popup_top} {popup_height}",
+                (was.left, was.top, was.width, was.panel, was.popup),
+            );
+        }
         if width > 0.0 && panel > 0.0 {
             (outline.left, outline.top, outline.width, outline.panel) = (left, top, width, panel);
             if popup > 0.0 && popup_height > 0.0 {
@@ -1498,8 +1540,9 @@ impl Launcher {
         }
     }
 
-    /// Keeps a frame coming every 16 ms while the glow shows, and stops once it's off.
-    fn tick_glow(&mut self, glow: Glow, cx: &mut Context<Self>) {
+    /// Notes the glow for this frame and keeps frames coming with the display's own while it
+    /// shows; they stop once it's off.
+    fn tick_glow(&mut self, glow: Glow, window: &mut Window) {
         if std::mem::discriminant(&glow) != std::mem::discriminant(&self.glow_now) {
             // Ending to Off needs no easing: the fade has already gone to nothing.
             self.glow_was = if matches!(glow, Glow::Off) { Glow::Off } else { self.glow_now };
@@ -1507,21 +1550,13 @@ impl Launcher {
         }
         self.glow_now = glow;
         if glow == Glow::Off {
-            self.glow_ticker = None;
+            self.glow_running = false;
             return;
         }
-        if self.glow_ticker.is_some() {
-            return;
+        window.request_animation_frame();
+        if !std::mem::replace(&mut self.glow_running, true) {
+            self.glow_since = std::time::Instant::now();
         }
-        self.glow_since = std::time::Instant::now();
-        self.glow_ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
     }
 
     /// What the glow in the panel shows now.
@@ -3073,8 +3108,12 @@ impl Launcher {
         self.cloaked = true;
         let this = cx.entity().downgrade();
         window.refresh();
-        window.on_next_frame(move |_, cx| {
-            _ = this.update(cx, |this, _| this.uncloak(shown, "first frame"));
+        // The next frame's callbacks run before that frame is drawn: the one after it comes
+        // once this show's first frame, and the window's cut for it, are on the screen.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, cx| {
+                _ = this.update(cx, |this, _| this.uncloak(shown, "first frame"));
+            });
         });
         // Never stay invisible if no frame comes.
         cx.spawn_in(window, async move |this, cx| {
@@ -3108,7 +3147,7 @@ impl Launcher {
         }
         reveal::hide(self.hwnd());
         super::shell::launcher_shown(false);
-        self.glow_ticker = None;
+        self.glow_running = false;
         if self.pinned {
             // Pinned: everything stays as it is for the next show; the text is kept for a restart.
             self.save_pin(cx);
@@ -3484,10 +3523,11 @@ impl Launcher {
                     // From where the shape's side is clear of its corners, so the fade's solid
                     // end never shows past a curve.
                     let (left, right) = (inside.0 - outline.left - 1.0, outline.left + outline.width - 1.0 - inside.1);
+                    // Only as tall as the pills: higher up a corner curves in further.
                     let side = div()
                         .absolute()
-                        .top_0()
-                        .bottom_0()
+                        .top(px(pad + PILL_GAP / 2.0))
+                        .bottom(px(pad + PILL_GAP / 2.0))
                         .w(px((look.cell_height() * ROW_FADE).min(room - left).max(0.0)))
                         .bg(fade);
                     if angle < 180.0 { side.left(px(left)) } else { side.right(px(right)) }
@@ -3542,7 +3582,7 @@ impl Render for Launcher {
         let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
-        self.tick_glow(glow, cx);
+        self.tick_glow(glow, window);
         let style = Store::get(cx).config.glow_style();
         let tint = self.chip_tint(cx);
         let glow = GlowFrame {
@@ -3575,6 +3615,13 @@ impl Render for Launcher {
         // With a popup, the panel and the popup are cut from one shape, rounded all round; the
         // radii below are only how their light and the page's glow follow it.
         let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
+        // The whole shape from the panel's top left: light and shadow drawn in the panel end
+        // at it.
+        let shape_polygon = {
+            let (start, segments) =
+                oryx_win::shape::outline_corners(outline.width, outline.height(), shape_radii, smoothing);
+            oryx_win::shape::points(start, &segments, 24)
+        };
         let round = outline.round();
         let lag = self.input_lag;
         // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
@@ -3646,7 +3693,7 @@ impl Render for Launcher {
         let halos = {
             let config = &Store::get(cx).config;
             let style = config.glow_style();
-            let secs = if glow.now == Glow::Off { 0.0 } else { glow.since.elapsed().as_secs_f32() };
+            let secs = if glow.now == Glow::Off { 0.0 } else { glow_secs(glow.since) };
             let height = self.deck_look.cell_height() - PILL_GAP;
             let round = self.deck_look.pill_round();
             let pill = |(left, right, top): (f32, f32, f32)| {
@@ -3661,7 +3708,7 @@ impl Render for Launcher {
                     (pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style))
                 })
                 .collect();
-            super::shape::halos(spots)
+            super::shape::halos(spots, shape_polygon.clone())
         };
         if self.page.is_some() {
             // No light over the page: only the tab and the input glow.
@@ -4029,6 +4076,7 @@ impl Render for Launcher {
                             body_top + INPUT_WELL_INSET,
                             config.edge_shadow().max(0.2),
                             config.edge_shadow_depth().min(TAB_SHADOW_MAX),
+                            shape_polygon.clone(),
                         ))
                     })
                     .child(
@@ -4321,14 +4369,23 @@ pub fn glow_layers(
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
-        Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
+        Glow::Ending(at) => light(Light::Writing, fading(glow_secs(at) / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
-            let t = (at.elapsed().as_secs_f32() / PULSE.as_secs_f32()).clamp(0.0, 1.0);
+            let t = (glow_secs(at) / PULSE.as_secs_f32()).clamp(0.0, 1.0);
             let strength = if t < 0.15 { t / 0.15 } else { 1.0 - (t - 0.15) / 0.85 };
             light(Light::Waiting(tint), strength * strength.max(0.0))
         }
     }
+}
+
+/// How many times a second the glow's light changes: it's drawn anew each time, so no more
+/// often than the eye needs for its slow shimmer, however fast the display is.
+const GLOW_RATE: f32 = 30.0;
+
+/// The seconds since `since`, in the glow's steps.
+fn glow_secs(since: std::time::Instant) -> f32 {
+    (since.elapsed().as_secs_f32() * GLOW_RATE).floor() / GLOW_RATE
 }
 
 /// What the glow looks like now: while it changes, the old light eases into the new one.
@@ -4349,12 +4406,12 @@ impl GlowFrame {
     /// How unevenly the light burns along the rim now (Settings → Look → Glow): the amount and
     /// the seconds it has drifted for.
     fn flicker(self) -> (f32, f32) {
-        (self.style.flicker, self.since.elapsed().as_secs_f32())
+        (self.style.flicker, glow_secs(self.since))
     }
 
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
-        let secs = self.since.elapsed().as_secs_f32();
-        let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
+        let secs = glow_secs(self.since);
+        let mix = glow_secs(self.changed) / GLOW_SHIFT.as_secs_f32();
         // A pulse starts at once; easing it in would swallow it.
         if mix >= 1.0 || matches!(self.now, Glow::Pulse(_)) {
             glow_layers(self.now, secs, self.style, self.tint)

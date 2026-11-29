@@ -112,6 +112,8 @@ fn rgba(color: Hsla) -> Rgba {
 struct Kept {
     window: AnyWindowHandle,
     key: u64,
+    /// What it shows, for a picture drawn anew as it moves.
+    slot: Option<u64>,
     image: Arc<RenderImage>,
     bytes: usize,
     used: Instant,
@@ -128,6 +130,19 @@ const IN_USE: Duration = Duration::from_millis(250);
 
 /// The picture for `key` in this window, drawn by `draw` unless it's kept from before.
 fn picture(window: &mut Window, cx: &App, key: u64, draw: impl FnOnce() -> Picture) -> Option<Arc<RenderImage>> {
+    picture_in(window, cx, None, key, draw)
+}
+
+/// As `picture`, for one that's drawn anew as it moves (a glow): `slot` names what it shows,
+/// and the pictures drawn for it before are let go once they're off the screen, instead of
+/// filling the window's store with every frame of it.
+fn picture_in(
+    window: &mut Window,
+    cx: &App,
+    slot: Option<u64>,
+    key: u64,
+    draw: impl FnOnce() -> Picture,
+) -> Option<Arc<RenderImage>> {
     let handle = window.window_handle();
     let now = Instant::now();
     if let Some(image) = KEPT.with(|kept| {
@@ -151,7 +166,12 @@ fn picture(window: &mut Window, cx: &App, key: u64, draw: impl FnOnce() -> Pictu
         let mut kept = kept.borrow_mut();
         // A closed window's pictures went with it.
         kept.retain(|k| open.contains(&k.window));
-        kept.push(Kept { window: handle, key, image: image.clone(), bytes, used: now });
+        if slot.is_some() {
+            let stale = |k: &Kept| k.window == handle && k.slot == slot && now.duration_since(k.used) > IN_USE;
+            gone.extend(kept.iter().filter(|k| stale(k)).map(|k| k.image.clone()));
+            kept.retain(|k| !stale(k));
+        }
+        kept.push(Kept { window: handle, key, slot, image: image.clone(), bytes, used: now });
         // Over the budget, the ones left unused longest go first, from this window's atlas.
         let mut total: usize = kept.iter().filter(|k| k.window == handle).map(|k| k.bytes).sum();
         while total > KEEP_BYTES {
@@ -589,8 +609,9 @@ pub fn polygon_glow(
             .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
             .chain([reach, flicker.amount, flicker.time])
             .collect();
+        let slot = key("glow", &snapped, &placed, &[]);
         let key = key("glow", &snapped, &placed, &numbers);
-        let image = picture(window, cx, key, || {
+        let image = picture_in(window, cx, Some(slot), key, || {
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
             let made = fields(&snapped, &placed, GLOW_REACH * scale + rounding as f32 * 2.0 + 1.0, rounding);
             raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, flicker)
@@ -606,8 +627,9 @@ const FLICKER_SIZE: f32 = 36.0;
 pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);
 
 /// Light glowing out from behind each of `spots`, a shape (in the parent's DIPs) with its
-/// light's layers, over the whole of its parent: put it behind the shapes it lights.
-pub fn halos(spots: Vec<Halo>) -> gpui::AnyElement {
+/// light's layers, over the whole of its parent: put it behind the shapes it lights. Only
+/// inside `within`, the parent's own shape in its DIPs, so no light shows past a round corner.
+pub fn halos(spots: Vec<Halo>, within: Vec<Point>) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         for (polygon, layers) in &spots {
             if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
@@ -635,10 +657,15 @@ pub fn halos(spots: Vec<Halo>) -> gpui::AnyElement {
                 .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
                 .chain([reach])
                 .collect();
+            let within = snapped.place_from(origin, &within);
+            let numbers: Vec<f32> = numbers.into_iter().chain(within.iter().flat_map(|&(x, y)| [x, y])).collect();
+            let slot = key("halo", &snapped, &placed, &[]);
             let key = key("halo", &snapped, &placed, &numbers);
-            let image = picture(window, cx, key, || {
+            let image = picture_in(window, cx, Some(slot), key, || {
                 let field = raster::signed_field(&placed, snapped.width, snapped.height, reach + 1.0);
-                raster::halo(&field, snapped.width, snapped.height, &lights, reach)
+                let mut halo = raster::halo(&field, snapped.width, snapped.height, &lights, reach);
+                raster::keep_inside(&mut halo, &within);
+                halo
             });
             paint_image(window, snapped.bounds, image);
         }
@@ -650,8 +677,15 @@ const HALO_REACH: f32 = 16.0;
 
 /// The shadow a shape casts outward onto what's around it, over the whole of its parent:
 /// `polygon` in the parent's DIPs, only above `above`, darkest at its edge and falling off as
-/// the square of the way out over `depth` DIPs.
-pub fn outer_shadow(polygon: Vec<Point>, above: f32, strength: f32, depth: f32) -> gpui::AnyElement {
+/// the square of the way out over `depth` DIPs. Only inside `within`, the parent's own shape
+/// in its DIPs, so no shadow shows past a round corner.
+pub fn outer_shadow(
+    polygon: Vec<Point>,
+    above: f32,
+    strength: f32,
+    depth: f32,
+    within: Vec<Point>,
+) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || strength <= 0.0 || depth <= 0.0 {
             return;
@@ -662,10 +696,15 @@ pub fn outer_shadow(polygon: Vec<Point>, above: f32, strength: f32, depth: f32) 
         let placed = snapped.place_from(origin, &polygon);
         let scale = snapped.x_scale;
         let (above, depth) = (origin.1 + above * scale, depth * scale);
-        let key = key("outer shadow", &snapped, &placed, &[above, strength, depth]);
+        let within = snapped.place_from(origin, &within);
+        let numbers: Vec<f32> =
+            [above, strength, depth].into_iter().chain(within.iter().flat_map(|&(x, y)| [x, y])).collect();
+        let key = key("outer shadow", &snapped, &placed, &numbers);
         let image = picture(window, cx, key, || {
             let field = raster::signed_field(&placed, snapped.width, snapped.height, depth + 1.0);
-            raster::outer_shadow(&field, snapped.width, snapped.height, above, strength, depth)
+            let mut shadow = raster::outer_shadow(&field, snapped.width, snapped.height, above, strength, depth);
+            raster::keep_inside(&mut shadow, &within);
+            shadow
         });
         paint_image(window, snapped.bounds, image);
     })

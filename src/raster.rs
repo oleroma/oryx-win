@@ -322,6 +322,17 @@ pub fn outer_shadow(field: &[f32], width: u32, height: u32, above: f32, strength
     picture
 }
 
+/// Leaves of `picture` only what's inside `polygon`, smooth along its edge: light and shadow
+/// drawn around a thing in a panel end at the panel's own shape.
+pub fn keep_inside(picture: &mut Picture, polygon: &[Point]) {
+    let field = signed_field(polygon, picture.width, picture.height, 2.0);
+    for (pixel, &d) in picture.bgra.chunks_exact_mut(4).zip(&field) {
+        if d < 0.5 {
+            pixel[3] = (pixel[3] as f32 * coverage(d)).round() as u8;
+        }
+    }
+}
+
 /// An open line through `points`, `line_width` pixels wide with round ends.
 pub fn line(points: &[Point], width: u32, height: u32, line_width: f32, color: Rgba) -> Picture {
     let mut picture = Picture::new(width, height);
@@ -435,6 +446,14 @@ fn to_segment_squared(p: Point, a: Point, b: Point) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_inside_clears_what_is_outside_the_shape() {
+        let mut picture = Picture { width: 8, height: 4, bgra: vec![255; 8 * 4 * 4] };
+        keep_inside(&mut picture, &[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]);
+        assert_eq!((picture.alpha(1, 1), picture.alpha(3, 2)), (255, 255));
+        assert_eq!((picture.alpha(4, 1), picture.alpha(7, 3)), (0, 0));
+    }
 
     const WHITE: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
     const GREY: Rgba = Rgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 };
