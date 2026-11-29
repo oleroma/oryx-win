@@ -148,16 +148,51 @@ impl Light {
     }
 }
 
+/// How deep each pixel is inside a shape, from its signed distance `field`, with the creases
+/// smoothed: where two edges meet at a point, how deep a pixel is turns sharply along the line
+/// between them, and light shining in by depth shows that line as a crease. A blur `radius`
+/// pixels wide rounds the depth there, as a blurred shadow rounds its corners, and leaves it
+/// as it is along a straight edge and at the edge itself.
+pub fn smooth_depths(field: &[f32], width: u32, height: u32, radius: u32) -> Vec<f32> {
+    let depths: Vec<f32> = field.iter().map(|d| d.max(0.0)).collect();
+    if radius == 0 || width == 0 || height == 0 {
+        return depths;
+    }
+    let (w, h) = (width as usize, height as usize);
+    // A box blur twice over, across then down, from running sums: close to a soft blur.
+    let blur = |from: &[f32], to: &mut [f32], count: usize, step: usize, lines: usize, line_step: usize| {
+        let r = radius as usize;
+        let span = (2 * r + 1) as f32;
+        for line in 0..lines {
+            let at = |i: usize| line * line_step + i * step;
+            let edge = |i: isize| from[at(i.clamp(0, count as isize - 1) as usize)];
+            let mut sum: f32 = (-(r as isize)..=r as isize).map(edge).sum();
+            for i in 0..count {
+                to[at(i)] = sum / span;
+                sum += edge(i as isize + r as isize + 1) - edge(i as isize - r as isize);
+            }
+        }
+    };
+    let (mut a, mut b) = (depths.clone(), vec![0.0; depths.len()]);
+    for _ in 0..2 {
+        blur(&a, &mut b, w, 1, h, w);
+        blur(&b, &mut a, h, w, w, 1);
+    }
+    // The blur only ever rounds a crease down; near the edge, where it would lift, the true
+    // depth stays.
+    depths.iter().zip(a).map(|(&d, smooth)| d.min(smooth)).collect()
+}
+
 /// Light shining inward from the edge of the shape `field` was made from (see `signed_field`),
-/// each of `lights` over the ones before it, reaching in at most `reach` pixels.
-pub fn glow(field: &[f32], width: u32, height: u32, lights: &[Light], reach: f32) -> Picture {
+/// each of `lights` over the ones before it, reaching in at most `reach` pixels: by `depths`
+/// (see `smooth_depths`), cut off at the shape's own edge.
+pub fn glow(field: &[f32], depths: &[f32], width: u32, height: u32, lights: &[Light], reach: f32) -> Picture {
     let mut picture = Picture::new(width, height);
-    for (i, &d) in field.iter().enumerate().take(width as usize * height as usize) {
+    for (i, (&d, &inside)) in field.iter().zip(depths).enumerate().take(width as usize * height as usize) {
         let shown = coverage(d);
-        if shown <= 0.0 || d >= reach + 0.5 {
+        if shown <= 0.0 || inside >= reach + 0.5 {
             continue;
         }
-        let inside = d.max(0.0);
         let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
         for light in lights {
             let over = light.alpha(inside) * shown;
@@ -383,10 +418,22 @@ mod tests {
         let square = rect(0.0, 0.0, 40.0, 40.0);
         let field = signed_field(&square, 40, 40, 20.0);
         let light = Light { spread: 2.0, blur: 10.0, color: WHITE };
-        let picture = glow(&field, 40, 40, &[light], 20.0);
+        let depths = smooth_depths(&field, 40, 40, 3);
+        let picture = glow(&field, &depths, 40, 40, &[light], 20.0);
         assert_eq!(picture.alpha(0, 20), 255);
         assert!(picture.alpha(6, 20) > 0 && picture.alpha(6, 20) < 255);
         assert_eq!(picture.alpha(20, 20), 0);
+    }
+
+    #[test]
+    fn smoothing_rounds_a_corner_crease_but_keeps_straight_depths() {
+        let square = rect(0.0, 0.0, 60.0, 60.0);
+        let field = signed_field(&square, 60, 60, 40.0);
+        let depths = smooth_depths(&field, 60, 60, 4);
+        // Along the middle of a side, as it was.
+        assert!((depths[30 * 60 + 10] - field[30 * 60 + 10]).abs() < 0.01);
+        // On the corner's diagonal, the crease, it's rounded down.
+        assert!(depths[10 * 60 + 10] < field[10 * 60 + 10] - 0.2);
     }
 
     #[test]

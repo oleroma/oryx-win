@@ -407,15 +407,22 @@ pub fn polygon_part(polygon: Vec<Point>, fill: Hsla, border: Hsla) -> gpui::AnyE
 /// The deepest the glow reaches in from the edge, in DIPs.
 const GLOW_REACH: f32 = 60.0;
 
+/// How far the glow's depth is smoothed where edges meet (see `raster::smooth_depths`), in DIPs.
+const GLOW_ROUNDING: f32 = 6.0;
+
+/// A shape's distance field and its smoothed depths.
+type Fields = Arc<(Vec<f32>, Vec<f32>)>;
+
 thread_local! {
     /// The distance fields made lately, so a glow that changes every frame (it shimmers and
     /// eases) only works out its shape's again when the shape changes.
-    static FIELDS: RefCell<Vec<(u64, Arc<Vec<f32>>)>> = const { RefCell::new(Vec::new()) };
+    static FIELDS: RefCell<Vec<(u64, Fields)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The signed distance field of `polygon` in a `snapped` picture, made once per shape.
-fn field(snapped: &Snapped, polygon: &[Point], reach: f32) -> Arc<Vec<f32>> {
-    let key = key("field", snapped, polygon, &[reach]);
+/// The signed distance field of `polygon` in a `snapped` picture and its smoothed depths, made
+/// once per shape.
+fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fields {
+    let key = key("field", snapped, polygon, &[reach, rounding as f32]);
     FIELDS.with(|fields| {
         let mut fields = fields.borrow_mut();
         if let Some(at) = fields.iter().position(|(k, _)| *k == key) {
@@ -423,7 +430,9 @@ fn field(snapped: &Snapped, polygon: &[Point], reach: f32) -> Arc<Vec<f32>> {
             fields.push(found.clone());
             return found.1;
         }
-        let made = Arc::new(raster::signed_field(polygon, snapped.width, snapped.height, reach));
+        let field = raster::signed_field(polygon, snapped.width, snapped.height, reach);
+        let depths = raster::smooth_depths(&field, snapped.width, snapped.height, rounding);
+        let made = Arc::new((field, depths));
         fields.push((key, made.clone()));
         if fields.len() > 4 {
             fields.remove(0);
@@ -460,8 +469,9 @@ pub fn polygon_glow(polygon: Vec<Point>, layers: Vec<oryx_win::glow::Layer>) -> 
             .collect();
         let key = key("glow", &snapped, &placed, &numbers);
         let image = picture(window, cx, key, || {
-            let field = field(&snapped, &placed, GLOW_REACH * scale + 1.0);
-            raster::glow(&field, snapped.width, snapped.height, &lights, reach)
+            let rounding = (GLOW_ROUNDING * scale).round() as u32;
+            let made = fields(&snapped, &placed, GLOW_REACH * scale + rounding as f32 * 2.0 + 1.0, rounding);
+            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach)
         });
         paint_image(window, snapped.bounds, image);
     })

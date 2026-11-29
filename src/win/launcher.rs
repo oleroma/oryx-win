@@ -1609,7 +1609,9 @@ impl Launcher {
             self.glow_changed = std::time::Instant::now();
         }
         self.glow_now = glow;
-        if glow == Glow::Off {
+        // The pinned neon stands still once it has eased in: nothing to draw again.
+        let still = glow == Glow::Pinned && self.glow_changed.elapsed() > GLOW_SHIFT;
+        if glow == Glow::Off || still {
             self.glow_ticker = None;
             return;
         }
@@ -1632,6 +1634,7 @@ impl Launcher {
         let glow = self.answer_glow();
         match self.pulse_at {
             Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_)) => Glow::Pulse(at),
+            _ if glow == Glow::Off && self.pinned => Glow::Pinned,
             _ => glow,
         }
     }
@@ -3352,10 +3355,11 @@ impl Launcher {
     /// Images sit inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
         let icon = self.item_face(item, size, round, cx);
-        match ai::ask_badge(item, &Store::get(cx).config) {
+        let icon = match ai::ask_badge(item, &Store::get(cx).config) {
             Some((_, version)) if !version.is_empty() => badged(icon, version, size, cx),
             _ => icon,
-        }
+        };
+        if self.pins.contains_key(&item.id) { pin_badged(icon, size, cx) } else { icon }
     }
 
     fn item_face(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
@@ -4190,7 +4194,12 @@ pub enum Glow {
     Ending(std::time::Instant),
     /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
     Pulse(std::time::Instant),
+    /// A steady neon while the chosen item is pinned, so a pinned tab shows as one.
+    Pinned,
 }
+
+/// How bright the pinned tab's steady neon is, against the neon while an answer is written.
+const PINNED_GLOW: f32 = 0.6;
 
 /// How long the pulse on choosing a deck item lasts.
 const PULSE: Duration = Duration::from_millis(650);
@@ -4280,6 +4289,8 @@ pub fn glow_layers(
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
+        // Still: the colours of the neon's first moment, so a pinned tab doesn't draw every frame.
+        Glow::Pinned => layers(Light::Writing, 0.0, PINNED_GLOW, style),
         Glow::Ending(at) => light(Light::Writing, fading(at.elapsed().as_secs_f32() / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
@@ -4489,6 +4500,34 @@ pub fn badged(icon: gpui::AnyElement, text: String, size: f32, cx: &App) -> gpui
                 .text_size(px((size * 0.3).max(8.0)))
                 .line_height(px((size * 0.4).max(10.0)))
                 .child(text),
+        )
+        .into_any_element()
+}
+
+/// An icon with a pin on its top-right corner: a pinned item, kept as it was left.
+fn pin_badged(icon: gpui::AnyElement, size: f32, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let badge = (size * 0.42).max(12.0);
+    div()
+        .relative()
+        .flex_none()
+        .child(icon)
+        .child(
+            div()
+                .absolute()
+                .top(px(-badge * 0.3))
+                .right(px(-badge * 0.3))
+                .size(px(badge))
+                .rounded_full()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(badge * 0.62))
+                .line_height(px(badge))
+                .child("📌"),
         )
         .into_any_element()
 }
