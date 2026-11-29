@@ -1,0 +1,404 @@
+//! Oryx's shapes drawn into pixels on the CPU, with exact smoothing at their edges.
+//!
+//! The GPU draws curved shapes with four samples a pixel, so an edge's soft pixels only come in
+//! five shades, and a thin border steps along its curve, worse on some GPUs than others. Here
+//! each pixel's shade comes from how far its centre is from the edge (a distance field), the
+//! way GPUI draws its own rounded boxes: a smooth edge with every shade, the same on every GPU.
+//! Shapes are drawn at the screen's own pixels, so straight sides fall on pixel edges and stay
+//! sharp.
+
+/// A point in pixels, x to the right and y down.
+pub type Point = (f32, f32);
+
+/// A colour, each part 0 to 1, not premultiplied.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+/// A drawn picture: `width` by `height` pixels, in rows from the top, each pixel blue, green,
+/// red and alpha bytes, not premultiplied (as GPUI takes images).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl Picture {
+    fn new(width: u32, height: u32) -> Self {
+        Self { width, height, bgra: vec![0; width as usize * height as usize * 4] }
+    }
+
+    /// Alpha of the pixel at `x`, `y`, 0 to 255.
+    pub fn alpha(&self, x: u32, y: u32) -> u8 {
+        self.bgra[(y as usize * self.width as usize + x as usize) * 4 + 3]
+    }
+
+    /// Whether nothing at all is drawn.
+    pub fn is_clear(&self) -> bool {
+        self.bgra.chunks_exact(4).all(|p| p[3] == 0)
+    }
+
+    /// Sets a pixel from premultiplied colour and its alpha.
+    fn put(&mut self, i: usize, (r, g, b): (f32, f32, f32), a: f32) {
+        if a <= 0.0 {
+            return;
+        }
+        let byte = |v: f32| (v / a * 255.0).round().clamp(0.0, 255.0) as u8;
+        self.bgra[i * 4..i * 4 + 4].copy_from_slice(&[
+            byte(b),
+            byte(g),
+            byte(r),
+            (a * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]);
+    }
+}
+
+/// How much of a pixel lies inside an edge whose centre is `distance` pixels inside it.
+fn coverage(distance: f32) -> f32 {
+    (distance + 0.5).clamp(0.0, 1.0)
+}
+
+/// A filled polygon `width` by `height` pixels: `fill` inside, with a `border` line `border_width`
+/// pixels wide just inside its edge, over the fill.
+pub fn panel(polygon: &[Point], width: u32, height: u32, border_width: f32, fill: Rgba, border: Rgba) -> Picture {
+    let mut picture = Picture::new(width, height);
+    let border_width = if border.a > 0.0 { border_width.max(0.0) } else { 0.0 };
+    let reach = border_width + 2.0;
+    let field = signed_field(polygon, width, height, reach);
+    // Deep inside, every pixel is the fill: worked out once.
+    let solid = {
+        let mut one = Picture::new(1, 1);
+        one.put(0, (fill.r * fill.a, fill.g * fill.a, fill.b * fill.a), fill.a);
+        [one.bgra[0], one.bgra[1], one.bgra[2], one.bgra[3]]
+    };
+    for (i, &d) in field.iter().enumerate() {
+        if d >= reach {
+            picture.bgra[i * 4..i * 4 + 4].copy_from_slice(&solid);
+            continue;
+        }
+        let all = coverage(d);
+        if all <= 0.0 {
+            continue;
+        }
+        let band = all - coverage(d - border_width);
+        let (under, over) = (fill.a * all, border.a * band);
+        let a = over + under * (1.0 - over);
+        let mix = |f: f32, b: f32| b * over + f * under * (1.0 - over);
+        picture.put(i, (mix(fill.r, border.r), mix(fill.g, border.g), mix(fill.b, border.b)), a);
+    }
+    picture
+}
+
+/// The shade inside a polygon's edge, past a border `border_width` pixels wide: darkest
+/// there, `strength` × 0.6 of `color`, fading out over `depth` pixels as the square of the way
+/// in, the way light falls off.
+pub fn shade(polygon: &[Point], width: u32, height: u32, border_width: f32, depth: f32, strength: f32, color: Rgba) -> Picture {
+    let mut picture = Picture::new(width, height);
+    if depth <= 0.0 || strength <= 0.0 {
+        return picture;
+    }
+    let field = signed_field(polygon, width, height, border_width + depth + 2.0);
+    for (i, &d) in field.iter().enumerate() {
+        let inside = d - border_width;
+        let shown = coverage(inside);
+        if shown <= 0.0 || inside >= depth + 0.5 {
+            continue;
+        }
+        let into = (inside.max(0.0) / depth).min(1.0);
+        let a = color.a * strength * 0.6 * (1.0 - into).powi(2) * shown;
+        if a > 0.0 {
+            picture.put(i, (color.r * a, color.g * a, color.b * a), a);
+        }
+    }
+    picture
+}
+
+/// One layer of light shining in from an edge: full over `spread` pixels in, then fading out
+/// over `blur` more as the square of the way, in `color`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub spread: f32,
+    pub blur: f32,
+    pub color: Rgba,
+}
+
+impl Light {
+    /// How far in this light reaches, in pixels.
+    pub fn reach(&self) -> f32 {
+        self.spread.max(0.0) + self.blur.max(0.0)
+    }
+
+    fn alpha(&self, inside: f32) -> f32 {
+        let (spread, blur) = (self.spread.max(0.0), self.blur.max(0.0));
+        let fade = if inside <= spread { 1.0 } else { (1.0 - (inside - spread) / blur.max(1.0)).max(0.0).powi(2) };
+        self.color.a * fade
+    }
+}
+
+/// Light shining inward from the edge of the shape `field` was made from (see `signed_field`),
+/// each of `lights` over the ones before it, reaching in at most `reach` pixels.
+pub fn glow(field: &[f32], width: u32, height: u32, lights: &[Light], reach: f32) -> Picture {
+    let mut picture = Picture::new(width, height);
+    for (i, &d) in field.iter().enumerate().take(width as usize * height as usize) {
+        let shown = coverage(d);
+        if shown <= 0.0 || d >= reach + 0.5 {
+            continue;
+        }
+        let inside = d.max(0.0);
+        let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
+        for light in lights {
+            let over = light.alpha(inside) * shown;
+            if over <= 0.0 {
+                continue;
+            }
+            r = light.color.r * over + r * (1.0 - over);
+            g = light.color.g * over + g * (1.0 - over);
+            b = light.color.b * over + b * (1.0 - over);
+            a = over + a * (1.0 - over);
+        }
+        picture.put(i, (r, g, b), a);
+    }
+    picture
+}
+
+/// The shadow the shape `field` was made from casts outward, only on rows above `above`:
+/// `strength` black at its edge, falling off as the square of the way out over `depth` pixels.
+pub fn outer_shadow(field: &[f32], width: u32, height: u32, above: f32, strength: f32, depth: f32) -> Picture {
+    let mut picture = Picture::new(width, height);
+    if depth <= 0.0 || strength <= 0.0 {
+        return picture;
+    }
+    for (i, &d) in field.iter().enumerate().take(width as usize * height as usize) {
+        let y = (i / width as usize) as f32;
+        // Only outside the shape, and above the line: the part of the pixel above it.
+        let shown = (1.0 - coverage(d)) * (above - y).clamp(0.0, 1.0);
+        let out = (-d).max(0.0);
+        if shown <= 0.0 || out >= depth {
+            continue;
+        }
+        let a = strength * (1.0 - out / depth).powi(2) * shown;
+        picture.put(i, (0.0, 0.0, 0.0), a);
+    }
+    picture
+}
+
+/// An open line through `points`, `line_width` pixels wide with round ends.
+pub fn line(points: &[Point], width: u32, height: u32, line_width: f32, color: Rgba) -> Picture {
+    let mut picture = Picture::new(width, height);
+    let half = line_width / 2.0;
+    let segments: Vec<(Point, Point)> = match points {
+        [] => Vec::new(),
+        [only] => vec![(*only, *only)],
+        _ => points.windows(2).map(|pair| (pair[0], pair[1])).collect(),
+    };
+    let reach = half + 2.0;
+    for (i, d) in distances(&segments, width, height, reach).into_iter().enumerate() {
+        let a = color.a * coverage(half - d);
+        if a > 0.0 {
+            picture.put(i, (color.r * a, color.g * a, color.b * a), a);
+        }
+    }
+    picture
+}
+
+/// How far each pixel's centre is inside `polygon`, negative outside, at most `reach` either
+/// way.
+pub fn signed_field(polygon: &[Point], width: u32, height: u32, reach: f32) -> Vec<f32> {
+    let n = polygon.len();
+    if n < 3 {
+        return vec![-reach; width as usize * height as usize];
+    }
+    let segments: Vec<(Point, Point)> = (0..n).map(|i| (polygon[i], polygon[(i + 1) % n])).collect();
+    let mut field = distances(&segments, width, height, reach);
+    // Inside or out, row by row: where the row's centre line crosses the edges.
+    let mut crossings = Vec::new();
+    for y in 0..height {
+        let centre = y as f32 + 0.5;
+        crossings.clear();
+        for &(a, b) in &segments {
+            if (a.1 <= centre) != (b.1 <= centre) {
+                crossings.push(a.0 + (b.0 - a.0) * (centre - a.1) / (b.1 - a.1));
+            }
+        }
+        crossings.sort_by(f32::total_cmp);
+        let row = &mut field[(y * width) as usize..((y + 1) * width) as usize];
+        let mut next = 0;
+        for (x, d) in row.iter_mut().enumerate() {
+            let centre = x as f32 + 0.5;
+            while next < crossings.len() && crossings[next] <= centre {
+                next += 1;
+            }
+            if next % 2 == 0 {
+                *d = -*d;
+            }
+        }
+    }
+    field
+}
+
+/// How far each pixel's centre is from the nearest of `segments`, at most `reach`.
+fn distances(segments: &[(Point, Point)], width: u32, height: u32, reach: f32) -> Vec<f32> {
+    // The picture is split into cells, each listing the segments that come within reach of it,
+    // so a pixel only looks at the few edges near it.
+    const CELL: u32 = 16;
+    let mut out = vec![reach; width as usize * height as usize];
+    if segments.is_empty() || width == 0 || height == 0 {
+        return out;
+    }
+    let (columns, rows) = (width.div_ceil(CELL) as usize, height.div_ceil(CELL) as usize);
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); columns * rows];
+    let cell_of = |v: f32, count: usize| ((v / CELL as f32).floor().max(0.0) as usize).min(count - 1);
+    for (i, &(a, b)) in segments.iter().enumerate() {
+        let (left, right) = (a.0.min(b.0) - reach, a.0.max(b.0) + reach);
+        let (top, bottom) = (a.1.min(b.1) - reach, a.1.max(b.1) + reach);
+        if right < 0.0 || bottom < 0.0 || left > width as f32 || top > height as f32 {
+            continue;
+        }
+        for row in cell_of(top, rows)..=cell_of(bottom, rows) {
+            for column in cell_of(left, columns)..=cell_of(right, columns) {
+                cells[row * columns + column].push(i as u32);
+            }
+        }
+    }
+    for row in 0..rows {
+        for column in 0..columns {
+            let near = &cells[row * columns + column];
+            if near.is_empty() {
+                continue;
+            }
+            let (left, top) = (column as u32 * CELL, row as u32 * CELL);
+            for y in top..(top + CELL).min(height) {
+                for x in left..(left + CELL).min(width) {
+                    let p = (x as f32 + 0.5, y as f32 + 0.5);
+                    let d = near.iter().fold(f32::MAX, |d, &i| {
+                        let (a, b) = segments[i as usize];
+                        d.min(to_segment_squared(p, a, b))
+                    });
+                    out[(y * width + x) as usize] = d.sqrt().min(reach);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The square of the distance from `p` to the segment from `a` to `b`.
+fn to_segment_squared(p: Point, a: Point, b: Point) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (px, py) = (p.0 - a.0, p.1 - a.1);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0.0 { ((px * dx + py * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
+    let (ex, ey) = (px - t * dx, py - t * dy);
+    ex * ex + ey * ey
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHITE: Rgba = Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    const GREY: Rgba = Rgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 };
+
+    fn rect(l: f32, t: f32, r: f32, b: f32) -> Vec<Point> {
+        vec![(l, t), (r, t), (r, b), (l, b)]
+    }
+
+    #[test]
+    fn straight_sides_on_pixel_edges_are_sharp() {
+        let picture = panel(&rect(0.0, 0.0, 10.0, 8.0), 10, 8, 1.0, GREY, WHITE);
+        for x in 0..10 {
+            for y in 0..8 {
+                assert_eq!(picture.alpha(x, y), 255, "{x},{y}");
+            }
+        }
+        // The border is exactly the outer pixel ring, the fill everything inside it.
+        let px = |x: u32, y: u32| picture.bgra[((y * 10 + x) * 4) as usize];
+        assert_eq!(px(0, 4), 255);
+        assert_eq!(px(9, 4), 255);
+        assert_eq!(px(4, 0), 255);
+        assert_eq!(px(4, 7), 255);
+        assert_eq!(px(1, 4), 128);
+        assert_eq!(px(4, 1), 128);
+    }
+
+    #[test]
+    fn an_edge_through_a_pixel_half_covers_it() {
+        let picture = panel(&rect(0.0, 0.0, 4.5, 4.0), 6, 4, 0.0, WHITE, Rgba::default());
+        assert_eq!(picture.alpha(3, 2), 255);
+        assert_eq!(picture.alpha(4, 2), 128);
+        assert_eq!(picture.alpha(5, 2), 0);
+    }
+
+    #[test]
+    fn a_circle_fades_smoothly_at_its_edge() {
+        let polygon: Vec<Point> = (0..256)
+            .map(|i| {
+                let t = std::f32::consts::TAU * i as f32 / 256.0;
+                (20.3 + 15.0 * t.cos(), 19.6 + 15.0 * t.sin())
+            })
+            .collect();
+        let picture = panel(&polygon, 40, 40, 0.0, WHITE, Rgba::default());
+        // Many shades at the edge, not four samples' five.
+        let mut shades: Vec<u8> = (0..40 * 40).map(|i| picture.alpha(i % 40, i / 40)).collect();
+        shades.sort_unstable();
+        shades.dedup();
+        assert!(shades.len() > 20, "{} shades", shades.len());
+        assert_eq!(picture.alpha(20, 20), 255);
+        assert_eq!(picture.alpha(0, 0), 0);
+    }
+
+    #[test]
+    fn shade_is_darkest_at_the_edge_and_fades_in() {
+        let picture = shade(&rect(0.0, 0.0, 40.0, 40.0), 40, 40, 1.0, 10.0, 1.0, Rgba { a: 1.0, ..Default::default() });
+        assert_eq!(picture.alpha(0, 20), 0, "none over the border");
+        let (a, b, c) = (picture.alpha(1, 20), picture.alpha(5, 20), picture.alpha(15, 20));
+        assert!(a > b && b > 0 && c == 0, "{a} {b} {c}");
+    }
+
+    #[test]
+    fn lines_have_round_ends() {
+        let picture = line(&[(5.0, 10.0), (25.0, 10.0)], 30, 20, 4.0, WHITE);
+        assert_eq!(picture.alpha(15, 10), 255);
+        assert_eq!(picture.alpha(15, 13), 0);
+        // Round past each end: the cap reaches out along the line but not across its corners.
+        assert!(picture.alpha(3, 10) > 200);
+        assert_eq!(picture.alpha(3, 12), 0);
+    }
+
+    #[test]
+    fn glow_shines_in_from_the_edge_only() {
+        let square = rect(0.0, 0.0, 40.0, 40.0);
+        let field = signed_field(&square, 40, 40, 20.0);
+        let light = Light { spread: 2.0, blur: 10.0, color: WHITE };
+        let picture = glow(&field, 40, 40, &[light], 20.0);
+        assert_eq!(picture.alpha(0, 20), 255);
+        assert!(picture.alpha(6, 20) > 0 && picture.alpha(6, 20) < 255);
+        assert_eq!(picture.alpha(20, 20), 0);
+    }
+
+    #[test]
+    fn outer_shadow_falls_outside_and_above_only() {
+        let square = rect(10.0, 10.0, 30.0, 30.0);
+        let field = signed_field(&square, 40, 40, 12.0);
+        let picture = outer_shadow(&field, 40, 40, 20.0, 1.0, 10.0);
+        assert!(picture.alpha(5, 15) > 0, "beside it, above the line");
+        assert_eq!(picture.alpha(5, 25), 0, "below the line");
+        assert_eq!(picture.alpha(20, 15), 0, "inside");
+        assert_eq!(picture.alpha(0, 0), 0, "too far out");
+    }
+
+    #[test]
+    fn concave_shapes_fill_only_inside() {
+        // An L.
+        let polygon = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 4.0), (4.0, 4.0), (4.0, 10.0), (0.0, 10.0)];
+        let picture = panel(&polygon, 10, 10, 0.0, WHITE, Rgba::default());
+        assert_eq!(picture.alpha(2, 8), 255);
+        assert_eq!(picture.alpha(8, 2), 255);
+        assert_eq!(picture.alpha(8, 8), 0);
+    }
+}

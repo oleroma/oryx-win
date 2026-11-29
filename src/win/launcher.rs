@@ -1494,7 +1494,8 @@ impl Launcher {
             .map(|(x, y)| (x + from - stick, y + top))
             .collect();
         let (mut outer, mut inner) = (Vec::new(), Vec::new());
-        let steps = tall.ceil() as usize;
+        // Four rows a DIP, so the round outer end stays round where it turns flat.
+        let steps = (tall * 4.0).ceil() as usize;
         for step in 0..=steps {
             let y = top + tall * step as f32 / steps as f32;
             let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
