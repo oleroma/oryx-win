@@ -420,6 +420,32 @@ pub fn set_left_and_width(hwnd: HWND, left: f32, width: f32) {
     }
 }
 
+/// Moves the window sideways to `left` DIPs from its work area's left, keeping its size and its
+/// height on the screen: a plain move, which Windows shows at once, with nothing to redraw.
+pub fn set_left(hwnd: HWND, left: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let x = info.rcWork.left + (left * scale).round() as i32;
+        if x != window.left {
+            _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                window.top,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
+    }
+}
+
 /// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
 /// `height` DIPs tall, in one step, so its bottom doesn't jump: the bottom is rounded to its
 /// own pixel, not the top's plus the height's, and the window draws its new layout at once,

@@ -251,6 +251,13 @@ pub struct Launcher {
     widening: Option<Widen>,
     /// A drag of one of the corners, changing how round they all are.
     rounding: Option<Round>,
+    /// While a handle is dragged, the window stays put, as tall as the launcher could reach,
+    /// and the launcher is drawn inside it from `frame_top`: moving and resizing are then only
+    /// drawing, with no window moved or resized a frame before it's drawn again, which made
+    /// the bottom jump. The window's top, in DIPs from the work area's top.
+    frame: Option<f32>,
+    /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
+    frame_top: f32,
     /// The input row's height as last laid out, and how much taller than one line it has made
     /// the panel: a wrapped prompt grows the launcher upward.
     input_measured: std::rc::Rc<std::cell::Cell<f32>>,
@@ -445,6 +452,8 @@ impl Launcher {
             moving: None,
             widening: None,
             rounding: None,
+            frame: None,
+            frame_top: 0.0,
             input_measured: Default::default(),
             input_extra: 0.0,
             input_raised: 0.0,
@@ -554,15 +563,23 @@ impl Launcher {
         self.max_height = drag.max_height + push.lift;
         self.lift = push.lift;
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
-        if self.page.is_some() {
-            super::page::stretch((self.desired_height() - was) * spot.scale);
-        }
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
-        if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
-            self.put(left, top, cx);
+        if self.frame.is_some() {
+            // Only drawn: the window holds still around it.
+            self.frame_top = top;
+            if (left - spot.left).abs() > pixel {
+                self.slide_to(left, cx);
+            }
         } else {
-            self.fit(window);
+            if self.page.is_some() {
+                super::page::stretch((self.desired_height() - was) * spot.scale);
+            }
+            if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
+                self.put(left, top, cx);
+            } else {
+                self.fit(window);
+            }
         }
         cx.notify();
     }
@@ -601,10 +618,17 @@ impl Launcher {
             }
         }
         self.moving = Some(moving);
-        if self.page.is_some() {
-            super::page::stretch((self.desired_height() - was) * spot.scale);
+        if self.frame.is_some() {
+            self.frame_top = top;
+            if (left - spot.left).abs() > 0.5 / spot.scale {
+                self.slide_to(left, cx);
+            }
+        } else {
+            if self.page.is_some() {
+                super::page::stretch((self.desired_height() - was) * spot.scale);
+            }
+            self.put(left, top, cx);
         }
-        self.put(left, top, cx);
         cx.notify();
     }
 
@@ -629,7 +653,9 @@ impl Launcher {
                 return;
             }
             this.input_extra = extra;
-            let Some(spot) = reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none()) else {
+            let Some(spot) =
+                reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none() && this.frame.is_none())
+            else {
                 this.input_raised = 0.0;
                 this.fit(window);
                 cx.notify();
@@ -685,6 +711,35 @@ impl Launcher {
         cx.notify();
     }
 
+    /// Holds the window still for a drag: from the highest the launcher's top may go down to
+    /// the push zone's line, the lowest its bottom may go, with the launcher drawn at `top`.
+    fn open_frame(&mut self, spot: &reveal::Spot, top: f32, cx: &mut Context<Self>) {
+        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+        let frame = reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone).min(top);
+        let height = reveal::max_height_for(frame, spot.work_height, zone);
+        self.frame = Some(frame);
+        self.frame_top = top;
+        let (hwnd, left) = (self.hwnd, spot.left);
+        cx.notify();
+        cx.foreground_executor().spawn(async move { reveal::set_spot(HWND(hwnd as _), left, frame, height) }).detach();
+    }
+
+    /// Lets the window go back to the launcher's own size, where it was drawn.
+    fn close_frame(&mut self, cx: &mut Context<Self>) {
+        if self.frame.take().is_some()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            self.put(spot.left, self.frame_top, cx);
+            cx.notify();
+        }
+    }
+
+    /// Moves the launcher sideways during a drag, the window with it, at once.
+    fn slide_to(&self, left: f32, cx: &App) {
+        let hwnd = self.hwnd;
+        cx.foreground_executor().spawn(async move { reveal::set_left(HWND(hwnd as _), left) }).detach();
+    }
+
     /// How round the panels' corners are now: as a corner is being dragged, or as set.
     fn corner_radius(&self, cx: &App) -> f32 {
         self.rounding.map_or_else(|| Store::get(cx).config.panel_radius(), |round| round.now)
@@ -737,13 +792,15 @@ impl Launcher {
             if let Some(height) = height {
                 self.answer_size = height as f32;
             }
+            let top = if self.frame.is_some() { self.frame_top } else { spot.top };
             Store::update_config(cx, |config| {
                 config.set_side_shift(spot.left - spot.middle());
-                config.set_top_shift(spot.top - spot.home_top());
+                config.set_top_shift(top - spot.home_top());
                 if let Some(height) = height {
                     config.set_number("answerHeight", height);
                 }
             });
+            self.close_frame(cx);
         }
     }
 
@@ -796,6 +853,7 @@ impl Launcher {
                     config.set_side_shift(shift);
                 }
             });
+            self.close_frame(cx);
         }
     }
 
@@ -1004,7 +1062,8 @@ impl Launcher {
 
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
     fn fit(&self, window: &mut Window) {
-        if !self.visible() {
+        // While a drag holds the window still, the launcher is only drawn inside it.
+        if !self.visible() || self.frame.is_some() {
             return;
         }
         let height = px(self.desired_height());
@@ -2291,6 +2350,7 @@ impl Launcher {
         self.max_height = shown.max_height;
         self.lift = 0.0;
         self.moving = None;
+        self.frame = None;
         self.widening = None;
         self.input_raised = 0.0;
         if self.resizing.take().is_some() {
@@ -2953,7 +3013,9 @@ impl Render for Launcher {
             .children(corners)
             .children(esc_button)
             .relative()
-            .size_full()
+            .w_full()
+            .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
+            .when(self.frame.is_none(), |this| this.h_full())
             .flex()
             .flex_col()
             .pt(px(reveal::MARGIN_TOP))
@@ -3103,6 +3165,7 @@ impl Render for Launcher {
                                 };
                                 hold::start((this.lift * spot.scale).round() as i32);
                                 this.resizing = Some(drag);
+                                this.open_frame(&spot, spot.top, cx);
                                 this.drag_answer(drag, window, cx);
                                 this.follow_drag(window, cx);
                             }
@@ -3482,6 +3545,7 @@ fn move_handle(
                     answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
+                this.open_frame(&spot, spot.top, cx);
                 this.follow_drag(window, cx);
             }),
         )
