@@ -2614,12 +2614,26 @@ impl Render for Launcher {
         };
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
+        // Where the answer sits right under the panel, the two meet square; so does the panel's
+        // bottom-left corner beside the esc button, when the input row is the panel's bottom.
+        let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
+        let input_at_bottom =
+            (self.rows.is_empty() || self.reply.is_some()) && self.hint.is_none() && self.status.is_none();
+        let esc_shows = Store::get(cx).config.stay_open() == "always";
+        let r = PANEL_RADIUS;
+        let panel_radii = [
+            r,
+            r,
+            if answer_below { 0.0 } else { r },
+            if answer_below || (esc_shows && input_at_bottom) { 0.0 } else { r },
+        ];
+        let answer_radii = [0.0, 0.0, r, r];
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
             // a light one.
             let layers = glow.layers();
             let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
-            super::page::glow(dark, light, PANEL_RADIUS - PAGE_INSET);
+            super::page::glow(dark, light, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
         }
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
@@ -2632,7 +2646,7 @@ impl Render for Launcher {
                         y: f32::from(bounds.origin.y) * scale,
                         width: f32::from(bounds.size.width) * scale,
                         height: f32::from(bounds.size.height) * scale,
-                        radius: (PANEL_RADIUS - inset) * scale,
+                        radii: answer_radii.map(|r| (r - inset).max(0.0) * scale),
                     });
                 },
                 |_, _, _, _| {},
@@ -2655,7 +2669,6 @@ impl Render for Launcher {
                 .child(canvas)
                 .into_any_element()
         });
-        let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
@@ -2835,7 +2848,10 @@ impl Render for Launcher {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded(px(PANEL_RADIUS))
+                    .rounded_tl(px(panel_radii[0]))
+                    .rounded_tr(px(panel_radii[1]))
+                    .rounded_br(px(panel_radii[2]))
+                    .rounded_bl(px(panel_radii[3]))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
@@ -2910,6 +2926,7 @@ impl Render for Launcher {
                         )
                     }),
                 panel_glow,
+                panel_radii,
             ))
             .when_some(page.or(card).or(reply), |this, answer| {
                 // The launcher draws over the page view's window, so its panel stays see-through.
@@ -2976,7 +2993,7 @@ impl Render for Launcher {
                 // Over a page the page draws the light itself; drawn here too, it showed as a
                 // second ring around the page's edge.
                 let glow = if self.page.is_some() { glow.off() } else { glow };
-                this.child(answer_panel(answer, glow, background, theme.border, handle))
+                this.child(answer_panel(answer, glow, background, theme.border, handle, answer_radii))
             })
     }
 }
@@ -3129,10 +3146,10 @@ impl GlowFrame {
 
     /// The light, drawn over the panel it shines into: deep colour in the light theme, where
     /// pale light would wash out.
-    fn light(self) -> gpui::AnyElement {
+    fn light(self, radii: [f32; 4]) -> gpui::AnyElement {
         let layers = self.layers();
         let layers = if self.on_light { oryx_win::glow::on_light(&layers) } else { layers };
-        inner_light(&layers, PANEL_RADIUS)
+        inner_light(&layers, radii)
     }
 
     fn off(self) -> GlowFrame {
@@ -3140,9 +3157,10 @@ impl GlowFrame {
     }
 }
 
-/// Light shining inward from the rim of a panel with corners of `radius`: a layer over the
+/// Light shining inward from the rim of a panel with corners of `radii` (top-left, top-right,
+/// bottom-right, bottom-left): a layer over the
 /// panel, its size and shape, that takes no clicks or wheel turns, so what's under it works.
-pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyElement {
+pub fn inner_light(layers: &[oryx_win::glow::Layer], radii: [f32; 4]) -> gpui::AnyElement {
     let shadows = layers
         .iter()
         .map(|l| gpui::BoxShadow {
@@ -3156,14 +3174,17 @@ pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyEl
     div()
         .absolute()
         .inset_0()
-        .rounded(px(radius))
+        .rounded_tl(px(radii[0]))
+        .rounded_tr(px(radii[1]))
+        .rounded_br(px(radii[2]))
+        .rounded_bl(px(radii[3]))
         .when(!shadows.is_empty(), |this| this.shadow(shadows))
         .into_any_element()
 }
 
 /// The main panel with its glow shining in from its rim, as it is at this frame.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
-    div().flex_none().relative().child(panel).child(glow.light()).into_any_element()
+fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame, radii: [f32; 4]) -> gpui::AnyElement {
+    div().flex_none().relative().child(panel).child(glow.light(radii)).into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
@@ -3188,6 +3209,7 @@ fn answer_panel(
     background: gpui::Hsla,
     border: gpui::Hsla,
     handle: gpui::AnyElement,
+    radii: [f32; 4],
 ) -> gpui::AnyElement {
     div()
         .mt(px(ANSWER_GAP))
@@ -3209,13 +3231,16 @@ fn answer_panel(
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
-                        .rounded(px(PANEL_RADIUS))
+                        .rounded_tl(px(radii[0]))
+                        .rounded_tr(px(radii[1]))
+                        .rounded_br(px(radii[2]))
+                        .rounded_bl(px(radii[3]))
                         .border_1()
                         .border_color(border)
                         .bg(background)
                         .child(content),
                 )
-                .child(glow.light()),
+                .child(glow.light(radii)),
         )
         .child(handle)
         .into_any_element()

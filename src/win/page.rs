@@ -25,7 +25,9 @@ use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
@@ -56,7 +58,8 @@ pub struct Bounds {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub radius: f32,
+    /// Top-left, top-right, bottom-right and bottom-left; 0 is square.
+    pub radii: [f32; 4],
 }
 
 impl Bounds {
@@ -161,7 +164,7 @@ thread_local! {
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     /// The glow's light last drawn over the page, so the same frame isn't sent twice.
-    static GLOW: RefCell<(String, String, f32)> = RefCell::new((String::from("none"), String::from("none"), 0.0));
+    static GLOW: RefCell<(String, String, [f32; 4])> = RefCell::new((String::from("none"), String::from("none"), [0.0; 4]));
 }
 
 fn is_front(id: u32) -> bool {
@@ -226,11 +229,11 @@ pub fn focus_launcher() {
 }
 
 /// Draws the glow's light, a CSS `box-shadow` value, inside the page's edge, over the page,
-/// where GPUI can't draw: the same light the launcher draws inside its panels. `radius` is the
+/// where GPUI can't draw: the same light the launcher draws inside its panels. `radii` are the
 /// page's corners, in DIPs, which are the page's own CSS pixels. `dark` is the light for a
 /// dark page, `light` for a light one; the page picks by its own background.
-pub fn glow(dark: String, light: String, radius: f32) {
-    let now = (dark, light, radius);
+pub fn glow(dark: String, light: String, radii: [f32; 4]) {
+    let now = (dark, light, radii);
     if GLOW.with(|g| *g.borrow() == now) {
         return;
     }
@@ -409,7 +412,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4] };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -489,10 +492,11 @@ fn work() {
 
 /// Draws the latest glow over the page shown.
 fn draw_glow() {
-    let (dark, light, radius) = GLOW.with(|g| g.borrow().clone());
+    let (dark, light, radii) = GLOW.with(|g| g.borrow().clone());
+    let radius = format!("{:.1}px {:.1}px {:.1}px {:.1}px", radii[0], radii[1], radii[2], radii[3]);
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow().as_ref() {
-            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:.1})");
+            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:?})");
             _ = shown.view.evaluate_script(&script);
         }
     });
@@ -626,7 +630,7 @@ const SCRIPT: &str = r#"
       try { light = pageIsLight(); } catch (e) { light = true; }
     }
     var shadow = light ? lightShadow : dark;
-    glow.style.borderRadius = radius + 'px';
+    glow.style.borderRadius = typeof radius === 'number' ? radius + 'px' : radius;
     glow.style.mixBlendMode = light ? 'multiply' : 'screen';
     glow.style.boxShadow = shadow;
     glow.style.display = shadow === 'none' ? 'none' : 'block';
@@ -958,8 +962,20 @@ fn round(view: &WebView, bounds: Bounds) {
     // SAFETY: plain calls on the page's own window; the region then belongs to the window.
     unsafe {
         let (w, h) = (bounds.width.round() as i32, bounds.height.round() as i32);
-        let d = (2.0 * bounds.radius).round() as i32;
+        // Round every corner by the largest radius, then fill back the corners that are
+        // that should be square with squares.
+        let most = bounds.radii.iter().cloned().fold(0.0f32, f32::max);
+        let d = (2.0 * most).round() as i32;
         let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        let r = most.round() as i32;
+        let spots = [(0, 0), (w - r, 0), (w - r, h - r), (0, h - r)];
+        for (radius, (x, y)) in bounds.radii.iter().zip(spots) {
+            if r > 0 && (radius.round() as i32) < r {
+                let square = CreateRectRgn(x, y, x + r, y + r);
+                CombineRgn(Some(region), Some(region), Some(square), RGN_OR);
+                _ = DeleteObject(square.into());
+            }
+        }
         SetWindowRgn(hwnd, Some(region), true);
     }
 }

@@ -2886,7 +2886,7 @@ fn glow_preview(
                              much more than long, red ones.",
                         ),
                 )
-                .child(inner_light(&layers, PANEL_RADIUS)),
+                .child(inner_light(&layers, [PANEL_RADIUS; 4])),
         )
         .into_any_element()
 }
