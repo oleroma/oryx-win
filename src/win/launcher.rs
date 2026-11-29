@@ -77,6 +77,9 @@ type SidePiece = (f32, f32, f32, f32, Vec<(f32, f32)>);
 /// pill standing up. In DIPs, as last laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Outline {
+    /// The panel's top left in the window.
+    left: f32,
+    top: f32,
     width: f32,
     /// The panel's height, and the popup's under the gap, 0 with none.
     panel: f32,
@@ -288,6 +291,9 @@ pub struct Launcher {
     deck_look: DeckLook,
     /// The panel and popup's shape, as last laid out.
     outline: Outline,
+    /// Where GPUI last laid the panel and the popup out in the window, in DIPs: the panel's
+    /// left, top, width and height, and the popup's top and height.
+    laid_out: std::rc::Rc<std::cell::Cell<[f32; 6]>>,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -516,6 +522,7 @@ impl Launcher {
             config_version: 0,
             deck_look: DeckLook::from(&oryx_win::config::Config::default()),
             outline: Outline::default(),
+            laid_out: Default::default(),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -875,16 +882,29 @@ impl Launcher {
     }
 
     /// The panel and popup's shape for this frame.
+    /// Where the panels were really laid out last is used, so everything drawn and cut to
+    /// their shape lines up with them; until they have been, where they should go.
     fn measure_outline(&self, window: &Window, cx: &App) -> Outline {
         let popup = self.answer_height();
-        Outline {
+        let [left, top, width, panel, popup_top, popup_height] = self.laid_out.get();
+        let mut outline = Outline {
+            left: reveal::margin(),
+            top: reveal::MARGIN_TOP + self.frame.map_or(0.0, |frame| self.frame_top - frame),
             width: f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
             panel: self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM),
             gap: reveal::popup_gap(),
             popup: if popup > 0.0 { popup - HANDLE_HEIGHT } else { 0.0 },
             radius: self.corner_radius(cx),
             smoothing: Store::get(cx).config.panel_smoothing(),
+        };
+        if width > 0.0 && panel > 0.0 {
+            (outline.left, outline.top, outline.width, outline.panel) = (left, top, width, panel);
+            if popup > 0.0 && popup_height > 0.0 {
+                outline.gap = popup_top - (top + panel);
+                outline.popup = popup_height;
+            }
         }
+        outline
     }
 
     /// How round the panels' corners are now: as a corner is being dragged, or as set.
@@ -1065,8 +1085,14 @@ impl Launcher {
     /// Where the side buttons start: one input row tall, centred on the input's bottom line, the
     /// one the text starts on and the chip sits on, so a wrapped prompt growing upward leaves
     /// them where they are. The 1 is the panel's border above the deck.
+    /// How far down the window the launcher's own box starts: moved while a drag holds the
+    /// window still. What's placed in the box goes by it; what's measured is in the window.
+    fn root_y(&self) -> f32 {
+        self.frame.map_or(0.0, |frame| self.frame_top - frame)
+    }
+
     fn side_button_top(&self) -> f32 {
-        reveal::MARGIN_TOP + 1.0 + self.deck_height() + self.input_extra
+        self.outline.top + 1.0 + self.deck_height() + self.input_extra
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
@@ -1081,7 +1107,7 @@ impl Launcher {
             return None;
         }
         let gap = reveal::button_gap();
-        let top = self.side_button_top() - reveal::MARGIN_TOP;
+        let top = self.side_button_top() - outline.top;
         let tall = INPUT_HEIGHT;
         let r = outline.round();
         let (start, segments) =
@@ -1125,7 +1151,7 @@ impl Launcher {
         let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
         let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
         let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
-        Some((reveal::margin() + left, reveal::MARGIN_TOP + top, right_edge - left, tall, polygon))
+        Some((outline.left + left, outline.top + top - self.root_y(), right_edge - left, tall, polygon))
     }
 
     /// The button outside the input row's end, while a page or an answer shows: the esc button
@@ -3286,8 +3312,7 @@ impl Render for Launcher {
             }
             // The window is cut to the panels' shape, so what's in them ends at the curve; the
             // grips stay whole.
-            let top = reveal::MARGIN_TOP + self.frame.map_or(0.0, |frame| self.frame_top - frame);
-            let left = reveal::margin();
+            let (top, left) = (outline.top, outline.left);
             let placed: Vec<(f32, f32)> = polygon.iter().map(|&(x, y)| (x + left, y + top)).collect();
             let mut parts = vec![reveal::Clipped {
                 left,
@@ -3315,7 +3340,7 @@ impl Render for Launcher {
                     let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
                     // The cut ends at the curve, so the grip sits mostly inside it.
                     let at = (at.0 + inward.0 * CORNER_GRIP / 4.0, at.1 + inward.1 * CORNER_GRIP / 4.0);
-                    corner_handle(inward, at, n, cx)
+                    corner_handle(inward, (at.0 + left, at.1 + top - self.root_y()), n, cx)
                 })
                 .collect::<Vec<_>>()
         };
@@ -3563,6 +3588,7 @@ impl Render for Launcher {
                 panel_glow,
                 light_radii,
                 shade(outline.panel_cut()),
+                measure(self.laid_out.clone(), 0),
             ))
             .when_some(page.or(card).or(reply), |this, answer| {
                 // The launcher draws over the page view's window, so its panel stays see-through.
@@ -3638,6 +3664,7 @@ impl Render for Launcher {
                     smoothing,
                     outline.popup_cut(),
                     shade(outline.popup_cut()),
+                    measure(self.laid_out.clone(), 4),
                 ))
             })
     }
@@ -3832,8 +3859,41 @@ fn panel_with_glow(
     glow: GlowFrame,
     radii: [f32; 4],
     shade: gpui::AnyElement,
+    measure: gpui::AnyElement,
 ) -> gpui::AnyElement {
-    div().flex_none().relative().child(panel).child(shade).child(glow.light(radii)).into_any_element()
+    div().flex_none().relative().child(panel).child(shade).child(glow.light(radii)).child(measure).into_any_element()
+}
+
+/// Notes where it's laid out into `laid_out` at `at` (see `Launcher::laid_out`): `at` 0 for
+/// the panel's left, top, width and height, 4 for the popup's top and height. A change draws
+/// again, so what follows the panels' shape catches up at once.
+fn measure(laid_out: std::rc::Rc<std::cell::Cell<[f32; 6]>>, at: usize) -> gpui::AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let mut now = laid_out.get();
+            let seen: &[f32] = if at == 0 {
+                &[
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ]
+            } else {
+                &[f32::from(bounds.origin.y), f32::from(bounds.size.height)]
+            };
+            if now[at..at + seen.len()].iter().zip(seen).any(|(a, b)| (a - b).abs() > 0.25) {
+                now[at..at + seen.len()].copy_from_slice(seen);
+                laid_out.set(now);
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
@@ -3863,6 +3923,7 @@ fn answer_panel(
     smoothing: f32,
     cut: super::shape::Cut,
     shade: gpui::AnyElement,
+    measure: gpui::AnyElement,
 ) -> gpui::AnyElement {
     div()
         .mt(px(reveal::popup_gap()))
@@ -3889,7 +3950,8 @@ fn answer_panel(
                         .child(content),
                 )
                 .child(shade)
-                .child(glow.light(radii)),
+                .child(glow.light(radii))
+                .child(measure),
         )
         .child(handle)
         .into_any_element()
@@ -4127,10 +4189,8 @@ fn corner_handle(inward: (f32, f32), at: (f32, f32), n: usize, cx: &mut Context<
             this.follow_drag(window, cx);
         }),
     );
-    // `at` is on the shape's edge, from its top left.
-    grip.left(px(reveal::margin() + at.0 - CORNER_GRIP / 2.0))
-        .top(px(reveal::MARGIN_TOP + at.1 - CORNER_GRIP / 2.0))
-        .into_any_element()
+    // `at` is on the shape's edge, in the window.
+    grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
 }
 
 /// How big the grips along each corner are, in DIPs, mostly inside the panel's curve.
