@@ -354,6 +354,19 @@ pub struct Launcher {
     input_extra: f32,
     /// How far the launcher has gone up for the prompt's extra lines.
     input_raised: f32,
+    /// How far the panel's top still lags below where a new line of the prompt put it, in
+    /// DIPs: it slides up to it, and the deck with it, uncovering the new line from under the
+    /// deck's shade. 0 when settled.
+    input_lag: f32,
+    lag_task: Option<Task<()>>,
+    /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
+    /// screen's; past them it scrolls, under the shade at the input's top.
+    input_lines: usize,
+    /// Whether the prompt has more lines than fit, so it scrolls.
+    input_capped: bool,
+    /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
+    /// panel's top where it is instead of bringing it back down.
+    input_capping: bool,
     /// The wheel's movement counted out into item steps.
     wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
@@ -555,6 +568,11 @@ impl Launcher {
             input_measured: Default::default(),
             input_extra: 0.0,
             input_raised: 0.0,
+            input_lag: 0.0,
+            lag_task: None,
+            input_lines: INPUT_LINES,
+            input_capped: false,
+            input_capping: false,
             wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
@@ -783,20 +801,64 @@ impl Launcher {
                 cx.notify();
                 return;
             };
-            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-            // Up as far as the zone allows when it grows; back down as far as it went up when
-            // it shrinks.
+            // Up as far as the screen's top when it grows; back down as far as it went up
+            // when it shrinks.
+            let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
             let up = if by > 0.0 {
-                (spot.top - (zone - reveal::MARGIN_TOP)).clamp(0.0, by)
+                spot.top.clamp(0.0, by)
+            } else if std::mem::take(&mut this.input_capping) {
+                0.0
             } else {
                 -(-by).min(this.input_raised)
             };
             this.input_raised += up;
             let top = spot.top - up;
+            // A line or so slides in; a paste jumps straight there.
+            if up > 0.0 && by <= line * 1.5 {
+                this.slide_input(this.input_lag + up, cx);
+            } else {
+                this.input_lag = 0.0;
+                this.lag_task = None;
+            }
+            // As many lines as fit between the screen's top and the line being typed.
+            let fits = 1 + ((extra + top.max(0.0)) / line + 0.01).floor() as usize;
+            let fits = fits.clamp(1, INPUT_LINES);
+            this.input_capped = extra > 0.0 && top < line;
+            if fits != this.input_lines {
+                this.input_capping = fits < this.input_lines;
+                this.input_lines = fits;
+                if Store::get(cx).config.wrap_prompts() {
+                    this.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+                }
+            }
+            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
             this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
             this.put(spot.left, top, cx);
             cx.notify();
         });
+    }
+
+    /// Slides the panel's top, and the deck, up to where the prompt's new line put it, from
+    /// `from` DIPs below it, easing out.
+    fn slide_input(&mut self, from: f32, cx: &mut Context<Self>) {
+        self.input_lag = from;
+        let start = std::time::Instant::now();
+        self.lag_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let done = start.elapsed().as_secs_f32() / INPUT_SLIDE.as_secs_f32();
+                let going = this.update(cx, |this, cx| {
+                    let left = (1.0 - done).clamp(0.0, 1.0);
+                    // Ease out: quick at first, settling gently.
+                    this.input_lag = from * left * left * left;
+                    cx.notify();
+                    done < 1.0
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Moves the window's corner to `left` and `top` on its display and makes it as tall as
@@ -1103,7 +1165,7 @@ impl Launcher {
     }
 
     fn side_button_top(&self) -> f32 {
-        self.outline.top + 1.0 + self.deck_height() + self.input_extra
+        self.outline.top + 1.0 + self.deck_height() + self.input_extra - self.input_lag
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
@@ -2713,6 +2775,8 @@ impl Launcher {
         self.held = None;
         self.widening = None;
         self.input_raised = 0.0;
+        self.input_lag = 0.0;
+        self.lag_task = None;
         if self.resizing.take().is_some() {
             hold::stop();
         }
@@ -2737,7 +2801,7 @@ impl Launcher {
             self.input.update(cx, |input, cx| {
                 input.set_soft_wrap(wrap, window, cx);
                 if wrap {
-                    input.set_auto_grow(1, INPUT_LINES, cx);
+                    input.set_auto_grow(1, self.input_lines, cx);
                 } else {
                     input.set_rows(1, cx);
                 }
@@ -3222,6 +3286,22 @@ impl Render for Launcher {
         // radii below are only how their light and the page's glow follow it.
         let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
         let round = outline.round();
+        let lag = self.input_lag;
+        // Room at the input row's ends: enough that the chip and the text clear the curve beside
+        // the line they sit on, however round the corners are.
+        let row_pad = {
+            let (w, h) = (outline.width, outline.height());
+            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+            let polygon = oryx_win::shape::points(start, &segments, 24);
+            let from = self.side_button_top() - outline.top;
+            (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(left, right), i| {
+                let y = from + INPUT_HEIGHT * i as f32 / 8.0;
+                match oryx_win::shape::span_at(&polygon, y) {
+                    Some((a, b)) => (left.max(a + ROW_CLEAR), right.max(w - b + ROW_CLEAR)),
+                    None => (left, right),
+                }
+            })
+        };
         let answer_radii = [0.0, 0.0, round, round];
         let light_radii = if popup_shows { [round, round, 0.0, 0.0] } else { panel_radii.map(|x| x.min(round)) };
         let shade = {
@@ -3293,7 +3373,7 @@ impl Render for Launcher {
         };
         let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
         let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
-        let move_handle = move_handle(border, muted, top_plate, cx);
+        let move_handle = move_handle(border, muted, top_plate, lag, cx);
         // The side buttons may sit in the panel's box beside a round corner: the window keeps
         // their shapes when it's cut to the panels', and they're drawn over the panel.
         let (open_button, open_shape) = self.open_button(cx).unzip();
@@ -3303,7 +3383,8 @@ impl Render for Launcher {
             let measured = self.input_measured.clone();
             gpui::canvas(
                 move |bounds, window, _| {
-                    let height = f32::from(bounds.size.height);
+                    // The lines' own box, and the row's room above and below them.
+                    let height = f32::from(bounds.size.height) + INPUT_PAD * 2.0;
                     if (measured.get() - height).abs() > 0.5 {
                         measured.set(height);
                         window.refresh();
@@ -3514,7 +3595,7 @@ impl Render for Launcher {
             .when(self.frame.is_none(), |this| this.h_full())
             .flex()
             .flex_col()
-            .pt(px(reveal::MARGIN_TOP))
+            .pt(px(reveal::MARGIN_TOP + lag))
             .pb(px(reveal::MARGIN_BOTTOM))
             .px(px(reveal::margin()))
             .text_color(theme.foreground)
@@ -3522,7 +3603,7 @@ impl Render for Launcher {
                 div()
                     .id("panel")
                     .flex_none()
-                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM)))
+                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM) - lag))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -3547,18 +3628,33 @@ impl Render for Launcher {
                             .gap_2()
                             .px_3()
                             .py(px(INPUT_PAD))
+                            .pl(px(row_pad.0))
+                            .pr(px(row_pad.1))
+                            // While the panel's top slides up to a new line, the row shows only
+                            // what's below the deck, the new line still in the deck's shade.
+                            .when(lag > 0.0, |row| row.h(px(INPUT_HEIGHT + self.input_extra - lag)).overflow_hidden())
                             .children(chip)
                             .child(
                                 div()
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
                                     .flex()
                                     .items_center()
-                                    .child(div().w_full().child(input)),
+                                    .child(div().w_full().child(input))
+                                    .child(input_measure),
                             )
                             .children(answer_beside.map(first_line))
-                            .child(input_measure),
+                            .when(lag > 0.0 || self.input_capped, |row| {
+                                row.child(div().absolute().top_0().left_0().right_0().h(px(INPUT_SHADE)).bg(
+                                    gpui::linear_gradient(
+                                        180.0,
+                                        gpui::linear_color_stop(theme.background, 0.0),
+                                        gpui::linear_color_stop(theme.background.opacity(0.0), 1.0),
+                                    ),
+                                ))
+                            }),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
@@ -4067,13 +4163,14 @@ fn move_handle(
     color: gpui::Hsla,
     hover: gpui::Hsla,
     plate: Option<Plate>,
+    lag: f32,
     cx: &mut Context<Launcher>,
 ) -> gpui::AnyElement {
     div()
         .id("move-handle")
         .group("move-handle")
         .absolute()
-        .top_0()
+        .top(px(lag))
         .left(px(reveal::margin()))
         .right(px(reveal::margin()))
         .h(px(reveal::MARGIN_TOP))
@@ -4300,11 +4397,20 @@ fn wheel_catcher(cx: &mut Context<Launcher>, over: Wheel) -> Option<gpui::AnyEle
     )
 }
 
-/// The most lines a wrapped prompt grows to before it scrolls.
-const INPUT_LINES: usize = 8;
+/// The most lines a wrapped prompt grows to before it scrolls, however much room is above.
+const INPUT_LINES: usize = 60;
+/// How long the panel's top takes to slide up to a new line of the prompt.
+const INPUT_SLIDE: Duration = Duration::from_millis(180);
 /// Room above and below the prompt's lines in the input row, in DIPs; one line still fits in
 /// `INPUT_HEIGHT`.
 const INPUT_PAD: f32 = 4.0;
+/// Room at the input row's ends, in DIPs, and the least room between the curve of a round
+/// corner and the chip or text beside it.
+const ROW_END_PAD: f32 = 12.0;
+const ROW_CLEAR: f32 = 6.0;
+/// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
+/// of it, and a prompt too long to fit scrolls into it.
+const INPUT_SHADE: f32 = 14.0;
 
 /// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
 /// DIPs, so a drag meant up or down doesn't nudge it.
