@@ -149,9 +149,10 @@ impl Config {
     }
 
     /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
-    /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
+    /// smoothest blend): "cornerSmoothing" in percent, 0 unless set: plain circular corners,
+    /// with the blend to opt into.
     pub fn corner_smoothing(&self) -> f32 {
-        self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+        self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
     }
 
     /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
@@ -162,9 +163,9 @@ impl Config {
     }
 
     /// How the launcher's and the popup's corners blend into their sides, 0 to 1:
-    /// "panelSmoothing" in percent, 60 unless set.
+    /// "panelSmoothing" in percent, 0 (plain circular corners) unless set.
     pub fn panel_smoothing(&self) -> f32 {
-        self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+        self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
     }
 
     /// How dark the shadow along the panels' inside edge is, 0 to 1: "edgeShadow" in
@@ -302,10 +303,10 @@ impl Config {
         self.root.get("tileRadius").and_then(Value::as_u64).map_or(25, |percent| percent.min(50)) as f32 / 100.0
     }
 
-    /// How the icon tiles' corners blend into their sides, 0 to 1: "tileSmoothing" in percent, 60
-    /// unless set.
+    /// How the icon tiles' corners blend into their sides, 0 to 1: "tileSmoothing" in percent, 0
+    /// (plain circular corners) unless set.
     pub fn tile_smoothing(&self) -> f32 {
-        self.root.get("tileSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+        self.root.get("tileSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
     }
 
     /// The deck's icon tiles' side, in DIPs: "tileSize", 30 unless set.

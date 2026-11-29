@@ -293,8 +293,23 @@ pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, leng
             along.push(along.last().copied().unwrap_or(0.0) + step);
         }
         let total = along.last().copied().unwrap_or(0.0);
-        let (from, to) = ((total - length) / 2.0, (total + length) / 2.0);
-        curve.into_iter().zip(along).filter(|(_, at)| *at >= from && *at <= to).map(|(p, _)| p).collect()
+        if curve.len() < 2 || total <= 0.0 {
+            return Vec::new();
+        }
+        let (from, to) = (((total - length) / 2.0).max(0.0), ((total + length) / 2.0).min(total));
+        // Points spread evenly along the stretch, between the polygon's own: on a big corner
+        // they're further apart than the stretch is long.
+        const STEPS: usize = 8;
+        (0..=STEPS)
+            .map(|i| {
+                let at = from + (to - from) * i as f32 / STEPS as f32;
+                let k = along.partition_point(|&a| a < at).clamp(1, curve.len() - 1);
+                let (a, b) = (curve[k - 1], curve[k]);
+                let span = along[k] - along[k - 1];
+                let t = if span > 0.0 { ((at - along[k - 1]) / span).clamp(0.0, 1.0) } else { 0.0 };
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            })
+            .collect()
     })
 }
 
@@ -589,6 +604,18 @@ mod tests {
             assert!(close(xs.iter().cloned().fold(f32::MIN, f32::max), 11.0));
             assert!(close(ys.iter().cloned().fold(f32::MAX, f32::min), -1.0));
             assert!(close(ys.iter().cloned().fold(f32::MIN, f32::max), 11.0));
+        }
+    }
+
+    #[test]
+    fn corner_marks_stay_on_big_corners() {
+        let (w, h) = (680.0, 400.0);
+        let (start, segments) = super::outline_corners(w, h, [200.0; 4], 0.6);
+        let polygon = super::points(start, &segments, 24);
+        for mark in super::corner_marks(&polygon, w, h, 5.0, 18.0) {
+            assert!(mark.len() >= 2);
+            let length: f32 = mark.windows(2).map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1)).sum();
+            assert!((length - 18.0).abs() < 1.0, "{length}");
         }
     }
 
