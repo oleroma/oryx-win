@@ -97,7 +97,15 @@ pub fn panel(polygon: &[Point], width: u32, height: u32, border_width: f32, fill
 /// The shade inside a polygon's edge, past a border `border_width` pixels wide: darkest
 /// there, `strength` × 0.6 of `color`, fading out over `depth` pixels as the square of the way
 /// in, the way light falls off.
-pub fn shade(polygon: &[Point], width: u32, height: u32, border_width: f32, depth: f32, strength: f32, color: Rgba) -> Picture {
+pub fn shade(
+    polygon: &[Point],
+    width: u32,
+    height: u32,
+    border_width: f32,
+    depth: f32,
+    strength: f32,
+    color: Rgba,
+) -> Picture {
     let mut picture = Picture::new(width, height);
     if depth <= 0.0 || strength <= 0.0 {
         return picture;

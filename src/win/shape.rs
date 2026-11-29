@@ -67,7 +67,11 @@ impl Snapped {
 
     /// The box from `left`, `top` to `right`, `bottom` (DIPs from the top left of `parent`),
     /// at the screen's own scale, and where the parent's top left falls in its pixels.
-    fn around(window: &Window, parent: Bounds<Pixels>, (left, top, right, bottom): (f32, f32, f32, f32)) -> Option<(Self, Point)> {
+    fn around(
+        window: &Window,
+        parent: Bounds<Pixels>,
+        (left, top, right, bottom): (f32, f32, f32, f32),
+    ) -> Option<(Self, Point)> {
         let room = Bounds::from_corners(
             point(parent.origin.x + px(left), parent.origin.y + px(top)),
             point(parent.origin.x + px(right), parent.origin.y + px(bottom)),
@@ -193,7 +197,14 @@ fn colour_numbers(color: Rgba) -> [f32; 4] {
 
 /// Draws `polygon` (in DIPs from the top left of `bounds`) filled, with a `border` one DIP
 /// wide just inside its edge.
-fn paint_panel(window: &mut Window, cx: &App, bounds: Bounds<Pixels>, polygon: &[Point], fill: Hsla, border: Option<Hsla>) {
+fn paint_panel(
+    window: &mut Window,
+    cx: &App,
+    bounds: Bounds<Pixels>,
+    polygon: &[Point],
+    fill: Hsla,
+    border: Option<Hsla>,
+) {
     let border = border.filter(|b| b.a > 0.0);
     if polygon.len() < 3 || (fill.a <= 0.0 && border.is_none()) {
         return;
@@ -298,8 +309,7 @@ pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f3
         let Some(snapped) = Snapped::new(window, bounds) else { return };
         let polygon = snapped.place(&shape);
         let (color, depth) = (rgba(color), depth * snapped.x_scale);
-        let numbers: Vec<f32> =
-            colour_numbers(color).into_iter().chain([strength, depth, snapped.hairline]).collect();
+        let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([strength, depth, snapped.hairline]).collect();
         let key = key("shade", &snapped, &polygon, &numbers);
         let image = picture(window, cx, key, || {
             raster::shade(&polygon, snapped.width, snapped.height, snapped.hairline, depth, strength, color)
@@ -374,9 +384,8 @@ pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
             let (color, line_width) = (rgba(*color), width * snapped.x_scale);
             let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([line_width]).collect();
             let key = key("line", &snapped, &placed, &numbers);
-            let image = picture(window, cx, key, || {
-                raster::line(&placed, snapped.width, snapped.height, line_width, color)
-            });
+            let image =
+                picture(window, cx, key, || raster::line(&placed, snapped.width, snapped.height, line_width, color));
             paint_image(window, snapped.bounds, image);
         }
     })

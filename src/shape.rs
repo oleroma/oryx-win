@@ -350,6 +350,61 @@ pub fn with_tab(
     out
 }
 
+/// The outline of a line through `line` drawn `half` wide each side with round ends, as a
+/// polygon: the shape a stroke with round caps covers, for a window's region.
+pub fn capsule(line: &[Point], half: f32) -> Vec<Point> {
+    let line: Vec<Point> = line.iter().copied().fold(Vec::new(), |mut kept, p| {
+        if kept.last().is_none_or(|&(x, y): &Point| (x - p.0).hypot(y - p.1) > 1e-3) {
+            kept.push(p);
+        }
+        kept
+    });
+    let Some(&first) = line.first() else { return Vec::new() };
+    if line.len() < 2 || half <= 0.0 {
+        // A dot.
+        return (0..16)
+            .map(|i| {
+                let turn = std::f32::consts::TAU * i as f32 / 16.0;
+                (first.0 + half * turn.cos(), first.1 + half * turn.sin())
+            })
+            .collect();
+    }
+    let way = |a: Point, b: Point| {
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        ((b.0 - a.0) / length, (b.1 - a.1) / length)
+    };
+    let n = line.len();
+    // Each point's offset to the left of the way the line goes, mitred where it bends.
+    let offsets: Vec<Point> = (0..n)
+        .map(|i| {
+            let before = way(line[i.saturating_sub(1).min(n - 2)], line[i.saturating_sub(1).min(n - 2) + 1]);
+            let after = way(line[i.min(n - 2)], line[i.min(n - 2) + 1]);
+            let (mx, my) = (before.0 + after.0, before.1 + after.1);
+            let length = mx.hypot(my).max(1e-4);
+            let (dx, dy) = (mx / length, my / length);
+            let cos = (dx * after.0 + dy * after.1).max(0.3);
+            (dy * half / cos, -dx * half / cos)
+        })
+        .collect();
+    const CAP: usize = 8;
+    let mut out = Vec::with_capacity(n * 2 + CAP * 2);
+    out.extend(line.iter().zip(&offsets).map(|(p, o)| (p.0 + o.0, p.1 + o.1)));
+    // Round the far end, from the left side to the right.
+    let cap = |centre: Point, from: Point, out: &mut Vec<Point>| {
+        let start = from.1.atan2(from.0);
+        for i in 1..CAP {
+            let turn = start + std::f32::consts::PI * i as f32 / CAP as f32;
+            out.push((centre.0 + half * turn.cos(), centre.1 + half * turn.sin()));
+        }
+    };
+    let last = n - 1;
+    let end_left = (offsets[last].0, offsets[last].1);
+    cap(line[last], end_left, &mut out);
+    out.extend(line.iter().zip(&offsets).rev().map(|(p, o)| (p.0 - o.0, p.1 - o.1)));
+    cap(line[0], (-offsets[0].0, -offsets[0].1), &mut out);
+    out
+}
+
 /// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
 /// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
 pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
@@ -548,6 +603,17 @@ mod tests {
                 assert!(x > 0.0 && x < 200.0 && y > 0.0 && y < 100.0);
             }
         }
+    }
+
+    #[test]
+    fn a_capsule_covers_its_line_and_round_ends() {
+        let shape = super::capsule(&[(10.0, 10.0), (20.0, 10.0), (30.0, 10.0)], 2.0);
+        let (l, t, r, b) = shape.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+            (l.min(x), t.min(y), r.max(x), b.max(y))
+        });
+        let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+        assert!(close(l, 8.0) && close(r, 32.0) && close(t, 8.0) && close(b, 12.0), "{l} {t} {r} {b}");
+        assert_eq!(super::span_at(&shape, 10.0).map(|(a, b)| (a.round(), b.round())), Some((8.0, 32.0)));
     }
 
     #[test]

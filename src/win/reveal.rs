@@ -498,7 +498,8 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> (f32, Option<(f32, 
     let zone = work_h / scale * at.zone;
     let top = keep_top(home + at.drop, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone);
     let max_height = max_height_for(top, work_h / scale, zone);
-    let highest = keep_top(f32::MIN / 4.0, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone).min(top);
+    let highest =
+        keep_top(f32::MIN / 4.0, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone).min(top);
     let h = (max_height_for(highest, work_h / scale, zone) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
