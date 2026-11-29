@@ -10,6 +10,7 @@ mod command;
 mod file_icon;
 mod gpu_load;
 mod handoff;
+mod hold;
 mod http;
 mod instance;
 mod kiwix;
@@ -25,6 +26,7 @@ mod remapper;
 mod reveal;
 mod scan;
 mod settings_window;
+mod shape;
 mod shell;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -86,7 +88,7 @@ pub fn run() {
     autostart::sync(config.autostart());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-    if start == Start::Show {
+    if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
@@ -163,6 +165,10 @@ pub fn run() {
                             continue;
                         }
                     }
+                    if let ShellEvent::Escape = event {
+                        cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.escape(w, cx)));
+                        continue;
+                    }
                     if let ShellEvent::SpaceTaps = event {
                         cx.update(|cx| with_launcher(cx, window, &launcher, |l, w, cx| l.hide(w, cx)));
                     }
@@ -175,16 +181,36 @@ pub fn run() {
                         }
                         ShellEvent::Toggle(heard) | ShellEvent::Show(heard) => {
                             let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
-                            let height = cx.update(|cx| launcher.read(cx).desired_height());
-                            let shown = reveal::begin_show(hwnd, height, heard, by);
+                            let (height, at) = cx.update(|cx| {
+                                let config = &Store::get(cx).config;
+                                reveal::set_gaps(config);
+                                reveal::set_stick_out(
+                                    (config.stay_open() == "always" || config.open_button())
+                                        .then(|| config.esc_stick_out()),
+                                );
+                                let at = reveal::Place {
+                                    on: reveal::Screen::named(config.show_on()),
+                                    shift: config.side_shift(),
+                                    drop: config.top_shift(),
+                                    width: config.panel_width(),
+                                    zone: config.push_zone() as f32 / 100.0,
+                                };
+                                (launcher.read(cx).desired_height(), at)
+                            });
+                            let shown = reveal::begin_show(hwnd, height, at, heard, by);
                             app.rescan_if_stale();
                             shown
                         }
-                        // Not while the launcher is open (asked again in a couple of seconds); an
-                        // open settings window opens again in the new Oryx.
+                        // Not while the launcher is open (asked again in a couple of seconds),
+                        // unless it's kept open until Esc and left alone a while: then the new
+                        // Oryx opens it again, as it does an open settings window.
                         ShellEvent::Update => {
-                            let settings = cx.update(settings_window::is_open);
-                            if !reveal::is_visible(hwnd) && update::apply(settings) {
+                            let (settings, pinned) = cx.update(|cx| {
+                                (settings_window::is_open(cx), Store::get(cx).config.stay_open() == "always")
+                            });
+                            let visible = reveal::is_visible(hwnd);
+                            let idle = pinned && update::idle() >= update::IDLE_FOR && !reveal::main_button_down();
+                            if (!visible || idle) && update::apply(settings, visible) {
                                 cx.update(|cx| app.handle(ShellEvent::Quit, cx));
                             }
                             continue;
@@ -212,7 +238,7 @@ impl AppState {
     fn handle(&mut self, event: ShellEvent, cx: &mut App) {
         match event {
             // Handled by the event loop.
-            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update => {}
+            ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update | ShellEvent::Escape => {}
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::SpaceTaps => {
                 if Store::get(cx).config.space_taps() != "off" {

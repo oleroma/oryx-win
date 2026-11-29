@@ -6,6 +6,13 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+/// The widest gap between the panel and the parts beside it, in DIPs; a part's own gap above
+/// it means it takes the common one.
+pub const GAP_MAX: u64 = 40;
+
+/// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
+pub const PANEL_RADIUS_MIN: u64 = 8;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// The whole file, so saving never drops a field this version doesn't know.
@@ -98,6 +105,224 @@ impl Config {
     pub fn stay_open(&self) -> &str {
         let mode = self.root.get("stayOpen").and_then(Value::as_str);
         mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
+    }
+
+    /// Which display the launcher opens on: the one with the cursor (""), the "main" one, or
+    /// the one with the "window" in use.
+    pub fn show_on(&self) -> &str {
+        let on = self.root.get("showOn").and_then(Value::as_str);
+        on.filter(|on| matches!(*on, "main" | "window")).unwrap_or_default()
+    }
+
+    /// Whether dragging the answer's handle sideways moves the launcher.
+    pub fn side_drag(&self) -> bool {
+        self.root.get("sideDrag").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether the mouse wheel steps through the deck's items and the results one notch at a
+    /// time, as Tab and the arrow keys do, instead of scrolling them.
+    pub fn wheel_steps(&self) -> bool {
+        self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether a long prompt wraps onto more lines at the panel's width, growing upward,
+    /// instead of running on along one line.
+    pub fn wrap_prompts(&self) -> bool {
+        self.root.get("wrapPrompts").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How far the esc button sticks out from the panel's side, in DIPs: 44 unless set.
+    pub fn esc_stick_out(&self) -> f32 {
+        self.root.get("escStickOut").and_then(Value::as_u64).map_or(44, |stick| stick.clamp(20, 160)) as f32
+    }
+
+    /// Whether the popup's length the top handle squeezes at the bottom margin is kept, so
+    /// moving back up moves the shorter popup; otherwise it grows back to the length its own
+    /// handle set.
+    pub fn move_sets_height(&self) -> bool {
+        self.root.get("moveSetsHeight").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
+    pub fn panel_width(&self) -> f32 {
+        self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32
+    }
+
+    /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
+    /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
+    pub fn corner_smoothing(&self) -> f32 {
+        self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
+    /// set. Never so small a corner is hard to grab, nor more than half the screen.
+    pub fn panel_radius(&self) -> f32 {
+        self.root.get("panelRadius").and_then(Value::as_u64).map_or(12, |radius| radius.clamp(PANEL_RADIUS_MIN, 2000))
+            as f32
+    }
+
+    /// How the launcher's and the popup's corners blend into their sides, 0 to 1:
+    /// "panelSmoothing" in percent, 60 unless set.
+    pub fn panel_smoothing(&self) -> f32 {
+        self.root.get("panelSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How dark the shadow along the panels' inside edge is, 0 to 1: "edgeShadow" in
+    /// percent, 35 unless set. Deck items going near the edge fade into it.
+    pub fn edge_shadow(&self) -> f32 {
+        self.root.get("edgeShadow").and_then(Value::as_u64).map_or(35, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// How far in from the edge that shadow reaches, in DIPs: "edgeShadowDepth", 14 unless set.
+    pub fn edge_shadow_depth(&self) -> f32 {
+        self.root.get("edgeShadowDepth").and_then(Value::as_u64).map_or(14, |n| n.clamp(2, 60)) as f32
+    }
+
+    /// How round the outer corners of the side buttons (esc, open) are, in DIPs:
+    /// "sideButtonRadius", 40 unless set; half the button's height or more is a half pill.
+    pub fn side_button_radius(&self) -> f32 {
+        self.root.get("sideButtonRadius").and_then(Value::as_u64).map_or(40, |radius| radius.min(200)) as f32
+    }
+
+    /// Whether the handles above the launcher and under the popup sit on half-pill plates, like
+    /// the side buttons: "handlePlates", on unless set.
+    pub fn handle_plates(&self) -> bool {
+        self.root.get("handlePlates").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether Esc closes the popup, then the launcher, even while another app is in front, so
+    /// that app never gets it: "escAnywhere", on unless set.
+    pub fn esc_anywhere(&self) -> bool {
+        self.root.get("escAnywhere").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// The room between the panel and what sits beside it (the side buttons, the handles'
+    /// plates, the popup), in DIPs: "gap", 6 unless set; 0 joins them to the panel.
+    pub fn gap(&self) -> f32 {
+        self.root.get("gap").and_then(Value::as_u64).map_or(6, |gap| gap.min(GAP_MAX)) as f32
+    }
+
+    /// The room for one kind of part (`key` "buttonGap", "handleGap" or "popupGap"), or the
+    /// common gap when it has none of its own.
+    pub fn gap_for(&self, key: &str) -> f32 {
+        self.root
+            .get(key)
+            .and_then(Value::as_u64)
+            .filter(|&gap| gap <= GAP_MAX)
+            .map_or_else(|| self.gap(), |gap| gap as f32)
+    }
+
+    /// Whether the panel's corners next to a part with room between them are square, as they
+    /// always are where a part is joined: "squareJoins", on unless set.
+    pub fn square_joins(&self) -> bool {
+        self.root.get("squareJoins").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Whether a round button outside the input row opens the page in the browser, or the
+    /// answer in the answer window, while one shows.
+    pub fn open_button(&self) -> bool {
+        self.root.get("openButton").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// How far the launcher was dragged sideways from the middle of its display, in DIPs.
+    pub fn side_shift(&self) -> f32 {
+        self.shift("sideShift")
+    }
+
+    /// How far the launcher was dragged down from its place, in DIPs; up is less than 0.
+    pub fn top_shift(&self) -> f32 {
+        self.shift("topShift")
+    }
+
+    fn shift(&self, key: &str) -> f32 {
+        self.root.get(key).and_then(Value::as_f64).map_or(0.0, |shift| shift.clamp(-10_000.0, 10_000.0) as f32)
+    }
+
+    /// The pinned chip, kept between launches: its deck item's id and the text typed for it
+    /// ("pinnedChip").
+    pub fn pinned_chip(&self) -> Option<(String, String)> {
+        let pin = self.root.get("pinnedChip")?.as_object()?;
+        let id = pin.get("id")?.as_str()?.to_string();
+        let text = pin.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        Some((id, text))
+    }
+
+    /// Every pinned item with the text typed for it, by id ("pinnedChips").
+    pub fn pinned_chips(&self) -> Vec<(String, String)> {
+        let Some(pins) = self.root.get("pinnedChips").and_then(Value::as_object) else { return Vec::new() };
+        let mut pins: Vec<(String, String)> =
+            pins.iter().map(|(id, text)| (id.clone(), text.as_str().unwrap_or_default().to_string())).collect();
+        pins.sort();
+        pins
+    }
+
+    pub fn set_pinned_chips(&mut self, pins: &[(String, String)]) {
+        if pins.is_empty() {
+            self.root.remove("pinnedChips");
+        } else {
+            let map: Map<String, Value> =
+                pins.iter().map(|(id, text)| (id.clone(), Value::from(text.as_str()))).collect();
+            self.root.insert("pinnedChips".into(), Value::Object(map));
+        }
+    }
+
+    pub fn set_pinned_chip(&mut self, pin: Option<(&str, &str)>) {
+        match pin {
+            Some((id, text)) => {
+                let mut map = Map::new();
+                map.insert("id".into(), Value::from(id));
+                map.insert("text".into(), Value::from(text));
+                self.root.insert("pinnedChip".into(), Value::Object(map));
+            }
+            None => {
+                self.root.remove("pinnedChip");
+            }
+        }
+    }
+
+    pub fn set_side_shift(&mut self, shift: f32) {
+        self.set_shift("sideShift", shift);
+    }
+
+    pub fn set_top_shift(&mut self, shift: f32) {
+        self.set_shift("topShift", shift);
+    }
+
+    fn set_shift(&mut self, key: &str, shift: f32) {
+        if shift.abs() < 0.5 {
+            self.root.remove(key);
+        } else {
+            self.root.insert(key.into(), Value::from(i64::from(shift.round() as i32)));
+        }
+    }
+
+    /// How round the deck's icon tiles are, as a share of their side, 0 to 0.5 (a circle):
+    /// "tileRadius" in percent, 25 unless set.
+    pub fn tile_radius(&self) -> f32 {
+        self.root.get("tileRadius").and_then(Value::as_u64).map_or(25, |percent| percent.min(50)) as f32 / 100.0
+    }
+
+    /// How the icon tiles' corners blend into their sides, 0 to 1: "tileSmoothing" in percent, 60
+    /// unless set.
+    pub fn tile_smoothing(&self) -> f32 {
+        self.root.get("tileSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// The deck's icon tiles' side, in DIPs: "tileSize", 30 unless set.
+    pub fn tile_size(&self) -> f32 {
+        self.root.get("tileSize").and_then(Value::as_u64).map_or(30, |size| size.clamp(20, 64)) as f32
+    }
+
+    /// The room around each icon tile inside its deck cell, where the chosen item's highlight
+    /// shows, in DIPs: "tileRoom", 7 unless set.
+    pub fn tile_room(&self) -> f32 {
+        self.root.get("tileRoom").and_then(Value::as_u64).map_or(7, |room| room.min(24)) as f32
+    }
+
+    /// Whether the chosen item's chip in the input shows its name beside its icon: "chipLabel",
+    /// on unless set.
+    pub fn chip_label(&self) -> bool {
+        self.root.get("chipLabel").and_then(Value::as_bool).unwrap_or(true)
     }
 
     pub fn deck_labels(&self) -> bool {
@@ -382,6 +607,11 @@ impl Config {
         self.root.get("aiSleepMinutes").and_then(Value::as_u64).map_or(15, |n| n.min(24 * 60))
     }
 
+    /// A whole number setting as it's stored, if it is.
+    pub fn number_of(&self, key: &str) -> Option<u64> {
+        self.root.get(key).and_then(Value::as_u64)
+    }
+
     pub fn set_number(&mut self, key: &str, value: u64) {
         self.root.insert(key.into(), Value::from(value));
     }
@@ -444,6 +674,12 @@ impl Config {
     /// Off unless turned on.
     pub fn page_popup(&self) -> bool {
         self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Below how wide, in DIPs, the page popup asks sites for their phone pages; 0 never does.
+    /// 560 unless set.
+    pub fn mobile_below(&self) -> u64 {
+        self.root.get("mobileBelow").and_then(Value::as_u64).map_or(560, |n| n.min(2000))
     }
 
     /// How long Tab waits on an assistant before it starts answering, in milliseconds, so

@@ -1,0 +1,500 @@
+//! The outline of Oryx's buttons and panels: a rectangle with rounded corners. With equal
+//! sides and a corner radius of half a side it's a circle; any other sides and radius morph it
+//! into any rounded rectangle.
+//!
+//! A plain round corner is a quarter circle: where it meets the straight side, the curvature
+//! jumps from none to the circle's, which the eye catches as a slight kink. `smoothing` blends
+//! each corner into its sides instead, so the curvature grows smoothly from the straight side
+//! into the corner and back (curvature continuous, the corners Apple's and Figma's designs use):
+//! 0 is the plain quarter circle, 1 the smoothest blend. The blend takes room along the sides,
+//! so where a side is too short for it, it's blended less; a circle has none to spare and stays
+//! a circle.
+
+/// A point, in whatever units the rectangle is given in, x to the right and y down.
+pub type Point = (f32, f32);
+
+/// One piece of the outline, from where the last one ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Line(Point),
+    /// A cubic Bézier curve through its two control points to its end.
+    Cubic(Point, Point, Point),
+}
+
+/// The outline of a `width` by `height` rectangle with corners of `radius`, blended by
+/// `smoothing` (0 to 1), clockwise from the top side. Starts at the first point, ends back
+/// there.
+pub fn outline(width: f32, height: f32, radius: f32, smoothing: f32) -> (Point, Vec<Segment>) {
+    outline_corners(width, height, [radius; 4], smoothing)
+}
+
+/// The same with a radius of its own for each corner, in CSS's order: top left, top right,
+/// bottom right, bottom left. Rounding only one side's corners to half the height makes a
+/// half pill.
+pub fn outline_corners(width: f32, height: f32, radii: [f32; 4], smoothing: f32) -> (Point, Vec<Segment>) {
+    let (width, height) = (width.max(0.0), height.max(0.0));
+    let budget = width.min(height) / 2.0;
+    let smoothing = smoothing.clamp(0.0, 1.0);
+    let corner = |radius: f32| Corner::new(radius.clamp(0.0, budget), smoothing, budget);
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    // Each corner, clockwise from the top right: its shape, where it is, the way along the
+    // side into it, and the way out along the next.
+    let corners = [
+        (corner(top_right), (width, 0.0), (1.0, 0.0), (0.0, 1.0)),
+        (corner(bottom_right), (width, height), (0.0, 1.0), (-1.0, 0.0)),
+        (corner(bottom_left), (0.0, height), (-1.0, 0.0), (0.0, -1.0)),
+        (corner(top_left), (0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
+    ];
+    let start_of = |(corner, at, into, _): (Corner, Point, Point, Point)| {
+        (at.0 - into.0 * corner.reach, at.1 - into.1 * corner.reach)
+    };
+    let start = start_of(corners[0]);
+    let mut segments = Vec::with_capacity(16);
+    for (i, &(corner, _, into, out)) in corners.iter().enumerate() {
+        let from = start_of(corners[i]);
+        if i > 0 {
+            segments.push(Segment::Line(from));
+        }
+        // From the corner's own frame (along the side, then across it) to the rectangle's.
+        let place = |(x, y): Point| (from.0 + into.0 * x + out.0 * y, from.1 + into.1 * x + out.1 * y);
+        for piece in corner.pieces() {
+            segments.push(match piece {
+                Segment::Line(p) => Segment::Line(place(p)),
+                Segment::Cubic(a, b, c) => Segment::Cubic(place(a), place(b), place(c)),
+            });
+        }
+    }
+    segments.push(Segment::Line(start));
+    (start, segments)
+}
+
+/// How far in from both sides a corner `radius` round reaches where it crosses the corner's
+/// diagonal, on a `width` by `height` rectangle blended by `smoothing`: where a grip sits on
+/// the curve itself. A quarter circle's is about 0.29 of its radius.
+pub fn diagonal_inset(width: f32, height: f32, radius: f32, smoothing: f32) -> f32 {
+    let (start, segments) = outline(width, height, radius, smoothing);
+    points(start, &segments, 64)
+        .into_iter()
+        .filter(|&(x, y)| x <= width / 2.0 && y <= height / 2.0)
+        .min_by(|a, b| (a.0 - a.1).abs().total_cmp(&(b.0 - b.1).abs()))
+        .map_or(0.0, |(x, y)| (x + y) / 2.0)
+}
+
+/// Points along an outline, `per_curve` along each curve: a polygon close to it, for where only
+/// straight edges will do, like a window's region.
+pub fn points(start: Point, segments: &[Segment], per_curve: usize) -> Vec<Point> {
+    let mut points = vec![start];
+    let mut at = start;
+    for segment in segments {
+        match *segment {
+            Segment::Line(to) => {
+                points.push(to);
+                at = to;
+            }
+            Segment::Cubic(p, q, to) => {
+                let steps = per_curve.max(1);
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    let mix = |a: f32, b: f32, c: f32, d: f32| {
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                    };
+                    points.push((mix(at.0, p.0, q.0, to.0), mix(at.1, p.1, q.1, to.1)));
+                }
+                at = to;
+            }
+        }
+    }
+    points
+}
+
+/// Where a horizontal line `y` down crosses a polygon: its leftmost and rightmost points
+/// there, or None above or below it.
+pub fn span_at(polygon: &[Point], y: f32) -> Option<(f32, f32)> {
+    let mut span: Option<(f32, f32)> = None;
+    for (i, &(x0, y0)) in polygon.iter().enumerate() {
+        let (x1, y1) = polygon[(i + 1) % polygon.len()];
+        if (y0 - y1).abs() < f32::EPSILON {
+            if (y0 - y).abs() < 1e-3 {
+                for x in [x0, x1] {
+                    span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+                }
+            }
+            continue;
+        }
+        if (y - y0) * (y - y1) <= 0.0 {
+            let x = x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+            span = Some(span.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
+        }
+    }
+    span
+}
+
+/// The part of a convex polygon between the heights `top` and `bottom`: a band cut across
+/// it, straight where it was cut.
+pub fn band(polygon: &[Point], top: f32, bottom: f32) -> Vec<Point> {
+    fn clip(polygon: &[Point], keep: impl Fn(Point) -> bool, cross: impl Fn(Point, Point) -> Point) -> Vec<Point> {
+        let mut out = Vec::with_capacity(polygon.len() + 2);
+        for (i, &a) in polygon.iter().enumerate() {
+            let b = polygon[(i + 1) % polygon.len()];
+            match (keep(a), keep(b)) {
+                (true, true) => out.push(b),
+                (true, false) => out.push(cross(a, b)),
+                (false, true) => {
+                    out.push(cross(a, b));
+                    out.push(b);
+                }
+                (false, false) => {}
+            }
+        }
+        out
+    }
+    let at = |line: f32| {
+        move |a: Point, b: Point| {
+            let t = if (b.1 - a.1).abs() < f32::EPSILON { 0.0 } else { (line - a.1) / (b.1 - a.1) };
+            (a.0 + (b.0 - a.0) * t, line)
+        }
+    };
+    let below = clip(polygon, |p| p.1 >= top, at(top));
+    if below.is_empty() {
+        return below;
+    }
+    clip(&below, |p| p.1 <= bottom, at(bottom))
+}
+
+/// How far inside a `width` by `height` rectangle with corners `radius` round a point is,
+/// negative outside: about, for a blended corner.
+pub fn depth_inside(width: f32, height: f32, radius: f32, (x, y): Point) -> f32 {
+    let radius = radius.clamp(0.0, width.min(height) / 2.0);
+    let (hw, hh) = (width / 2.0, height / 2.0);
+    let qx = (x - hw).abs() - (hw - radius);
+    let qy = (y - hh).abs() - (hh - radius);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    -(outside + qx.max(qy).min(0.0) - radius)
+}
+
+/// Points along each corner's curve on a polygon of the outline of a `width` by `height`
+/// rectangle, about `spacing` apart, with the corner each is on: 0 top left, 1 top right,
+/// 2 bottom right, 3 bottom left. Points on the straight sides are left out.
+pub fn along_corners(polygon: &[Point], width: f32, height: f32, spacing: f32) -> Vec<(Point, usize)> {
+    let mut out: Vec<(Point, usize)> = Vec::new();
+    for &(x, y) in polygon {
+        let straight = x.abs() < 0.5 || y.abs() < 0.5 || (x - width).abs() < 0.5 || (y - height).abs() < 0.5;
+        if straight {
+            continue;
+        }
+        let corner = match (x < width / 2.0, y < height / 2.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        let far = out
+            .iter()
+            .rev()
+            .find(|(_, c)| *c == corner)
+            .is_none_or(|&((px, py), _)| ((px - x).powi(2) + (py - y).powi(2)).sqrt() >= spacing);
+        if far {
+            out.push(((x, y), corner));
+        }
+    }
+    out
+}
+
+/// One corner's shape, after Figma's corner smoothing: a straight-to-curved blend, the middle
+/// of the circle, and the blend back out, symmetric about the corner's diagonal.
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    radius: f32,
+    /// How far from the corner along each side the corner begins.
+    reach: f32,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    /// How much of the quarter circle is left in the middle, in radians.
+    arc: f32,
+}
+
+impl Corner {
+    fn new(radius: f32, smoothing: f32, budget: f32) -> Self {
+        // The blend reaches further along the sides; where they're too short, it blends less.
+        let smoothing = if radius > 0.0 { smoothing.min((budget / radius - 1.0).max(0.0)) } else { 0.0 };
+        let reach = ((1.0 + smoothing) * radius).min(budget.max(radius));
+        let arc = std::f32::consts::FRAC_PI_2 * (1.0 - smoothing);
+        let chord = (arc / 2.0).sin() * radius * std::f32::consts::SQRT_2;
+        let alpha = (std::f32::consts::FRAC_PI_2 - arc) / 2.0;
+        let to_arc = radius * (alpha / 2.0).tan();
+        let beta = std::f32::consts::FRAC_PI_4 * smoothing;
+        let c = to_arc * beta.cos();
+        let d = c * beta.tan();
+        let b = ((reach - chord - c - d) / 3.0).max(0.0);
+        Self { radius, reach, a: 2.0 * b, b, c, d, arc }
+    }
+
+    /// The corner in its own frame: x along the side into it, from where it begins, and y across,
+    /// into the shape.
+    fn pieces(&self) -> Vec<Segment> {
+        let Corner { radius, reach, a, b, c, d, arc } = *self;
+        if radius <= 0.0 {
+            return vec![Segment::Line((reach, 0.0))];
+        }
+        let mut pieces = Vec::with_capacity(4);
+        // Into the curve.
+        let arc_from = (a + b + c, d);
+        if a + b + c > 0.0 {
+            pieces.push(Segment::Cubic((a, 0.0), (a + b, 0.0), arc_from));
+        }
+        // The circle's middle part, around its centre, as one cubic (a quarter circle at most).
+        let centre = (reach - radius, radius);
+        let from = -std::f32::consts::FRAC_PI_2 + (std::f32::consts::FRAC_PI_2 - arc) / 2.0;
+        let to = from + arc;
+        if arc > 0.0 {
+            let k = 4.0 / 3.0 * (arc / 4.0).tan() * radius;
+            let at = |t: f32| (centre.0 + radius * t.cos(), centre.1 + radius * t.sin());
+            let (p, q) = (at(from), at(to));
+            pieces.push(Segment::Cubic(
+                (p.0 - k * from.sin(), p.1 + k * from.cos()),
+                (q.0 + k * to.sin(), q.1 - k * to.cos()),
+                q,
+            ));
+        }
+        // And out of it: the way in, mirrored across the corner's diagonal and run backwards.
+        if a + b + c > 0.0 {
+            pieces.push(Segment::Cubic((reach, reach - a - b), (reach, reach - a), (reach, reach)));
+        }
+        pieces
+    }
+}
+
+/// The middle stretch of each corner's curve on `polygon` (the outline of a `width` by
+/// `height` rectangle), moved `inset` inward: at most `length` long, for a corner's handle to
+/// be drawn along. Indexed by corner as `along_corners`; a square corner has none.
+pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, length: f32) -> [Vec<Point>; 4] {
+    let inner = grow(polygon, -inset);
+    let mut curves: [Vec<Point>; 4] = Default::default();
+    for (&(x, y), &moved) in polygon.iter().zip(&inner) {
+        let straight = x.abs() < 0.5 || y.abs() < 0.5 || (x - width).abs() < 0.5 || (y - height).abs() < 0.5;
+        if straight {
+            continue;
+        }
+        let corner = match (x < width / 2.0, y < height / 2.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        curves[corner].push(moved);
+    }
+    curves.map(|curve| {
+        let mut along = vec![0.0f32];
+        for pair in curve.windows(2) {
+            let step = ((pair[1].0 - pair[0].0).powi(2) + (pair[1].1 - pair[0].1).powi(2)).sqrt();
+            along.push(along.last().copied().unwrap_or(0.0) + step);
+        }
+        let total = along.last().copied().unwrap_or(0.0);
+        let (from, to) = ((total - length) / 2.0, (total + length) / 2.0);
+        curve.into_iter().zip(along).filter(|(_, at)| *at >= from && *at <= to).map(|(p, _)| p).collect()
+    })
+}
+
+/// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
+/// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
+pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
+    let n = polygon.len();
+    if n < 3 || by == 0.0 {
+        return polygon.to_vec();
+    }
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    // Outward is to the right of each edge when the points go round clockwise in y-down terms
+    // (positive area), to the left otherwise.
+    let side = if area > 0.0 { 1.0 } else { -1.0 };
+    let normal = |a: Point, b: Point| -> Option<Point> {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = (dx * dx + dy * dy).sqrt();
+        (length > 1e-4).then(|| (side * dy / length, -side * dx / length))
+    };
+    (0..n)
+        .map(|i| {
+            let here = polygon[i];
+            let before = (1..n).map(|k| polygon[(i + n - k) % n]).find(|p| normal(*p, here).is_some());
+            let after = (1..n).map(|k| polygon[(i + k) % n]).find(|p| normal(here, *p).is_some());
+            let (Some(before), Some(after)) = (before, after) else { return here };
+            let (Some(a), Some(b)) = (normal(before, here), normal(here, after)) else { return here };
+            let (mx, my) = (a.0 + b.0, a.1 + b.1);
+            let cos = (mx * a.0 + my * a.1) / (mx * mx + my * my).sqrt().max(1e-4);
+            let length = (mx * mx + my * my).sqrt();
+            if length < 1e-4 || cos < 0.2 {
+                return (here.0 + a.0 * by, here.1 + a.1 * by);
+            }
+            let reach = by / cos;
+            (here.0 + mx / length * reach, here.1 + my / length * reach)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn end(segment: &Segment) -> Point {
+        match *segment {
+            Segment::Line(to) | Segment::Cubic(_, _, to) => to,
+        }
+    }
+
+    #[test]
+    fn equal_sides_and_half_a_side_make_a_circle() {
+        for smoothing in [0.0, 0.6, 1.0] {
+            let (start, segments) = outline(40.0, 40.0, 20.0, smoothing);
+            for (x, y) in points(start, &segments, 16) {
+                let off = ((x - 20.0).powi(2) + (y - 20.0).powi(2)).sqrt() - 20.0;
+                assert!(off.abs() < 0.02, "{smoothing}: {off} off the circle at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn stays_closed_inside_its_rectangle_and_joins_smoothly() {
+        for (w, h, r, s) in
+            [(120.0, 36.0, 10.0, 0.6), (120.0, 36.0, 18.0, 1.0), (80.0, 80.0, 0.0, 1.0), (50.0, 30.0, 8.0, 0.0)]
+        {
+            let (start, segments) = outline(w, h, r, s);
+            assert_eq!(end(segments.last().unwrap()), start);
+            for (x, y) in points(start, &segments, 16) {
+                assert!((-0.01..=w + 0.01).contains(&x) && (-0.01..=h + 0.01).contains(&y), "{x},{y} outside");
+            }
+            // Where one piece meets the next, both go the same way: no kinks.
+            let mut from = start;
+            let mut ways = Vec::new();
+            for segment in &segments {
+                let (first, last, to) = match *segment {
+                    Segment::Line(to) => (to, from, to),
+                    Segment::Cubic(p, q, to) => (p, q, to),
+                };
+                let way = |a: Point, b: Point| {
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 1e-4 { None } else { Some((dx / len, dy / len)) }
+                };
+                ways.push((way(from, first), way(last, to)));
+                from = to;
+            }
+            for pair in ways.windows(2) {
+                if let (Some(out), Some(into)) = (pair[0].1, pair[1].0) {
+                    assert!(out.0 * into.0 + out.1 * into.1 > 0.999, "kink: {out:?} then {into:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounds_only_the_corners_asked_for() {
+        // A half pill: left corners half the height, right ones square.
+        let (start, segments) = outline_corners(70.0, 56.0, [28.0, 0.0, 0.0, 28.0], 0.6);
+        let points = points(start, &segments, 16);
+        assert!(points.contains(&(70.0, 0.0)) && points.contains(&(70.0, 56.0)), "square right corners");
+        for (x, y) in points.iter().copied().filter(|&(x, _)| x < 28.0) {
+            let off = ((x - 28.0).powi(2) + (y - 28.0).powi(2)).sqrt();
+            assert!((off - 28.0).abs() < 0.05, "{x},{y} off the round left end");
+        }
+        assert_eq!(end(segments.last().unwrap()), start);
+    }
+
+    #[test]
+    fn smoothing_reaches_further_along_the_sides() {
+        let plain = Corner::new(10.0, 0.0, 50.0);
+        let smooth = Corner::new(10.0, 0.6, 50.0);
+        assert!((plain.reach - 10.0).abs() < 1e-4);
+        assert!((smooth.reach - 16.0).abs() < 1e-4);
+        // The circle's part ends where the way out begins.
+        for corner in [plain, smooth, Corner::new(10.0, 1.0, 50.0)] {
+            let pieces = corner.pieces();
+            let Segment::Cubic(_, _, arc_end) = pieces[pieces.len().saturating_sub(2).min(1)] else { panic!() };
+            let Corner { reach, a, b, c, d, .. } = corner;
+            let want = if a + b + c > 0.0 { (reach - d, reach - a - b - c) } else { (reach, reach) };
+            assert!((arc_end.0 - want.0).abs() < 1e-3 && (arc_end.1 - want.1).abs() < 1e-3, "{arc_end:?} {want:?}");
+        }
+        // With too little side for the blend, it blends less.
+        assert!((Corner::new(10.0, 1.0, 12.0).reach - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn finds_where_the_corner_crosses_its_diagonal() {
+        let circle = diagonal_inset(400.0, 300.0, 100.0, 0.0);
+        assert!((circle - 29.3).abs() < 0.5, "{circle}");
+        assert_eq!(diagonal_inset(400.0, 300.0, 0.0, 0.6), 0.0);
+        // A blended corner sits further in.
+        assert!(diagonal_inset(400.0, 300.0, 100.0, 0.6) > circle);
+    }
+
+    #[test]
+    fn cuts_a_band_across_and_finds_spans() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let cut = band(&square, 2.0, 5.0);
+        assert_eq!(span_at(&cut, 3.0), Some((0.0, 10.0)));
+        assert!(cut.iter().all(|p| p.1 >= 2.0 - 1e-4 && p.1 <= 5.0 + 1e-4));
+        assert!(band(&square, 20.0, 30.0).is_empty());
+        // A circle's span narrows toward its top.
+        let (start, segments) = outline(100.0, 100.0, 50.0, 0.0);
+        let circle = points(start, &segments, 32);
+        let (a, b) = span_at(&circle, 50.0).unwrap();
+        assert!((b - a - 100.0).abs() < 0.5);
+        let (a, b) = span_at(&circle, 10.0).unwrap();
+        assert!((b - a - 60.0).abs() < 1.0, "{a} {b}");
+    }
+
+    #[test]
+    fn tells_how_deep_inside_a_point_is() {
+        assert!((depth_inside(100.0, 60.0, 0.0, (50.0, 30.0)) - 30.0).abs() < 1e-4);
+        assert!((depth_inside(100.0, 60.0, 10.0, (50.0, 5.0)) - 5.0).abs() < 1e-4);
+        // Beyond a round corner, outside.
+        assert!(depth_inside(100.0, 60.0, 30.0, (2.0, 2.0)) < 0.0);
+        assert!(depth_inside(100.0, 60.0, 30.0, (30.0, 30.0)) > 0.0);
+    }
+
+    #[test]
+    fn spreads_points_along_the_corners() {
+        let (start, segments) = outline(200.0, 100.0, 40.0, 0.6);
+        let polygon = points(start, &segments, 24);
+        let along = along_corners(&polygon, 200.0, 100.0, 10.0);
+        for corner in 0..4 {
+            assert!(along.iter().filter(|(_, c)| *c == corner).count() >= 4);
+        }
+    }
+
+    #[test]
+    fn grow_moves_every_side_out() {
+        for square in [
+            vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            vec![(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)],
+        ] {
+            let grown = super::grow(&square, 1.0);
+            let xs: Vec<f32> = grown.iter().map(|p| p.0).collect();
+            let ys: Vec<f32> = grown.iter().map(|p| p.1).collect();
+            let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+            assert!(close(xs.iter().cloned().fold(f32::MAX, f32::min), -1.0));
+            assert!(close(xs.iter().cloned().fold(f32::MIN, f32::max), 11.0));
+            assert!(close(ys.iter().cloned().fold(f32::MAX, f32::min), -1.0));
+            assert!(close(ys.iter().cloned().fold(f32::MIN, f32::max), 11.0));
+        }
+    }
+
+    #[test]
+    fn corner_marks_sit_inside_each_curve() {
+        let (start, segments) = super::outline_corners(200.0, 100.0, [30.0; 4], 0.6);
+        let polygon = super::points(start, &segments, 32);
+        let marks = super::corner_marks(&polygon, 200.0, 100.0, 5.0, 20.0);
+        for (corner, mark) in marks.iter().enumerate() {
+            assert!(mark.len() >= 3, "corner {corner} has a mark");
+            for &(x, y) in mark {
+                assert!(x > 0.0 && x < 200.0 && y > 0.0 && y < 100.0);
+            }
+        }
+    }
+}

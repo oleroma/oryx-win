@@ -24,8 +24,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreatePolygonRgn, SetWindowRgn, WINDING};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
@@ -56,7 +56,14 @@ pub struct Bounds {
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub radius: f32,
+    /// Top-left, top-right, bottom-right and bottom-left; 0 is square.
+    pub radii: [f32; 4],
+    /// How the corners blend into the sides, as the panel's do.
+    pub smoothing: f32,
+    /// Where the page sits in the shape it's cut from, when its panel is part of a taller one:
+    /// how far below that shape's top, and the shape's height; 0 and 0 for a shape of its own.
+    pub shape_top: f32,
+    pub shape_height: f32,
 }
 
 impl Bounds {
@@ -102,6 +109,25 @@ enum Ask {
     Glow,
     /// Open connections to these sites ahead, while no page shows.
     Preconnect(Vec<String>),
+    /// The popup's width has rested past the phone line: the page reloads as a phone's or a
+    /// computer's.
+    Agent,
+    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to.
+    Park(String),
+    /// Shows a page kept for a pinned item again, as it was.
+    Unpark {
+        key: String,
+        send: Rc<dyn Fn(PageEvent)>,
+    },
+    /// Lets a kept page go.
+    Unload(String),
+}
+
+/// A page kept loaded out of sight for a pinned item, and what its handlers go by.
+struct Parked {
+    shown: Shown,
+    local: bool,
+    home: String,
 }
 
 struct Shown {
@@ -141,6 +167,11 @@ const IN_APP: [&str; 2] = ["https://www.youtube.com", "https://music.youtube.com
 /// How long a page loading behind may take before it's shown anyway, in milliseconds.
 const SWAP_WAIT: u32 = 1500;
 const SWAP_TIMER: usize = 1;
+/// How long the popup's width rests past the phone line before the page reloads for it.
+const AGENT_WAIT: u32 = 400;
+const AGENT_TIMER: usize = 2;
+/// How far past the line, in DIPs, a phone page widens before it goes back to the computer's.
+const AGENT_SLACK: f32 = 24.0;
 
 fn tell(event: PageEvent) {
     if let Some(send) = CURRENT.with(|c| c.borrow().send.clone()) {
@@ -157,11 +188,13 @@ thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static CURRENT: RefCell<Current> = RefCell::new(Current::default());
     static BACK: RefCell<Option<Back>> = const { RefCell::new(None) };
+    /// Pages kept loaded for pinned items, by item.
+    static PARKED: RefCell<std::collections::HashMap<String, Parked>> = RefCell::new(std::collections::HashMap::new());
     /// The id of the view in front, whose page the launcher hears from.
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
     /// The glow's light last drawn over the page, so the same frame isn't sent twice.
-    static GLOW: RefCell<(String, String, f32)> = RefCell::new((String::from("none"), String::from("none"), 0.0));
+    static GLOW: RefCell<(String, String, [f32; 4])> = RefCell::new((String::from("none"), String::from("none"), [0.0; 4]));
 }
 
 fn is_front(id: u32) -> bool {
@@ -189,9 +222,43 @@ pub fn warm(parent: isize) {
     ask(Ask::Warm { parent });
 }
 
+/// Keeps the page shown loaded, out of sight and silent, under `key`, for a pinned item: the
+/// next page gets a view of its own.
+pub fn park(key: &str) {
+    ask(Ask::Park(key.to_string()));
+}
+
+/// Shows the page kept under `key` again, as it was left, replacing any page shown. `send`
+/// gets what the page asks of the launcher, as with `show`.
+pub fn unpark(key: &str, send: impl Fn(PageEvent) + 'static) {
+    ask(Ask::Unpark { key: key.to_string(), send: Rc::new(send) });
+}
+
+/// Lets the page kept under `key` go, unloading it.
+pub fn unload(key: &str) {
+    ask(Ask::Unload(key.to_string()));
+}
+
 /// Moves the page when the launcher's layout changes.
 pub fn place(bounds: Bounds) {
+    PLACED.with(|placed| placed.set(Some(bounds)));
     ask(Ask::Place(bounds));
+}
+
+thread_local! {
+    /// Where the page was last asked to go.
+    static PLACED: Cell<Option<Bounds>> = const { Cell::new(None) };
+}
+
+/// Makes the page `by` physical pixels taller at once, ahead of the launcher's next frame, when
+/// the window grows by that much under it: a handle dragged fast otherwise leaves the page a
+/// frame or two behind its panel. The frame then places it exactly.
+pub fn stretch(by: f32) {
+    if let Some(bounds) = PLACED.with(Cell::get)
+        && by.abs() >= 1.0
+    {
+        place(Bounds { height: (bounds.height + by).max(1.0), ..bounds });
+    }
 }
 
 /// Scrolls the page by the mouse wheel turned at `position` in the launcher window, both in
@@ -209,16 +276,73 @@ pub fn focus_launcher() {
 }
 
 /// Draws the glow's light, a CSS `box-shadow` value, inside the page's edge, over the page,
-/// where GPUI can't draw: the same light the launcher draws inside its panels. `radius` is the
+/// where GPUI can't draw: the same light the launcher draws inside its panels. `radii` are the
 /// page's corners, in DIPs, which are the page's own CSS pixels. `dark` is the light for a
 /// dark page, `light` for a light one; the page picks by its own background.
-pub fn glow(dark: String, light: String, radius: f32) {
-    let now = (dark, light, radius);
+pub fn glow(dark: String, light: String, radii: [f32; 4]) {
+    let now = (dark, light, radii);
     if GLOW.with(|g| *g.borrow() == now) {
         return;
     }
     GLOW.with(|g| *g.borrow_mut() = now);
     ask(Ask::Glow);
+}
+
+thread_local! {
+    /// Whether pages ask for their phone versions now, and the popup's width and the line
+    /// below which they do, in DIPs.
+    static MOBILE: Cell<bool> = const { Cell::new(false) };
+    static WIDTH: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
+    /// The browser's own user agent, before any was set.
+    static DESKTOP_AGENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The launcher's panel is `width` DIPs wide, and pages narrower than `below` (0 never) show
+/// their phone versions: crossing the line, the page reloads once the width has rested.
+pub fn set_width(width: f32, below: f32) {
+    if WIDTH.with(Cell::get) == (width, below) {
+        return;
+    }
+    WIDTH.with(|w| w.set((width, below)));
+    let now = MOBILE.with(Cell::get);
+    if oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now) != now {
+        let host = host();
+        // SAFETY: a timer on Oryx's own hidden window; set again, it starts over.
+        unsafe {
+            SetTimer(Some(HWND(host as _)), AGENT_TIMER, AGENT_WAIT, None);
+        }
+    } else {
+        // Back on the side it's on: nothing to reload.
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(HWND(host() as _)), AGENT_TIMER);
+        }
+    }
+}
+
+/// Gives a page view the user agent for phones or for computers, as `MOBILE` says.
+fn set_agent(view: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
+    use windows::core::{HSTRING, Interface, PWSTR};
+    let mobile = MOBILE.with(Cell::get);
+    // SAFETY: plain WebView2 calls on the page's own view, on the thread that made it.
+    unsafe {
+        let Ok(settings) = view.webview().Settings().and_then(|s| s.cast::<ICoreWebView2Settings2>()) else {
+            return;
+        };
+        let desktop = DESKTOP_AGENT.with(|d| d.borrow().clone()).or_else(|| {
+            let mut agent = PWSTR::null();
+            settings.UserAgent(&mut agent).ok()?;
+            let agent = webview2_com::take_pwstr(agent);
+            DESKTOP_AGENT.with(|d| *d.borrow_mut() = Some(agent.clone()));
+            Some(agent)
+        });
+        let Some(desktop) = desktop else { return };
+        let agent = if mobile { oryx_win::agent::mobile(&desktop) } else { desktop };
+        if let Err(err) = settings.SetUserAgent(&HSTRING::from(agent)) {
+            log::warn!("page: couldn't set the user agent: {err}");
+        }
+    }
 }
 
 /// Opens connections to the sites at these addresses ahead, in the hidden page view, so their
@@ -304,15 +428,39 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         ask(Ask::Swap);
         return LRESULT(0);
     }
+    if msg == WM_TIMER && wparam.0 == AGENT_TIMER {
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(hwnd), AGENT_TIMER);
+        }
+        ask(Ask::Agent);
+        return LRESULT(0);
+    }
     // SAFETY: the default handling of every other message.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Does what was asked, in order.
+/// Does what was asked, in order. Making a page view runs Windows' message loop while it
+/// waits, which can deliver the next ask's message: that one waits for the loop below instead
+/// of starting a second page view inside the first, whose state is still borrowed.
 fn work() {
+    thread_local! {
+        static WORKING: Cell<bool> = const { Cell::new(false) };
+    }
+    if WORKING.with(|w| w.replace(true)) {
+        return;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            WORKING.with(|w| w.set(false));
+        }
+    }
+    let _done = Done;
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
+                untouched();
                 // A new search on a heavy web app shown already, like YouTube, runs inside it,
                 // as typing in its own search box would, instead of loading the whole app again.
                 let in_app = !local
@@ -375,6 +523,7 @@ fn work() {
                     let Some(shown) = shown.as_mut() else { return };
                     _ = shown.view.set_background_color(background);
                     if !(again && loaded) {
+                        set_agent(&shown.view);
                         if let Err(err) = shown.view.load_url(&url) {
                             log::warn!("page: {err}");
                         }
@@ -391,7 +540,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0 };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -406,6 +555,7 @@ fn work() {
                 }
             }
             Ask::Load(url) => SHOWN.with(|shown| {
+                untouched();
                 if let Some(shown) = shown.borrow_mut().as_mut() {
                     _ = shown.view.load_url(&url);
                     shown.url = url;
@@ -441,6 +591,104 @@ fn work() {
                 draw_glow();
             }
             Ask::Glow => draw_glow(),
+            Ask::Park(key) => {
+                cancel_behind();
+                let front = SHOWN.with(|shown| shown.borrow_mut().take());
+                let Some(front) = front else { continue };
+                if !front.visible || front.url.is_empty() {
+                    SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+                    continue;
+                }
+                mute(&front.view, true);
+                _ = front.view.focus_parent();
+                _ = front.view.set_visible(false);
+                let (local, home) = CURRENT.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.send = None;
+                    (c.local, c.home.clone())
+                });
+                log::info!("page: kept {} for its pin", origin(&front.url));
+                PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, local, home }));
+                // The view behind, if any, shows the next page.
+                let back = BACK.with(|b| b.borrow_mut().take());
+                if let Some(back) = back {
+                    FRONT.with(|f| f.set(back.id));
+                    let bounds = PLACED.with(Cell::get).unwrap_or(Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        radii: [0.0; 4],
+                        smoothing: 0.0,
+                        shape_top: 0.0,
+                        shape_height: 0.0,
+                    });
+                    SHOWN.with(|shown| {
+                        *shown.borrow_mut() =
+                            Some(Shown { view: back.view, id: back.id, bounds, url: String::new(), visible: false })
+                    });
+                } else {
+                    FRONT.with(|f| f.set(0));
+                }
+            }
+            Ask::Unpark { key, send } => {
+                let Some(parked) = PARKED.with(|p| p.borrow_mut().remove(&key)) else {
+                    log::warn!("page: no page kept for a pin");
+                    continue;
+                };
+                untouched();
+                cancel_behind();
+                hide();
+                // The view shown goes behind, for the next page to load in.
+                if let Some(old) = SHOWN.with(|shown| shown.borrow_mut().take())
+                    && BACK.with(|b| b.borrow().is_none())
+                {
+                    BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
+                }
+                let Parked { shown: mut front, local, home } = parked;
+                CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home, loaded: true });
+                FRONT.with(|f| f.set(front.id));
+                if let Some(bounds) = PLACED.with(Cell::get) {
+                    front.bounds = bounds;
+                }
+                _ = front.view.set_bounds(front.bounds.rect());
+                round(&front.view, front.bounds);
+                mute(&front.view, false);
+                _ = front.view.set_visible(true);
+                front.visible = true;
+                log::info!("page: showing {} again, kept for its pin", origin(&front.url));
+                SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+                draw_glow();
+            }
+            Ask::Unload(key) => {
+                if PARKED.with(|p| p.borrow_mut().remove(&key)).is_some() {
+                    log::info!("page: let a pinned page go");
+                }
+            }
+            Ask::Agent => {
+                let (width, below) = WIDTH.with(Cell::get);
+                let now = MOBILE.with(Cell::get);
+                let mobile = oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now);
+                if mobile == now {
+                    continue;
+                }
+                MOBILE.with(|m| m.set(mobile));
+                log::info!("page: {} pages from now", if mobile { "phone" } else { "computer" });
+                SHOWN.with(|shown| {
+                    if let Some(shown) = shown.borrow().as_ref() {
+                        set_agent(&shown.view);
+                        // The page shown loads again as the other kind.
+                        if shown.visible && !shown.url.is_empty() {
+                            _ = shown.view.reload();
+                        }
+                    }
+                });
+                BACK.with(|back| {
+                    if let Some(back) = back.borrow().as_ref() {
+                        set_agent(&back.view);
+                    }
+                });
+            }
             Ask::Preconnect(urls) => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow_mut().as_mut()
                     && !shown.visible
@@ -470,10 +718,11 @@ fn work() {
 
 /// Draws the latest glow over the page shown.
 fn draw_glow() {
-    let (dark, light, radius) = GLOW.with(|g| g.borrow().clone());
+    let (dark, light, radii) = GLOW.with(|g| g.borrow().clone());
+    let radius = format!("{:.1}px {:.1}px {:.1}px {:.1}px", radii[0], radii[1], radii[2], radii[3]);
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow().as_ref() {
-            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:.1})");
+            let script = format!("window.__oryxGlow && window.__oryxGlow({dark:?}, {light:?}, {radius:?})");
             _ = shown.view.evaluate_script(&script);
         }
     });
@@ -607,7 +856,7 @@ const SCRIPT: &str = r#"
       try { light = pageIsLight(); } catch (e) { light = true; }
     }
     var shadow = light ? lightShadow : dark;
-    glow.style.borderRadius = radius + 'px';
+    glow.style.borderRadius = typeof radius === 'number' ? radius + 'px' : radius;
     glow.style.mixBlendMode = light ? 'multiply' : 'screen';
     glow.style.boxShadow = shadow;
     glow.style.display = shadow === 'none' ? 'none' : 'block';
@@ -653,8 +902,39 @@ const SCRIPT: &str = r#"
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') { e.preventDefault(); window.ipc.postMessage('close'); }
   }, true);
+  // A real click or key in the page: what follows it may open the browser. A page that
+  // leaves or opens a window by itself, with nobody touching it, is kept from doing so.
+  ['pointerdown', 'keydown'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (e.isTrusted && e.key !== 'Tab' && e.key !== 'Escape') window.ipc.postMessage('gesture');
+    }, true);
+  });
 })();
 "#;
+
+thread_local! {
+    /// When the person last clicked or typed in the page in front.
+    static GESTURE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// How long after a click or key in the page what the page does counts as the person's doing.
+const GESTURE_LASTS: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Whether the person clicked or typed in the page just now.
+fn touched() -> bool {
+    GESTURE.with(Cell::get).is_some_and(|at| at.elapsed() <= GESTURE_LASTS)
+}
+
+/// Whether an address is one the page view loads itself, rather than a link to an app.
+fn is_web(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http:", "https:", "about:", "data:", "blob:", "file:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
+/// A new page in front starts untouched.
+fn untouched() {
+    GESTURE.with(|g| g.set(None));
+}
 
 /// The launcher window, as the page view's parent.
 struct Parent(isize);
@@ -698,6 +978,10 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !is_front(id) {
                     return;
                 }
+                if body == "gesture" {
+                    GESTURE.with(|g| g.set(Some(std::time::Instant::now())));
+                    return;
+                }
                 if body == "close" {
                     tell(PageEvent::Close);
                 } else if let Some(href) = body.strip_prefix("tab ") {
@@ -716,6 +1000,11 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 }
             })
             .with_navigation_handler(move |to| {
+                // Only web pages load in the view; a link to an app is never followed.
+                if !is_web(&to) {
+                    log::info!("page: kept a page from going to an app link");
+                    return false;
+                }
                 // A page loading behind goes where it leads; it's checked once it's in front.
                 if !is_front(id) {
                     return true;
@@ -730,7 +1019,13 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !shown || !loaded || stays || to.starts_with("about:") {
                     return true;
                 }
-                tell(PageEvent::Open(to));
+                // Leaving its site by itself, as a sign-in page does, it stays where it is: only
+                // what the person clicked goes to the browser.
+                if touched() {
+                    tell(PageEvent::Open(to));
+                } else {
+                    log::info!("page: kept a page from leaving for {} by itself", origin(&to));
+                }
                 false
             })
             .with_on_page_load_handler(move |event, url| {
@@ -757,8 +1052,13 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                     return NewWindowResponse::Deny;
                 }
                 // Pages that open links in a new window themselves; a middle click comes
-                // through the script instead.
-                tell(PageEvent::Open(to));
+                // through the script instead. Only after a click or key in the page: passing an
+                // item with Tab must never open a browser window, whatever its page tries.
+                if touched() {
+                    tell(PageEvent::Open(to));
+                } else {
+                    log::info!("page: kept a page from opening {} by itself", origin(&to));
+                }
                 NewWindowResponse::Deny
             })
             .build_as_child(&Parent(parent))
@@ -791,6 +1091,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
         _ = back.view.set_background_color(background);
         _ = back.view.set_bounds(bounds.rect());
         round(&back.view, bounds);
+        set_agent(&back.view);
         if let Err(err) = back.view.load_url(url) {
             log::warn!("page: {err}");
         }
@@ -839,6 +1140,7 @@ fn swap() {
             _ = front.view.set_visible(false);
         }
         _ = front.view.load_url("about:blank");
+        untouched();
         std::mem::swap(&mut front.view, &mut back.view);
         std::mem::swap(&mut front.id, &mut back.id);
         front.url = url.clone();
@@ -876,6 +1178,24 @@ fn quiet_dialogs(view: &WebView) {
         if let Err(err) = core.add_ScriptDialogOpening(&handler, &mut token) {
             log::warn!("page: page dialogs stay on: {err}");
         }
+        // Links to apps (steam:, zoommtg:, ms-...:) never start the app or ask to: a page in
+        // the popup can't reach outside it.
+        use webview2_com::LaunchingExternalUriSchemeEventHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_18;
+        use windows::core::Interface;
+        if let Ok(core) = core.cast::<ICoreWebView2_18>() {
+            let handler = LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    args.SetCancel(true)?;
+                    log::info!("page: kept a page from opening an app");
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            if let Err(err) = core.add_LaunchingExternalUriScheme(&handler, &mut token) {
+                log::warn!("page: pages may open apps: {err}");
+            }
+        }
     }
 }
 
@@ -897,9 +1217,26 @@ fn round(view: &WebView, bounds: Bounds) {
     let hwnd = view.hwnd();
     // SAFETY: plain calls on the page's own window; the region then belongs to the window.
     unsafe {
-        let (w, h) = (bounds.width.round() as i32, bounds.height.round() as i32);
-        let d = (2.0 * bounds.radius).round() as i32;
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        // The same outline the panel is drawn with, as a polygon: a window's region has only
+        // straight edges.
+        let (w, h) = (bounds.width.round(), bounds.height.round());
+        // Cut from a taller shape, it's the band of that shape where the page is.
+        let tall = bounds.shape_height > h + 0.5;
+        let (shape_h, top) = if tall { (bounds.shape_height.round(), bounds.shape_top.round()) } else { (h, 0.0) };
+        let (start, segments) = oryx_win::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
+        let polygon: Vec<(f32, f32)> =
+            oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x, y - top)).collect();
+        let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
+        // A polygon's region leaves out its right and bottom edges' pixels: those sides go one
+        // further.
+        let points: Vec<POINT> = polygon
+            .into_iter()
+            .map(|(x, y)| POINT {
+                x: x.round() as i32 + i32::from(x > w / 2.0),
+                y: y.round() as i32 + i32::from(y > h / 2.0),
+            })
+            .collect();
+        let region = CreatePolygonRgn(&points, WINDING);
         SetWindowRgn(hwnd, Some(region), true);
     }
 }

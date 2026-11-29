@@ -1,5 +1,6 @@
 //! Platform-neutral parts of Oryx, tested on any OS. The Windows app is in `src/win/`.
 
+pub mod agent;
 pub mod ai;
 pub mod answers;
 pub mod apps;
@@ -18,8 +19,10 @@ pub mod rates;
 pub mod remap;
 pub mod search;
 pub mod settings;
+pub mod shape;
 pub mod shellcmd;
 pub mod system;
 pub mod taps;
 pub mod units;
 pub mod update;
+pub mod wheel;

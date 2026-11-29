@@ -97,6 +97,7 @@ pub struct SettingsWindow {
     source_lang: String,
     /// The glow's sliders on the Look page, in `GLOW_KNOBS` order, and when its preview began.
     glow_sliders: Vec<gpui::Entity<SliderState>>,
+    corner_sliders: Vec<gpui::Entity<SliderState>>,
     glow_since: std::time::Instant,
 }
 
@@ -111,6 +112,116 @@ struct GlowKnob {
     get: fn(&oryx_win::glow::Style) -> f32,
     set: fn(&mut oryx_win::glow::Style, f32),
 }
+
+/// The corners' settings, as sliders: key, title, description, range, unit, and the setting now.
+struct CornerKnob {
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    min: f32,
+    max: f32,
+    unit: &'static str,
+    get: fn(&Config) -> f32,
+}
+
+/// The first four are the corners', the next four the deck icons', the last two the edge's
+/// shadow.
+const CORNER_KNOBS: [CornerKnob; 10] = [
+    CornerKnob {
+        key: "panelRadius",
+        title: "Panel corners",
+        description: "How round the launcher's and the popup's corners are. You can also drag a corner: toward the \
+                      middle rounds it more. Double-click a corner to set it back.",
+        min: oryx_win::config::PANEL_RADIUS_MIN as f32,
+        max: 120.0,
+        unit: " px",
+        get: Config::panel_radius,
+    },
+    CornerKnob {
+        key: "panelSmoothing",
+        title: "Panel corner blend",
+        description: "How the panels' corners blend into their sides: none is a plain quarter circle, more is a \
+                      smoother curve with no visible seam where it begins.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.panel_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "sideButtonRadius",
+        title: "Button corners",
+        description: "How round the outer corners of the side buttons and the handles' plates are; half their height \
+                      or more makes a half pill.",
+        min: 0.0,
+        max: 40.0,
+        unit: " px",
+        get: Config::side_button_radius,
+    },
+    CornerKnob {
+        key: "cornerSmoothing",
+        title: "Button corner blend",
+        description: "How the buttons' and plates' corners blend into their sides.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.corner_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "tileSize",
+        title: "Icon tiles",
+        description: "How big the tiles behind the deck's icons are.",
+        min: 20.0,
+        max: 64.0,
+        unit: " px",
+        get: Config::tile_size,
+    },
+    CornerKnob {
+        key: "tileRoom",
+        title: "Room around tiles",
+        description: "The room around each tile in its cell; the chosen item's highlight fills it, following the tile's \
+                      shape.",
+        min: 0.0,
+        max: 24.0,
+        unit: " px",
+        get: Config::tile_room,
+    },
+    CornerKnob {
+        key: "tileRadius",
+        title: "Tile corners",
+        description: "How round the tiles are, as a share of their side: all the way up makes circles.",
+        min: 0.0,
+        max: 50.0,
+        unit: "%",
+        get: |config| config.tile_radius() * 100.0,
+    },
+    CornerKnob {
+        key: "tileSmoothing",
+        title: "Tile corner blend",
+        description: "How the tiles' corners blend into their sides.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.tile_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "edgeShadow",
+        title: "Edge shadow",
+        description: "How dark the shade inside the panels' edges is; deck icons near a round corner fade into it.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.edge_shadow() * 100.0,
+    },
+    CornerKnob {
+        key: "edgeShadowDepth",
+        title: "Edge shadow depth",
+        description: "How far in from the edge the shade reaches, and how gradually icons fade into it.",
+        min: 2.0,
+        max: 60.0,
+        unit: " px",
+        get: |config| config.edge_shadow_depth(),
+    },
+];
 
 const GLOW_KNOBS: [GlowKnob; 4] = [
     GlowKnob {
@@ -213,8 +324,28 @@ impl SettingsWindow {
                 slider
             })
             .collect();
+        let corner_sliders = CORNER_KNOBS
+            .iter()
+            .map(|knob| {
+                let now = (knob.get)(&Store::get(cx).config).round();
+                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                // Saved as it moves, so the launcher, if it shows, follows.
+                let (key, get) = (knob.key, knob.get);
+                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let value = value.start().round().max(0.0) as u64;
+                    if get(&Store::get(cx).config).round() as u64 != value {
+                        save(cx, |config| config.set_number(key, value));
+                    }
+                    cx.notify();
+                })
+                .detach();
+                slider
+            })
+            .collect();
         SettingsWindow {
             glow_sliders,
+            corner_sliders,
             glow_since: std::time::Instant::now(),
             model_draft: String::new(),
             show_downloads: false,
@@ -299,6 +430,37 @@ fn switch(title: &str, description: &str, get: fn(&Config) -> bool, key: &'stati
         ),
     )
     .description(description.to_string())
+}
+
+/// A dropdown of numbers for the setting `key`, shown with their labels.
+fn number_choice(
+    title: &str,
+    description: &str,
+    choices: &[(&'static str, &'static str)],
+    get: fn(&Config) -> u64,
+    key: &'static str,
+) -> SettingItem {
+    SettingItem::new(
+        title.to_string(),
+        SettingField::dropdown(
+            options(choices.iter().copied()),
+            move |cx: &App| get(&Store::get(cx).config).to_string().into(),
+            move |value: SharedString, cx: &mut App| {
+                if let Ok(value) = value.parse() {
+                    save(cx, |config| config.set_number(key, value));
+                }
+            },
+        ),
+    )
+    .description(description.to_string())
+}
+
+/// A part's own gap as its dropdown shows it: 1000 when it takes the common one.
+fn own_gap(config: &Config, key: &str) -> u64 {
+    match config.number_of(key) {
+        Some(gap) if gap <= oryx_win::config::GAP_MAX => gap,
+        _ => 1000,
+    }
 }
 
 /// When and how the launcher answers while a question is typed.
@@ -1426,6 +1588,29 @@ impl SettingsWindow {
             Config::page_popup,
             "pagePopup",
         );
+        let mobile = SettingItem::new(
+            "Phone pages in a narrow popup",
+            SettingField::dropdown(
+                options([
+                    ("0", "Never"),
+                    ("400", "Narrower than 400"),
+                    ("480", "Narrower than 480"),
+                    ("560", "Narrower than 560"),
+                    ("640", "Narrower than 640"),
+                    ("720", "Narrower than 720"),
+                ]),
+                |cx: &App| Store::get(cx).config.mobile_below().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    if let Ok(value) = value.parse() {
+                        save(cx, |config| config.set_number("mobileBelow", value));
+                    }
+                },
+            ),
+        )
+        .description(
+            "Made narrower than this, the page popup asks sites for the pages they make for phones, and reloads; \
+             wider again, it goes back to the computer pages.",
+        );
         let push = SettingItem::new(
             "Push the launcher up",
             SettingField::dropdown(
@@ -1463,12 +1648,168 @@ impl SettingsWindow {
         )
         .description(
             "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
-             Esc, or opening something from it, closes it.",
+             Esc, or opening something from it, closes it. Staying open until Esc, a round esc button beside the input \
+             does the same as the key.",
+        );
+        let show_on = SettingItem::new(
+            "Show the launcher on",
+            SettingField::dropdown(
+                options([
+                    ("", "The display with the cursor"),
+                    ("window", "The display with the window in use"),
+                    ("main", "The main display"),
+                ]),
+                |cx: &App| Store::get(cx).config.show_on().to_string().into(),
+                |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("showOn", &value)),
+            ),
+        )
+        .description("With the desktop in front and no window in use, the cursor decides.");
+        let open_button = switch(
+            "Open button",
+            "A round button outside the input row's end, while a page or an answer shows: it opens the page in the \
+             browser, as Return does, or the answer in the answer window.",
+            Config::open_button,
+            "openButton",
+        );
+        let plates = switch(
+            "Handle plates",
+            "The handles above the launcher and under the popup sit on half pills, like the side buttons.",
+            Config::handle_plates,
+            "handlePlates",
+        );
+        let esc_anywhere = switch(
+            "Esc works from any app",
+            "While the launcher shows, Esc closes the popup, then the launcher, even when another app is in front; \
+             that app doesn't get it. Esc is that app's again once the launcher hides.",
+            Config::esc_anywhere,
+            "escAnywhere",
+        );
+        let esc_stick = number_choice(
+            "Side buttons stick out",
+            "The esc button (staying open until Esc) and the open button sit beside the input row as half pills; this \
+             is how far they reach out from the launcher's sides.",
+            &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
+            |config| config.esc_stick_out() as u64,
+            "escStickOut",
+        );
+        let wrap = switch(
+            "Wrap long prompts",
+            "A prompt longer than the input wraps onto more lines at the launcher's width, up to 8, instead of running \
+             on along one line. The line you type on stays put: the launcher grows upward, moving the deck up, as far as \
+             the push zone's line near the top of the screen.",
+            Config::wrap_prompts,
+            "wrapPrompts",
+        );
+        let wheel = switch(
+            "Wheel steps through items",
+            "Each notch of the mouse wheel moves to the next item instead of scrolling: over the deck as Tab does, \
+             scrolling a long row once it gets to the row's end; over the results as the arrow keys do.",
+            Config::wheel_steps,
+            "wheelSteps",
+        );
+        let side = switch(
+            "Drag the launcher sideways",
+            "Dragging the handle under the answer left or right moves the launcher, and it opens there from then on. \
+             Double-click the handle to put it back in the middle.",
+            Config::side_drag,
+            "sideDrag",
+        );
+        let keep_bottom = switch(
+            "Moving sets the popup's length",
+            "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens \
+             the popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup \
+             grows back to the length its own handle set.",
+            Config::move_sets_height,
+            "moveSetsHeight",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, stay]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, push]))
+            .group(SettingGroup::new().items([theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, mobile, open_button, push, side]))
+            .group(
+                SettingGroup::new()
+                    .title("Moving the launcher")
+                    .description(
+                        "Drag the handle above the launcher to put it anywhere on its display; it opens there from then \
+                         on. Double-click the handle to put it back.",
+                    )
+                    .items([keep_bottom]),
+            )
+            .group(self.deck_group(labels))
+            .group(self.corners_group(plates))
             .group(self.glow_group())
+    }
+
+    /// Sliders for the knobs `from..to` of `CORNER_KNOBS`.
+    fn knob_items(&self, from: usize, to: usize) -> Vec<SettingItem> {
+        let mut items = Vec::new();
+        for (knob, slider) in CORNER_KNOBS.iter().zip(&self.corner_sliders).take(to).skip(from) {
+            let slider = slider.clone();
+            let unit = knob.unit;
+            let field = SettingField::render(move |_, _, cx| {
+                let value = slider.read(cx).value().start().round();
+                h_flex()
+                    .w(px(260.0))
+                    .gap_3()
+                    .child(div().flex_1().child(Slider::new(&slider)))
+                    .child(div().w(px(44.0)).text_sm().text_right().child(format!("{value:.0}{unit}")))
+            });
+            items.push(SettingItem::new(knob.title, field).description(knob.description));
+        }
+        items
+    }
+
+    /// The deck's icons: their tiles, and the names under them and in the chip.
+    fn deck_group(&self, labels: SettingItem) -> SettingGroup {
+        let mut items = vec![labels];
+        items.push(switch(
+            "Name in the chip",
+            "The chosen item's chip in the input shows its name beside its icon; off, it's just the icon in a circle.",
+            Config::chip_label,
+            "chipLabel",
+        ));
+        items.extend(self.knob_items(4, 8));
+        SettingGroup::new().title("Deck icons").items(items)
+    }
+
+    /// The corners' settings, as sliders.
+    fn corners_group(&self, plates: SettingItem) -> SettingGroup {
+        let mut items = self.knob_items(0, 4);
+        items.extend(self.knob_items(8, 10));
+        items.push(plates);
+        let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];
+        items.push(number_choice(
+            "Gaps",
+            "Room between the panel and what sits beside it: the side buttons, the handles' plates, and the popup. \
+             Joined puts them right against the panel, sharing its border.",
+            &joined,
+            |config| config.gap() as u64,
+            "gap",
+        ));
+        let own = |title: &str, description: &str, key: &'static str, get: fn(&Config) -> u64| {
+            let mut choices = vec![("1000", "Same as the gaps")];
+            choices.extend(joined);
+            number_choice(title, description, &choices, get, key)
+        };
+        items.push(own(
+            "Side buttons' gap",
+            "Room between the panel and the esc and open buttons.",
+            "buttonGap",
+            |config| own_gap(config, "buttonGap"),
+        ));
+        items.push(own("Handles' gap", "Room between the panels and the handles' plates.", "handleGap", |config| {
+            own_gap(config, "handleGap")
+        }));
+        items.push(own("Popup's gap", "Room between the launcher and the popup under it.", "popupGap", |config| {
+            own_gap(config, "popupGap")
+        }));
+        items.push(switch(
+            "Square corners where parts meet",
+            "With room between them, the panel's corner next to a side button, and the corners where the launcher \
+             and the popup face each other, are square. Joined parts always meet square.",
+            Config::square_joins,
+            "squareJoins",
+        ));
+        SettingGroup::new().title("Corners and gaps").items(items)
     }
 
     /// The glow's settings, with a preview that shows it as it's set.
@@ -2754,7 +3095,7 @@ fn glow_preview(
                              much more than long, red ones.",
                         ),
                 )
-                .child(inner_light(&layers, PANEL_RADIUS)),
+                .child(inner_light(&layers, [PANEL_RADIUS; 4])),
         )
         .into_any_element()
 }

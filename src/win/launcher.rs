@@ -4,7 +4,7 @@ use super::catalog::{self, ScanResult};
 use super::handoff::{self, Job, Target};
 use super::store::{self, Store};
 use super::{ai, answer_window, answers, command, kiwix, rates, suggest, timers};
-use super::{launch, reveal};
+use super::{hold, launch, reveal};
 use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
@@ -12,9 +12,9 @@ use gpui::{
     Subscription, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, anchored, deferred,
     div, img, point, px, size,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme, Root, Sizable};
+use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
@@ -62,21 +62,117 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
-const DECK_CELL_WIDTH: f32 = 68.0;
-const DECK_CELL_HEIGHT: f32 = 60.0;
-/// A cell without its label under the icon.
-const DECK_CELL_HEIGHT_BARE: f32 = 44.0;
-
-fn deck_cell_height(labels: bool) -> f32 {
-    if labels { DECK_CELL_HEIGHT } else { DECK_CELL_HEIGHT_BARE }
-}
-const DECK_ICON: f32 = 30.0;
+/// The narrowest a deck cell with a name under its icon is, so the name has room.
+const DECK_LABEL_WIDTH: f32 = 68.0;
+/// The name's line under the icon, with the room above it.
+const DECK_LABEL_HEIGHT: f32 = 18.0;
 const DECK_PADDING: f32 = 6.0;
+
+/// A side button's left and top in the launcher, its width and height, and its outline from
+/// its own top left, in DIPs.
+type SidePiece = (f32, f32, f32, f32, Vec<(f32, f32)>);
+
+/// The panel and the popup under it are parts of one shape, cut across by the gap between
+/// them (the pill split): its corners round the whole of it, so they can grow until it's a
+/// pill standing up. In DIPs, as last laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Outline {
+    /// The panel's top left in the window.
+    left: f32,
+    top: f32,
+    width: f32,
+    /// The panel's height, and the popup's under the gap, 0 with none.
+    panel: f32,
+    gap: f32,
+    popup: f32,
+    /// The corners asked for, and how they blend.
+    radius: f32,
+    smoothing: f32,
+}
+
+impl Outline {
+    /// The whole shape's height, from the panel's top to the popup's bottom.
+    fn height(self) -> f32 {
+        if self.popup > 0.0 { self.panel + self.gap + self.popup } else { self.panel }
+    }
+
+    /// How round the corners are drawn: no rounder than half the shape's shorter side.
+    fn round(self) -> f32 {
+        self.radius.min(self.width.min(self.height()) / 2.0).max(0.0)
+    }
+
+    fn panel_cut(self) -> super::shape::Cut {
+        super::shape::Cut { top: 0.0, height: self.height() }
+    }
+
+    fn popup_cut(self) -> super::shape::Cut {
+        super::shape::Cut { top: self.panel + self.gap, height: self.height() }
+    }
+
+    /// Where the top left corner's curve meets the straight top, from the panel's left: the
+    /// middle of the top on a pill.
+    fn attach(self) -> f32 {
+        let (start, segments) = oryx_win::shape::outline(self.width, self.height(), self.round(), self.smoothing);
+        oryx_win::shape::points(start, &segments, 8)
+            .into_iter()
+            .filter(|&(_, y)| y < 0.01)
+            .map(|(x, _)| x)
+            .fold(self.width / 2.0, f32::min)
+    }
+
+    /// How far inside the whole shape a point of the panel is, negative outside.
+    fn depth(self, at: (f32, f32)) -> f32 {
+        oryx_win::shape::depth_inside(self.width, self.height(), self.round(), at)
+    }
+}
+
+/// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
+/// its cell, with the same room all round it, and the chosen item's highlight follows the
+/// tile's shape that much further out, so everything lines up around the tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeckLook {
+    labels: bool,
+    tile: f32,
+    room: f32,
+    /// The tile's corner radius as a share of its side.
+    round: f32,
+    smoothing: f32,
+    /// The room between the deck's items and the panel's edge, which grows with the panel's
+    /// corners so the items stay clear of their curve.
+    pad: f32,
+}
+
+impl DeckLook {
+    fn from(config: &oryx_win::config::Config) -> Self {
+        DeckLook {
+            labels: config.deck_labels(),
+            tile: config.tile_size(),
+            room: config.tile_room(),
+            round: config.tile_radius(),
+            smoothing: config.tile_smoothing(),
+            pad: DECK_PADDING,
+        }
+    }
+
+    fn cell_width(self) -> f32 {
+        let bare = self.tile + self.room * 2.0;
+        if self.labels { bare.max(DECK_LABEL_WIDTH) } else { bare }
+    }
+
+    fn cell_height(self) -> f32 {
+        self.tile + self.room * 2.0 + if self.labels { DECK_LABEL_HEIGHT } else { 0.0 }
+    }
+
+    /// The highlight's corners: the tile's, grown by the room around it.
+    fn highlight_radius(self) -> f32 {
+        self.tile * self.round + self.room
+    }
+}
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
 const ANSWER_MIN: f32 = 90.0;
 /// The handle under the answer that drags its height.
-const HANDLE_HEIGHT: f32 = 8.0;
+const HANDLE_HEIGHT: f32 = reveal::MARGIN_TOP;
 /// Room between the page view and its panel's edge: its border.
 const PAGE_INSET: f32 = 1.0;
 /// The room the answer card's passages take, and its answer, in DIPs.
@@ -143,6 +239,14 @@ struct Reply {
     _task: Task<()>,
 }
 
+/// What a pinned item keeps while another item has the chip: its text, its finished answer,
+/// and its page, kept loaded out of sight.
+struct Pin {
+    text: String,
+    reply: Option<Reply>,
+    page: Option<(String, String)>,
+}
+
 impl Drop for Reply {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -165,7 +269,7 @@ enum Row {
 
 pub struct Launcher {
     hwnd: isize,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     /// Set from show until the first frame is on screen.
     cloaked: bool,
     stats: LatencyStats,
@@ -184,7 +288,12 @@ pub struct Launcher {
     /// The config version last shown, to pick up changes made elsewhere.
     config_version: u64,
     /// Whether deck cells show their names, from the config.
-    deck_labels: bool,
+    deck_look: DeckLook,
+    /// The panel and popup's shape, as last laid out.
+    outline: Outline,
+    /// Where GPUI last laid the panel and the popup out in the window, in DIPs: the panel's
+    /// left, top, width and height, and the popup's top and height.
+    laid_out: std::rc::Rc<std::cell::Cell<[f32; 6]>>,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -211,6 +320,61 @@ pub struct Launcher {
     resize_task: Option<Task<()>>,
     /// How far dragging the handle has lifted the launcher above its place, until it shows again.
     lift: f32,
+    /// A drag of the handle above the panel, which moves the whole launcher.
+    moving: Option<Move>,
+    /// A drag of one of the panel's sides, which widens or narrows it about its middle.
+    widening: Option<Widen>,
+    /// A drag of one of the corners, changing how round they all are.
+    rounding: Option<Round>,
+    /// The corner grips the cursor is over, each as (grip, corner): their corner's mark lights.
+    corner_hover: std::collections::HashSet<(usize, usize)>,
+    /// While a handle is dragged, the window stays put, as tall as the launcher could reach,
+    /// and the launcher is drawn inside it from `frame_top`: moving and resizing are then only
+    /// drawing, with no window moved or resized a frame before it's drawn again, which made
+    /// the bottom jump. The window's top, in DIPs from the work area's top.
+    frame: Option<f32>,
+    /// The chip is pinned (right-click it): hiding keeps it, its text, and its page or answer,
+    /// and they come back after a restart.
+    pinned: bool,
+    /// Every pinned item, by id, with what it keeps while another has the chip: Tab back to
+    /// it and it's as it was left.
+    pins: HashMap<String, Pin>,
+    /// A frame is on its way in or out: drags only note where they are until it's there.
+    framing: bool,
+    /// The pinned chip from the settings has been put back since Oryx started.
+    pin_restored: bool,
+    /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
+    frame_top: f32,
+    /// The frame's top from when it's asked for until it's let go, while `frame` may still be
+    /// on its way.
+    held: Option<f32>,
+    /// The input row's height as last laid out, and how much taller than one line it has made
+    /// the panel: a wrapped prompt grows the launcher upward.
+    input_measured: std::rc::Rc<std::cell::Cell<f32>>,
+    input_extra: f32,
+    /// How far the launcher has gone up for the prompt's extra lines.
+    input_raised: f32,
+    /// How far the panel's top still lags below where a new line of the prompt put it, in
+    /// DIPs: it slides up to it, and the deck with it, uncovering the new line from under the
+    /// deck's shade. 0 when settled.
+    input_lag: f32,
+    lag_task: Option<Task<()>>,
+    /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
+    /// screen's; past them it scrolls, under the shade at the input's top.
+    input_lines: usize,
+    /// Whether the prompt has more lines than fit, so it scrolls.
+    input_capped: bool,
+    /// How tall the input row is while a popup shows, in DIPs: set as the popup opens to what
+    /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
+    /// it instead of taking room from the popup. 0 while no popup shows.
+    split: f32,
+    /// A drag of the split between the input and the popup.
+    split_drag: Option<SplitDrag>,
+    /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
+    /// panel's top where it is instead of bringing it back down.
+    input_capping: bool,
+    /// The wheel's movement counted out into item steps.
+    wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
     answer_size: f32,
     /// While Tab or a click moves between items that each show a popup, the popup keeps its
@@ -282,7 +446,7 @@ impl Launcher {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(680.0 + reveal::MARGIN * 2.0), px(INPUT_HEIGHT)),
+                size(px(680.0 + reveal::margin() * 2.0), px(INPUT_HEIGHT)),
             ))),
             titlebar: None,
             focus: false,
@@ -319,7 +483,13 @@ impl Launcher {
         reveal::round_corners(HWND(hwnd as _));
         reveal::clear_accent(HWND(hwnd as _));
         store::apply_theme(Some(window), cx);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
+        let wrap = Store::get(cx).config.wrap_prompts();
+        // A text area that sends on Return, one line tall, or growing a line at a time as a long
+        // prompt wraps (Settings → Look).
+        let input = cx.new(|cx| {
+            let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
+            if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) }
+        });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.refresh_results(window, cx),
@@ -371,7 +541,9 @@ impl Launcher {
             answer: None,
             answer_at: Default::default(),
             config_version: 0,
-            deck_labels: true,
+            deck_look: DeckLook::from(&oryx_win::config::Config::default()),
+            outline: Outline::default(),
+            laid_out: Default::default(),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -388,6 +560,28 @@ impl Launcher {
             resizing: None,
             resize_task: None,
             lift: 0.0,
+            moving: None,
+            widening: None,
+            rounding: None,
+            corner_hover: Default::default(),
+            frame: None,
+            pinned: false,
+            pins: HashMap::new(),
+            framing: false,
+            pin_restored: false,
+            frame_top: 0.0,
+            held: None,
+            input_measured: Default::default(),
+            input_extra: 0.0,
+            input_raised: 0.0,
+            input_lag: 0.0,
+            lag_task: None,
+            input_lines: INPUT_LINES,
+            input_capped: false,
+            input_capping: false,
+            split: 0.0,
+            split_drag: None,
+            wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
             pulse_at: None,
@@ -430,7 +624,7 @@ impl Launcher {
     /// The height the window wants for what it shows now, in DIPs.
     pub fn desired_height(&self) -> f32 {
         let answer = self.answer_height();
-        let gap = if answer > 0.0 { ANSWER_GAP + answer } else { 0.0 };
+        let gap = if answer > 0.0 { reveal::popup_gap() + answer } else { 0.0 };
         (reveal::MARGIN_TOP + self.panel_height() + gap + reveal::MARGIN_BOTTOM).min(self.max_height)
     }
 
@@ -439,46 +633,492 @@ impl Launcher {
     /// cursor stop, and the same mouse movement lifts the whole launcher instead, growing the
     /// answer upward, until the panel's top is as near the screen's top as the line is to its
     /// bottom. Moving back up lowers it again first. It's back in its place the next time it opens.
+    ///
+    /// Sideways the launcher follows the mouse and stays where it's left.
     fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
-        if (spot.cursor - drag.last).abs() < 0.01 {
-            return;
-        }
-        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-        // On a whole pixel, so putting the cursor back there doesn't add up to a drift.
+        let config = &Store::get(cx).config;
+        let zone = spot.work_height * config.push_zone() as f32 / 100.0;
+        let slides = config.side_drag();
+        let was = self.desired_height();
+        // On a whole pixel, where the cursor can stay.
         // Or sooner, where the answer has grown as tall as the window may be: the edge can't go
         // on from there either.
-        let room = (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
-            .max(ANSWER_MIN)
-            - HANDLE_HEIGHT
-            + drag.lift_from;
+        let room =
+            (drag.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - reveal::popup_gap())
+                .max(ANSWER_MIN)
+                - HANDLE_HEIGHT
+                + drag.lift_from;
         let limit = (spot.work_height - zone).min(drag.from + room - drag.height);
         let limit = (limit * spot.scale).round() / spot.scale;
         // A drag that starts with the launcher lifted starts on the line: moving up lowers it.
         let limit = if drag.lift_from > 0.0 { drag.from } else { limit };
-        let push = if zone > 0.0 {
-            // The panel's top is MARGIN_TOP below the window's.
-            let max_lift = drag.top + reveal::MARGIN_TOP - zone;
-            oryx_win::drag::push(spot.cursor, limit, drag.lift, max_lift)
-        } else {
-            oryx_win::drag::Push { lift: 0.0, cursor: spot.cursor, pin: false }
-        };
-        if push.pin && (push.cursor - spot.cursor).abs() > 0.01 {
-            reveal::set_cursor_y(self.hwnd(), push.cursor);
+        // The panel's top is MARGIN_TOP below the window's.
+        let max_lift = (drag.top + reveal::MARGIN_TOP - zone).max(0.0);
+        let pushes = zone > 0.0;
+        let line = pushes.then(|| spot.origin + (limit * spot.scale).round() as i32);
+        hold::set_line(line, (max_lift * spot.scale).round() as i32);
+        // Where the mouse would be if the line didn't stop the cursor.
+        let pointer = if pushes { spot.cursor + hold::past() as f32 / spot.scale } else { spot.cursor };
+        if (pointer - drag.last).abs() < 0.01 && (spot.cursor_x - drag.last_x).abs() < 0.01 {
+            return;
         }
-        drag.lift = push.lift;
-        drag.last = push.cursor;
+        let push = if pushes {
+            oryx_win::drag::push(pointer, limit, max_lift)
+        } else {
+            oryx_win::drag::Push { lift: 0.0, cursor: pointer }
+        };
+        if pushes && !hold::on() {
+            // Nothing holds the cursor on the line, so it's put back there.
+            hold::set_past((push.lift * spot.scale).round() as i32);
+            if (spot.cursor - push.cursor).abs() > 0.01 {
+                reveal::set_cursor_y(self.hwnd(), push.cursor);
+            }
+        }
+        let mut left = spot.left;
+        if slides {
+            let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
+            left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
+        }
+        drag.last = pointer;
+        drag.last_x = spot.cursor_x;
         self.resizing = Some(drag);
         let top = drag.top - push.lift;
         self.max_height = drag.max_height + push.lift;
         self.lift = push.lift;
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
-        if (top - spot.top).abs() > 0.01 {
-            reveal::set_top_and_height(self.hwnd(), top, self.desired_height());
+        // Less than a pixel is nothing to move for.
+        let pixel = 0.5 / spot.scale;
+        // The launcher lifted grows upward, which the window can't follow without a frame
+        // drawn where it was: from then on the window holds still around it.
+        if self.held.is_none() && push.lift > 0.0 {
+            self.open_frame(&spot, top, true, cx);
+        }
+        if self.held.is_some() {
+            // Only drawn: the window holds still around it.
+            self.frame_top = top;
+            if (left - spot.left).abs() > pixel {
+                self.slide_to(left, cx);
+            }
         } else {
-            self.fit(window);
+            if self.page.is_some() {
+                super::page::stretch((self.desired_height() - was) * spot.scale);
+            }
+            if (top - spot.top).abs() > pixel || (left - spot.left).abs() > pixel {
+                self.put(left, top, cx);
+            } else {
+                self.fit(window);
+            }
         }
         cx.notify();
+    }
+
+    /// Follows a drag of the handle above the panel: the whole launcher, with its answer, goes
+    /// where the mouse takes it on its display, and opens there from then on. A double click
+    /// on the handle puts it back in its place. The answer's handle then works the same from wherever it is.
+    fn move_launcher(&mut self, mut moving: Move, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor - moving.last.1).abs() < 0.01 && (spot.cursor_x - moving.last.0).abs() < 0.01 {
+            return;
+        }
+        moving.last = (spot.cursor_x, spot.cursor);
+        let config = &Store::get(cx).config;
+        let zone = spot.work_height * config.push_zone() as f32 / 100.0;
+        let left = oryx_win::drag::keep_in(
+            moving.left + spot.cursor_x - moving.from.0,
+            spot.width,
+            spot.work_width,
+            reveal::margin(),
+        );
+        // No nearer the top or the bottom than the push zone.
+        let top =
+            reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone);
+        // Where it is now is its place: nothing is lifted, and the answer has the room below it.
+        self.lift = 0.0;
+        let was = self.desired_height();
+        self.max_height = reveal::max_height_for(top, spot.work_height, zone);
+        // Squeezed at the bottom margin, the popup keeps the shorter length when moving sets it,
+        // so moving back up moves it as it is.
+        if let Some(answer) = moving.answer {
+            let shown = self.answer_height() - HANDLE_HEIGHT;
+            if shown < answer - 0.5 {
+                self.answer_size = shown.max(ANSWER_MIN);
+                moving.answer = Some(self.answer_size);
+            }
+        }
+        self.moving = Some(moving);
+        // Moving alone moves the window as it is. Only where the length changes, squeezed at
+        // the bottom margin, does the window hold still from its top down to the margin while
+        // the launcher is drawn inside it; and once the launcher is back up at that top, the
+        // window takes it again. Both switches keep the window's top where it is, which is
+        // where Windows keeps the last frame drawn until the next one comes: grown or shrunk
+        // upward instead, the launcher showed for a frame at the screen's top.
+        let pixel = 0.5 / spot.scale;
+        if let Some(held) = self.held {
+            if top < held - pixel && !self.framing {
+                self.frame_top = top;
+                self.held = None;
+                self.reframe(None, left, top, self.desired_height(), cx);
+            } else {
+                self.frame_top = top.max(held);
+                if (left - spot.left).abs() > pixel {
+                    self.slide_to(left, cx);
+                }
+            }
+        } else if (self.desired_height() - was).abs() > pixel && top >= spot.top - pixel {
+            self.open_frame(&spot, spot.top, false, cx);
+            self.frame_top = top.max(spot.top);
+            if (left - spot.left).abs() > pixel {
+                self.slide_to(left, cx);
+            }
+        } else {
+            if self.page.is_some() {
+                super::page::stretch((self.desired_height() - was) * spot.scale);
+            }
+            self.put(left, top, cx);
+        }
+        cx.notify();
+    }
+
+    /// A wrapped prompt grew or lost a line: the launcher grows or shrinks upward by as much, so
+    /// the line being typed stays where it is and the deck moves, up to the push zone's line
+    /// near the screen's top; past it, it grows downward.
+    fn follow_input_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let measured = self.input_measured.get();
+        if measured <= 0.0 {
+            return;
+        }
+        let extra = (measured - INPUT_HEIGHT).max(0.0);
+        let by = extra - self.input_extra;
+        if by.abs() < 0.5 {
+            return;
+        }
+        // Moving the window sends messages GPUI can't take while it draws: after this frame.
+        cx.defer_in(window, move |this, window, cx| {
+            let extra = (this.input_measured.get() - INPUT_HEIGHT).max(0.0);
+            let by = extra - this.input_extra;
+            if by.abs() < 0.5 {
+                return;
+            }
+            this.input_extra = extra;
+            // Beside a popup the prompt scrolls in the room the split gives it.
+            if this.split > 0.0 {
+                this.cap_input_to_split(cx);
+                cx.notify();
+                return;
+            }
+            let Some(spot) =
+                reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none() && this.held.is_none())
+            else {
+                this.input_raised = 0.0;
+                this.fit(window);
+                cx.notify();
+                return;
+            };
+            // Up as far as the screen's top when it grows; back down as far as it went up
+            // when it shrinks.
+            let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+            let up = if by > 0.0 {
+                spot.top.clamp(0.0, by)
+            } else if std::mem::take(&mut this.input_capping) {
+                0.0
+            } else {
+                -(-by).min(this.input_raised)
+            };
+            this.input_raised += up;
+            let top = spot.top - up;
+            // A line or so slides in; a paste jumps straight there.
+            if up > 0.0 && by <= line * 1.5 {
+                this.slide_input(this.input_lag + up, cx);
+            } else {
+                this.input_lag = 0.0;
+                this.lag_task = None;
+            }
+            // As many lines as fit between the screen's top and the line being typed.
+            let fits = 1 + ((extra + top.max(0.0)) / line + 0.01).floor() as usize;
+            let fits = fits.clamp(1, INPUT_LINES);
+            this.input_capped = extra > 0.0 && top < line;
+            if fits != this.input_lines {
+                this.input_capping = fits < this.input_lines;
+                this.input_lines = fits;
+                if Store::get(cx).config.wrap_prompts() {
+                    this.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+                }
+            }
+            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+            this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
+            this.put(spot.left, top, cx);
+            cx.notify();
+        });
+    }
+
+    /// Whether a popup shows under the panel, or is about to: an answer, a page, or the card.
+    fn popup_open(&self) -> bool {
+        self.page.is_some() || self.reply.is_some() || self.card_height() > 0.0
+    }
+
+    /// The input row's height: the prompt's lines, or the room the split gives it beside a
+    /// popup.
+    fn input_row(&self) -> f32 {
+        if self.split > 0.0 { self.split.max(INPUT_HEIGHT) } else { INPUT_HEIGHT + self.input_extra }
+    }
+
+    /// As a popup opens, the input row keeps the room the prompt took, and the popup gets the
+    /// rest however the prompt grows; as it closes, the prompt grows the panel again.
+    fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup_open() {
+            if self.split <= 0.0 {
+                self.split = INPUT_HEIGHT + self.input_extra;
+                self.input_lag = 0.0;
+                self.lag_task = None;
+                cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
+            }
+        } else if self.split > 0.0 && self.split_drag.is_none() {
+            self.split = 0.0;
+            self.input_capped = false;
+            cx.defer_in(window, |this, _, cx| {
+                this.input_lines = INPUT_LINES;
+                if Store::get(cx).config.wrap_prompts() {
+                    this.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
+                }
+            });
+        }
+    }
+
+    /// The prompt grows to as many lines as the split's room holds, then scrolls.
+    fn cap_input_to_split(&mut self, cx: &mut Context<Self>) {
+        if self.split <= 0.0 {
+            return;
+        }
+        let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+        let room = self.split.max(INPUT_HEIGHT);
+        let fits = (1 + ((room - INPUT_HEIGHT) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
+        self.input_capped = INPUT_HEIGHT + self.input_extra >= room - 0.5 && self.input_extra > 0.0;
+        if fits != self.input_lines {
+            self.input_lines = fits;
+            if Store::get(cx).config.wrap_prompts() {
+                self.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+            }
+        }
+    }
+
+    /// Follows a drag of the split between the input and the popup: the split follows the
+    /// cursor, the input row taking the room the popup gives up; the deck and the popup's
+    /// bottom stay where they are.
+    fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let most = (drag.room + drag.popup - ANSWER_MIN).max(INPUT_HEIGHT);
+        let room = (drag.room + spot.cursor - drag.from).clamp(INPUT_HEIGHT, most);
+        if (room - self.split).abs() < 0.01 {
+            return;
+        }
+        self.split = room;
+        self.answer_size = (drag.popup - (room - drag.room)).max(ANSWER_MIN);
+        self.cap_input_to_split(cx);
+        cx.notify();
+    }
+
+    /// Slides the panel's top, and the deck, up to where the prompt's new line put it, from
+    /// `from` DIPs below it, easing out.
+    fn slide_input(&mut self, from: f32, cx: &mut Context<Self>) {
+        self.input_lag = from;
+        let start = std::time::Instant::now();
+        self.lag_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                let done = start.elapsed().as_secs_f32() / INPUT_SLIDE.as_secs_f32();
+                let going = this.update(cx, |this, cx| {
+                    let left = (1.0 - done).clamp(0.0, 1.0);
+                    // Ease out: quick at first, settling gently.
+                    this.input_lag = from * left * left * left;
+                    cx.notify();
+                    done < 1.0
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Moves the window's corner to `left` and `top` on its display and makes it as tall as
+    /// what it shows. Done a moment later, outside GPUI's update: moved from inside one,
+    /// Windows' word of the new size reached GPUI while it was busy and was lost, so the panels
+    /// kept their old size, clipped or short of the window, until something else drew them.
+    fn put(&self, left: f32, top: f32, cx: &App) {
+        let (hwnd, height) = (self.hwnd, self.desired_height());
+        cx.foreground_executor().spawn(async move { reveal::set_spot(HWND(hwnd as _), left, top, height) }).detach();
+    }
+
+    /// Moves the window's left to `left` and makes it `width` wide, the same way.
+    fn put_width(&self, left: f32, width: f32, cx: &App) {
+        let hwnd = self.hwnd;
+        cx.foreground_executor()
+            .spawn(async move { reveal::set_left_and_width(HWND(hwnd as _), left, width) })
+            .detach();
+    }
+
+    /// Follows a drag of one of the panel's sides: the other side moves as much the other way,
+    /// so the launcher widens or narrows about its middle.
+    fn widen(&mut self, mut widen: Widen, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor_x - widen.last).abs() < 0.01 {
+            return;
+        }
+        widen.last = spot.cursor_x;
+        self.widening = Some(widen);
+        let most = (spot.work_width - reveal::margin() * 2.0).max(reveal::WIDTH_MIN);
+        let panel = (widen.width + 2.0 * widen.side * (spot.cursor_x - widen.from)).clamp(reveal::WIDTH_MIN, most);
+        let width = panel + reveal::margin() * 2.0;
+        let left = oryx_win::drag::keep_in(widen.middle - width / 2.0, width, spot.work_width, reveal::margin());
+        self.put_width(left, width, cx);
+        cx.notify();
+    }
+
+    /// Holds the window still for a drag, down to the push zone's line, the lowest its bottom
+    /// may go, with the launcher drawn at `top`: from the window's top, or with `up` from the
+    /// highest the launcher's top may go.
+    fn open_frame(&mut self, spot: &reveal::Spot, top: f32, up: bool, cx: &mut Context<Self>) {
+        let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+        let highest =
+            if up { reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone) } else { spot.top };
+        let frame = highest.min(top);
+        let height = reveal::max_height_for(frame, spot.work_height, zone);
+        self.frame_top = top;
+        self.held = Some(frame);
+        self.reframe(Some(frame), spot.left, frame, height, cx);
+    }
+
+    /// Lets the window go back to the launcher's own size, where it was drawn.
+    fn close_frame(&mut self, cx: &mut Context<Self>) {
+        if self.held.take().is_some()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            let height = self.desired_height();
+            self.reframe(None, spot.left, self.frame_top, height, cx);
+        }
+    }
+
+    /// Switches the frame and puts the window at `top`, `height` tall, in one step, outside
+    /// GPUI's update: the window draws itself while Windows moves it, with the frame already
+    /// switched, so the launcher never shows a frame where it was drawn for the other size.
+    fn reframe(&mut self, frame: Option<f32>, left: f32, top: f32, height: f32, cx: &mut Context<Self>) {
+        let hwnd = self.hwnd;
+        self.framing = true;
+        cx.spawn(async move |this, cx| {
+            if this
+                .update(cx, |this, cx| {
+                    this.frame = frame;
+                    this.framing = false;
+                    cx.notify();
+                })
+                .is_ok()
+            {
+                reveal::set_spot(HWND(hwnd as _), left, top, height);
+            }
+        })
+        .detach();
+    }
+
+    /// Moves the launcher sideways during a drag, the window with it, at once.
+    fn slide_to(&self, left: f32, cx: &App) {
+        let hwnd = self.hwnd;
+        cx.foreground_executor().spawn(async move { reveal::set_left(HWND(hwnd as _), left) }).detach();
+    }
+
+    /// The panel and popup's shape for this frame.
+    /// Where the panels were really laid out last is used, so everything drawn and cut to
+    /// their shape lines up with them; until they have been, where they should go.
+    fn measure_outline(&self, window: &Window, cx: &App) -> Outline {
+        let popup = self.answer_height();
+        let [left, top, width, panel, popup_top, popup_height] = self.laid_out.get();
+        let mut outline = Outline {
+            left: reveal::margin(),
+            top: reveal::MARGIN_TOP + self.frame.map_or(0.0, |frame| self.frame_top - frame),
+            width: f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
+            panel: self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM),
+            gap: reveal::popup_gap(),
+            popup: if popup > 0.0 { popup - HANDLE_HEIGHT } else { 0.0 },
+            radius: self.corner_radius(cx),
+            smoothing: Store::get(cx).config.panel_smoothing(),
+        };
+        if width > 0.0 && panel > 0.0 {
+            (outline.left, outline.top, outline.width, outline.panel) = (left, top, width, panel);
+            if popup > 0.0 && popup_height > 0.0 {
+                outline.gap = popup_top - (top + panel);
+                outline.popup = popup_height;
+            }
+        }
+        outline
+    }
+
+    /// How round the panels' corners are now: as a corner is being dragged, or as set.
+    fn corner_radius(&self, cx: &App) -> f32 {
+        self.rounding.map_or_else(|| Store::get(cx).config.panel_radius(), |round| round.now)
+    }
+
+    /// Follows a drag of a corner: toward the panel's middle rounds every corner more, outward
+    /// less, never so little the corner is hard to grab, nor more than half the screen.
+    fn round_corners(&mut self, mut round: Round, cx: &mut Context<Self>) {
+        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        if (spot.cursor_x - round.last.0).abs() < 0.01 && (spot.cursor - round.last.1).abs() < 0.01 {
+            return;
+        }
+        round.last = (spot.cursor_x, spot.cursor);
+        let inward = (spot.cursor_x - round.from.0) * round.inward.0 + (spot.cursor - round.from.1) * round.inward.1;
+        // Round enough, the whole shape is a pill: rounder does nothing more.
+        let pill = self.outline.width.min(self.outline.height()) / 2.0;
+        let most = if pill > 0.0 { pill } else { spot.work_height.min(spot.work_width) / 2.0 }
+            .max(oryx_win::config::PANEL_RADIUS_MIN as f32);
+        round.now = (round.radius + inward / 2.0).clamp(oryx_win::config::PANEL_RADIUS_MIN as f32, most);
+        self.rounding = Some(round);
+        cx.notify();
+    }
+
+    /// Ends a drag of a corner, keeping the radius.
+    fn end_round(&mut self, cx: &mut Context<Self>) {
+        // Grips come and go as the corners change, so one left under the cursor isn't lit.
+        self.corner_hover.clear();
+        if let Some(round) = self.rounding.take() {
+            Store::update_config(cx, |config| config.set_number("panelRadius", round.now.round() as u64));
+        }
+    }
+
+    /// Ends a drag of a side, keeping the width for the next time it opens.
+    fn end_widen(&mut self, cx: &mut Context<Self>) {
+        if self.widening.take().is_some()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            let width = (spot.width - reveal::margin() * 2.0).round().max(reveal::WIDTH_MIN) as u64;
+            Store::update_config(cx, |config| {
+                config.set_number("panelWidth", width);
+                config.set_side_shift(spot.left - spot.middle());
+            });
+        }
+    }
+
+    /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
+    fn end_move(&mut self, cx: &mut Context<Self>) {
+        if let Some(moving) = self.moving.take()
+            && let Some(spot) = reveal::spot(self.hwnd())
+        {
+            // A length changed by the move is kept, as a drag of the bottom handle's is.
+            let height = moving
+                .answer
+                .map(|_| self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round().max(0.0) as u64);
+            if let Some(height) = height {
+                self.answer_size = height as f32;
+            }
+            let top = if self.held.is_some() { self.frame_top } else { spot.top };
+            Store::update_config(cx, |config| {
+                config.set_side_shift(spot.left - spot.middle());
+                config.set_top_shift(top - spot.home_top());
+                if let Some(height) = height {
+                    config.set_number("answerHeight", height);
+                }
+            });
+            self.close_frame(cx);
+        }
     }
 
     /// Follows the mouse while the handle is held, by asking Windows where the cursor is and
@@ -489,12 +1129,27 @@ impl Launcher {
             loop {
                 cx.background_executor().timer(Duration::from_millis(8)).await;
                 let dragging = this.update_in(cx, |this, window, cx| {
-                    let Some(drag) = this.resizing else { return false };
                     if !reveal::main_button_down() || !this.visible() {
                         this.end_resize(cx);
+                        this.end_move(cx);
+                        this.end_widen(cx);
+                        this.end_round(cx);
+                        this.split_drag = None;
                         return false;
                     }
-                    this.drag_answer(drag, window, cx);
+                    if let Some(round) = this.rounding {
+                        this.round_corners(round, cx);
+                    } else if let Some(widen) = this.widening {
+                        this.widen(widen, cx);
+                    } else if let Some(moving) = this.moving {
+                        this.move_launcher(moving, cx);
+                    } else if let Some(drag) = this.resizing {
+                        this.drag_answer(drag, window, cx);
+                    } else if let Some(split) = this.split_drag {
+                        this.drag_split(split, cx);
+                    } else {
+                        return false;
+                    }
                     true
                 });
                 if !matches!(dragging, Ok(true)) {
@@ -507,9 +1162,18 @@ impl Launcher {
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
     fn end_resize(&mut self, cx: &mut Context<Self>) {
         if self.resizing.take().is_some() {
+            hold::stop();
             let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
             self.answer_size = height as f32;
-            Store::update_config(cx, |config| config.set_number("answerHeight", height));
+            // Where it was dragged sideways is where it opens next.
+            let shift = reveal::spot(self.hwnd()).map(|spot| spot.left - spot.middle());
+            Store::update_config(cx, |config| {
+                config.set_number("answerHeight", height);
+                if let Some(shift) = shift.filter(|_| config.side_drag()) {
+                    config.set_side_shift(shift);
+                }
+            });
+            self.close_frame(cx);
         }
     }
 
@@ -517,8 +1181,9 @@ impl Launcher {
     /// something to show; nothing while the answer is only on its way. It fits the text, up to
     /// the screen's bottom, or takes the height its handle was dragged to; a page takes it all.
     fn answer_height(&self) -> f32 {
-        let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - ANSWER_GAP)
-            .max(ANSWER_MIN);
+        let room =
+            (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height() - reveal::popup_gap())
+                .max(ANSWER_MIN);
         let natural = if self.page.is_some() {
             room
         } else {
@@ -543,7 +1208,7 @@ impl Launcher {
 
     /// The main panel's height: the input, the deck, and the results.
     fn panel_height(&self) -> f32 {
-        let mut height = INPUT_HEIGHT;
+        let mut height = self.input_row();
         let lines = if self.reply.is_some() || self.page.is_some() {
             0
         } else if self.hint.is_some() {
@@ -554,14 +1219,165 @@ impl Launcher {
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
-        let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-        if deck_rows > 0 {
-            height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
-        }
+        height += self.deck_height();
         if self.status.is_some() {
             height += STATUS_HEIGHT;
         }
         height
+    }
+
+    /// The deck's height above the input, with its padding; nothing without a deck.
+    fn deck_height(&self) -> f32 {
+        let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
+        if deck_rows > 0 { deck_rows as f32 * self.deck_look.cell_height() + self.deck_look.pad * 2.0 } else { 0.0 }
+    }
+
+    /// Where the side buttons start: one input row tall, centred on the input's bottom line, the
+    /// one the text starts on and the chip sits on, so a wrapped prompt growing upward leaves
+    /// them where they are. The 1 is the panel's border above the deck.
+    /// How far down the window the launcher's own box starts: moved while a drag holds the
+    /// window still. What's placed in the box goes by it; what's measured is in the window.
+    fn root_y(&self) -> f32 {
+        self.frame.map_or(0.0, |frame| self.frame_top - frame)
+    }
+
+    /// A side button's outline in the window, from where it's placed in the launcher's box.
+    fn in_window(&self, left: f32, top: f32, polygon: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        let top = top + self.root_y();
+        polygon.iter().map(|&(x, y)| (x + left, y + top)).collect()
+    }
+
+    fn side_button_top(&self) -> f32 {
+        self.outline.top + 1.0 + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag
+    }
+
+    /// Where a side button goes and its shape: esc and open are the two ends of one pill as
+    /// tall as the input's first line and wider than the panel, with the panel's shape, grown
+    /// by the gap, cut out of it. Each end keeps the pill's round outer end, and its inner side
+    /// follows the panel's curve at the gap. Its left and top in the launcher, its size, and
+    /// its outline from its own top left, in DIPs; None where the panel leaves nothing of it.
+    fn side_piece(&self, right: bool, stick: f32, round: f32, smoothing: f32) -> Option<SidePiece> {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let gap = reveal::button_gap();
+        let top = self.side_button_top() - outline.top;
+        let tall = INPUT_HEIGHT;
+        let r = outline.round();
+        let (start, segments) =
+            oryx_win::shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline.smoothing);
+        let grown: Vec<(f32, f32)> =
+            oryx_win::shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
+        // The pill reaches past the panel's sides as far as they reach anywhere along the row,
+        // so the curve never cuts into a button: as it comes in, the two come closer with it.
+        let (from, to) = (0..=8)
+            .filter_map(|i| oryx_win::shape::span_at(&grown, top + tall * i as f32 / 8.0))
+            .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
+            .unwrap_or((-gap, w + gap));
+        let (start, segments) = oryx_win::shape::outline(to - from + stick * 2.0, tall, round, smoothing);
+        let pill: Vec<(f32, f32)> = oryx_win::shape::points(start, &segments, 16)
+            .into_iter()
+            .map(|(x, y)| (x + from - stick, y + top))
+            .collect();
+        let (mut outer, mut inner) = (Vec::new(), Vec::new());
+        let steps = tall.ceil() as usize;
+        for step in 0..=steps {
+            let y = top + tall * step as f32 / steps as f32;
+            let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
+            let cut = oryx_win::shape::span_at(&grown, y);
+            let (from, to) = if right {
+                (cut.map_or(pill_left, |(_, x)| x), pill_right)
+            } else {
+                (pill_left, cut.map_or(pill_right, |(x, _)| x))
+            };
+            if to - from > 0.5 {
+                if right {
+                    inner.push((from, y));
+                    outer.push((to, y));
+                } else {
+                    outer.push((from, y));
+                    inner.push((to, y));
+                }
+            }
+        }
+        if outer.len() < 2 {
+            return None;
+        }
+        let mut polygon = outer;
+        polygon.extend(inner.into_iter().rev());
+        let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
+        Some((outline.left + left, outline.top + top - self.root_y(), right_edge - left, tall, polygon))
+    }
+
+    /// The button outside the input row's end, while a page or an answer shows: the esc button
+    /// mirrored, a half pill round on the right. It opens the page in the browser, as Return
+    /// does, or the answer in the answer window.
+    fn open_button(&self, cx: &mut Context<Self>) -> Option<(gpui::AnyElement, Vec<(f32, f32)>)> {
+        let config = &Store::get(cx).config;
+        let page = self.page.is_some();
+        if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
+            return None;
+        }
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
+        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+        let theme = cx.theme();
+        let look = super::shape::Look {
+            smoothing: config.corner_smoothing(),
+            fill: theme.background,
+            hover: theme.secondary_hover,
+            border: Some(theme.border),
+        };
+        let (left, top, width, height, polygon) = self.side_piece(true, stick, round, look.smoothing)?;
+        let shape = self.in_window(left, top, &polygon);
+        let (icon, tip) = if page {
+            (IconName::ExternalLink, "Open in the browser")
+        } else {
+            (IconName::Maximize, "Open in the answer window")
+        };
+        let button = super::shape::polygon_button("open-button", width, height, polygon, look)
+            .cursor_pointer()
+            .child(end_label(true, round, Icon::new(icon).small().text_color(theme.muted_foreground)))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.page.is_some() {
+                    this.submit(window, cx);
+                } else {
+                    this.open_answers(window, cx);
+                }
+            }));
+        Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
+    }
+
+    /// The esc button, when the launcher stays open until Esc: a half pill as tall as the input
+    /// row, detached from the panel's side by a small gap, its outer corners round and its inner
+    /// side straight. A click does what Esc does, closing the popup first, then the launcher.
+    fn esc_button(&self, cx: &mut Context<Self>) -> Option<(gpui::AnyElement, Vec<(f32, f32)>)> {
+        let config = &Store::get(cx).config;
+        if config.stay_open() != "always" {
+            return None;
+        }
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
+        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+        let theme = cx.theme();
+        let look = super::shape::Look {
+            smoothing: config.corner_smoothing(),
+            fill: theme.background,
+            hover: theme.secondary_hover,
+            border: Some(theme.border),
+        };
+        let (left, top, width, height, polygon) = self.side_piece(false, stick, round, look.smoothing)?;
+        let shape = self.in_window(left, top, &polygon);
+        let button = super::shape::polygon_button("esc-button", width, height, polygon, look)
+            .cursor_pointer()
+            .child(end_label(false, round, div().text_xs().text_color(theme.muted_foreground).child("esc")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
+        Some((div().absolute().left(px(left)).top(px(top)).child(button).into_any_element(), shape))
     }
 
     /// One to three dots, stepping every 400 ms while the answer is on its way.
@@ -633,7 +1449,8 @@ impl Launcher {
 
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
     fn fit(&self, window: &mut Window) {
-        if !self.visible() {
+        // While a drag holds the window still, the launcher is only drawn inside it.
+        if !self.visible() || self.frame.is_some() || self.held.is_some() || self.framing {
             return;
         }
         let height = px(self.desired_height());
@@ -695,7 +1512,7 @@ impl Launcher {
     /// The deck from the config. A config without one gets the default deck, saved once the app
     /// list is known, so it can include the installed apps that have a preset.
     fn load_deck(&mut self, cx: &mut Context<Self>) {
-        self.deck_labels = Store::get(cx).config.deck_labels();
+        self.deck_look = DeckLook::from(&Store::get(cx).config);
         match Store::get(cx).config.deck() {
             Some(deck) => self.deck = deck,
             None => {
@@ -794,6 +1611,10 @@ impl Launcher {
         if chip != self.chip && chip.is_some() {
             self.pulse_at = Some(std::time::Instant::now());
         }
+        let changed = chip != self.chip;
+        if changed && self.pinned {
+            self.stash_pin(window, cx);
+        }
         if chip != self.chip {
             // The popup stays when the new item shows one too: its page or answer replaces
             // what's shown once it comes. Otherwise it closes.
@@ -811,6 +1632,10 @@ impl Launcher {
             }
         }
         self.chip = chip;
+        self.pinned = self.chip.as_ref().is_some_and(|id| self.pins.contains_key(id));
+        if changed && self.pinned {
+            self.unstash_pin(window, cx);
+        }
         self.scroll_to_chip();
         let placeholder = match self.chip_item() {
             Some(item) => format!("Text for {}", ai::chip_label(item, &Store::get(cx).config)),
@@ -837,9 +1662,11 @@ impl Launcher {
             self.deck_scrolls.iter().for_each(|scroll| scroll.scroll_to_item(0));
             return;
         };
+        // The chosen item's row is put where it goes by the deck (see `render_deck`), not
+        // scrolled.
         for (row, items) in rows.iter().enumerate() {
-            if let Some(place) = items.iter().position(|&index| self.deck.items[index].id == id) {
-                self.deck_scrolls[row].scroll_to_item(place);
+            if items.iter().any(|&index| self.deck.items[index].id == id) {
+                self.deck_scrolls[row].scroll_to_item(0);
             }
         }
     }
@@ -1787,6 +2614,11 @@ impl Launcher {
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
         self.set_chip(next, window, cx);
+        self.preview_chip(window, cx);
+    }
+
+    /// Shows what the chosen item gives for the text typed, as landing on it with Tab does.
+    fn preview_chip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A website shown in the popup shows its page as soon as Tab lands on it; a page is
         // cheap to start and to stop. An assistant answers what's typed, in the same panel, once
         // Tab stays on it a moment, so passing through doesn't run every model.
@@ -1797,7 +2629,13 @@ impl Launcher {
         if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
             && !query.is_empty()
         {
-            self.run_item(item, query, window, cx);
+            // Only ever shown here: landing on an item whose page already shows (the wheel or
+            // Tab coming back round to it) must not open it in the browser, as Return would.
+            let amazon = handoff::amazon_domain(Store::get(cx).config.amazon());
+            let url = deck::link_target(&item.template.replace("{amazon}", &amazon), &query);
+            if url.is_some_and(|url| self.page.as_ref().is_none_or(|(shown, _)| *shown != url)) {
+                self.run_item(item, query, window, cx);
+            }
             return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
@@ -1813,6 +2651,108 @@ impl Launcher {
                 });
             }));
         }
+    }
+
+    /// Pins the chip, or unpins it (a right-click on it).
+    /// Pins the chip, or unpins it (a right-click on it). Unpinned, what it kept goes once
+    /// another item takes the chip, as for any item.
+    fn toggle_chip_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.chip.clone() else { return };
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.pins.insert(id, Pin { text: String::new(), reply: None, page: None });
+        } else {
+            self.pins.remove(&id);
+            super::page::unload(&id);
+        }
+        self.save_pin(cx);
+        cx.notify();
+    }
+
+    /// Puts what the pinned chip shows aside as another item takes the chip: its text, its
+    /// answer if finished, and its page, kept loaded out of sight. The input starts empty for
+    /// the next item.
+    fn stash_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chip.clone() else { return };
+        let text = self.input.read(cx).value().to_string();
+        // An answer still coming is asked again on the way back.
+        let reply = self.reply.take().filter(|reply| reply.done);
+        let page = self.page.take();
+        if page.is_some() {
+            self.page_task = None;
+            super::page::park(&id);
+        }
+        self.pins.insert(id, Pin { text, reply, page });
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.save_pin(cx);
+    }
+
+    /// Brings back what a pinned item kept, now it has the chip again.
+    fn unstash_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chip.clone() else { return };
+        let Some(pin) = self.pins.get_mut(&id) else { return };
+        let (text, reply, page) = (pin.text.clone(), pin.reply.take(), pin.page.take());
+        self.answer_hold = 0.0;
+        if reply.is_some() {
+            self.reply = reply;
+        }
+        if let Some(page) = page {
+            self.close_page();
+            self.reply = None;
+            self.page = Some(page);
+            let send = self.listen_to_page(window, cx);
+            super::page::unpark(&id, send);
+        }
+        self.input.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Keeps the pinned items and their text in the settings, and which one has the chip.
+    fn save_pin(&self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let mut pins: Vec<(String, String)> = self
+            .pins
+            .iter()
+            .map(|(id, pin)| {
+                let text = if self.chip.as_ref() == Some(id) { text.clone() } else { pin.text.clone() };
+                (id.clone(), text)
+            })
+            .collect();
+        pins.sort();
+        let shown = self.chip.clone().filter(|_| self.pinned).map(|id| (id, text.clone()));
+        let config = &Store::get(cx).config;
+        if config.pinned_chips() != pins || config.pinned_chip() != shown {
+            Store::update_config(cx, |config| {
+                config.set_pinned_chips(&pins);
+                config.set_pinned_chip(shown.as_ref().map(|(id, text)| (id.as_str(), text.as_str())));
+            });
+        }
+    }
+
+    /// After a restart, puts the pinned items back with their text, and the one that had the
+    /// chip back in it, showing its page or answer again.
+    fn restore_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.pin_restored, true) {
+            return;
+        }
+        let config = &Store::get(cx).config;
+        let mut pins = config.pinned_chips();
+        let shown = config.pinned_chip();
+        // Pinned before items had pins of their own.
+        if let Some(shown) = shown.clone().filter(|shown| !pins.iter().any(|(id, _)| *id == shown.0)) {
+            pins.push(shown);
+        }
+        for (id, text) in pins {
+            if self.deck.items.iter().any(|item| item.id == id) {
+                self.pins.insert(id, Pin { text, reply: None, page: None });
+            }
+        }
+        if let Some((id, _)) = shown.filter(|(id, _)| self.pins.contains_key(id)) {
+            self.set_chip(Some(id), window, cx);
+            self.preview_chip(window, cx);
+        }
+        self.save_pin(cx);
     }
 
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
@@ -1910,9 +2850,19 @@ impl Launcher {
     /// input and, when the window was shown cloaked, uncloaks it with the first frame drawn for
     /// this show, so the old frame never flashes.
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
+        super::shell::launcher_shown(Store::get(cx).config.esc_anywhere());
         self.max_height = shown.max_height;
         self.lift = 0.0;
-        self.resizing = None;
+        self.moving = None;
+        self.frame = None;
+        self.held = None;
+        self.widening = None;
+        self.input_raised = 0.0;
+        self.input_lag = 0.0;
+        self.lag_task = None;
+        if self.resizing.take().is_some() {
+            hold::stop();
+        }
         self.answer_size = Store::get(cx).config.answer_height() as f32;
         self.answer_hold = 0.0;
         match Store::reload_if_changed(cx) {
@@ -1930,6 +2880,15 @@ impl Launcher {
         let version = Store::get(cx).version;
         if version != self.config_version {
             self.config_version = version;
+            let wrap = Store::get(cx).config.wrap_prompts();
+            self.input.update(cx, |input, cx| {
+                input.set_soft_wrap(wrap, window, cx);
+                if wrap {
+                    input.set_auto_grow(1, self.input_lines, cx);
+                } else {
+                    input.set_rows(1, cx);
+                }
+            });
             let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
             if settings.len() != self.catalog.settings.len() {
                 let apps = std::mem::take(&mut self.catalog.apps);
@@ -1939,6 +2898,7 @@ impl Launcher {
             store::apply_theme(Some(window), cx);
             self.refresh_results(window, cx);
         }
+        self.restore_pin(window, cx);
         if Store::get(cx).config.currency_conversion() {
             rates::refresh_if_stale();
         }
@@ -2018,7 +2978,13 @@ impl Launcher {
             return;
         }
         reveal::hide(self.hwnd());
+        super::shell::launcher_shown(false);
         self.glow_ticker = None;
+        if self.pinned {
+            // Pinned: everything stays as it is for the next show; the text is kept for a restart.
+            self.save_pin(cx);
+            return;
+        }
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if self.chip.is_some() {
             self.chip = None;
@@ -2058,15 +3024,33 @@ impl Launcher {
         self.status = None;
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
-        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radius: 0.0 };
+        let unplaced = super::page::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            radii: [0.0; 4],
+            smoothing: 0.0,
+            shape_top: 0.0,
+            shape_height: 0.0,
+        };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
-        super::page::show(self.hwnd, &url, local, unplaced, background, move |event| {
-            _ = events_tx.unbounded_send(event);
-        });
+        let send = self.listen_to_page(window, cx);
+        super::page::show(self.hwnd, &url, local, unplaced, background, send);
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Hears what the page shown asks of the launcher, until another page is shown.
+    fn listen_to_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(super::page::PageEvent) + 'static {
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
                 let done = this.update_in(cx, |this, window, cx| match event {
@@ -2090,8 +3074,9 @@ impl Launcher {
                 }
             }
         }));
-        self.fit(window);
-        cx.notify();
+        move |event| {
+            _ = events_tx.unbounded_send(event);
+        }
     }
 
     fn close_page(&mut self) {
@@ -2103,7 +3088,16 @@ impl Launcher {
 
     /// Esc closes the answer popup, whatever it shows (a page, an answer on its way or done),
     /// and the next Esc hides the launcher. It never steps back through what was shown before.
+    /// Esc pressed in another app while the launcher shows: what Esc does in the launcher.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(&Dismiss, window, cx);
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        // A pinned chip keeps its page or answer: Esc only hides the launcher.
+        if self.pinned {
+            return self.hide(window, cx);
+        }
         let page = self.page.is_some();
         if page {
             self.close_page();
@@ -2130,14 +3124,11 @@ impl Launcher {
     }
 
     fn item_face(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
-        let tile = div()
-            .size(px(size))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(size / 4.0))
-            .bg(cx.theme().border);
+        let config = &Store::get(cx).config;
+        let tile =
+            div().relative().size(px(size)).flex_none().flex().items_center().justify_center().child(
+                super::shape::fill([size * config.tile_radius(); 4], config.tile_smoothing(), cx.theme().border),
+            );
         if let Some(image) = deck::icon_file(item).and_then(|path| Store::get(cx).file_icons.get(path)) {
             return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
         }
@@ -2161,30 +3152,79 @@ impl Launcher {
             return None;
         }
         let theme = cx.theme().clone();
-        let labels = Store::get(cx).config.deck_labels();
+        let look = self.deck_look;
+        let labels = look.labels;
+        let pad = look.pad;
+        let outline = self.outline;
+        // Items the corners' curve comes near go into the shade along the edge, and out of
+        // sight once they'd reach past it.
+        let fade_over = Store::get(cx).config.edge_shadow_depth().max(4.0);
+        let reach = look.tile / 2.0 + look.room / 2.0;
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
-            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll();
+            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
+            let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
             if let Some(scroll) = self.deck_scrolls.get(row_index) {
                 line = line.track_scroll(scroll);
             }
-            line.children(row.into_iter().map(|index| {
+            // Where the row's cells start in the panel, and its middle's height there: a row
+            // shorter than the deck sits in its middle. The chosen item's row slides so the
+            // item sits where the left corner's curve meets the top, which on a pill is the
+            // middle.
+            let room = outline.width - 2.0 - pad * 2.0;
+            let cell = look.cell_width();
+            let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
+            let shift = chosen_at.map(|at| {
+                let first = 1.0 + pad + cell / 2.0;
+                let centre = outline.attach().clamp(first, (outline.width - first).max(first));
+                centre - (1.0 + pad) - (at as f32 + 0.5) * cell
+            });
+            let start = match shift {
+                Some(shift) => 1.0 + pad + shift,
+                None => 1.0 + pad + ((room - row.len() as f32 * cell) / 2.0).max(0.0) + scrolled,
+            };
+            let middle = 1.0 + pad + (row_index as f32 + 0.5) * look.cell_height();
+            // A row shorter than the deck sits in its middle; a longer one scrolls.
+            let cells = div().flex_none().flex().flex_row();
+            let cells = match shift {
+                Some(shift) => cells.ml(px(shift)),
+                None => cells.mx_auto(),
+            };
+            let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
+                let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                let shown = if outline.width > 0.0 {
+                    ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 div()
                     .id(("deck", index))
-                    .w(px(DECK_CELL_WIDTH))
-                    .h(px(deck_cell_height(labels)))
+                    .opacity(shown)
+                    .relative()
+                    .w(px(look.cell_width()))
+                    .h(px(look.cell_height()))
                     .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .rounded(px(8.0))
-                    .when(chosen, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
-                    .child(self.item_icon(item, DECK_ICON, cx))
+                    .pt(px(look.room))
+                    .when(chosen, |cell| {
+                        cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
+                            .text_color(theme.accent_foreground)
+                    })
+                    .child(self.item_icon(item, look.tile, cx))
                     .when(labels, |cell| {
-                        cell.child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                        cell.child(
+                            div()
+                                .w_full()
+                                .px_1()
+                                .pt(px(look.room / 2.0))
+                                .text_xs()
+                                .text_center()
+                                .truncate()
+                                .child(item.label.clone()),
+                        )
                     })
                     .when(!labels, |cell| {
                         let label = SharedString::from(item.label.clone());
@@ -2192,36 +3232,80 @@ impl Launcher {
                             gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
-                    )
-            }))
+                    .when(shown > 0.05, |cell| {
+                        cell.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
+                        )
+                    })
+            }));
+            line.child(cells)
         });
         Some(
             div()
                 .id("deck")
                 .flex_none()
                 .w_full()
-                .px(px(DECK_PADDING))
-                .py(px(DECK_PADDING))
+                .py(px(pad))
                 .border_b_1()
                 .border_color(theme.border)
+                .relative()
                 .child(div().w_full().flex().flex_col().children(rows))
+                .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),
         )
+    }
+
+    /// A wheel notch over the deck or the results, while the wheel steps through items
+    /// (Settings → Look): the deck moves on an item as Tab does, scrolling its row when it gets
+    /// to the row's end; the results move their selection as the arrow keys do.
+    fn wheel(&mut self, over: Wheel, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (delta, per_step) = match event.delta {
+            gpui::ScrollDelta::Lines(lines) => {
+                let lines = if lines.y != 0.0 { lines.y } else { lines.x };
+                (lines, reveal::wheel_lines())
+            }
+            gpui::ScrollDelta::Pixels(pixels) => {
+                let pixels = if pixels.y != px(0.0) { pixels.y } else { pixels.x };
+                (f32::from(pixels), 40.0)
+            }
+        };
+        // Turning the wheel towards you is a move on.
+        let steps = self.wheel_steps.take(-delta, per_step);
+        if steps == 0 {
+            return;
+        }
+        match over {
+            Wheel::Deck => {
+                for _ in 0..steps.unsigned_abs().min(20) {
+                    self.cycle_target(steps > 0, window, cx);
+                }
+                self.scroll_to_chip();
+            }
+            Wheel::Results => self.move_selection(steps as isize, cx),
+        }
+        cx.notify();
     }
 }
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Gaps changed in Settings show at once.
+        reveal::set_gaps(&Store::get(cx).config);
+        self.deck_look = DeckLook::from(&Store::get(cx).config);
+        self.follow_popup_split(window, cx);
+        self.outline = self.measure_outline(window, cx);
         let theme = cx.theme().clone();
+        // The chip sits on the input's bottom line, the one that stays put while a wrapped
+        // prompt grows upward, so the chip never moves; without its name it's a circle round
+        // the icon.
+        let named = Store::get(cx).config.chip_label();
         let chip = self.chip_item().map(|item| {
-            div()
+            let chip = div()
                 .id("chip")
                 .flex_none()
                 .flex()
@@ -2229,14 +3313,23 @@ impl Render for Launcher {
                 .gap_2()
                 .h(px(32.0))
                 .pl_1()
-                .pr_3()
+                .when(named, |chip| chip.pr_3())
+                .when(!named, |chip| chip.pr_1())
                 .rounded(px(16.0))
                 .bg(theme.secondary)
                 .text_color(theme.secondary_foreground)
                 .child(self.item_icon(item, 24.0, cx))
-                .child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config)))
+                .when(named, |chip| chip.child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config))))
+                .when(!named, |chip| {
+                    let label = SharedString::from(ai::chip_label(item, &Store::get(cx).config));
+                    chip.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                })
+                .when(self.pinned, |chip| chip.border_2().border_color(theme.ring))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
-                .into_any_element()
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.toggle_chip_pin(cx)));
+            first_line(chip.into_any_element())
         });
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
@@ -2257,17 +3350,63 @@ impl Render for Launcher {
         };
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
+        // Where the answer sits right under the panel, the two meet square.
+        let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
+        let config = &Store::get(cx).config;
+        let square_popup = config.square_joins() || reveal::popup_gap() < 0.0;
+        let popup_joins = answer_below && square_popup;
+        let r = self.corner_radius(cx);
+        let smoothing = Store::get(cx).config.panel_smoothing();
+        // A narrow popup asks sites for their phone pages, if set to.
+        super::page::set_width(
+            f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
+            Store::get(cx).config.mobile_below() as f32,
+        );
+        // The side buttons follow the panel's curve, so its corners stay round beside them.
+        let panel_radii = [r, r, if popup_joins { 0.0 } else { r }, if popup_joins { 0.0 } else { r }];
+        let outline = self.outline;
+        let popup_shows = outline.popup > 0.0;
+        // With a popup, the panel and the popup are cut from one shape, rounded all round; the
+        // radii below are only how their light and the page's glow follow it.
+        let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
+        let round = outline.round();
+        let lag = self.input_lag;
+        let split_room = self.split > 0.0;
+        // Room at the input row's ends: enough that the chip and the text clear the curve beside
+        // the line they sit on, however round the corners are.
+        let row_pad = {
+            let (w, h) = (outline.width, outline.height());
+            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+            let polygon = oryx_win::shape::points(start, &segments, 24);
+            let from = self.side_button_top() - outline.top;
+            (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(left, right), i| {
+                let y = from + INPUT_HEIGHT * i as f32 / 8.0;
+                match oryx_win::shape::span_at(&polygon, y) {
+                    Some((a, b)) => (left.max(a + ROW_CLEAR), right.max(w - b + ROW_CLEAR)),
+                    None => (left, right),
+                }
+            })
+        };
+        let answer_radii = [0.0, 0.0, round, round];
+        let light_radii = if popup_shows { [round, round, 0.0, 0.0] } else { panel_radii.map(|x| x.min(round)) };
+        let shade = {
+            let config = &Store::get(cx).config;
+            let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
+            move |cut: super::shape::Cut| {
+                super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black())
+            }
+        };
         if self.page.is_some() {
             // The page picks the one that suits it: the light on a dark page, the deep colour on
             // a light one.
             let layers = glow.layers();
             let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
-            super::page::glow(dark, light, PANEL_RADIUS - PAGE_INSET);
+            super::page::glow(dark, light, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
         }
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
             gpui::canvas(
-                |bounds, window, _| {
+                move |bounds, window, _| {
                     let scale = window.scale_factor();
                     let inset = PAGE_INSET;
                     super::page::place(super::page::Bounds {
@@ -2275,7 +3414,10 @@ impl Render for Launcher {
                         y: f32::from(bounds.origin.y) * scale,
                         width: f32::from(bounds.size.width) * scale,
                         height: f32::from(bounds.size.height) * scale,
-                        radius: (PANEL_RADIUS - inset) * scale,
+                        radii: shape_radii.map(|r| (r - inset).max(0.0) * scale),
+                        smoothing,
+                        shape_top: (outline.panel + outline.gap) * scale,
+                        shape_height: (outline.height() - inset * 2.0) * scale,
                     });
                 },
                 |_, _, _, _| {},
@@ -2298,12 +3440,115 @@ impl Render for Launcher {
                 .child(canvas)
                 .into_any_element()
         });
-        let answer_below = reply.is_some() || page.is_some() || self.card_height() > 0.0;
         let panel_glow = if answer_below { glow.off() } else { glow };
         let card = match &self.card {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
         };
+        // Made first: it takes the context, which the theme borrows from here on.
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let plate = |cx: &App, radii: [f32; 4]| {
+            let config = &Store::get(cx).config;
+            config.handle_plates().then(|| Plate {
+                radii: radii.map(|r| r.min(config.side_button_radius())),
+                smoothing: config.corner_smoothing(),
+                fill: cx.theme().background,
+                border: cx.theme().border,
+            })
+        };
+        let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
+        let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
+        let move_handle = move_handle(border, muted, top_plate, lag, cx);
+        let split = (split_room && outline.popup > 0.0).then(|| {
+            let middle =
+                (outline.left + outline.width / 2.0, outline.top + outline.panel + outline.gap / 2.0 - self.root_y());
+            split_handle(middle, border, muted, cx)
+        });
+        // The side buttons may sit in the panel's box beside a round corner: the window keeps
+        // their shapes when it's cut to the panels', and they're drawn over the panel.
+        let (open_button, open_shape) = self.open_button(cx).unzip();
+        let (esc_button, esc_shape) = self.esc_button(cx).unzip();
+        let keep: Vec<Vec<(f32, f32)>> = open_shape.into_iter().chain(esc_shape).collect();
+        let input_measure = {
+            let measured = self.input_measured.clone();
+            gpui::canvas(
+                move |bounds, window, _| {
+                    // The lines' own box, and the row's room above and below them.
+                    let height = f32::from(bounds.size.height) + INPUT_PAD * 2.0;
+                    if (measured.get() - height).abs() > 0.5 {
+                        measured.set(height);
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        self.follow_input_height(window, cx);
+        // Along the panel and the popup under it both, so either side widens the whole shape.
+        let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
+        let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
+        // Grips all along each corner's curve, so the whole of it can be grabbed; a square
+        // corner has one on its point.
+        let corners = {
+            let (w, h) = (outline.width, outline.height());
+            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+            let polygon = oryx_win::shape::points(start, &segments, 24);
+            let mut along = oryx_win::shape::along_corners(&polygon, w, h, CORNER_GRIP * 0.6);
+            for (corner, point) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
+                if !along.iter().any(|(_, c)| *c == corner) {
+                    along.push((point, corner));
+                }
+            }
+            // The window is cut to the panels' shape, so what's in them ends at the curve; the
+            // grips stay whole.
+            let (top, left) = (outline.top, outline.left);
+            let placed: Vec<(f32, f32)> = polygon.iter().map(|&(x, y)| (x + left, y + top)).collect();
+            let mut parts = vec![reveal::Clipped {
+                left,
+                top,
+                width: w,
+                height: outline.panel,
+                outline: oryx_win::shape::band(&placed, top, top + outline.panel),
+            }];
+            if popup_shows {
+                let from = top + outline.panel + outline.gap;
+                parts.push(reveal::Clipped {
+                    left,
+                    top: from,
+                    width: w,
+                    height: outline.popup,
+                    outline: oryx_win::shape::band(&placed, from, top + h),
+                });
+            }
+            let hwnd = self.hwnd;
+            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep) }).detach();
+            // A bar along the middle of each curve, as the other handles have: lit while the
+            // cursor is on that corner's grips, or a corner is being dragged.
+            let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
+            let shift = top - self.root_y();
+            let marks = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, mark)| mark.len() >= 2)
+                .map(|(corner, mark)| {
+                    let on = self.rounding.is_some() || self.corner_hover.iter().any(|&(_, c)| c == corner);
+                    (mark.into_iter().map(|(x, y)| (x + left, y + shift)).collect(), if on { lit } else { dim })
+                })
+                .collect::<Vec<_>>();
+            std::iter::once(super::shape::lines(marks, CORNER_MARK_WIDTH))
+                .chain(along.into_iter().enumerate().map(|(n, (at, corner))| {
+                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                    // The cut ends at the curve, so the grip sits mostly inside it.
+                    let at = (at.0 + inward.0 * CORNER_GRIP / 4.0, at.1 + inward.1 * CORNER_GRIP / 4.0);
+                    corner_handle(inward, (at.0 + left, at.1 + shift), (n, corner), cx)
+                }))
+                .collect::<Vec<_>>()
+        };
+        let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -2363,7 +3608,8 @@ impl Render for Launcher {
                     cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
                 )
         });
-        let mut input = Input::new(&self.input).appearance(false).large();
+        let input = Textarea::new(&self.input).appearance(false).large();
+        let mut answer_beside = None;
         // The answer sits right after the typed text, where the last frame laid its end out; at
         // the input's right edge when the text runs too long for it to fit.
         let mut answer_after_text = None;
@@ -2392,7 +3638,11 @@ impl Render for Launcher {
                         window.refresh();
                     }
                 }
-                _ => input = input.suffix(div().text_color(theme.muted_foreground).child(label)),
+                _ => {
+                    answer_beside = Some(
+                        div().flex_none().text_lg().text_color(theme.muted_foreground).child(label).into_any_element(),
+                    )
+                }
             }
         } else {
             self.answer_at.set(None);
@@ -2428,53 +3678,99 @@ impl Render for Launcher {
                 }),
             )
             .children(answer_after_text)
-            .size_full()
+            .child(move_handle)
+            .relative()
+            .w_full()
+            .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
+            .when(self.frame.is_none(), |this| this.h_full())
             .flex()
             .flex_col()
-            .pt(px(reveal::MARGIN_TOP))
+            .pt(px(reveal::MARGIN_TOP + lag))
             .pb(px(reveal::MARGIN_BOTTOM))
-            .px(px(reveal::MARGIN))
+            .px(px(reveal::margin()))
             .text_color(theme.foreground)
             .child(panel_with_glow(
                 div()
                     .id("panel")
                     .flex_none()
-                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM)))
+                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM) - lag))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded(px(PANEL_RADIUS))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .relative()
+                    .p(px(1.0))
+                    .child(super::shape::part(
+                        shape_radii,
+                        smoothing,
+                        theme.background,
+                        theme.border,
+                        outline.panel_cut(),
+                    ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
                     .child(
                         div()
-                            .h(px(INPUT_HEIGHT))
+                            .relative()
+                            .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .gap_2()
                             .px_3()
+                            .py(px(INPUT_PAD))
+                            .pl(px(row_pad.0))
+                            .pr(px(row_pad.1))
+                            // While the panel's top slides up to a new line, the row shows only
+                            // what's below the deck, the new line still in the deck's shade.
+                            .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
+                            .when(lag > 0.0 && !split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
                             .children(chip)
-                            .child(div().flex_1().min_w_0().child(input)),
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().child(input))
+                                    .child(input_measure),
+                            )
+                            .children(answer_beside.map(first_line))
+                            .when(lag > 0.0 || self.input_capped, |row| {
+                                row.child(div().absolute().top_0().left_0().right_0().h(px(INPUT_SHADE)).bg(
+                                    gpui::linear_gradient(
+                                        180.0,
+                                        gpui::linear_color_stop(theme.background, 0.0),
+                                        gpui::linear_color_stop(theme.background.opacity(0.0), 1.0),
+                                    ),
+                                ))
+                            }),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
-                                .id("results")
-                                .border_t_1()
-                                .border_color(theme.border)
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
-                                .px(px(LIST_PADDING))
-                                .py(px(LIST_PADDING))
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .children(rows),
+                                .child(
+                                    div()
+                                        .id("results")
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .px(px(LIST_PADDING))
+                                        .py(px(LIST_PADDING))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.scroll)
+                                        .children(rows),
+                                )
+                                .children(results_wheel),
                         )
                     })
                     .when_some(self.hint.clone(), |this, hint| {
@@ -2505,6 +3801,9 @@ impl Render for Launcher {
                         )
                     }),
                 panel_glow,
+                light_radii,
+                shade(outline.panel_cut()),
+                measure(self.laid_out.clone(), 0),
             ))
             .when_some(page.or(card).or(reply), |this, answer| {
                 // The launcher draws over the page view's window, so its panel stays see-through.
@@ -2513,41 +3812,55 @@ impl Render for Launcher {
                 // to the text again.
                 let handle = div()
                     .id("answer-handle")
+                    .group("answer-handle")
                     .h(px(HANDLE_HEIGHT))
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .items_center()
+                    .items_end()
                     .cursor(gpui::CursorStyle::ResizeUpDown)
-                    .child(div().w(px(36.0)).h(px(3.0)).rounded(px(2.0)).bg(theme.border))
+                    .child(handle_bar("answer-handle", theme.border, theme.muted_foreground, bottom_plate))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             if event.click_count >= 2 {
-                                this.resizing = None;
+                                if this.resizing.take().is_some() {
+                                    hold::stop();
+                                }
                                 this.answer_size = 0.0;
-                                Store::update_config(cx, |config| config.set_number("answerHeight", 0));
-                                // Back down to its place too, if dragging lifted it.
+                                Store::update_config(cx, |config| {
+                                    config.set_number("answerHeight", 0);
+                                    config.set_side_shift(0.0);
+                                });
+                                // Back to its place too, if dragging lifted or moved it.
                                 let lift = std::mem::take(&mut this.lift);
-                                if lift > 0.0
-                                    && let Some(spot) = reveal::spot(this.hwnd())
-                                {
-                                    this.max_height -= lift;
-                                    reveal::set_top_and_height(this.hwnd(), spot.top + lift, this.desired_height());
+                                this.max_height -= lift;
+                                if let Some(spot) = reveal::spot(this.hwnd()) {
+                                    this.put(spot.middle(), spot.top + lift, cx);
                                 } else {
                                     this.fit(window);
                                 }
                                 cx.notify();
                             } else if let Some(spot) = reveal::spot(this.hwnd()) {
-                                this.resizing = Some(Drag {
+                                let drag = Drag {
                                     from: spot.cursor,
                                     height: this.answer_height() - HANDLE_HEIGHT,
                                     top: spot.top + this.lift,
                                     max_height: this.max_height - this.lift,
-                                    lift: this.lift,
                                     lift_from: this.lift,
-                                    last: spot.cursor,
-                                });
+                                    // Not where the cursor is, so the first look sets the line.
+                                    last: f32::MIN,
+                                    from_x: spot.cursor_x,
+                                    left: spot.left,
+                                    last_x: spot.cursor_x,
+                                };
+                                hold::start((this.lift * spot.scale).round() as i32);
+                                this.resizing = Some(drag);
+                                // Lifted already, it's lowered as it's dragged: held from the start.
+                                if this.lift > 0.0 {
+                                    this.open_frame(&spot, spot.top, true, cx);
+                                }
+                                this.drag_answer(drag, window, cx);
                                 this.follow_drag(window, cx);
                             }
                         }),
@@ -2556,13 +3869,29 @@ impl Render for Launcher {
                 // Over a page the page draws the light itself; drawn here too, it showed as a
                 // second ring around the page's edge.
                 let glow = if self.page.is_some() { glow.off() } else { glow };
-                this.child(answer_panel(answer, glow, background, theme.border, handle))
+                this.child(answer_panel(
+                    answer,
+                    glow,
+                    background,
+                    theme.border,
+                    handle,
+                    (shape_radii, answer_radii),
+                    smoothing,
+                    outline.popup_cut(),
+                    shade(outline.popup_cut()),
+                    measure(self.laid_out.clone(), 4),
+                ))
             })
+            .children(open_button)
+            .children(esc_button)
+            // Over the panels, which would otherwise take the clicks on the grips' inner halves.
+            .children(sides)
+            .children(split)
+            .children(corners)
     }
 }
 
 /// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
-const ANSWER_GAP: f32 = 10.0;
 pub const PANEL_RADIUS: f32 = 12.0;
 /// How long the glow lingers once an answer is written, then fades.
 const GLOW_END: Duration = Duration::from_millis(1600);
@@ -2709,10 +4038,10 @@ impl GlowFrame {
 
     /// The light, drawn over the panel it shines into: deep colour in the light theme, where
     /// pale light would wash out.
-    fn light(self) -> gpui::AnyElement {
+    fn light(self, radii: [f32; 4]) -> gpui::AnyElement {
         let layers = self.layers();
         let layers = if self.on_light { oryx_win::glow::on_light(&layers) } else { layers };
-        inner_light(&layers, PANEL_RADIUS)
+        inner_light(&layers, radii)
     }
 
     fn off(self) -> GlowFrame {
@@ -2720,9 +4049,10 @@ impl GlowFrame {
     }
 }
 
-/// Light shining inward from the rim of a panel with corners of `radius`: a layer over the
+/// Light shining inward from the rim of a panel with corners of `radii` (top-left, top-right,
+/// bottom-right, bottom-left): a layer over the
 /// panel, its size and shape, that takes no clicks or wheel turns, so what's under it works.
-pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyElement {
+pub fn inner_light(layers: &[oryx_win::glow::Layer], radii: [f32; 4]) -> gpui::AnyElement {
     let shadows = layers
         .iter()
         .map(|l| gpui::BoxShadow {
@@ -2736,14 +4066,55 @@ pub fn inner_light(layers: &[oryx_win::glow::Layer], radius: f32) -> gpui::AnyEl
     div()
         .absolute()
         .inset_0()
-        .rounded(px(radius))
+        .rounded_tl(px(radii[0]))
+        .rounded_tr(px(radii[1]))
+        .rounded_br(px(radii[2]))
+        .rounded_bl(px(radii[3]))
         .when(!shadows.is_empty(), |this| this.shadow(shadows))
         .into_any_element()
 }
 
 /// The main panel with its glow shining in from its rim, as it is at this frame.
-fn panel_with_glow(panel: gpui::Stateful<gpui::Div>, glow: GlowFrame) -> gpui::AnyElement {
-    div().flex_none().relative().child(panel).child(glow.light()).into_any_element()
+fn panel_with_glow(
+    panel: gpui::Stateful<gpui::Div>,
+    glow: GlowFrame,
+    radii: [f32; 4],
+    shade: gpui::AnyElement,
+    measure: gpui::AnyElement,
+) -> gpui::AnyElement {
+    div().flex_none().relative().child(panel).child(shade).child(glow.light(radii)).child(measure).into_any_element()
+}
+
+/// Notes where it's laid out into `laid_out` at `at` (see `Launcher::laid_out`): `at` 0 for
+/// the panel's left, top, width and height, 4 for the popup's top and height. A change draws
+/// again, so what follows the panels' shape catches up at once.
+fn measure(laid_out: std::rc::Rc<std::cell::Cell<[f32; 6]>>, at: usize) -> gpui::AnyElement {
+    gpui::canvas(
+        move |bounds, window, _| {
+            let mut now = laid_out.get();
+            let seen: &[f32] = if at == 0 {
+                &[
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                ]
+            } else {
+                &[f32::from(bounds.origin.y), f32::from(bounds.size.height)]
+            };
+            if now[at..at + seen.len()].iter().zip(seen).any(|(a, b)| (a - b).abs() > 0.25) {
+                now[at..at + seen.len()].copy_from_slice(seen);
+                laid_out.set(now);
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
 }
 
 /// The answer, in its own panel under the main one. While it's on its way and being written,
@@ -2762,15 +4133,21 @@ fn text_height(text: &str) -> f32 {
     lines * LINE + 16.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_panel(
     content: gpui::AnyElement,
     glow: GlowFrame,
     background: gpui::Hsla,
     border: gpui::Hsla,
     handle: gpui::AnyElement,
+    (shape_radii, radii): ([f32; 4], [f32; 4]),
+    smoothing: f32,
+    cut: super::shape::Cut,
+    shade: gpui::AnyElement,
+    measure: gpui::AnyElement,
 ) -> gpui::AnyElement {
     div()
-        .mt(px(ANSWER_GAP))
+        .mt(px(reveal::popup_gap()))
         .flex_1()
         .min_h_0()
         .flex()
@@ -2789,13 +4166,13 @@ fn answer_panel(
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
-                        .rounded(px(PANEL_RADIUS))
-                        .border_1()
-                        .border_color(border)
-                        .bg(background)
+                        .p(px(1.0))
+                        .child(super::shape::part(shape_radii, smoothing, background, border, cut))
                         .child(content),
                 )
-                .child(glow.light()),
+                .child(shade)
+                .child(glow.light(radii))
+                .child(measure),
         )
         .child(handle)
         .into_any_element()
@@ -2835,20 +4212,398 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
     if config.currency_conversion() { rates::current() } else { None }
 }
 
-/// A drag of the answer's handle, in DIPs from the top of the screen's work area: where the
-/// cursor started, the answer's height then, the window's top and height limit in its own
-/// place (not lifted), and how far the launcher is lifted above it.
+/// The handle above the panel, in the see-through room over it: dragging it moves the whole
+/// launcher, and a double click puts it back in its place.
+/// Something beside the input, in the middle of a line's height at the row's bottom: where the
+/// input's first line was, which stays put as a wrapped prompt grows upward.
+fn first_line(element: gpui::AnyElement) -> gpui::AnyElement {
+    div().flex_none().h(px(INPUT_HEIGHT - INPUT_PAD * 2.0)).flex().items_center().child(element).into_any_element()
+}
+
+/// A half-pill plate under a handle, its flat side toward the panel.
+#[derive(Clone, Copy)]
+struct Plate {
+    radii: [f32; 4],
+    smoothing: f32,
+    fill: gpui::Hsla,
+    border: gpui::Hsla,
+}
+
+/// How wide a handle's plate is, in DIPs; it's as tall as the room the handle's gap leaves.
+const PLATE_WIDTH: f32 = 96.0;
+
+/// A handle's bar, lighter under the mouse anywhere in `group`, on its plate if it has one; it
+/// fills the handle's height then, its flat side toward the panel.
+fn handle_bar(group: &'static str, color: gpui::Hsla, hover: gpui::Hsla, plate: Option<Plate>) -> gpui::AnyElement {
+    let bar = div().w(px(48.0)).h(px(4.0)).rounded(px(2.0)).bg(color).group_hover(group, move |style| style.bg(hover));
+    match plate {
+        None => div().h_full().flex().items_center().child(bar).into_any_element(),
+        Some(plate) => div()
+            .relative()
+            .w(px(PLATE_WIDTH))
+            .h(px(reveal::MARGIN_TOP - reveal::handle_gap()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(super::shape::surface(plate.radii, plate.smoothing, plate.fill, plate.border))
+            .child(bar)
+            .into_any_element(),
+    }
+}
+
+fn move_handle(
+    color: gpui::Hsla,
+    hover: gpui::Hsla,
+    plate: Option<Plate>,
+    lag: f32,
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
+    div()
+        .id("move-handle")
+        .group("move-handle")
+        .absolute()
+        .top(px(lag))
+        .left(px(reveal::margin()))
+        .right(px(reveal::margin()))
+        .h(px(reveal::MARGIN_TOP))
+        .flex()
+        .justify_center()
+        .items_start()
+        .cursor(gpui::CursorStyle::OpenHand)
+        .child(handle_bar("move-handle", color, hover, plate))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                if event.click_count >= 2 {
+                    this.moving = None;
+                    this.lift = 0.0;
+                    Store::update_config(cx, |config| {
+                        config.set_side_shift(0.0);
+                        config.set_top_shift(0.0);
+                    });
+                    let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+                    let top = reveal::keep_top(spot.home_top(), this.panel_height(), spot.work_height, zone);
+                    this.max_height = reveal::max_height_for(top, spot.work_height, zone);
+                    this.put(spot.middle(), top, cx);
+                    cx.notify();
+                    return;
+                }
+                if this.resizing.take().is_some() {
+                    hold::stop();
+                }
+                this.moving = Some(Move {
+                    from: (spot.cursor_x, spot.cursor),
+                    left: spot.left,
+                    top: spot.top,
+                    last: (spot.cursor_x, spot.cursor),
+                    answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
+                        .then(|| this.answer_height() - HANDLE_HEIGHT),
+                });
+                this.follow_drag(window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// A strip along one of the panel's sides, `side` -1 for the left and 1 for the right:
+/// dragging it widens or narrows the launcher about its middle; a double click puts the width
+/// back.
+fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+    let strip = div()
+        .id(if side < 0.0 { "side-left" } else { "side-right" })
+        .absolute()
+        .top(px(top))
+        .h(px(height))
+        .w(px(SIDE_GRIP))
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                if event.click_count >= 2 {
+                    this.widening = None;
+                    Store::update_config(cx, |config| config.set_number("panelWidth", reveal::WIDTH as u64));
+                    let width = reveal::WIDTH + reveal::margin() * 2.0;
+                    let left = oryx_win::drag::keep_in(
+                        spot.left + spot.width / 2.0 - width / 2.0,
+                        width,
+                        spot.work_width,
+                        reveal::margin(),
+                    );
+                    this.put_width(left, width, cx);
+                    cx.notify();
+                    return;
+                }
+                this.widening = Some(Widen {
+                    from: spot.cursor_x,
+                    last: spot.cursor_x,
+                    width: spot.width - reveal::margin() * 2.0,
+                    middle: spot.left + spot.width / 2.0,
+                    side,
+                });
+                this.follow_drag(window, cx);
+            }),
+        );
+    let strip = if side < 0.0 {
+        strip.left(px(reveal::margin() - SIDE_GRIP / 2.0))
+    } else {
+        strip.right(px(reveal::margin() - SIDE_GRIP / 2.0))
+    };
+    strip.into_any_element()
+}
+
+/// How wide the grip along each side of the panel is, in DIPs, half outside the panel.
+const SIDE_GRIP: f32 = 6.0;
+
+/// A side button's label, kept at the same place from the button's outer end however wide the
+/// button gets: on the centre of the pill's round end, `round` in from the end.
+fn end_label(right: bool, round: f32, label: impl IntoElement) -> gpui::AnyElement {
+    let span = (round * 2.0).max(END_LABEL_MIN);
+    let holder = div().absolute().top_0().bottom_0().w(px(span)).flex().items_center().justify_center().child(label);
+    if right { holder.right_0() } else { holder.left_0() }.into_any_element()
+}
+
+/// The least room a side button's label is centred in, in DIPs, so a short stick doesn't
+/// crowd it against the end.
+const END_LABEL_MIN: f32 = 28.0;
+
+/// A drag of the split between the input and the popup, in DIPs: where the cursor started, and
+/// the input row's and the popup's heights then.
+#[derive(Clone, Copy, Debug)]
+struct SplitDrag {
+    from: f32,
+    room: f32,
+    popup: f32,
+}
+
+/// The handle on the split between the input and the popup, centred on the gap at `middle`
+/// (in the launcher's box): dragging it gives one the room the other gives up; a double click
+/// fits the input to the prompt again.
+fn split_handle(
+    middle: (f32, f32),
+    color: gpui::Hsla,
+    hover: gpui::Hsla,
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
+    div()
+        .id("split-handle")
+        .group("split-handle")
+        .absolute()
+        .left(px(middle.0 - SPLIT_GRIP_WIDTH / 2.0))
+        .top(px(middle.1 - SPLIT_GRIP_HEIGHT / 2.0))
+        .w(px(SPLIT_GRIP_WIDTH))
+        .h(px(SPLIT_GRIP_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(gpui::CursorStyle::ResizeUpDown)
+        .child(
+            div()
+                .w(px(48.0))
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(color)
+                .group_hover("split-handle", move |style| style.bg(hover)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                let popup = this.answer_height() - HANDLE_HEIGHT;
+                if event.click_count >= 2 {
+                    this.split_drag = None;
+                    let room = (INPUT_HEIGHT + this.input_extra).max(INPUT_HEIGHT);
+                    let most = (this.split + popup - ANSWER_MIN).max(INPUT_HEIGHT);
+                    let room = room.min(most);
+                    this.answer_size = (popup - (room - this.split)).max(ANSWER_MIN);
+                    this.split = room;
+                    this.cap_input_to_split(cx);
+                    cx.notify();
+                    return;
+                }
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                this.split_drag = Some(SplitDrag { from: spot.cursor, room: this.input_row(), popup });
+                this.follow_drag(window, cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// The split handle's grip, in DIPs: wide, and taller than the gap so it's easy to catch.
+const SPLIT_GRIP_WIDTH: f32 = 96.0;
+const SPLIT_GRIP_HEIGHT: f32 = 12.0;
+
+/// A drag of one of the panel's sides, in DIPs from the work area's left: where the cursor
+/// started and was last, the panel's width and the window's middle then, and which side.
+#[derive(Clone, Copy, Debug)]
+struct Widen {
+    from: f32,
+    last: f32,
+    width: f32,
+    middle: f32,
+    side: f32,
+}
+
+/// A drag of a corner, in DIPs from the top left of the work area: where the cursor started
+/// and was last, the radius then and now, and which way is toward the panel's middle.
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    from: (f32, f32),
+    last: (f32, f32),
+    radius: f32,
+    now: f32,
+    inward: (f32, f32),
+}
+
+/// A square grip on one of the outer corners: `inward` points toward the panel's middle, and
+/// `bottom` is how far above the window's bottom the corner is, for the bottom ones.
+fn corner_handle(
+    inward: (f32, f32),
+    at: (f32, f32),
+    (n, corner): (usize, usize),
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
+    let id = ("corner-grip", n);
+    let cursor = if inward.0 * inward.1 > 0.0 {
+        gpui::CursorStyle::ResizeUpLeftDownRight
+    } else {
+        gpui::CursorStyle::ResizeUpRightDownLeft
+    };
+    let grip = div()
+        .id(id)
+        .absolute()
+        .size(px(CORNER_GRIP))
+        .cursor(cursor)
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            let changed =
+                if *hovered { this.corner_hover.insert((n, corner)) } else { this.corner_hover.remove(&(n, corner)) };
+            if changed {
+                cx.notify();
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    this.rounding = None;
+                    Store::update_config(cx, |config| config.set_number("panelRadius", PANEL_RADIUS as u64));
+                    cx.notify();
+                    return;
+                }
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let radius = this.corner_radius(cx);
+                this.rounding = Some(Round {
+                    from: (spot.cursor_x, spot.cursor),
+                    last: (spot.cursor_x, spot.cursor),
+                    radius,
+                    now: radius,
+                    inward,
+                });
+                this.follow_drag(window, cx);
+            }),
+        );
+    // `at` is on the shape's edge, in the window.
+    grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
+}
+
+/// How big the grips along each corner are, in DIPs, mostly inside the panel's curve.
+const CORNER_GRIP: f32 = 18.0;
+/// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
+/// in DIPs, as thick as the other handles' bars.
+const CORNER_MARK_INSET: f32 = 5.0;
+const CORNER_MARK_LENGTH: f32 = 18.0;
+const CORNER_MARK_WIDTH: f32 = 4.0;
+
+/// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
+/// cursor and the window started, and where the cursor was last.
+#[derive(Clone, Copy, Debug)]
+struct Move {
+    from: (f32, f32),
+    left: f32,
+    top: f32,
+    last: (f32, f32),
+    /// The popup's length, while one shows and moving sets it (Settings → Look): it only gets
+    /// shorter, as the bottom margin squeezes it.
+    answer: Option<f32>,
+}
+
+/// Where a wheel notch lands, while the wheel steps through items.
+#[derive(Clone, Copy, Debug)]
+enum Wheel {
+    Deck,
+    Results,
+}
+
+/// Takes the wheel over its parent, while the wheel steps through items: it's caught before
+/// the parent's own scrolling sees it, so the deck and the results move by items, not by lines.
+fn wheel_catcher(cx: &mut Context<Launcher>, over: Wheel) -> Option<gpui::AnyElement> {
+    if !Store::get(cx).config.wheel_steps() {
+        return None;
+    }
+    let launcher = cx.entity().downgrade();
+    Some(
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let launcher = launcher.clone();
+                window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    _ = launcher.update(cx, |this, cx| this.wheel(over, event, window, cx));
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+/// The most lines a wrapped prompt grows to before it scrolls, however much room is above.
+const INPUT_LINES: usize = 60;
+/// How long the panel's top takes to slide up to a new line of the prompt.
+const INPUT_SLIDE: Duration = Duration::from_millis(180);
+/// Room above and below the prompt's lines in the input row, in DIPs; one line still fits in
+/// `INPUT_HEIGHT`.
+const INPUT_PAD: f32 = 4.0;
+/// Room at the input row's ends, in DIPs, and the least room between the curve of a round
+/// corner and the chip or text beside it.
+const ROW_END_PAD: f32 = 12.0;
+const ROW_CLEAR: f32 = 6.0;
+/// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
+/// of it, and a prompt too long to fit scrolls into it.
+const INPUT_SHADE: f32 = 14.0;
+
+/// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
+/// DIPs, so a drag meant up or down doesn't nudge it.
+const SIDE_SLACK: f32 = 16.0;
+
+/// A drag of the answer's handle, in DIPs from the top left of the screen's work area: where
+/// the cursor started, the answer's height then, and the window's top and height limit in its
+/// own place (not lifted).
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     from: f32,
     height: f32,
     top: f32,
     max_height: f32,
-    lift: f32,
     /// How far it was lifted when the drag started.
     lift_from: f32,
-    /// Where the cursor was when the drag was last followed.
+    /// Where the mouse was when the drag was last followed: down, counting what it moved past
+    /// the line that stops the cursor, and sideways.
     last: f32,
+    last_x: f32,
+    /// Where the cursor and the window's left started sideways.
+    from_x: f32,
+    left: f32,
 }
 
 fn hwnd_of(window: &Window) -> isize {

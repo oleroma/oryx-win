@@ -6,7 +6,8 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -24,9 +25,60 @@ use windows::core::BOOL;
 
 /// The panel's width in DIPs, and how far down the work area the window's top sits.
 pub const WIDTH: f32 = 680.0;
+/// The narrowest the panel may be dragged, in DIPs.
+pub const WIDTH_MIN: f32 = 420.0;
 /// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
 /// below. The window is that much bigger than the panel.
-pub const MARGIN: f32 = 32.0;
+const MARGIN: f32 = 32.0;
+/// The see-through room at the sides now: wider when a button sticks out from the panel.
+static SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MARGIN.to_bits());
+/// Room between the panel and the side buttons, the handles' plates and the popup, in DIPs, as
+/// laid out: a part joined to the panel (a gap of 0) overlaps it by its border, so the two share
+/// one line.
+static GAPS: [std::sync::atomic::AtomicU32; 3] = [
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+    std::sync::atomic::AtomicU32::new(0x40c0_0000),
+];
+
+/// Takes the gaps from the settings.
+pub fn set_gaps(config: &oryx_win::config::Config) {
+    for (slot, key) in GAPS.iter().zip(["buttonGap", "handleGap", "popupGap"]) {
+        let gap = config.gap_for(key);
+        let laid = if gap <= 0.0 { -1.0f32 } else { gap };
+        slot.store(laid.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn gap(i: usize) -> f32 {
+    f32::from_bits(GAPS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Room between the panel and a side button; -1 when joined.
+pub fn button_gap() -> f32 {
+    gap(0)
+}
+
+/// Room between the panel and a handle's plate; -1 when joined.
+pub fn handle_gap() -> f32 {
+    gap(1)
+}
+
+/// Room between the panel and the popup; -1 when joined.
+pub fn popup_gap() -> f32 {
+    gap(2)
+}
+
+/// The see-through room at each side of the panel, in DIPs.
+pub fn margin() -> f32 {
+    f32::from_bits(SIDE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Makes room at the sides for a button sticking out `stick` DIPs from the panel, or none.
+pub fn set_stick_out(stick: Option<f32>) {
+    let side = stick.map_or(MARGIN, |stick| MARGIN.max(button_gap().max(0.0) + stick + 8.0));
+    SIDE.store(side.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 pub const MARGIN_TOP: f32 = 24.0;
 pub const MARGIN_BOTTOM: f32 = 32.0;
 const TOP: f32 = 0.25;
@@ -142,12 +194,81 @@ pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-/// The monitor under the cursor: its work area in physical pixels and its scale factor.
-fn monitor_under_cursor() -> Option<(RECT, f32, u32)> {
+/// Which display the launcher opens on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Screen {
+    /// The one with the cursor.
+    Cursor,
+    /// Windows' main display.
+    Main,
+    /// The one with the window in use.
+    Window,
+}
+
+impl Screen {
+    /// From the setting's text.
+    pub fn named(name: &str) -> Self {
+        match name {
+            "main" => Self::Main,
+            "window" => Self::Window,
+            _ => Self::Cursor,
+        }
+    }
+}
+
+/// Where the launcher opens: on which display, and how far sideways from its middle and down
+/// from its place, in DIPs.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub on: Screen,
+    pub shift: f32,
+    pub drop: f32,
+    /// The panel's width, in DIPs.
+    pub width: f32,
+    /// The push zone, as a share of the display's height: the panels keep this far from its
+    /// top and bottom.
+    pub zone: f32,
+}
+
+/// The tallest the window may be with its top `top` DIPs down a work area `work_height` tall:
+/// its panels reach no lower than `zone` DIPs above the bottom (the push zone, Settings →
+/// Look). Moved up, it has the room down to there, so a popup shortened near the bottom grows
+/// back to its length.
+pub fn max_height_for(top: f32, work_height: f32, zone: f32) -> f32 {
+    let zone = zone.max(work_height * (1.0 - TOP - MAX_HEIGHT));
+    (work_height - zone - top + MARGIN_BOTTOM).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
+}
+
+/// The window's top kept where its panel, `panel` DIPs tall, stays at least `zone` DIPs from
+/// the work area's top and bottom.
+pub fn keep_top(top: f32, panel: f32, work_height: f32, zone: f32) -> f32 {
+    oryx_win::drag::between(top, MARGIN_TOP + panel, work_height, MARGIN_TOP - zone, -zone)
+}
+
+fn monitor_at_cursor() -> Option<HMONITOR> {
+    let mut cursor = POINT::default();
     unsafe {
-        let mut cursor = POINT::default();
         GetCursorPos(&mut cursor).ok()?;
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        Some(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+/// The display to open on: its work area in physical pixels and its scale factor.
+fn monitor_for(on: Screen) -> Option<(RECT, f32, u32)> {
+    unsafe {
+        let monitor = match on {
+            Screen::Cursor => monitor_at_cursor()?,
+            Screen::Main => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            Screen::Window => {
+                let front = GetForegroundWindow();
+                // The desktop is on every display, so it says nothing: the cursor decides.
+                if front.is_invalid() || matches!(class_name(front).as_str(), "Progman" | "WorkerW") {
+                    monitor_at_cursor()?
+                } else {
+                    MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST)
+                }
+            }
+        };
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(monitor, &mut info).ok().ok()?;
         let (mut dpi_x, mut dpi_y) = (96, 96);
@@ -156,17 +277,9 @@ fn monitor_under_cursor() -> Option<(RECT, f32, u32)> {
     }
 }
 
-/// The height limit on the window's current monitor, in DIPs.
-fn current_max_height(hwnd: HWND) -> f32 {
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return 600.0;
-        }
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        (info.rcWork.bottom - info.rcWork.top) as f32 * MAX_HEIGHT / scale
-    }
+/// The height limit for the window where it is now, in DIPs.
+pub fn current_max_height(hwnd: HWND, zone: f32) -> f32 {
+    spot(hwnd).map_or(600.0, |spot| max_height_for(spot.top, spot.work_height, spot.work_height * zone))
 }
 
 /// Whether the cursor is on another monitor than the window.
@@ -180,15 +293,52 @@ pub fn cursor_on_other_monitor(hwnd: HWND) -> bool {
     }
 }
 
-/// Where the window is on its monitor, in DIPs from the work area's top: its top, the cursor,
-/// and the work area's height.
+/// Where the window is on its monitor, in DIPs from the work area's top left corner: its top
+/// and left, its width, the cursor, and the work area's size.
 #[derive(Clone, Copy, Debug)]
 pub struct Spot {
     pub top: f32,
+    pub left: f32,
+    pub width: f32,
     pub cursor: f32,
+    pub cursor_x: f32,
     pub work_height: f32,
+    pub work_width: f32,
     /// Physical pixels per DIP.
     pub scale: f32,
+    /// The work area's top on the whole screen, in physical pixels.
+    pub origin: i32,
+}
+
+impl Spot {
+    /// The window's left when it's in the middle of its display.
+    pub fn middle(&self) -> f32 {
+        (self.work_width - self.width) / 2.0
+    }
+
+    /// The window's top in its own place on its display.
+    pub fn home_top(&self) -> f32 {
+        self.work_height * TOP - MARGIN_TOP
+    }
+}
+
+/// How many lines Windows scrolls for one notch of the wheel: 3 unless set otherwise.
+pub fn wheel_lines() -> f32 {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut lines: u32 = 3;
+    // SAFETY: reads one number into `lines`.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    // A page a notch (u32::MAX) or nothing: a notch is a notch.
+    if read.is_err() || lines == 0 || lines > 100 { 3.0 } else { lines as f32 }
 }
 
 /// Whether the main mouse button is held now, wherever the cursor is.
@@ -232,16 +382,21 @@ pub fn spot(hwnd: HWND) -> Option<Spot> {
         let work = info.rcWork;
         Some(Spot {
             top: (window.top - work.top) as f32 / scale,
+            left: (window.left - work.left) as f32 / scale,
+            width: (window.right - window.left) as f32 / scale,
             cursor: (cursor.y - work.top) as f32 / scale,
+            cursor_x: (cursor.x - work.left) as f32 / scale,
             work_height: (work.bottom - work.top) as f32 / scale,
+            work_width: (work.right - work.left) as f32 / scale,
             scale,
+            origin: work.top,
         })
     }
 }
 
-/// Moves the window's top to `top` DIPs from its work area's top and makes it `height` DIPs
-/// tall, in one step, so its bottom doesn't jump.
-pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
+/// Moves the window's left to `left` DIPs from its work area's left and makes it `width` DIPs
+/// wide, keeping its top and height.
+pub fn set_left_and_width(hwnd: HWND, left: f32, width: f32) {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -250,34 +405,101 @@ pub fn set_top_and_height(hwnd: HWND, top: f32, height: f32) {
             return;
         }
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let y = info.rcWork.top + (top * scale).round() as i32;
-        let h = (height * scale).round() as i32;
+        let x = info.rcWork.left + (left * scale).round() as i32;
+        let w = (width * scale).round() as i32;
         _ = SetWindowPos(
             hwnd,
             None,
-            window.left,
+            x,
+            window.top,
+            w,
+            window.bottom - window.top,
+            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+        );
+        _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+}
+
+/// Moves the window sideways to `left` DIPs from its work area's left, keeping its size and its
+/// height on the screen: a plain move, which Windows shows at once, with nothing to redraw.
+pub fn set_left(hwnd: HWND, left: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let x = info.rcWork.left + (left * scale).round() as i32;
+        if x != window.left {
+            _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                window.top,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+/// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
+/// `height` DIPs tall, in one step, so its bottom doesn't jump: the bottom is rounded to its
+/// own pixel, not the top's plus the height's, and the window draws its new layout at once,
+/// before Windows shows the old one at the new size.
+pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut window = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+            return;
+        }
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let x = info.rcWork.left + (left * scale).round() as i32;
+        let y = info.rcWork.top + (top * scale).round() as i32;
+        let h = info.rcWork.top + ((top + height) * scale).round() as i32 - y;
+        if (x, y, h) == (window.left, window.top, window.bottom - window.top) {
+            return;
+        }
+        _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
             y,
             window.right - window.left,
             h,
             SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
+        _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
     }
 }
 
-/// Places the window on the monitor under the cursor, `height` DIPs tall, and shows it without
-/// activating it. Returns the height limit for that monitor, in DIPs.
-pub fn place_and_show(hwnd: HWND, height: f32) -> f32 {
-    let Some((work, scale, dpi)) = monitor_under_cursor() else {
+/// Places the window on its display, `height` DIPs tall, and shows it without activating it.
+/// Returns the height limit for that display, in DIPs.
+pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
+    let Some((work, scale, dpi)) = monitor_for(at.on) else {
         unsafe { _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNA) };
         return 600.0;
     };
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
-    let max_height = work_h * MAX_HEIGHT / scale;
-    let w = ((WIDTH + MARGIN * 2.0) * scale).round().min(work_w) as i32;
+    let w = ((at.width.max(WIDTH_MIN) + margin() * 2.0) * scale).round().min(work_w) as i32;
+    // Its place, or as far down or up from it as it was dragged, as far as this display has
+    // room for the panel.
+    let home = work_h / scale * TOP - MARGIN_TOP;
+    let zone = work_h / scale * at.zone;
+    let top = keep_top(home + at.drop, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone);
+    let max_height = max_height_for(top, work_h / scale, zone);
     let h = (height.min(max_height) * scale).round() as i32;
-    let x = work.left + ((work_w - w as f32) / 2.0).round() as i32;
-    let y = work.top + (work_h * TOP - MARGIN_TOP * scale).round() as i32;
+    // In the middle, or as far from it as it was dragged, as far as this display has room.
+    let width = w as f32 / scale;
+    let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, margin());
+    let x = work.left + (left * scale).round() as i32;
+    let y = work.top + (top * scale).round() as i32;
     unsafe {
         // Moving onto a monitor with another scale makes GPUI resize for the new DPI first;
         // the second call then sets the exact size.
@@ -349,13 +571,13 @@ pub struct Shown {
 
 /// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
 /// update, because Windows delivers the resulting messages to GPUI's window synchronously.
-pub fn begin_show(hwnd: HWND, height: f32, heard: Instant, by: &'static str) -> Shown {
+pub fn begin_show(hwnd: HWND, height: f32, at: Place, heard: Instant, by: &'static str) -> Shown {
     let cloaked = !is_visible(hwnd);
     let max_height = if cloaked {
         set_cloaked(hwnd, true);
-        place_and_show(hwnd, height)
+        place_and_show(hwnd, height, at)
     } else {
-        current_max_height(hwnd)
+        current_max_height(hwnd, at.zone)
     };
     let in_front = bring_to_front(hwnd);
     Shown { heard, by, cloaked, in_front, max_height }
@@ -368,4 +590,110 @@ fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+/// A part of the launcher cut to its shape: the box it's laid out in, and its outline, in
+/// DIPs from the window's top left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clipped {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub outline: Vec<(f32, f32)>,
+}
+
+thread_local! {
+    /// The clip last given to the window, in its own pixels, so the same one isn't set again.
+    static CLIP: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its
+/// outline isn't drawn and lets the mouse through, so the panels' contents end at their round
+/// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
+/// DIPs in the window), even where they're in a part's box.
+/// How far outside the panels' drawn edge the window's cut runs, in DIPs.
+const EDGE_ROOM: f32 = 1.5;
+
+pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    unsafe {
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        // A window's region is placed from the window's corner, not its client area's: where
+        // the client area starts inside the window shifts everything, or the cut sits up and
+        // left of what's drawn and eats the right and bottom edges.
+        let (mut corner, mut origin) = (RECT::default(), POINT::default());
+        if GetWindowRect(hwnd, &mut corner).is_err() || !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return;
+        }
+        let (dx, dy) = (origin.x - corner.left, origin.y - corner.top);
+        let px = |v: f32| (v * scale).round() as i32;
+        let mut key = vec![client.right, client.bottom, dx, dy];
+        let polygons: Vec<(RECT, Vec<POINT>)> = parts
+            .iter()
+            .filter(|part| part.outline.len() >= 3 && part.width > 0.0 && part.height > 0.0)
+            .map(|part| {
+                let rect = RECT {
+                    left: px(part.left) + dx,
+                    top: px(part.top) + dy,
+                    right: px(part.left + part.width) + dx,
+                    bottom: px(part.top + part.height) + dy,
+                };
+                // A polygon's region leaves out its right and bottom edges' pixels: those sides
+                // go one further, so the border there isn't cut off.
+                let (mid_x, mid_y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+                // Just outside the drawn edge: the cut is whole pixels, so on the curve it would
+                // chop the edge's soft last pixel into steps; out here it only cuts what's clear.
+                let points = oryx_win::shape::grow(&part.outline, EDGE_ROOM)
+                    .iter()
+                    .map(|&(x, y)| {
+                        let (x, y) = (px(x) + dx, px(y) + dy);
+                        POINT { x: x + i32::from(x > mid_x), y: y + i32::from(y > mid_y) }
+                    })
+                    .collect();
+                (rect, points)
+            })
+            .collect();
+        for (rect, points) in &polygons {
+            key.extend([rect.left, rect.top, rect.right, rect.bottom]);
+            key.extend(points.iter().flat_map(|p| [p.x, p.y]));
+        }
+        let keep: Vec<Vec<POINT>> = keep
+            .iter()
+            .filter(|shape| shape.len() >= 3)
+            .map(|shape| shape.iter().map(|&(x, y)| POINT { x: px(x) + dx, y: px(y) + dy }).collect())
+            .collect();
+        for shape in &keep {
+            key.push(-1);
+            key.extend(shape.iter().flat_map(|p| [p.x, p.y]));
+        }
+        if CLIP.with(|c| *c.borrow() == key) {
+            return;
+        }
+        CLIP.with(|c| *c.borrow_mut() = key);
+        let all = CreateRectRgn(0, 0, corner.right - corner.left, corner.bottom - corner.top);
+        for (rect, points) in &polygons {
+            let outside = CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom);
+            let inside = CreatePolygonRgn(points, WINDING);
+            CombineRgn(Some(outside), Some(outside), Some(inside), RGN_DIFF);
+            CombineRgn(Some(all), Some(all), Some(outside), RGN_DIFF);
+            _ = DeleteObject(outside.into());
+            _ = DeleteObject(inside.into());
+        }
+        for shape in &keep {
+            let back = CreatePolygonRgn(shape, WINDING);
+            CombineRgn(Some(all), Some(all), Some(back), RGN_OR);
+            _ = DeleteObject(back.into());
+        }
+        // The window owns the region from here on.
+        SetWindowRgn(hwnd, Some(all), true);
+    }
 }
