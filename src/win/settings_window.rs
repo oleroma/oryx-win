@@ -1557,7 +1557,7 @@ impl SettingsWindow {
         );
         let shake = switch(
             "Shake to center",
-            "While dragging either handle, a quick shake left and right puts the launcher back in its place.",
+            "While dragging either handle, a quick shake left and right puts the launcher back in its place, and the drag goes on from there.",
             Config::shake_centers,
             "shakeCenters",
         );

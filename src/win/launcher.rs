@@ -506,16 +506,15 @@ impl Launcher {
             }
         }
         let mut left = spot.left;
-        if slides && !drag.centered {
+        if slides {
             let now = drag.began.elapsed().as_millis() as u64;
             if shakes && drag.shake.moved(spot.cursor_x, now) {
-                // Back in the middle, where it stays until the button is let go.
-                drag.centered = true;
-                left = spot.middle();
-            } else {
-                let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
-                left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
+                // Back in the middle, and the drag goes on sideways from there.
+                drag.from_x = spot.cursor_x;
+                drag.left = spot.middle();
             }
+            let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
+            left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
         }
         drag.last = pointer;
         drag.last_x = spot.cursor_x;
@@ -548,25 +547,21 @@ impl Launcher {
         moving.last = (spot.cursor_x, spot.cursor);
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
-        let (left, top) = if moving.home {
-            (spot.middle(), spot.home_top())
-        } else if config.shake_centers() && moving.shake.moved(spot.cursor_x, moving.began.elapsed().as_millis() as u64)
-        {
-            // Back in its place, where it stays until the button is let go.
-            moving.home = true;
-            (spot.middle(), spot.home_top())
-        } else {
-            (
-                oryx_win::drag::keep_in(
-                    moving.left + spot.cursor_x - moving.from.0,
-                    spot.width,
-                    spot.work_width,
-                    reveal::margin(),
-                ),
-                // No nearer the top or the bottom than the push zone.
-                reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone),
-            )
-        };
+        if config.shake_centers() && moving.shake.moved(spot.cursor_x, moving.began.elapsed().as_millis() as u64) {
+            // Back in its place, and the drag goes on from there.
+            moving.from = (spot.cursor_x, spot.cursor);
+            moving.left = spot.middle();
+            moving.top = spot.home_top();
+        }
+        let left = oryx_win::drag::keep_in(
+            moving.left + spot.cursor_x - moving.from.0,
+            spot.width,
+            spot.work_width,
+            reveal::margin(),
+        );
+        // No nearer the top or the bottom than the push zone.
+        let top =
+            reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone);
         // Where it is now is its place: nothing is lifted, and the answer has the room below it.
         self.lift = 0.0;
         let was = self.desired_height();
@@ -2989,7 +2984,6 @@ impl Render for Launcher {
                                         spot.cursor_x,
                                         Store::get(cx).config.shake_rules(),
                                     ),
-                                    centered: false,
                                     began: std::time::Instant::now(),
                                 };
                                 hold::start((this.lift * spot.scale).round() as i32);
@@ -3336,7 +3330,6 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                     top: spot.top,
                     last: (spot.cursor_x, spot.cursor),
                     shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
-                    home: false,
                     began: std::time::Instant::now(),
                     answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
@@ -3418,8 +3411,6 @@ struct Move {
     top: f32,
     last: (f32, f32),
     shake: oryx_win::drag::Shake,
-    /// Shaken back to its place, where it stays for the rest of the drag.
-    home: bool,
     began: std::time::Instant,
     /// The popup's length, while one shows and moving sets it (Settings → Look): it only gets
     /// shorter, as the bottom margin squeezes it.
@@ -3492,9 +3483,8 @@ struct Drag {
     /// Where the cursor and the window's left started sideways.
     from_x: f32,
     left: f32,
-    /// Watches for a shake, which puts the launcher back in the middle for the rest of the drag.
+    /// Watches for a shake, which puts the launcher back in the middle.
     shake: oryx_win::drag::Shake,
-    centered: bool,
     began: std::time::Instant,
 }
 
