@@ -360,6 +360,15 @@ pub struct Launcher {
     input_lag: f32,
     /// Whether the window is held still while the panel rises for a growing prompt.
     rising: bool,
+    /// Whether the window was opened tall, from the push zone's line near the screen's top to
+    /// the one near its bottom, and holds still around the launcher until it hides: it grows,
+    /// shrinks and moves up and down only drawn inside it.
+    tall: bool,
+    /// The part of the window its cut keeps, top and bottom in DIPs, and since when: it takes
+    /// in more at once, but lets go of room only a moment later, once the launcher is drawn
+    /// where it went.
+    clip_span: std::cell::Cell<((f32, f32), std::time::Instant)>,
+    clip_span_task: Option<Task<()>>,
     /// A rise for new lines of the prompt, waiting for the window to be held still.
     rise: Option<Rise>,
     /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
@@ -586,6 +595,9 @@ impl Launcher {
             input_raised: 0.0,
             input_lag: 0.0,
             rising: false,
+            tall: false,
+            clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
+            clip_span_task: None,
             rise: None,
             tab_at: Default::default(),
             lag_task: None,
@@ -649,7 +661,7 @@ impl Launcher {
     ///
     /// Sideways the launcher follows the mouse and stays where it's left.
     fn drag_answer(&mut self, mut drag: Drag, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let Some(spot) = self.spot() else { return };
         let config = &Store::get(cx).config;
         let zone = spot.work_height * config.push_zone() as f32 / 100.0;
         let slides = config.side_drag();
@@ -730,7 +742,7 @@ impl Launcher {
     /// where the mouse takes it on its display, and opens there from then on. A double click
     /// on the handle puts it back in its place. The answer's handle then works the same from wherever it is.
     fn move_launcher(&mut self, mut moving: Move, cx: &mut Context<Self>) {
-        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let Some(spot) = self.spot() else { return };
         if (spot.cursor - moving.last.1).abs() < 0.01 && (spot.cursor_x - moving.last.0).abs() < 0.01 {
             return;
         }
@@ -771,6 +783,7 @@ impl Launcher {
             if top < held - pixel && !self.framing {
                 self.frame_top = top;
                 self.held = None;
+                self.tall = false;
                 self.reframe(None, left, top, self.desired_height(), cx);
             } else {
                 self.frame_top = top.max(held);
@@ -816,8 +829,10 @@ impl Launcher {
                 return;
             }
             let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-            let busy = this.resizing.is_some() || (this.held.is_some() && !this.rising);
-            let spot = reveal::spot(this.hwnd()).filter(|_| this.visible() && !busy);
+            let busy = this.resizing.is_some()
+                || this.moving.is_some()
+                || (this.held.is_some() && !this.rising && !this.tall);
+            let spot = this.spot().filter(|_| this.visible() && !busy);
             // Growing, the panel rises inside the window held still: the deck stays where it is
             // with the new line under its shadow, then slides up just enough to show it, a row
             // at a time, up to the top margin. Beside a popup the input row grows the same way,
@@ -885,6 +900,52 @@ impl Launcher {
         });
     }
 
+    /// The part of the window its cut keeps: the launcher's own box in a window held around it,
+    /// else all of it. More room is taken at once; room let go of only a moment later, since the
+    /// cut takes effect before the frame drawn for it shows, which would cut that frame short.
+    fn clip_span(&mut self, cx: &mut Context<Self>) -> (f32, f32) {
+        const SETTLE: Duration = Duration::from_millis(150);
+        let span = match self.frame {
+            Some(_) => {
+                let top = self.root_y();
+                (top, top + self.desired_height())
+            }
+            None => (0.0, f32::MAX),
+        };
+        let (was, since) = self.clip_span.get();
+        if span == was {
+            return span;
+        }
+        if (span.0 <= was.0 && span.1 >= was.1) || since.elapsed() >= SETTLE {
+            self.clip_span.set((span, std::time::Instant::now()));
+            self.clip_span_task = None;
+            return span;
+        }
+        // Until it settles, both.
+        let both = (span.0.min(was.0), span.1.max(was.1));
+        self.clip_span.set((both, since));
+        if self.clip_span_task.is_none() {
+            self.clip_span_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SETTLE).await;
+                _ = this.update(cx, |this, cx| {
+                    this.clip_span_task = None;
+                    cx.notify();
+                });
+            }));
+        }
+        both
+    }
+
+    /// Where the window is on its display, with the launcher's top for the window's when the
+    /// window is tall: everything that moves the launcher goes by its own top.
+    fn spot(&self) -> Option<reveal::Spot> {
+        let mut spot = reveal::spot(self.hwnd())?;
+        if self.tall && self.held.is_some() {
+            spot.top = self.frame_top;
+        }
+        Some(spot)
+    }
+
     /// Where the launcher's top is now: inside the window while it's held still, else the
     /// window's.
     fn launcher_top(&self, spot: &reveal::Spot) -> f32 {
@@ -921,7 +982,7 @@ impl Launcher {
         }
         self.frame_top -= rise.up;
         self.input_raised += rise.up;
-        if let Some(spot) = reveal::spot(self.hwnd()) {
+        if let Some(spot) = self.spot() {
             let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
             self.max_height = reveal::max_height_for(self.frame_top - self.lift, spot.work_height, zone) + self.lift;
         }
@@ -1017,7 +1078,7 @@ impl Launcher {
             return;
         }
         let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-        if let Some(spot) = reveal::spot(self.hwnd()).filter(|_| self.visible()) {
+        if let Some(spot) = self.spot().filter(|_| self.visible()) {
             let top = self.launcher_top(&spot);
             self.cap_input_lines(top, &spot, line, cx);
         }
@@ -1027,7 +1088,7 @@ impl Launcher {
     /// cursor, the input row taking the room the popup gives up; the deck and the popup's
     /// bottom stay where they are.
     fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
-        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let Some(spot) = self.spot() else { return };
         let least = INPUT_HEIGHT;
         let most = (drag.room + drag.popup - ANSWER_MIN).max(least);
         let room = (drag.room + spot.cursor - drag.from).clamp(least, most);
@@ -1071,7 +1132,17 @@ impl Launcher {
     /// what it shows. Done a moment later, outside GPUI's update: moved from inside one,
     /// Windows' word of the new size reached GPUI while it was busy and was lost, so the panels
     /// kept their old size, clipped or short of the window, until something else drew them.
-    fn put(&self, left: f32, top: f32, cx: &App) {
+    fn put(&mut self, left: f32, top: f32, cx: &App) {
+        // In a tall window the launcher only moves inside it.
+        if self.tall && self.held.is_some() {
+            self.frame_top = top;
+            if let Some(spot) = self.spot()
+                && (left - spot.left).abs() > 0.5 / spot.scale
+            {
+                self.slide_to(left, cx);
+            }
+            return;
+        }
         let (hwnd, height) = (self.hwnd, self.desired_height());
         cx.foreground_executor().spawn(async move { reveal::set_spot(HWND(hwnd as _), left, top, height) }).detach();
     }
@@ -1087,7 +1158,7 @@ impl Launcher {
     /// Follows a drag of one of the panel's sides: the other side moves as much the other way,
     /// so the launcher widens or narrows about its middle.
     fn widen(&mut self, mut widen: Widen, cx: &mut Context<Self>) {
-        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let Some(spot) = self.spot() else { return };
         if (spot.cursor_x - widen.last).abs() < 0.01 {
             return;
         }
@@ -1117,8 +1188,12 @@ impl Launcher {
 
     /// Lets the window go back to the launcher's own size, where it was drawn.
     fn close_frame(&mut self, cx: &mut Context<Self>) {
+        // A tall window keeps holding still.
+        if self.tall {
+            return;
+        }
         if self.held.take().is_some()
-            && let Some(spot) = reveal::spot(self.hwnd())
+            && let Some(spot) = self.spot()
         {
             let height = self.desired_height();
             self.reframe(None, spot.left, self.frame_top, height, cx);
@@ -1186,7 +1261,7 @@ impl Launcher {
     /// Follows a drag of a corner: toward the panel's middle rounds every corner more, outward
     /// less, never so little the corner is hard to grab, nor more than half the screen.
     fn round_corners(&mut self, mut round: Round, cx: &mut Context<Self>) {
-        let Some(spot) = reveal::spot(self.hwnd()) else { return };
+        let Some(spot) = self.spot() else { return };
         if (spot.cursor_x - round.last.0).abs() < 0.01 && (spot.cursor - round.last.1).abs() < 0.01 {
             return;
         }
@@ -1213,7 +1288,7 @@ impl Launcher {
     /// Ends a drag of a side, keeping the width for the next time it opens.
     fn end_widen(&mut self, cx: &mut Context<Self>) {
         if self.widening.take().is_some()
-            && let Some(spot) = reveal::spot(self.hwnd())
+            && let Some(spot) = self.spot()
         {
             let width = (spot.width - reveal::margin() * 2.0).round().max(reveal::WIDTH_MIN) as u64;
             Store::update_config(cx, |config| {
@@ -1226,7 +1301,7 @@ impl Launcher {
     /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
     fn end_move(&mut self, cx: &mut Context<Self>) {
         if let Some(moving) = self.moving.take()
-            && let Some(spot) = reveal::spot(self.hwnd())
+            && let Some(spot) = self.spot()
         {
             // A length changed by the move is kept, as a drag of the bottom handle's is.
             let height = moving
@@ -1292,7 +1367,7 @@ impl Launcher {
             let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
             self.answer_size = height as f32;
             // Where it was dragged sideways is where it opens next.
-            let shift = reveal::spot(self.hwnd()).map(|spot| spot.left - spot.middle());
+            let shift = self.spot().map(|spot| spot.left - spot.middle());
             Store::update_config(cx, |config| {
                 config.set_number("answerHeight", height);
                 if let Some(shift) = shift.filter(|_| config.side_drag()) {
@@ -2980,8 +3055,28 @@ impl Launcher {
         self.max_height = shown.max_height;
         self.lift = 0.0;
         self.moving = None;
-        self.frame = None;
-        self.held = None;
+        match shown.frame {
+            // Shown from hidden: the window stands tall around the launcher until it hides.
+            Some((frame, top)) => {
+                self.frame = Some(frame);
+                self.held = Some(frame);
+                self.frame_top = top;
+                self.tall = true;
+                self.framing = false;
+            }
+            // Shown again while open: a tall window stays as it is, with the launcher where it is.
+            None if self.tall && self.held.is_some() => {
+                if let Some(spot) = self.spot() {
+                    let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+                    self.max_height = reveal::max_height_for(self.frame_top, spot.work_height, zone);
+                }
+            }
+            None => {
+                self.frame = None;
+                self.held = None;
+                self.tall = false;
+            }
+        }
         self.widening = None;
         self.input_raised = 0.0;
         self.input_lag = 0.0;
@@ -3700,7 +3795,8 @@ impl Render for Launcher {
                 });
             }
             let hwnd = self.hwnd;
-            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep) }).detach();
+            let span = self.clip_span(cx);
+            cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep, span) }).detach();
             // A bar along the middle of each curve, as the other handles have: lit while the
             // cursor is on that corner's grips, or a corner is being dragged.
             let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
@@ -4012,13 +4108,13 @@ impl Render for Launcher {
                                 // Back to its place too, if dragging lifted or moved it.
                                 let lift = std::mem::take(&mut this.lift);
                                 this.max_height -= lift;
-                                if let Some(spot) = reveal::spot(this.hwnd()) {
+                                if let Some(spot) = this.spot() {
                                     this.put(spot.middle(), spot.top + lift, cx);
                                 } else {
                                     this.fit(window);
                                 }
                                 cx.notify();
-                            } else if let Some(spot) = reveal::spot(this.hwnd()) {
+                            } else if let Some(spot) = this.spot() {
                                 let drag = Drag {
                                     from: spot.cursor,
                                     height: this.answer_height() - HANDLE_HEIGHT,
@@ -4459,7 +4555,7 @@ fn move_handle(
             MouseButton::Left,
             cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let Some(spot) = this.spot() else { return };
                 if event.click_count >= 2 {
                     this.moving = None;
                     this.lift = 0.0;
@@ -4506,7 +4602,7 @@ fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> 
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let Some(spot) = this.spot() else { return };
                 if event.click_count >= 2 {
                     this.widening = None;
                     Store::update_config(cx, |config| config.set_number("panelWidth", reveal::WIDTH as u64));
@@ -4620,7 +4716,7 @@ fn split_handle(
                     cx.notify();
                     return;
                 }
-                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let Some(spot) = this.spot() else { return };
                 this.split_drag = Some(SplitDrag { from: spot.cursor, room: this.input_row(), popup });
                 this.follow_drag(window, cx);
             }),
@@ -4687,7 +4783,7 @@ fn corner_handle(
                     cx.notify();
                     return;
                 }
-                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let Some(spot) = this.spot() else { return };
                 let radius = this.corner_radius(cx);
                 this.rounding = Some(Round {
                     from: (spot.cursor_x, spot.cursor),
