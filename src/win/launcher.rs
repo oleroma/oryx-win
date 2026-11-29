@@ -819,6 +819,31 @@ impl Launcher {
         cx.notify();
     }
 
+    /// How round each of the whole shape's corners is: the panel's, or the panel and the popup
+    /// under it as one.
+    fn shape_radii(&self, cx: &App) -> [f32; 4] {
+        let r = self.corner_radius(cx);
+        if self.outline.popup > 0.0 || !self.popup_open() { [r; 4] } else { [r, r, 0.0, 0.0] }
+    }
+
+    /// The window's room across for what's drawn in the panel between `from` and `to` DIPs
+    /// down it: its left and right, inside the shape's edge and border wherever a corner
+    /// curves in between the two. See `shape::between`.
+    fn inside_shape(&self, from: f32, to: f32, cx: &App) -> (f32, f32) {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        let smoothing = Store::get(cx).config.panel_smoothing();
+        let (start, segments) = oryx_win::shape::outline_corners(w, h, self.shape_radii(cx), smoothing);
+        let polygon = oryx_win::shape::points(start, &segments, 24);
+        let (left, right) = (0..=8).fold((0.0f32, w), |(left, right), i| {
+            match oryx_win::shape::span_at(&polygon, from + (to - from) * i as f32 / 8.0) {
+                Some((a, b)) => (left.max(a), right.min(b)),
+                None => (left, right),
+            }
+        });
+        (outline.left + left + 1.0, outline.left + right - 1.0)
+    }
+
     /// The sizes the prompt's row is worked out from.
     fn prompt_sizes(&self, cx: &App) -> oryx_win::prompt::Sizes {
         let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
@@ -3307,6 +3332,12 @@ impl Launcher {
         });
         self.tab_at.set(None);
         self.pin_spots.borrow_mut().clear();
+        // Where a corner curves in beside the pills, they and the fade at the row's end stop
+        // short of the curve; the chosen pill stands clear of it as it is.
+        let inside = {
+            let top = 1.0 + pad + PILL_GAP / 2.0;
+            self.inside_shape(top, top + rows.len() as f32 * look.cell_height() - PILL_GAP, cx)
+        };
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
@@ -3364,6 +3395,8 @@ impl Launcher {
                     (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
                 });
                 let shown = if chosen { 1.0 } else { near_tab };
+                let clear = chosen
+                    || (outline.left + centre.0 - half >= inside.0 && outline.left + centre.0 + half <= inside.1);
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
@@ -3372,7 +3405,7 @@ impl Launcher {
                     look.smoothing,
                     if chosen { gpui::transparent_black() } else { theme.secondary },
                 );
-                div()
+                let cell = div()
                     .id(("deck", index))
                     .opacity(shown)
                     .relative()
@@ -3418,7 +3451,12 @@ impl Launcher {
                                 }
                             }),
                         )
-                    })
+                    });
+                if clear {
+                    cell.into_any_element()
+                } else {
+                    super::shape::between(inside.0, inside.1, cell).into_any_element()
+                }
             }));
             line.child(cells)
         });
@@ -3443,9 +3481,16 @@ impl Launcher {
                         Some(tab_x) if angle < 180.0 => (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0),
                         _ => f32::MAX,
                     };
-                    let side =
-                        div().absolute().top_0().bottom_0().w(px((look.cell_height() * ROW_FADE).min(room))).bg(fade);
-                    if angle < 180.0 { side.left_0() } else { side.right_0() }
+                    // From where the shape's side is clear of its corners, so the fade's solid
+                    // end never shows past a curve.
+                    let (left, right) = (inside.0 - outline.left - 1.0, outline.left + outline.width - 1.0 - inside.1);
+                    let side = div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px((look.cell_height() * ROW_FADE).min(room - left).max(0.0)))
+                        .bg(fade);
+                    if angle < 180.0 { side.left(px(left)) } else { side.right(px(right)) }
                 }))
                 .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),

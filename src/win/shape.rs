@@ -255,6 +255,86 @@ pub fn fill(radii: [f32; 4], smoothing: f32, color: Hsla) -> gpui::AnyElement {
     })
 }
 
+/// `child`, drawn and clicked only between `left` and `right`, DIPs across the window. What's
+/// in a panel is kept inside its shape this way where the shape's side curves in: GPUI cuts
+/// what's in a box only to the box, and the window is cut a little outside the shape's
+/// smooth edge, so whatever went past the curve showed there as a dark fringe.
+pub fn between(left: f32, right: f32, child: impl IntoElement) -> Between {
+    Between { left, right, child: child.into_any_element() }
+}
+
+pub struct Between {
+    left: f32,
+    right: f32,
+    child: gpui::AnyElement,
+}
+
+impl Between {
+    fn mask(&self) -> gpui::ContentMask<Pixels> {
+        // As tall as anything: only the sides are cut.
+        let (top, bottom) = (px(-1.0e6), px(1.0e6));
+        gpui::ContentMask {
+            bounds: Bounds::from_corners(point(px(self.left), top), point(px(self.right.max(self.left)), bottom)),
+        }
+    }
+}
+
+impl IntoElement for Between {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for Between {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(Some(self.mask()), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(Some(self.mask()), |window| self.child.paint(window, cx));
+    }
+}
+
 /// A canvas filling its parent, painting with `paint`.
 fn over_parent(paint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static) -> gpui::AnyElement {
     div()
