@@ -328,8 +328,23 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Does what was asked, in order.
+/// Does what was asked, in order. Making a page view runs Windows' message loop while it
+/// waits, which can deliver the next ask's message: that one waits for the loop below instead
+/// of starting a second page view inside the first, whose state is still borrowed.
 fn work() {
+    thread_local! {
+        static WORKING: Cell<bool> = const { Cell::new(false) };
+    }
+    if WORKING.with(|w| w.replace(true)) {
+        return;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            WORKING.with(|w| w.set(false));
+        }
+    }
+    let _done = Done;
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
