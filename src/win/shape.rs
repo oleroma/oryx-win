@@ -7,15 +7,16 @@ use gpui::{
     App, Bounds, Div, ElementId, Hsla, PathBuilder, Pixels, SharedString, Stateful, Window, canvas, div, point, px,
     size,
 };
-use oryx_win::shape::{Segment, outline};
+use oryx_win::shape::{Segment, outline_corners};
 
-/// Fills the shape over `bounds`.
-pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, smoothing: f32, color: Hsla) {
+/// Fills the shape over `bounds`, with corners of `radii` (top left, top right, bottom right,
+/// bottom left).
+pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, radii: [f32; 4], smoothing: f32, color: Hsla) {
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     if width <= 0.0 || height <= 0.0 || color.a <= 0.0 {
         return;
     }
-    let (start, segments) = outline(width, height, radius, smoothing);
+    let (start, segments) = outline_corners(width, height, radii, smoothing);
     let at = |(x, y): (f32, f32)| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
     let mut path = PathBuilder::fill();
     path.move_to(at(start));
@@ -35,8 +36,9 @@ pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, smoothing
 /// How a button looks: its corners, its fill and the fill under the mouse, and its border.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
-    /// The corners' radius in DIPs; more than half the shorter side is as round as it gets.
-    pub radius: f32,
+    /// The corners' radii in DIPs, top left, top right, bottom right, bottom left; more than half
+    /// the shorter side is as round as it gets.
+    pub radii: [f32; 4],
     /// How the corners blend into the sides, 0 to 1 (Settings → Look).
     pub smoothing: f32,
     pub fill: Hsla,
@@ -47,7 +49,7 @@ pub struct Look {
 impl Look {
     /// A circle, or a pill, for these colours.
     pub fn round(smoothing: f32, fill: Hsla, hover: Hsla, border: Option<Hsla>) -> Self {
-        Self { radius: f32::MAX, smoothing, fill, hover, border }
+        Self { radii: [f32::MAX; 4], smoothing, fill, hover, border }
     }
 }
 
@@ -57,17 +59,18 @@ fn backdrop(look: Look, fill: Hsla) -> impl IntoElement {
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
             let Some(border) = look.border else {
-                paint(window, bounds, look.radius, look.smoothing, fill);
+                paint(window, bounds, look.radii, look.smoothing, fill);
                 return;
             };
-            paint(window, bounds, look.radius, look.smoothing, border);
+            paint(window, bounds, look.radii, look.smoothing, border);
             // The fill one pixel in, its corners as much smaller, so the border is even all round.
             let inset = px(1.0);
             let inner = Bounds::new(
                 point(bounds.origin.x + inset, bounds.origin.y + inset),
                 size(bounds.size.width - inset * 2.0, bounds.size.height - inset * 2.0),
             );
-            paint(window, inner, (look.radius - 1.0).max(0.0), look.smoothing, fill);
+            let radii = look.radii.map(|radius| (radius - 1.0).max(0.0));
+            paint(window, inner, radii, look.smoothing, fill);
         },
     )
     .size_full()

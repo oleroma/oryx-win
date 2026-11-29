@@ -294,7 +294,7 @@ impl Launcher {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(680.0 + reveal::MARGIN * 2.0), px(INPUT_HEIGHT)),
+                size(px(680.0 + reveal::margin() * 2.0), px(INPUT_HEIGHT)),
             ))),
             titlebar: None,
             focus: false,
@@ -514,7 +514,7 @@ impl Launcher {
                 left = spot.middle();
             } else {
                 let moved = oryx_win::drag::slide(spot.cursor_x - drag.from_x, SIDE_SLACK);
-                left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::MARGIN);
+                left = oryx_win::drag::keep_in(drag.left + moved, spot.width, spot.work_width, reveal::margin());
             }
         }
         drag.last = pointer;
@@ -561,7 +561,7 @@ impl Launcher {
                     moving.left + spot.cursor_x - moving.from.0,
                     spot.width,
                     spot.work_width,
-                    reveal::MARGIN,
+                    reveal::margin(),
                 ),
                 // No nearer the top or the bottom than the push zone.
                 reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone),
@@ -631,10 +631,10 @@ impl Launcher {
         }
         widen.last = spot.cursor_x;
         self.widening = Some(widen);
-        let most = (spot.work_width - reveal::MARGIN * 2.0).max(reveal::WIDTH_MIN);
+        let most = (spot.work_width - reveal::margin() * 2.0).max(reveal::WIDTH_MIN);
         let panel = (widen.width + 2.0 * widen.side * (spot.cursor_x - widen.from)).clamp(reveal::WIDTH_MIN, most);
-        let width = panel + reveal::MARGIN * 2.0;
-        let left = oryx_win::drag::keep_in(widen.middle - width / 2.0, width, spot.work_width, reveal::MARGIN);
+        let width = panel + reveal::margin() * 2.0;
+        let left = oryx_win::drag::keep_in(widen.middle - width / 2.0, width, spot.work_width, reveal::margin());
         reveal::set_left_and_width(self.hwnd(), left, width);
         cx.notify();
     }
@@ -644,7 +644,7 @@ impl Launcher {
         if self.widening.take().is_some()
             && let Some(spot) = reveal::spot(self.hwnd())
         {
-            let width = (spot.width - reveal::MARGIN * 2.0).round().max(reveal::WIDTH_MIN) as u64;
+            let width = (spot.width - reveal::margin() * 2.0).round().max(reveal::WIDTH_MIN) as u64;
             Store::update_config(cx, |config| {
                 config.set_number("panelWidth", width);
                 config.set_side_shift(spot.left - spot.middle());
@@ -802,37 +802,42 @@ impl Launcher {
         Some(
             div()
                 .absolute()
-                .right(px((reveal::MARGIN - OPEN_BUTTON) / 2.0))
+                .right(px((reveal::margin() - OPEN_BUTTON) / 2.0))
                 .top(px(reveal::MARGIN_TOP + self.deck_height() + (INPUT_HEIGHT - OPEN_BUTTON) / 2.0))
                 .child(button)
                 .into_any_element(),
         )
     }
 
-    /// The round Esc button outside the input row's start, when the launcher stays open until
-    /// Esc: a click does what Esc does, closing the popup first, then the launcher.
+    /// The esc button, when the launcher stays open until Esc: a half pill as tall as the input
+    /// row, detached from the panel's side by a small gap, its outer corners round and its inner
+    /// side straight. A click does what Esc does, closing the popup first, then the launcher.
     fn esc_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let config = &Store::get(cx).config;
         if config.stay_open() != "always" {
             return None;
         }
+        let stick = config.esc_stick_out().min(reveal::margin() - reveal::STICK_GAP);
+        let height = INPUT_HEIGHT + self.input_extra;
+        let round = height / 2.0;
         let theme = cx.theme();
-        let look = super::shape::Look::round(
-            config.corner_smoothing(),
-            theme.background,
-            theme.secondary_hover,
-            Some(theme.border),
-        );
-        let button = super::shape::button("esc-button", OPEN_BUTTON, OPEN_BUTTON, look)
+        let look = super::shape::Look {
+            radii: [round, 0.0, 0.0, round],
+            smoothing: config.corner_smoothing(),
+            fill: theme.background,
+            hover: theme.secondary_hover,
+            border: Some(theme.border),
+        };
+        let button = super::shape::button("esc-button", stick, height, look)
             .cursor_pointer()
-            .child(div().text_size(px(9.0)).text_color(theme.muted_foreground).child("esc"))
+            .child(div().text_xs().text_color(theme.muted_foreground).child("esc"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
         Some(
             div()
                 .absolute()
-                .left(px((reveal::MARGIN - OPEN_BUTTON) / 2.0))
-                .top(px(reveal::MARGIN_TOP + self.deck_height() + (INPUT_HEIGHT - OPEN_BUTTON) / 2.0))
+                .left(px(reveal::margin() - reveal::STICK_GAP - stick))
+                .top(px(reveal::MARGIN_TOP + self.deck_height()))
                 .child(button)
                 .into_any_element(),
         )
@@ -2789,7 +2794,7 @@ impl Render for Launcher {
             .flex_col()
             .pt(px(reveal::MARGIN_TOP))
             .pb(px(reveal::MARGIN_BOTTOM))
-            .px(px(reveal::MARGIN))
+            .px(px(reveal::margin()))
             .text_color(theme.foreground)
             .child(panel_with_glow(
                 div()
@@ -3232,8 +3237,8 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
         .group("move-handle")
         .absolute()
         .top_0()
-        .left(px(reveal::MARGIN))
-        .right(px(reveal::MARGIN))
+        .left(px(reveal::margin()))
+        .right(px(reveal::margin()))
         .h(px(reveal::MARGIN_TOP))
         .flex()
         .justify_center()
@@ -3298,12 +3303,12 @@ fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui
                 if event.click_count >= 2 {
                     this.widening = None;
                     Store::update_config(cx, |config| config.set_number("panelWidth", reveal::WIDTH as u64));
-                    let width = reveal::WIDTH + reveal::MARGIN * 2.0;
+                    let width = reveal::WIDTH + reveal::margin() * 2.0;
                     let left = oryx_win::drag::keep_in(
                         spot.left + spot.width / 2.0 - width / 2.0,
                         width,
                         spot.work_width,
-                        reveal::MARGIN,
+                        reveal::margin(),
                     );
                     reveal::set_left_and_width(this.hwnd(), left, width);
                     cx.notify();
@@ -3312,7 +3317,7 @@ fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui
                 this.widening = Some(Widen {
                     from: spot.cursor_x,
                     last: spot.cursor_x,
-                    width: spot.width - reveal::MARGIN * 2.0,
+                    width: spot.width - reveal::margin() * 2.0,
                     middle: spot.left + spot.width / 2.0,
                     side,
                 });
@@ -3320,9 +3325,9 @@ fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui
             }),
         );
     let strip = if side < 0.0 {
-        strip.left(px(reveal::MARGIN - SIDE_GRIP / 2.0))
+        strip.left(px(reveal::margin() - SIDE_GRIP / 2.0))
     } else {
-        strip.right(px(reveal::MARGIN - SIDE_GRIP / 2.0))
+        strip.right(px(reveal::margin() - SIDE_GRIP / 2.0))
     };
     strip.into_any_element()
 }

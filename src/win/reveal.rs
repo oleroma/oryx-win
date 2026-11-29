@@ -29,7 +29,22 @@ pub const WIDTH: f32 = 680.0;
 pub const WIDTH_MIN: f32 = 420.0;
 /// See-through room around the panel, in DIPs, where its glow spreads: at the sides, above and
 /// below. The window is that much bigger than the panel.
-pub const MARGIN: f32 = 32.0;
+const MARGIN: f32 = 32.0;
+/// The see-through room at the sides now: wider when a button sticks out from the panel.
+static SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MARGIN.to_bits());
+/// Room between the panel and a button that sticks out from it, in DIPs.
+pub const STICK_GAP: f32 = 6.0;
+
+/// The see-through room at each side of the panel, in DIPs.
+pub fn margin() -> f32 {
+    f32::from_bits(SIDE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Makes room at the sides for a button sticking out `stick` DIPs from the panel, or none.
+pub fn set_stick_out(stick: Option<f32>) {
+    let side = stick.map_or(MARGIN, |stick| MARGIN.max(STICK_GAP + stick + 8.0));
+    SIDE.store(side.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 pub const MARGIN_TOP: f32 = 24.0;
 pub const MARGIN_BOTTOM: f32 = 32.0;
 const TOP: f32 = 0.25;
@@ -403,7 +418,7 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     };
     let work_w = (work.right - work.left) as f32;
     let work_h = (work.bottom - work.top) as f32;
-    let w = ((at.width.max(WIDTH_MIN) + MARGIN * 2.0) * scale).round().min(work_w) as i32;
+    let w = ((at.width.max(WIDTH_MIN) + margin() * 2.0) * scale).round().min(work_w) as i32;
     // Its place, or as far down or up from it as it was dragged, as far as this display has
     // room for the panel.
     let home = work_h / scale * TOP - MARGIN_TOP;
@@ -413,7 +428,7 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     let h = (height.min(max_height) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
-    let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, MARGIN);
+    let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, margin());
     let x = work.left + (left * scale).round() as i32;
     let y = work.top + (top * scale).round() as i32;
     unsafe {

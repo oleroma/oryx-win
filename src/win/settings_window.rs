@@ -1517,6 +1517,14 @@ impl SettingsWindow {
             |config| (config.corner_smoothing() * 100.0).round() as u64,
             "cornerSmoothing",
         );
+        let esc_stick = number_choice(
+            "Esc button sticks out",
+            "Staying open until Esc, the esc button sits beside the input row as a half pill; this is how far it reaches \
+             out from the launcher's side.",
+            &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
+            |config| config.esc_stick_out() as u64,
+            "escStickOut",
+        );
         let wrap = switch(
             "Wrap long prompts",
             "A prompt longer than the input wraps onto more lines at the launcher's width, up to 8, instead of running \
@@ -1573,7 +1581,7 @@ impl SettingsWindow {
             "shakeTime",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay, wrap, wheel, smoothing]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_stick, wrap, wheel, smoothing]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()

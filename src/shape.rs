@@ -25,21 +25,32 @@ pub enum Segment {
 /// `smoothing` (0 to 1), clockwise from the top side. Starts at the first point, ends back
 /// there.
 pub fn outline(width: f32, height: f32, radius: f32, smoothing: f32) -> (Point, Vec<Segment>) {
+    outline_corners(width, height, [radius; 4], smoothing)
+}
+
+/// The same with a radius of its own for each corner, in CSS's order: top left, top right,
+/// bottom right, bottom left. Rounding only one side's corners to half the height makes a
+/// half pill.
+pub fn outline_corners(width: f32, height: f32, radii: [f32; 4], smoothing: f32) -> (Point, Vec<Segment>) {
     let (width, height) = (width.max(0.0), height.max(0.0));
     let budget = width.min(height) / 2.0;
-    let radius = radius.clamp(0.0, budget);
-    let corner = Corner::new(radius, smoothing.clamp(0.0, 1.0), budget);
-    // Each corner: where it is, the way along the side into it, and the way out along the next.
+    let smoothing = smoothing.clamp(0.0, 1.0);
+    let corner = |radius: f32| Corner::new(radius.clamp(0.0, budget), smoothing, budget);
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    // Each corner, clockwise from the top right: its shape, where it is, the way along the
+    // side into it, and the way out along the next.
     let corners = [
-        ((width, 0.0), (1.0, 0.0), (0.0, 1.0)),
-        ((width, height), (0.0, 1.0), (-1.0, 0.0)),
-        ((0.0, height), (-1.0, 0.0), (0.0, -1.0)),
-        ((0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
+        (corner(top_right), (width, 0.0), (1.0, 0.0), (0.0, 1.0)),
+        (corner(bottom_right), (width, height), (0.0, 1.0), (-1.0, 0.0)),
+        (corner(bottom_left), (0.0, height), (-1.0, 0.0), (0.0, -1.0)),
+        (corner(top_left), (0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
     ];
-    let start_of = |(at, into, _): (Point, Point, Point)| (at.0 - into.0 * corner.reach, at.1 - into.1 * corner.reach);
+    let start_of = |(corner, at, into, _): (Corner, Point, Point, Point)| {
+        (at.0 - into.0 * corner.reach, at.1 - into.1 * corner.reach)
+    };
     let start = start_of(corners[0]);
     let mut segments = Vec::with_capacity(16);
-    for (i, &(_, into, out)) in corners.iter().enumerate() {
+    for (i, &(corner, _, into, out)) in corners.iter().enumerate() {
         let from = start_of(corners[i]);
         if i > 0 {
             segments.push(Segment::Line(from));
@@ -202,6 +213,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rounds_only_the_corners_asked_for() {
+        // A half pill: left corners half the height, right ones square.
+        let (start, segments) = outline_corners(70.0, 56.0, [28.0, 0.0, 0.0, 28.0], 0.6);
+        let points = trace(start, &segments);
+        assert!(points.contains(&(70.0, 0.0)) && points.contains(&(70.0, 56.0)), "square right corners");
+        for (x, y) in points.iter().copied().filter(|&(x, _)| x < 28.0) {
+            let off = ((x - 28.0).powi(2) + (y - 28.0).powi(2)).sqrt();
+            assert!((off - 28.0).abs() < 0.05, "{x},{y} off the round left end");
+        }
+        assert_eq!(end(segments.last().unwrap()), start);
     }
 
     #[test]

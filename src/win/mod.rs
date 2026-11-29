@@ -179,6 +179,7 @@ pub fn run() {
                             let by = if matches!(event, ShellEvent::Toggle(_)) { "hotkey" } else { "tray or start" };
                             let (height, at) = cx.update(|cx| {
                                 let config = &Store::get(cx).config;
+                                reveal::set_stick_out((config.stay_open() == "always").then(|| config.esc_stick_out()));
                                 let at = reveal::Place {
                                     on: reveal::Screen::named(config.show_on()),
                                     shift: config.side_shift(),

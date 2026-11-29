@@ -129,6 +129,11 @@ impl Config {
         self.root.get("wrapPrompts").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// How far the esc button sticks out from the panel's side, in DIPs: 44 unless set.
+    pub fn esc_stick_out(&self) -> f32 {
+        self.root.get("escStickOut").and_then(Value::as_u64).map_or(44, |stick| stick.clamp(20, 160)) as f32
+    }
+
     /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
     pub fn panel_width(&self) -> f32 {
         self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32
