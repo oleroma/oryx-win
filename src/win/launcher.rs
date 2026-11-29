@@ -1021,43 +1021,16 @@ impl Launcher {
         }
     }
 
-    /// The frame the chosen item's tab makes with the input and the popup under it, in the
-    /// shape's DIPs: the shape below the deck, with the tab rising out of it to the chosen
-    /// pill. Without a chosen item, just the part below the deck.
-    fn tab_frame(&self, radii: [f32; 4], smoothing: f32) -> Vec<(f32, f32)> {
-        self.tab_frame_to(radii, smoothing, None)
-    }
-
-    /// The tab's frame down to `bottom` in the shape's DIPs only, given one: the tab and the
-    /// input row under it.
-    fn tab_frame_to(&self, radii: [f32; 4], smoothing: f32, bottom: Option<f32>) -> Vec<(f32, f32)> {
+    /// The panel's shape from `from` down, in the shape's DIPs: what's under the input, the
+    /// results or the popup's top, in the frame's colour.
+    fn below_input(&self, radii: [f32; 4], smoothing: f32, from: f32) -> Vec<(f32, f32)> {
         let outline = self.outline;
         let (w, h) = (outline.width, outline.height());
-        if w <= 0.0 || h <= 0.0 {
+        if w <= 0.0 || h <= from + 0.5 {
             return Vec::new();
         }
         let (start, segments) = oryx_win::shape::outline_corners(w, h, radii, smoothing);
-        let shape = oryx_win::shape::points(start, &segments, 32);
-        let body_top = 1.0 + self.deck_height();
-        let bottom = bottom.map_or(h, |b| b.min(h).max(body_top.min(h)));
-        if body_top <= 1.5 {
-            return if bottom < h { oryx_win::shape::band(&shape, 0.0, bottom) } else { shape };
-        }
-        let body = oryx_win::shape::band(&shape, body_top, bottom);
-        match self.tab_at.get() {
-            Some((left, right, top)) => {
-                // Round as the input's frame set in from it, so the two are concentric; a tab
-                // with no room for its bends at a side runs straight down that side, as the
-                // input's frame does.
-                let round = self.deck_look.pill_round();
-                let inner = (round - INPUT_WELL_INSET).max(2.0);
-                let left = if left < inner * 2.0 { 0.0 } else { left };
-                let right = if w - right < inner * 2.0 { w } else { right };
-                let fillet = (inner - INPUT_WELL_INSET).max(0.0);
-                oryx_win::shape::with_tab(&body, body_top, (left, right, top), round, fillet)
-            }
-            None => body,
-        }
+        oryx_win::shape::band(&oryx_win::shape::points(start, &segments, 32), from.max(0.0), h)
     }
 
     /// How far the panel's top may still rise from the launcher's `top` for a growing prompt:
@@ -3723,24 +3696,23 @@ impl Render for Launcher {
                     .into_any_element()
             }
         };
-        // The chosen item's tab and the input and popup under it, as one frame: drawn over the
-        // deck's darker strip.
-        let frame = self.tab_frame(shape_radii, smoothing);
         let strip = deck_strip(cx);
-        // The chosen tab and the input under it: one frame set in from the panel's, every
-        // corner alike, lit from within along its whole edge.
+        // The chosen tab and the input under it: one frame set in from the panel's edges, every
+        // corner alike, lit from within along its whole edge; under it, the panel in the
+        // frame's colour for the results.
+        let body_top = 1.0 + self.deck_height();
+        let input_bottom = body_top + if split_room { self.input_row() } else { self.input_row() - lag };
         let well = {
-            let row = if split_room { self.input_row() } else { self.input_row() - lag };
-            let body_top = 1.0 + self.deck_height();
             let radius = (self.deck_look.pill_round() - INPUT_WELL_INSET).max(2.0);
             oryx_win::shape::inset_tab_frame(
                 outline.width,
-                (body_top + INPUT_WELL_INSET, body_top + row - INPUT_WELL_INSET),
+                (body_top + INPUT_WELL_INSET, input_bottom - INPUT_WELL_INSET),
                 self.tab_at.get(),
                 radius,
                 INPUT_WELL_INSET,
             )
         };
+        let below = self.below_input(shape_radii, smoothing, input_bottom);
         // The chosen tab and the input under it are one frame, lit from within along its whole
         // edge; the popup and the tab's outside get none.
         let frame_glow = {
@@ -4111,16 +4083,16 @@ impl Render for Launcher {
                     .p(px(1.0))
                     .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
                     .child(halos)
-                    // The chosen item's tab with the input under it: one frame, the popup's
-                    // colour, standing out of the deck's strip.
-                    // It runs on into the popup, so no edge is drawn where the two meet.
-                    .child(super::shape::polygon_part(frame.clone(), theme.background, theme.border))
-                    // The tab and the input's own frame, set in, the deck's shadow falling into
-                    // it from its top: deeper while a new line slides out from under the deck or
-                    // the prompt scrolls under it.
+                    // Under the input, the results in the frame's colour.
+                    .child(super::shape::polygon_part(below, theme.background, theme.border))
+                    // The chosen item's tab with the input under it: one frame, set in from the
+                    // panel's edges, standing out of the deck's strip, the deck's shadow falling
+                    // into it from its top: deeper while a new line slides out from under the
+                    // deck or the prompt scrolls under it.
+                    .child(super::shape::polygon_part(well.clone(), theme.background, theme.border))
                     .child(super::shape::polygon_well(
                         well.clone(),
-                        gpui::black().opacity(0.14),
+                        gpui::transparent_black(),
                         Some((if lag > 0.0 || self.input_capped { 1.0 } else { 0.4 }, input_shade)),
                     ))
                     // The deck sits above the input; results and the answer come right under it.
@@ -4129,8 +4101,8 @@ impl Render for Launcher {
                     .when(self.tab_at.get().is_some(), |this| {
                         let config = &Store::get(cx).config;
                         this.child(super::shape::outer_shadow(
-                            frame.clone(),
-                            1.0 + self.deck_height(),
+                            well.clone(),
+                            body_top + INPUT_WELL_INSET,
                             config.edge_shadow().max(0.2),
                             config.edge_shadow_depth().min(TAB_SHADOW_MAX),
                         ))
