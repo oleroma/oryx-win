@@ -3550,16 +3550,31 @@ impl Render for Launcher {
         // Along the panel and the popup under it both, so either side widens the whole shape.
         let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
         let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
-        // Grips all along each corner's curve, so the whole of it can be grabbed; a square
-        // corner has one on its point.
+        // Each round corner is dragged by the bar drawn along its curve, and only there; a square
+        // corner has a grip on its point.
         let corners = {
             let (w, h) = (outline.width, outline.height());
             let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
             let polygon = oryx_win::shape::points(start, &segments, 24);
-            let mut along = oryx_win::shape::along_corners(&polygon, w, h, CORNER_GRIP * 0.6);
-            for (corner, point) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
-                if !along.iter().any(|(_, c)| *c == corner) {
-                    along.push((point, corner));
+            let bars = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
+            let mut along: Vec<((f32, f32), usize)> = Vec::new();
+            for (corner, bar) in bars.iter().enumerate() {
+                if bar.len() < 2 {
+                    let point = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)][corner];
+                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                    along.push((
+                        (point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0),
+                        corner,
+                    ));
+                    continue;
+                }
+                for &point in bar {
+                    let far = along.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
+                        ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
+                    });
+                    if far || Some(&point) == bar.last() {
+                        along.push((point, corner));
+                    }
                 }
             }
             // The window is cut to the panels' shape, so what's in them ends at the curve; the
@@ -3589,7 +3604,7 @@ impl Render for Launcher {
             // cursor is on that corner's grips, or a corner is being dragged.
             let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
             let shift = top - self.root_y();
-            let marks = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+            let marks = bars
                 .into_iter()
                 .enumerate()
                 .filter(|(_, mark)| mark.len() >= 2)
@@ -3601,8 +3616,6 @@ impl Render for Launcher {
             std::iter::once(super::shape::lines(marks, CORNER_MARK_WIDTH))
                 .chain(along.into_iter().enumerate().map(|(n, (at, corner))| {
                     let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
-                    // The cut ends at the curve, so the grip sits mostly inside it.
-                    let at = (at.0 + inward.0 * CORNER_GRIP / 4.0, at.1 + inward.1 * CORNER_GRIP / 4.0);
                     corner_handle(inward, (at.0 + left, at.1 + shift), (n, corner), cx)
                 }))
                 .collect::<Vec<_>>()
@@ -4535,11 +4548,8 @@ fn corner_handle(
     cx: &mut Context<Launcher>,
 ) -> gpui::AnyElement {
     let id = ("corner-grip", n);
-    let cursor = if inward.0 * inward.1 > 0.0 {
-        gpui::CursorStyle::ResizeUpLeftDownRight
-    } else {
-        gpui::CursorStyle::ResizeUpRightDownLeft
-    };
+    // A hand, as on the other drawn handles: the bar shows what's dragged.
+    let cursor = gpui::CursorStyle::OpenHand;
     let grip = div()
         .id(id)
         .absolute()
@@ -4578,8 +4588,8 @@ fn corner_handle(
     grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
 }
 
-/// How big the grips along each corner are, in DIPs, mostly inside the panel's curve.
-const CORNER_GRIP: f32 = 18.0;
+/// How big the grips along each corner's drawn bar are, in DIPs.
+const CORNER_GRIP: f32 = 14.0;
 /// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
 /// in DIPs, as thick as the other handles' bars.
 const CORNER_MARK_INSET: f32 = 5.0;
