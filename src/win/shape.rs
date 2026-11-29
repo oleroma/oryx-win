@@ -5,7 +5,6 @@
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Div, ElementId, Hsla, PathBuilder, Pixels, SharedString, Stateful, Window, canvas, div, point, px,
-    size,
 };
 use oryx_win::shape::{Point, Segment, band, outline_corners, points};
 
@@ -209,9 +208,6 @@ pub fn fill(radii: [f32; 4], smoothing: f32, color: Hsla) -> gpui::AnyElement {
 /// How a button looks: its corners, its fill and the fill under the mouse, and its border.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
-    /// The corners' radii in DIPs, top left, top right, bottom right, bottom left; more than half
-    /// the shorter side is as round as it gets.
-    pub radii: [f32; 4],
     /// How the corners blend into the sides, 0 to 1 (Settings → Look).
     pub smoothing: f32,
     pub fill: Hsla,
@@ -219,33 +215,26 @@ pub struct Look {
     pub border: Option<Hsla>,
 }
 
-/// The shape painted to fill its parent, with its border.
-fn backdrop(look: Look, fill: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
-            let Some(border) = look.border else {
-                paint(window, bounds, look.radii, look.smoothing, fill);
-                return;
-            };
-            paint(window, bounds, look.radii, look.smoothing, border);
-            // The fill one pixel in, its corners as much smaller, so the border is even all round.
-            let inset = px(1.0);
-            let inner = Bounds::new(
-                point(bounds.origin.x + inset, bounds.origin.y + inset),
-                size(bounds.size.width - inset * 2.0, bounds.size.height - inset * 2.0),
-            );
-            let radii = look.radii.map(|radius| (radius - 1.0).max(0.0));
-            paint(window, inner, radii, look.smoothing, fill);
-        },
-    )
-    .size_full()
-}
-
-/// A button `width` by `height` DIPs, its content in the middle. The caller adds the content
-/// and what a click does.
-pub fn button(id: &'static str, width: f32, height: f32, look: Look) -> Stateful<Div> {
+/// A button `width` by `height` DIPs shaped as `polygon` (in its own DIPs from its top left),
+/// its content in the middle: filled, with its border, `hover` under the mouse.
+pub fn polygon_button(id: &'static str, width: f32, height: f32, polygon: Vec<Point>, look: Look) -> Stateful<Div> {
     let group = SharedString::from(format!("shape-{id}"));
+    let backdrop = move |polygon: Vec<Point>, fill: Hsla| {
+        canvas(
+            |_, _, _| {},
+            move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                if let Some(path) = polygon_path(bounds, &polygon, None) {
+                    window.paint_path(path, fill);
+                }
+                if let Some(border) = look.border
+                    && let Some(path) = polygon_path(bounds, &polygon, Some(1.0))
+                {
+                    window.paint_path(path, border);
+                }
+            },
+        )
+        .size_full()
+    };
     div()
         .id(ElementId::Name(id.into()))
         .group(group.clone())
@@ -256,7 +245,7 @@ pub fn button(id: &'static str, width: f32, height: f32, look: Look) -> Stateful
         .flex()
         .items_center()
         .justify_center()
-        .child(div().absolute().top_0().left_0().size_full().child(backdrop(look, look.fill)))
+        .child(div().absolute().top_0().left_0().size_full().child(backdrop(polygon.clone(), look.fill)))
         .child(
             div()
                 .absolute()
@@ -265,6 +254,6 @@ pub fn button(id: &'static str, width: f32, height: f32, look: Look) -> Stateful
                 .size_full()
                 .opacity(0.0)
                 .group_hover(group, |style| style.opacity(1.0))
-                .child(backdrop(look, look.hover)),
+                .child(backdrop(polygon, look.hover)),
         )
 }

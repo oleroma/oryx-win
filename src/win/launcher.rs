@@ -68,6 +68,10 @@ const DECK_LABEL_WIDTH: f32 = 68.0;
 const DECK_LABEL_HEIGHT: f32 = 18.0;
 const DECK_PADDING: f32 = 6.0;
 
+/// A side button's left and top in the launcher, its width and height, and its outline from
+/// its own top left, in DIPs.
+type SidePiece = (f32, f32, f32, f32, Vec<(f32, f32)>);
+
 /// The panel and the popup under it are parts of one shape, cut across by the gap between
 /// them (the pill split): its corners round the whole of it, so they can grow until it's a
 /// pill standing up. In DIPs, as last laid out.
@@ -100,6 +104,17 @@ impl Outline {
 
     fn popup_cut(self) -> super::shape::Cut {
         super::shape::Cut { top: self.panel + self.gap, height: self.height() }
+    }
+
+    /// Where the top left corner's curve meets the straight top, from the panel's left: the
+    /// middle of the top on a pill.
+    fn attach(self) -> f32 {
+        let (start, segments) = oryx_win::shape::outline(self.width, self.height(), self.round(), self.smoothing);
+        oryx_win::shape::points(start, &segments, 8)
+            .into_iter()
+            .filter(|&(_, y)| y < 0.01)
+            .map(|(x, _)| x)
+            .fold(self.width / 2.0, f32::min)
     }
 
     /// How far inside the whole shape a point of the panel is, negative outside.
@@ -1054,6 +1069,61 @@ impl Launcher {
         reveal::MARGIN_TOP + 1.0 + self.deck_height() + self.input_extra
     }
 
+    /// Where a side button goes and its shape: esc and open are the two ends of one pill as
+    /// tall as the input's first line and wider than the panel, with the panel's shape, grown
+    /// by the gap, cut out of it. Each end keeps the pill's round outer end, and its inner side
+    /// follows the panel's curve at the gap. Its left and top in the launcher, its size, and
+    /// its outline from its own top left, in DIPs; None where the panel leaves nothing of it.
+    fn side_piece(&self, right: bool, stick: f32, round: f32, smoothing: f32) -> Option<SidePiece> {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let gap = reveal::button_gap();
+        let top = self.side_button_top() - reveal::MARGIN_TOP;
+        let tall = INPUT_HEIGHT;
+        let reach = gap + stick;
+        let (start, segments) = oryx_win::shape::outline(w + reach * 2.0, tall, round, smoothing);
+        let pill: Vec<(f32, f32)> =
+            oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x - reach, y + top)).collect();
+        let r = outline.round();
+        let (start, segments) =
+            oryx_win::shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline.smoothing);
+        let grown: Vec<(f32, f32)> =
+            oryx_win::shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
+        let (mut outer, mut inner) = (Vec::new(), Vec::new());
+        let steps = tall.ceil() as usize;
+        for step in 0..=steps {
+            let y = top + tall * step as f32 / steps as f32;
+            let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
+            let cut = oryx_win::shape::span_at(&grown, y);
+            let (from, to) = if right {
+                (cut.map_or(pill_left, |(_, x)| x), pill_right)
+            } else {
+                (pill_left, cut.map_or(pill_right, |(x, _)| x))
+            };
+            if to - from > 0.5 {
+                if right {
+                    inner.push((from, y));
+                    outer.push((to, y));
+                } else {
+                    outer.push((from, y));
+                    inner.push((to, y));
+                }
+            }
+        }
+        if outer.len() < 2 {
+            return None;
+        }
+        let mut polygon = outer;
+        polygon.extend(inner.into_iter().rev());
+        let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
+        Some((reveal::margin() + left, reveal::MARGIN_TOP + top, right_edge - left, tall, polygon))
+    }
+
     /// The button outside the input row's end, while a page or an answer shows: the esc button
     /// mirrored, a half pill round on the right. It opens the page in the browser, as Return
     /// does, or the answer in the answer window.
@@ -1064,22 +1134,21 @@ impl Launcher {
             return None;
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let height = INPUT_HEIGHT;
-        let round = (height / 2.0).min(config.side_button_radius());
+        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
-            radii: [0.0, round, round, 0.0],
             smoothing: config.corner_smoothing(),
             fill: theme.background,
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
+        let (left, top, width, height, polygon) = self.side_piece(true, stick, round, look.smoothing)?;
         let (icon, tip) = if page {
             (IconName::ExternalLink, "Open in the browser")
         } else {
             (IconName::Maximize, "Open in the answer window")
         };
-        let button = super::shape::button("open-button", stick, height, look)
+        let button = super::shape::polygon_button("open-button", width, height, polygon, look)
             .cursor_pointer()
             .child(Icon::new(icon).small().text_color(theme.muted_foreground))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
@@ -1091,14 +1160,7 @@ impl Launcher {
                     this.open_answers(window, cx);
                 }
             }));
-        Some(
-            div()
-                .absolute()
-                .right(px(reveal::margin() - reveal::button_gap() - stick))
-                .top(px(self.side_button_top()))
-                .child(button)
-                .into_any_element(),
-        )
+        Some(div().absolute().left(px(left)).top(px(top)).child(button).into_any_element())
     }
 
     /// The esc button, when the launcher stays open until Esc: a half pill as tall as the input
@@ -1110,29 +1172,21 @@ impl Launcher {
             return None;
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let height = INPUT_HEIGHT;
-        let round = (height / 2.0).min(config.side_button_radius());
+        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
-            radii: [round, 0.0, 0.0, round],
             smoothing: config.corner_smoothing(),
             fill: theme.background,
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
-        let button = super::shape::button("esc-button", stick, height, look)
+        let (left, top, width, height, polygon) = self.side_piece(false, stick, round, look.smoothing)?;
+        let button = super::shape::polygon_button("esc-button", width, height, polygon, look)
             .cursor_pointer()
             .child(div().text_xs().text_color(theme.muted_foreground).child("esc"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
-        Some(
-            div()
-                .absolute()
-                .left(px(reveal::margin() - reveal::button_gap() - stick))
-                .top(px(self.side_button_top()))
-                .child(button)
-                .into_any_element(),
-        )
+        Some(div().absolute().left(px(left)).top(px(top)).child(button).into_any_element())
     }
 
     /// One to three dots, stepping every 400 ms while the answer is on its way.
@@ -1417,9 +1471,11 @@ impl Launcher {
             self.deck_scrolls.iter().for_each(|scroll| scroll.scroll_to_item(0));
             return;
         };
+        // The chosen item's row is put where it goes by the deck (see `render_deck`), not
+        // scrolled.
         for (row, items) in rows.iter().enumerate() {
-            if let Some(place) = items.iter().position(|&index| self.deck.items[index].id == id) {
-                self.deck_scrolls[row].scroll_to_item(place);
+            if items.iter().any(|&index| self.deck.items[index].id == id) {
+                self.deck_scrolls[row].scroll_to_item(0);
             }
         }
     }
@@ -2918,67 +2974,82 @@ impl Launcher {
                 line = line.track_scroll(scroll);
             }
             // Where the row's cells start in the panel, and its middle's height there: a row
-            // shorter than the deck sits in its middle.
+            // shorter than the deck sits in its middle. The chosen item's row slides so the
+            // item sits where the left corner's curve meets the top, which on a pill is the
+            // middle.
             let room = outline.width - 2.0 - pad * 2.0;
-            let start = 1.0 + pad + ((room - row.len() as f32 * look.cell_width()) / 2.0).max(0.0) + scrolled;
+            let cell = look.cell_width();
+            let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
+            let shift = chosen_at.map(|at| {
+                let first = 1.0 + pad + cell / 2.0;
+                let centre = outline.attach().clamp(first, (outline.width - first).max(first));
+                centre - (1.0 + pad) - (at as f32 + 0.5) * cell
+            });
+            let start = match shift {
+                Some(shift) => 1.0 + pad + shift,
+                None => 1.0 + pad + ((room - row.len() as f32 * cell) / 2.0).max(0.0) + scrolled,
+            };
             let middle = 1.0 + pad + (row_index as f32 + 0.5) * look.cell_height();
             // A row shorter than the deck sits in its middle; a longer one scrolls.
-            let cells = div().flex_none().flex().flex_row().mx_auto().children(row.into_iter().enumerate().map(
-                |(at, index)| {
-                    let item = &self.deck.items[index];
-                    let chosen = self.chip.as_ref() == Some(&item.id);
-                    let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
-                    let shown = if outline.width > 0.0 {
-                        ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    div()
-                        .id(("deck", index))
-                        .opacity(shown)
-                        .relative()
-                        .w(px(look.cell_width()))
-                        .h(px(look.cell_height()))
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .pt(px(look.room))
-                        .when(chosen, |cell| {
-                            cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
-                                .text_color(theme.accent_foreground)
+            let cells = div().flex_none().flex().flex_row();
+            let cells = match shift {
+                Some(shift) => cells.ml(px(shift)),
+                None => cells.mx_auto(),
+            };
+            let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
+                let item = &self.deck.items[index];
+                let chosen = self.chip.as_ref() == Some(&item.id);
+                let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                let shown = if outline.width > 0.0 {
+                    ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                div()
+                    .id(("deck", index))
+                    .opacity(shown)
+                    .relative()
+                    .w(px(look.cell_width()))
+                    .h(px(look.cell_height()))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pt(px(look.room))
+                    .when(chosen, |cell| {
+                        cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
+                            .text_color(theme.accent_foreground)
+                    })
+                    .child(self.item_icon(item, look.tile, cx))
+                    .when(labels, |cell| {
+                        cell.child(
+                            div()
+                                .w_full()
+                                .px_1()
+                                .pt(px(look.room / 2.0))
+                                .text_xs()
+                                .text_center()
+                                .truncate()
+                                .child(item.label.clone()),
+                        )
+                    })
+                    .when(!labels, |cell| {
+                        let label = SharedString::from(item.label.clone());
+                        cell.tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
-                        .child(self.item_icon(item, look.tile, cx))
-                        .when(labels, |cell| {
-                            cell.child(
-                                div()
-                                    .w_full()
-                                    .px_1()
-                                    .pt(px(look.room / 2.0))
-                                    .text_xs()
-                                    .text_center()
-                                    .truncate()
-                                    .child(item.label.clone()),
-                            )
-                        })
-                        .when(!labels, |cell| {
-                            let label = SharedString::from(item.label.clone());
-                            cell.tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-                            })
-                        })
-                        .when(shown > 0.05, |cell| {
-                            cell.on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
-                            )
-                        })
-                },
-            ));
+                    })
+                    .when(shown > 0.05, |cell| {
+                        cell.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
+                        )
+                    })
+            }));
             line.child(cells)
         });
         Some(
@@ -3085,17 +3156,10 @@ impl Render for Launcher {
         };
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
-        // Where the answer sits right under the panel, the two meet square; so does the panel's
-        // bottom-left corner beside the esc button, when the input row is the panel's bottom.
+        // Where the answer sits right under the panel, the two meet square.
         let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
-        let input_at_bottom =
-            (self.rows.is_empty() || self.reply.is_some()) && self.hint.is_none() && self.status.is_none();
         let config = &Store::get(cx).config;
-        let esc_shows = config.stay_open() == "always";
-        let open_shows = config.open_button() && answer_below;
-        // Joined parts always meet square; parts with room between meet square if so set.
-        let (square_popup, square_buttons) =
-            (config.square_joins() || reveal::popup_gap() < 0.0, config.square_joins() || reveal::button_gap() < 0.0);
+        let square_popup = config.square_joins() || reveal::popup_gap() < 0.0;
         let popup_joins = answer_below && square_popup;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
@@ -3104,12 +3168,8 @@ impl Render for Launcher {
             f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
             Store::get(cx).config.mobile_below() as f32,
         );
-        let panel_radii = [
-            r,
-            r,
-            if popup_joins || (square_buttons && open_shows && input_at_bottom) { 0.0 } else { r },
-            if popup_joins || (square_buttons && esc_shows && input_at_bottom) { 0.0 } else { r },
-        ];
+        // The side buttons follow the panel's curve, so its corners stay round beside them.
+        let panel_radii = [r, r, if popup_joins { 0.0 } else { r }, if popup_joins { 0.0 } else { r }];
         let outline = self.outline;
         let popup_shows = outline.popup > 0.0;
         // With a popup, the panel and the popup are cut from one shape, rounded all round; the
