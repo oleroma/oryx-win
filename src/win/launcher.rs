@@ -168,11 +168,15 @@ impl DeckLook {
         self.tile + self.room * 2.0
     }
 
-    /// A pill's and the tab's corner radius: the icon tile's, as far out as the pill's edge is
-    /// from the tile, so the tile's corner and the pill's share one centre.
+    /// A pill's and the tab's corner radius: round ends.
     fn pill_round(self) -> f32 {
-        let inset = self.room - PILL_GAP / 2.0;
-        (self.tile * self.round + inset).min(self.cell_height() / 2.0 - PILL_GAP / 2.0)
+        self.cell_height() / 2.0 - PILL_GAP / 2.0
+    }
+
+    /// The icon tile's corner radius in a pill: the pill's, as far in as the tile is from the
+    /// pill's edge, so the tile's corner and the pill's share one centre.
+    fn tile_round(self) -> f32 {
+        (self.pill_round() - (self.room - PILL_GAP / 2.0)).clamp(0.0, self.tile / 2.0)
     }
 }
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
@@ -3346,19 +3350,19 @@ impl Launcher {
 
     /// The item's icon on a rounded tile: its file's, the app's, the website's, or its glyph.
     /// Images sit inside the tile whole.
-    fn item_icon(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
-        let icon = self.item_face(item, size, cx);
+    fn item_icon(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
+        let icon = self.item_face(item, size, round, cx);
         match ai::ask_badge(item, &Store::get(cx).config) {
             Some((_, version)) if !version.is_empty() => badged(icon, version, size, cx),
             _ => icon,
         }
     }
 
-    fn item_face(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
+    fn item_face(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
         let config = &Store::get(cx).config;
         let tile =
             div().relative().size(px(size)).flex_none().flex().items_center().justify_center().child(
-                super::shape::fill([size * config.tile_radius(); 4], config.tile_smoothing(), cx.theme().border),
+                super::shape::fill([round; 4], config.tile_smoothing(), cx.theme().border),
             );
         if let Some(image) = deck::icon_file(item).and_then(|path| Store::get(cx).file_icons.get(path)) {
             return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
@@ -3464,7 +3468,7 @@ impl Launcher {
                             .when(chosen && self.pinned, |this| {
                                 this.border_2().border_color(theme.ring).rounded(px(look.pill_round()))
                             })
-                            .child(self.item_icon(item, look.tile, cx))
+                            .child(self.item_icon(item, look.tile, look.tile_round(), cx))
                             .when(labels, |this| {
                                 this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
                             }),
