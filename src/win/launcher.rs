@@ -68,6 +68,13 @@ const DECK_LABEL_WIDTH: f32 = 68.0;
 const DECK_LABEL_HEIGHT: f32 = 18.0;
 const DECK_PADDING: f32 = 6.0;
 
+/// The deck's room from the panel's edge with corners `radius` round: about as far in as the
+/// corner's curve reaches at its middle, so rounder corners make the deck taller and narrower
+/// and nothing in it reaches the curve.
+fn deck_pad(radius: f32) -> f32 {
+    (radius * 0.3).max(DECK_PADDING)
+}
+
 /// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
 /// its cell, with the same room all round it, and the chosen item's highlight follows the
 /// tile's shape that much further out, so everything lines up around the tiles.
@@ -79,6 +86,9 @@ struct DeckLook {
     /// The tile's corner radius as a share of its side.
     round: f32,
     smoothing: f32,
+    /// The room between the deck's items and the panel's edge, which grows with the panel's
+    /// corners so the items stay clear of their curve.
+    pad: f32,
 }
 
 impl DeckLook {
@@ -89,6 +99,7 @@ impl DeckLook {
             room: config.tile_room(),
             round: config.tile_radius(),
             smoothing: config.tile_smoothing(),
+            pad: deck_pad(config.panel_radius()),
         }
     }
 
@@ -969,7 +980,7 @@ impl Launcher {
     /// The deck's height above the input, with its padding; nothing without a deck.
     fn deck_height(&self) -> f32 {
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-        if deck_rows > 0 { deck_rows as f32 * self.deck_look.cell_height() + DECK_PADDING * 2.0 } else { 0.0 }
+        if deck_rows > 0 { deck_rows as f32 * self.deck_look.cell_height() + self.deck_look.pad * 2.0 } else { 0.0 }
     }
 
     /// Where the side buttons start: one input row tall, centred on the input's bottom line, the
@@ -2741,14 +2752,29 @@ impl Launcher {
             return None;
         }
         let theme = cx.theme().clone();
-        let look = DeckLook::from(&Store::get(cx).config);
+        let look = self.deck_look;
         let labels = look.labels;
+        let pad = look.pad;
+        // Items scrolled toward a row's end fade out over the room by the panel's edge.
+        let fade = |from_left: bool| {
+            let (solid, clear) = (theme.background, theme.background.opacity(0.0));
+            let (a, b) = if from_left { (solid, clear) } else { (clear, solid) };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(pad))
+                .when(from_left, |d| d.left_0())
+                .when(!from_left, |d| d.right_0())
+                .bg(gpui::linear_gradient(90.0, gpui::linear_color_stop(a, 0.0), gpui::linear_color_stop(b, 1.0)))
+        };
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
-            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll();
+            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
             if let Some(scroll) = self.deck_scrolls.get(row_index) {
                 line = line.track_scroll(scroll);
             }
-            line.children(row.into_iter().map(|index| {
+            // A row shorter than the deck sits in its middle; a longer one scrolls.
+            let cells = div().flex_none().flex().flex_row().mx_auto().children(row.into_iter().map(|index| {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
                 div()
@@ -2792,15 +2818,15 @@ impl Launcher {
                         MouseButton::Right,
                         cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
                     )
-            }))
+            }));
+            div().relative().w_full().child(line.child(cells)).child(fade(true)).child(fade(false))
         });
         Some(
             div()
                 .id("deck")
                 .flex_none()
                 .w_full()
-                .px(px(DECK_PADDING))
-                .py(px(DECK_PADDING))
+                .py(px(pad))
                 .border_b_1()
                 .border_color(theme.border)
                 .relative()
@@ -2847,6 +2873,8 @@ impl Render for Launcher {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
+        // A corner being dragged moves the deck with it.
+        self.deck_look.pad = deck_pad(self.corner_radius(cx));
         let theme = cx.theme().clone();
         // The chip sits on the input's bottom line, the one that stays put while a wrapped
         // prompt grows upward, so the chip never moves; without its name it's a circle round
@@ -3006,8 +3034,26 @@ impl Render for Launcher {
         self.follow_input_height(window, cx);
         let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
         let bottom = reveal::MARGIN_BOTTOM + if self.answer_height() > 0.0 { HANDLE_HEIGHT } else { 0.0 };
-        let corners =
-            [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)].map(|inward| corner_handle(inward, bottom, cx));
+        // Each grip sits on its corner's curve, where it crosses the corner's diagonal.
+        let width = f32::from(window.viewport_size().width) - reveal::margin() * 2.0;
+        let answer_shows = self.answer_height() > 0.0;
+        let (low_radii, low_height) = if answer_shows {
+            (answer_radii, self.answer_height() - HANDLE_HEIGHT)
+        } else {
+            (panel_radii, self.panel_height())
+        };
+        let on_curve = |radius: f32, height: f32| oryx_win::shape::diagonal_inset(width, height, radius, smoothing);
+        let insets = [
+            on_curve(panel_radii[0], self.panel_height()),
+            on_curve(panel_radii[1], self.panel_height()),
+            on_curve(low_radii[2], low_height),
+            on_curve(low_radii[3], low_height),
+        ];
+        let corners = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
+            .into_iter()
+            .zip(insets)
+            .map(|(inward, inset)| corner_handle(inward, bottom, inset, cx))
+            .collect::<Vec<_>>();
         let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
         let theme = cx.theme();
@@ -3761,7 +3807,7 @@ struct Round {
 
 /// A square grip on one of the outer corners: `inward` points toward the panel's middle, and
 /// `bottom` is how far above the window's bottom the corner is, for the bottom ones.
-fn corner_handle(inward: (f32, f32), bottom: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+fn corner_handle(inward: (f32, f32), bottom: f32, inset: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
     let id = match inward {
         (x, y) if x > 0.0 && y > 0.0 => "corner-top-left",
         (_, y) if y > 0.0 => "corner-top-right",
@@ -3795,17 +3841,17 @@ fn corner_handle(inward: (f32, f32), bottom: f32, cx: &mut Context<Launcher>) ->
             this.follow_drag(window, cx);
         }),
     );
-    let side = reveal::margin() - CORNER_GRIP / 2.0;
+    let side = reveal::margin() + inset - CORNER_GRIP / 2.0;
     let grip = if inward.0 > 0.0 { grip.left(px(side)) } else { grip.right(px(side)) };
     let grip = if inward.1 > 0.0 {
-        grip.top(px(reveal::MARGIN_TOP - CORNER_GRIP / 2.0))
+        grip.top(px(reveal::MARGIN_TOP + inset - CORNER_GRIP / 2.0))
     } else {
-        grip.bottom(px(bottom - CORNER_GRIP / 2.0))
+        grip.bottom(px(bottom + inset - CORNER_GRIP / 2.0))
     };
     grip.into_any_element()
 }
 
-/// How big the grip on each corner is, in DIPs, half outside the panel.
+/// How big the grip on each corner is, in DIPs, half outside the panel's curve.
 const CORNER_GRIP: f32 = 14.0;
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the

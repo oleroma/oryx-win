@@ -68,6 +68,18 @@ pub fn outline_corners(width: f32, height: f32, radii: [f32; 4], smoothing: f32)
     (start, segments)
 }
 
+/// How far in from both sides a corner `radius` round reaches where it crosses the corner's
+/// diagonal, on a `width` by `height` rectangle blended by `smoothing`: where a grip sits on
+/// the curve itself. A quarter circle's is about 0.29 of its radius.
+pub fn diagonal_inset(width: f32, height: f32, radius: f32, smoothing: f32) -> f32 {
+    let (start, segments) = outline(width, height, radius, smoothing);
+    points(start, &segments, 64)
+        .into_iter()
+        .filter(|&(x, y)| x <= width / 2.0 && y <= height / 2.0)
+        .min_by(|a, b| (a.0 - a.1).abs().total_cmp(&(b.0 - b.1).abs()))
+        .map_or(0.0, |(x, y)| (x + y) / 2.0)
+}
+
 /// Points along an outline, `per_curve` along each curve: a polygon close to it, for where only
 /// straight edges will do, like a window's region.
 pub fn points(start: Point, segments: &[Segment], per_curve: usize) -> Vec<Point> {
@@ -246,5 +258,14 @@ mod tests {
         }
         // With too little side for the blend, it blends less.
         assert!((Corner::new(10.0, 1.0, 12.0).reach - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn finds_where_the_corner_crosses_its_diagonal() {
+        let circle = diagonal_inset(400.0, 300.0, 100.0, 0.0);
+        assert!((circle - 29.3).abs() < 0.5, "{circle}");
+        assert_eq!(diagonal_inset(400.0, 300.0, 0.0, 0.6), 0.0);
+        // A blended corner sits further in.
+        assert!(diagonal_inset(400.0, 300.0, 100.0, 0.6) > circle);
     }
 }
