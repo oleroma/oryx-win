@@ -1120,9 +1120,12 @@ impl Launcher {
             oryx_win::shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline.smoothing);
         let grown: Vec<(f32, f32)> =
             oryx_win::shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
-        // The pill reaches as far past the panel's sides as they are at its middle: as the
-        // corners' curve comes in, the two buttons come closer with it.
-        let (from, to) = oryx_win::shape::span_at(&grown, top + tall / 2.0).unwrap_or((-gap, w + gap));
+        // The pill reaches past the panel's sides as far as they reach anywhere along the row,
+        // so the curve never cuts into a button: as it comes in, the two come closer with it.
+        let (from, to) = (0..=8)
+            .filter_map(|i| oryx_win::shape::span_at(&grown, top + tall * i as f32 / 8.0))
+            .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
+            .unwrap_or((-gap, w + gap));
         let (start, segments) = oryx_win::shape::outline(to - from + stick * 2.0, tall, round, smoothing);
         let pill: Vec<(f32, f32)> = oryx_win::shape::points(start, &segments, 16)
             .into_iter()
@@ -3488,7 +3491,6 @@ impl Render for Launcher {
             .children(answer_after_text)
             .child(move_handle)
             .children(sides)
-            .children(corners)
             .relative()
             .w_full()
             .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
@@ -3678,6 +3680,8 @@ impl Render for Launcher {
             })
             .children(open_button)
             .children(esc_button)
+            // Over the panels, which would otherwise take the clicks on the grips' inner halves.
+            .children(corners)
     }
 }
 
