@@ -134,6 +134,13 @@ impl Config {
         self.root.get("escStickOut").and_then(Value::as_u64).map_or(44, |stick| stick.clamp(20, 160)) as f32
     }
 
+    /// Whether moving the launcher by its top handle keeps the popup's bottom where it is, so
+    /// moving down shortens the popup and moving up lengthens it; otherwise the popup keeps its
+    /// length and moves along.
+    pub fn move_keeps_bottom(&self) -> bool {
+        self.root.get("moveKeepsBottom").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
     pub fn panel_width(&self) -> f32 {
         self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32

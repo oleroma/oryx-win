@@ -568,6 +568,10 @@ impl Launcher {
             )
         };
         self.moving = Some(moving);
+        // The bottom staying put: the popup gets as much shorter or longer as the top moved.
+        if let Some(answer) = moving.answer {
+            self.answer_size = (answer + moving.top - top).max(ANSWER_MIN);
+        }
         // Where it is now is its place: nothing is lifted, and the answer has the room below it.
         self.lift = 0.0;
         let was = self.desired_height();
@@ -671,12 +675,22 @@ impl Launcher {
 
     /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
     fn end_move(&mut self, cx: &mut Context<Self>) {
-        if self.moving.take().is_some()
+        if let Some(moving) = self.moving.take()
             && let Some(spot) = reveal::spot(self.hwnd())
         {
+            // A length changed by the move is kept, as a drag of the bottom handle's is.
+            let height = moving
+                .answer
+                .map(|_| self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round().max(0.0) as u64);
+            if let Some(height) = height {
+                self.answer_size = height as f32;
+            }
             Store::update_config(cx, |config| {
                 config.set_side_shift(spot.left - spot.middle());
                 config.set_top_shift(spot.top - spot.home_top());
+                if let Some(height) = height {
+                    config.set_number("answerHeight", height);
+                }
             });
         }
     }
@@ -3289,6 +3303,8 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                     shake: oryx_win::drag::Shake::from(spot.cursor_x, Store::get(cx).config.shake_rules()),
                     home: false,
                     began: std::time::Instant::now(),
+                    answer: (Store::get(cx).config.move_keeps_bottom() && this.answer_height() > 0.0)
+                        .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
                 this.follow_drag(window, cx);
             }),
@@ -3370,6 +3386,9 @@ struct Move {
     /// Shaken back to its place, where it stays for the rest of the drag.
     home: bool,
     began: std::time::Instant,
+    /// The popup's length when the move began, while one shows and the bottom is to stay put
+    /// (Settings → Look): moving down shortens it, moving up lengthens it.
+    answer: Option<f32>,
 }
 
 /// Where a wheel notch lands, while the wheel steps through items.

@@ -1547,6 +1547,14 @@ impl SettingsWindow {
             Config::side_drag,
             "sideDrag",
         );
+        let keep_bottom = switch(
+            "Moving keeps the popup's bottom",
+            "On: dragging the handle above the launcher leaves the popup's bottom where it is, so moving down shortens \
+             the popup and moving up lengthens it, and that length is kept. Off: the popup keeps its length and moves \
+             along, shortening only at the bottom margin.",
+            Config::move_keeps_bottom,
+            "moveKeepsBottom",
+        );
         let shake = switch(
             "Shake to center",
             "While dragging either handle, a quick shake left and right puts the launcher back in its place.",
@@ -1590,7 +1598,7 @@ impl SettingsWindow {
                         "Drag the handle above the launcher to put it anywhere on its display; it opens there from then \
                          on. Double-click the handle to put it back.",
                     )
-                    .items([shake, shake_swing, shake_turns, shake_time]),
+                    .items([keep_bottom, shake, shake_swing, shake_turns, shake_time]),
             )
             .group(self.glow_group())
     }
