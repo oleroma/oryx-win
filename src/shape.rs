@@ -313,6 +313,64 @@ pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, leng
     })
 }
 
+/// A frame set `inset` in from a `width` wide shape's sides, from `top` to `bottom` (the
+/// frame's own edges), with every corner `radius` round: a rectangle with, given `tab`
+/// (`left`, `right`, `tab_top` of the tab it's set in from), a tab rising from its top edge,
+/// set in the same, its corners and the curves where it meets the edge all `radius` round
+/// too. A tab with no room for the curves at a side runs straight down that side. Clockwise.
+pub fn inset_tab_frame(
+    width: f32,
+    (top, bottom): (f32, f32),
+    tab: Option<(f32, f32, f32)>,
+    radius: f32,
+    inset: f32,
+) -> Vec<Point> {
+    const STEPS: usize = 12;
+    let (left, right) = (inset, width - inset);
+    if right - left < 1.0 || bottom - top < 1.0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Point> = Vec::new();
+    // A quarter turn round `centre` from `from` to `to` degrees, y down.
+    let arc = |out: &mut Vec<Point>, (cx, cy): Point, r: f32, from: f32, to: f32| {
+        for i in 0..=STEPS {
+            let a = (from + (to - from) * i as f32 / STEPS as f32).to_radians();
+            out.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+    let tab = tab.map(|(l, r, t)| (l + inset, r - inset, t + inset)).filter(|(l, r, t)| r - l > 1.0 && top - t > 1.0);
+    let Some((tab_left, tab_right, tab_top)) = tab else {
+        let r = radius.min((right - left) / 2.0).min((bottom - top) / 2.0).max(0.0);
+        arc(&mut out, (left + r, top + r), r, 180.0, 270.0);
+        arc(&mut out, (right - r, top + r), r, 270.0, 360.0);
+        arc(&mut out, (right - r, bottom - r), r, 0.0, 90.0);
+        arc(&mut out, (left + r, bottom - r), r, 90.0, 180.0);
+        return out;
+    };
+    let r = radius.min((tab_right - tab_left) / 2.0).min((top - tab_top) / 2.0).min((bottom - top) / 2.0).max(0.0);
+    // Room at each side for the frame's corner and the curve into the tab, else flush.
+    let flush_left = tab_left - left < r * 2.0;
+    let flush_right = right - tab_right < r * 2.0;
+    let (tab_left, tab_right) = (if flush_left { left } else { tab_left }, if flush_right { right } else { tab_right });
+    if flush_left {
+        arc(&mut out, (left + r, tab_top + r), r, 180.0, 270.0);
+    } else {
+        arc(&mut out, (left + r, top + r), r, 180.0, 270.0);
+        arc(&mut out, (tab_left - r, top - r), r, 90.0, 0.0);
+        arc(&mut out, (tab_left + r, tab_top + r), r, 180.0, 270.0);
+    }
+    if flush_right {
+        arc(&mut out, (right - r, tab_top + r), r, 270.0, 360.0);
+    } else {
+        arc(&mut out, (tab_right - r, tab_top + r), r, 270.0, 360.0);
+        arc(&mut out, (tab_right + r, top - r), r, 180.0, 90.0);
+        arc(&mut out, (right - r, top + r), r, 270.0, 360.0);
+    }
+    arc(&mut out, (right - r, bottom - r), r, 0.0, 90.0);
+    arc(&mut out, (left + r, bottom - r), r, 90.0, 180.0);
+    out
+}
+
 /// A tab rising out of the straight top edge of `body` (a clockwise polygon whose top edge
 /// lies at `top`), as a browser's tab rises out of its toolbar: from `left` to `right`, up to
 /// `tab_top`, its top corners `round` round, meeting the edge in curves `fillet` round that
@@ -462,6 +520,21 @@ pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inset_tab_frame_keeps_its_inset_and_goes_flush_at_the_row_start() {
+        let frame = inset_tab_frame(200.0, (40.0, 100.0), Some((50.0, 120.0, 0.0)), 10.0, 4.0);
+        let (xs, ys): (Vec<f32>, Vec<f32>) = frame.iter().copied().unzip();
+        assert!(xs.iter().all(|x| (4.0 - 0.01..=196.01).contains(x)));
+        assert!(ys.iter().all(|y| (4.0 - 0.01..=100.01).contains(y)));
+        // The tab's sides, set in.
+        assert!(frame.iter().any(|&(x, y)| (x - 54.0).abs() < 0.01 && y < 40.0 && y > 14.0));
+        assert!(frame.iter().any(|&(x, y)| (x - 116.0).abs() < 0.01 && y < 40.0 && y > 14.0));
+        // A tab at the start runs straight down the frame's left side.
+        let flush = inset_tab_frame(200.0, (40.0, 100.0), Some((0.0, 70.0, 0.0)), 10.0, 4.0);
+        assert!(flush.iter().filter(|p| (p.0 - 4.0).abs() < 0.01).all(|p| p.1 >= 14.0 - 0.01 && p.1 <= 90.01));
+        assert!(flush.iter().any(|&(x, y)| (x - 4.0).abs() < 0.01 && (y - 14.0).abs() < 0.01));
+    }
+
     use super::*;
 
     fn end(segment: &Segment) -> Point {

@@ -318,25 +318,22 @@ pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f3
     })
 }
 
-/// A rounded well filling its parent, `radius` round: filled, with a hairline `border`, and
+/// A well shaped `polygon` (in its parent's DIPs, over the whole parent): filled, and with
 /// the shade `shadow` (strength, depth in DIPs) cast into it over its top when given.
-pub fn well(radius: f32, smoothing: f32, fill: Hsla, border: Hsla, shadow: Option<(f32, f32)>) -> gpui::AnyElement {
+pub fn polygon_well(polygon: Vec<Point>, fill: Hsla, shadow: Option<(f32, f32)>) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
-        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        if w <= 0.0 || h <= 0.0 {
+        if polygon.len() < 3 {
             return;
         }
-        let (start, segments) = outline_corners(w, h, [radius.min(w.min(h) / 2.0); 4], smoothing);
-        let shape = points(start, &segments, PER_CURVE);
-        paint_panel(window, cx, bounds, &shape, fill, Some(border));
+        paint_panel(window, cx, bounds, &polygon, fill, None);
         let Some((strength, depth)) = shadow.filter(|(s, d)| *s > 0.0 && *d > 0.0) else { return };
         let Some(snapped) = Snapped::new(window, bounds) else { return };
-        let polygon = snapped.place(&shape);
+        let placed = snapped.place(&polygon);
         let depth = depth * snapped.x_scale;
         let color = rgba(gpui::black());
-        let key = key("top-shade", &snapped, &polygon, &[strength, depth]);
+        let key = key("top-shade", &snapped, &placed, &[strength, depth]);
         let image = picture(window, cx, key, || {
-            raster::top_shade(&polygon, snapped.width, snapped.height, depth, strength, color)
+            raster::top_shade(&placed, snapped.width, snapped.height, depth, strength, color)
         });
         paint_image(window, snapped.bounds, image);
     })
