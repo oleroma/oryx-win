@@ -2415,6 +2415,9 @@ impl Render for Launcher {
             Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
             _ => None,
         };
+        // Made first: it takes the context, which the theme borrows from here on.
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let move_handle = move_handle(border, muted, cx);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -2508,9 +2511,6 @@ impl Render for Launcher {
         } else {
             self.answer_at.set(None);
         }
-        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
-        let move_handle = move_handle(border, muted, cx);
-        let theme = cx.theme();
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::dismiss))
