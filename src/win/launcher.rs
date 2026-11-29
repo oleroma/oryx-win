@@ -3414,15 +3414,11 @@ impl Launcher {
             self.inside_shape(top, top + rows.len() as f32 * look.cell_height() - PILL_GAP, cx)
         };
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
-            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
+            let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
-            if let Some(scroll) = self.deck_scrolls.get(row_index) {
-                line = line.track_scroll(scroll);
-            }
             // Where the row's cells start in the panel, and its middle's height there: a row
-            // shorter than the deck sits in its middle. The chosen item's row slides so the
-            // item sits where the left corner's curve meets the top, which on a pill is the
-            // middle.
+            // shorter than the deck sits in its middle. The chosen item's row slides as
+            // `place` says.
             // Where each pill starts along the row, and the row's whole length.
             let mut lefts = Vec::with_capacity(row.len());
             let mut length = 0.0;
@@ -3432,6 +3428,13 @@ impl Launcher {
             }
             let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
             let shift = chosen_at.and_then(|at| place(&row, at).0);
+            // The chosen item's row is slid by hand, exactly to where the tab is; a scroll
+            // there would clamp it at the row's ends and part the pills from the tab.
+            line = match (shift, self.deck_scrolls.get(row_index)) {
+                (None, Some(scroll)) => line.overflow_x_scroll().track_scroll(scroll),
+                (None, None) => line.overflow_x_scroll(),
+                (Some(_), _) => line.overflow_hidden(),
+            };
             let start = match shift {
                 Some(shift) => 1.0 + pad + shift,
                 None => 1.0 + pad + ((room - length) / 2.0).max(0.0) + scrolled,
