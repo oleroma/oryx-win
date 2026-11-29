@@ -265,6 +265,9 @@ pub struct Launcher {
     pin_restored: bool,
     /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
     frame_top: f32,
+    /// The frame's top from when it's asked for until it's let go, while `frame` may still be
+    /// on its way.
+    held: Option<f32>,
     /// The input row's height as last laid out, and how much taller than one line it has made
     /// the panel: a wrapped prompt grows the launcher upward.
     input_measured: std::rc::Rc<std::cell::Cell<f32>>,
@@ -464,6 +467,7 @@ impl Launcher {
             framing: false,
             pin_restored: false,
             frame_top: 0.0,
+            held: None,
             input_measured: Default::default(),
             input_extra: 0.0,
             input_raised: 0.0,
@@ -575,7 +579,12 @@ impl Launcher {
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
-        if self.frame.is_some() || self.framing {
+        // The launcher lifted grows upward, which the window can't follow without a frame
+        // drawn where it was: from then on the window holds still around it.
+        if self.held.is_none() && push.lift > 0.0 {
+            self.open_frame(&spot, top, true, cx);
+        }
+        if self.held.is_some() {
             // Only drawn: the window holds still around it.
             self.frame_top = top;
             if (left - spot.left).abs() > pixel {
@@ -628,9 +637,28 @@ impl Launcher {
             }
         }
         self.moving = Some(moving);
-        if self.frame.is_some() || self.framing {
-            self.frame_top = top;
-            if (left - spot.left).abs() > 0.5 / spot.scale {
+        // Moving alone moves the window as it is. Only where the length changes, squeezed at
+        // the bottom margin, does the window hold still from its top down to the margin while
+        // the launcher is drawn inside it; and once the launcher is back up at that top, the
+        // window takes it again. Both switches keep the window's top where it is, which is
+        // where Windows keeps the last frame drawn until the next one comes: grown or shrunk
+        // upward instead, the launcher showed for a frame at the screen's top.
+        let pixel = 0.5 / spot.scale;
+        if let Some(held) = self.held {
+            if top < held - pixel && !self.framing {
+                self.frame_top = top;
+                self.held = None;
+                self.reframe(None, left, top, self.desired_height(), cx);
+            } else {
+                self.frame_top = top.max(held);
+                if (left - spot.left).abs() > pixel {
+                    self.slide_to(left, cx);
+                }
+            }
+        } else if (self.desired_height() - was).abs() > pixel && top >= spot.top - pixel {
+            self.open_frame(&spot, spot.top, false, cx);
+            self.frame_top = top.max(spot.top);
+            if (left - spot.left).abs() > pixel {
                 self.slide_to(left, cx);
             }
         } else {
@@ -664,7 +692,7 @@ impl Launcher {
             }
             this.input_extra = extra;
             let Some(spot) =
-                reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none() && this.frame.is_none())
+                reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none() && this.held.is_none())
             else {
                 this.input_raised = 0.0;
                 this.fit(window);
@@ -721,19 +749,23 @@ impl Launcher {
         cx.notify();
     }
 
-    /// Holds the window still for a drag: from the highest the launcher's top may go down to
-    /// the push zone's line, the lowest its bottom may go, with the launcher drawn at `top`.
-    fn open_frame(&mut self, spot: &reveal::Spot, top: f32, cx: &mut Context<Self>) {
+    /// Holds the window still for a drag, down to the push zone's line, the lowest its bottom
+    /// may go, with the launcher drawn at `top`: from the window's top, or with `up` from the
+    /// highest the launcher's top may go.
+    fn open_frame(&mut self, spot: &reveal::Spot, top: f32, up: bool, cx: &mut Context<Self>) {
         let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-        let frame = reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone).min(top);
+        let highest =
+            if up { reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone) } else { spot.top };
+        let frame = highest.min(top);
         let height = reveal::max_height_for(frame, spot.work_height, zone);
         self.frame_top = top;
+        self.held = Some(frame);
         self.reframe(Some(frame), spot.left, frame, height, cx);
     }
 
     /// Lets the window go back to the launcher's own size, where it was drawn.
     fn close_frame(&mut self, cx: &mut Context<Self>) {
-        if self.frame.is_some()
+        if self.held.take().is_some()
             && let Some(spot) = reveal::spot(self.hwnd())
         {
             let height = self.desired_height();
@@ -820,7 +852,7 @@ impl Launcher {
             if let Some(height) = height {
                 self.answer_size = height as f32;
             }
-            let top = if self.frame.is_some() { self.frame_top } else { spot.top };
+            let top = if self.held.is_some() { self.frame_top } else { spot.top };
             Store::update_config(cx, |config| {
                 config.set_side_shift(spot.left - spot.middle());
                 config.set_top_shift(top - spot.home_top());
@@ -940,6 +972,13 @@ impl Launcher {
         if deck_rows > 0 { deck_rows as f32 * self.deck_look.cell_height() + DECK_PADDING * 2.0 } else { 0.0 }
     }
 
+    /// Where the side buttons start: one input row tall, centred on the input's bottom line, the
+    /// one the text starts on and the chip sits on, so a wrapped prompt growing upward leaves
+    /// them where they are. The 1 is the panel's border above the deck.
+    fn side_button_top(&self) -> f32 {
+        reveal::MARGIN_TOP + 1.0 + self.deck_height() + self.input_extra
+    }
+
     /// The button outside the input row's end, while a page or an answer shows: the esc button
     /// mirrored, a half pill round on the right. It opens the page in the browser, as Return
     /// does, or the answer in the answer window.
@@ -950,7 +989,7 @@ impl Launcher {
             return None;
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let height = INPUT_HEIGHT + self.input_extra;
+        let height = INPUT_HEIGHT;
         let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
@@ -981,7 +1020,7 @@ impl Launcher {
             div()
                 .absolute()
                 .right(px(reveal::margin() - reveal::button_gap() - stick))
-                .top(px(reveal::MARGIN_TOP + self.deck_height()))
+                .top(px(self.side_button_top()))
                 .child(button)
                 .into_any_element(),
         )
@@ -996,7 +1035,7 @@ impl Launcher {
             return None;
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let height = INPUT_HEIGHT + self.input_extra;
+        let height = INPUT_HEIGHT;
         let round = (height / 2.0).min(config.side_button_radius());
         let theme = cx.theme();
         let look = super::shape::Look {
@@ -1015,7 +1054,7 @@ impl Launcher {
             div()
                 .absolute()
                 .left(px(reveal::margin() - reveal::button_gap() - stick))
-                .top(px(reveal::MARGIN_TOP + self.deck_height()))
+                .top(px(self.side_button_top()))
                 .child(button)
                 .into_any_element(),
         )
@@ -1091,7 +1130,7 @@ impl Launcher {
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
     fn fit(&self, window: &mut Window) {
         // While a drag holds the window still, the launcher is only drawn inside it.
-        if !self.visible() || self.frame.is_some() || self.framing {
+        if !self.visible() || self.frame.is_some() || self.held.is_some() || self.framing {
             return;
         }
         let height = px(self.desired_height());
@@ -2426,6 +2465,7 @@ impl Launcher {
         self.lift = 0.0;
         self.moving = None;
         self.frame = None;
+        self.held = None;
         self.widening = None;
         self.input_raised = 0.0;
         if self.resizing.take().is_some() {
@@ -2872,6 +2912,11 @@ impl Render for Launcher {
         let popup_joins = answer_below && square_popup;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
+        // A narrow popup asks sites for their phone pages, if set to.
+        super::page::set_width(
+            f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
+            Store::get(cx).config.mobile_below() as f32,
+        );
         let panel_radii = [
             r,
             r,
@@ -3252,7 +3297,10 @@ impl Render for Launcher {
                                 };
                                 hold::start((this.lift * spot.scale).round() as i32);
                                 this.resizing = Some(drag);
-                                this.open_frame(&spot, spot.top, cx);
+                                // Lifted already, it's lowered as it's dragged: held from the start.
+                                if this.lift > 0.0 {
+                                    this.open_frame(&spot, spot.top, true, cx);
+                                }
                                 this.drag_answer(drag, window, cx);
                                 this.follow_drag(window, cx);
                             }
@@ -3632,7 +3680,6 @@ fn move_handle(
                     answer: (Store::get(cx).config.move_sets_height() && this.answer_height() > 0.0)
                         .then(|| this.answer_height() - HANDLE_HEIGHT),
                 });
-                this.open_frame(&spot, spot.top, cx);
                 this.follow_drag(window, cx);
             }),
         )

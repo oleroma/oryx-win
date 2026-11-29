@@ -646,6 +646,12 @@ impl Config {
         self.root.get("pagePopup").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    /// Below how wide, in DIPs, the page popup asks sites for their phone pages; 0 never does.
+    /// 560 unless set.
+    pub fn mobile_below(&self) -> u64 {
+        self.root.get("mobileBelow").and_then(Value::as_u64).map_or(560, |n| n.min(2000))
+    }
+
     /// How long Tab waits on an assistant before it starts answering, in milliseconds, so
     /// passing through the deck doesn't run every model. 400 unless set. Website pages show at
     /// once: they're cheap to start and stop.

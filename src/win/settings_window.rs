@@ -1569,6 +1569,29 @@ impl SettingsWindow {
             Config::page_popup,
             "pagePopup",
         );
+        let mobile = SettingItem::new(
+            "Phone pages in a narrow popup",
+            SettingField::dropdown(
+                options([
+                    ("0", "Never"),
+                    ("400", "Narrower than 400"),
+                    ("480", "Narrower than 480"),
+                    ("560", "Narrower than 560"),
+                    ("640", "Narrower than 640"),
+                    ("720", "Narrower than 720"),
+                ]),
+                |cx: &App| Store::get(cx).config.mobile_below().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    if let Ok(value) = value.parse() {
+                        save(cx, |config| config.set_number("mobileBelow", value));
+                    }
+                },
+            ),
+        )
+        .description(
+            "Made narrower than this, the page popup asks sites for the pages they make for phones, and reloads; \
+             wider again, it goes back to the computer pages.",
+        );
         let push = SettingItem::new(
             "Push the launcher up",
             SettingField::dropdown(
@@ -1682,7 +1705,7 @@ impl SettingsWindow {
         );
         SettingPage::new("Look")
             .group(SettingGroup::new().items([theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, mobile, open_button, push, side]))
             .group(
                 SettingGroup::new()
                     .title("Moving the launcher")

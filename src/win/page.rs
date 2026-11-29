@@ -105,6 +105,9 @@ enum Ask {
     Glow,
     /// Open connections to these sites ahead, while no page shows.
     Preconnect(Vec<String>),
+    /// The popup's width has rested past the phone line: the page reloads as a phone's or a
+    /// computer's.
+    Agent,
 }
 
 struct Shown {
@@ -144,6 +147,11 @@ const IN_APP: [&str; 2] = ["https://www.youtube.com", "https://music.youtube.com
 /// How long a page loading behind may take before it's shown anyway, in milliseconds.
 const SWAP_WAIT: u32 = 1500;
 const SWAP_TIMER: usize = 1;
+/// How long the popup's width rests past the phone line before the page reloads for it.
+const AGENT_WAIT: u32 = 400;
+const AGENT_TIMER: usize = 2;
+/// How far past the line, in DIPs, a phone page widens before it goes back to the computer's.
+const AGENT_SLACK: f32 = 24.0;
 
 fn tell(event: PageEvent) {
     if let Some(send) = CURRENT.with(|c| c.borrow().send.clone()) {
@@ -241,6 +249,63 @@ pub fn glow(dark: String, light: String, radii: [f32; 4]) {
     ask(Ask::Glow);
 }
 
+thread_local! {
+    /// Whether pages ask for their phone versions now, and the popup's width and the line
+    /// below which they do, in DIPs.
+    static MOBILE: Cell<bool> = const { Cell::new(false) };
+    static WIDTH: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
+    /// The browser's own user agent, before any was set.
+    static DESKTOP_AGENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The launcher's panel is `width` DIPs wide, and pages narrower than `below` (0 never) show
+/// their phone versions: crossing the line, the page reloads once the width has rested.
+pub fn set_width(width: f32, below: f32) {
+    if WIDTH.with(Cell::get) == (width, below) {
+        return;
+    }
+    WIDTH.with(|w| w.set((width, below)));
+    let now = MOBILE.with(Cell::get);
+    if oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now) != now {
+        let host = host();
+        // SAFETY: a timer on Oryx's own hidden window; set again, it starts over.
+        unsafe {
+            SetTimer(Some(HWND(host as _)), AGENT_TIMER, AGENT_WAIT, None);
+        }
+    } else {
+        // Back on the side it's on: nothing to reload.
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(HWND(host() as _)), AGENT_TIMER);
+        }
+    }
+}
+
+/// Gives a page view the user agent for phones or for computers, as `MOBILE` says.
+fn set_agent(view: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
+    use windows::core::{HSTRING, Interface, PWSTR};
+    let mobile = MOBILE.with(Cell::get);
+    // SAFETY: plain WebView2 calls on the page's own view, on the thread that made it.
+    unsafe {
+        let Ok(settings) = view.webview().Settings().and_then(|s| s.cast::<ICoreWebView2Settings2>()) else {
+            return;
+        };
+        let desktop = DESKTOP_AGENT.with(|d| d.borrow().clone()).or_else(|| {
+            let mut agent = PWSTR::null();
+            settings.UserAgent(&mut agent).ok()?;
+            let agent = webview2_com::take_pwstr(agent);
+            DESKTOP_AGENT.with(|d| *d.borrow_mut() = Some(agent.clone()));
+            Some(agent)
+        });
+        let Some(desktop) = desktop else { return };
+        let agent = if mobile { oryx_win::agent::mobile(&desktop) } else { desktop };
+        if let Err(err) = settings.SetUserAgent(&HSTRING::from(agent)) {
+            log::warn!("page: couldn't set the user agent: {err}");
+        }
+    }
+}
+
 /// Opens connections to the sites at these addresses ahead, in the hidden page view, so their
 /// pages start loading at once: the browser looks up and connects to each site now, and keeps
 /// the connections for the next few seconds.
@@ -322,6 +387,14 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             _ = KillTimer(Some(hwnd), SWAP_TIMER);
         }
         ask(Ask::Swap);
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && wparam.0 == AGENT_TIMER {
+        // SAFETY: Oryx's own timer on its own window.
+        unsafe {
+            _ = KillTimer(Some(hwnd), AGENT_TIMER);
+        }
+        ask(Ask::Agent);
         return LRESULT(0);
     }
     // SAFETY: the default handling of every other message.
@@ -411,6 +484,7 @@ fn work() {
                     let Some(shown) = shown.as_mut() else { return };
                     _ = shown.view.set_background_color(background);
                     if !(again && loaded) {
+                        set_agent(&shown.view);
                         if let Err(err) = shown.view.load_url(&url) {
                             log::warn!("page: {err}");
                         }
@@ -478,6 +552,30 @@ fn work() {
                 draw_glow();
             }
             Ask::Glow => draw_glow(),
+            Ask::Agent => {
+                let (width, below) = WIDTH.with(Cell::get);
+                let now = MOBILE.with(Cell::get);
+                let mobile = oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now);
+                if mobile == now {
+                    continue;
+                }
+                MOBILE.with(|m| m.set(mobile));
+                log::info!("page: {} pages from now", if mobile { "phone" } else { "computer" });
+                SHOWN.with(|shown| {
+                    if let Some(shown) = shown.borrow().as_ref() {
+                        set_agent(&shown.view);
+                        // The page shown loads again as the other kind.
+                        if shown.visible && !shown.url.is_empty() {
+                            _ = shown.view.reload();
+                        }
+                    }
+                });
+                BACK.with(|back| {
+                    if let Some(back) = back.borrow().as_ref() {
+                        set_agent(&back.view);
+                    }
+                });
+            }
             Ask::Preconnect(urls) => SHOWN.with(|shown| {
                 if let Some(shown) = shown.borrow_mut().as_mut()
                     && !shown.visible
@@ -880,6 +978,7 @@ fn load_behind(parent: isize, url: &str, bounds: Bounds, background: (u8, u8, u8
         _ = back.view.set_background_color(background);
         _ = back.view.set_bounds(bounds.rect());
         round(&back.view, bounds);
+        set_agent(&back.view);
         if let Err(err) = back.view.load_url(url) {
             log::warn!("page: {err}");
         }
