@@ -117,6 +117,18 @@ impl Config {
         self.root.get("shakeCenters").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// How the corners of buttons blend into their sides, 0 (plain round corners) to 1 (the
+    /// smoothest blend): "cornerSmoothing" in percent, 60 unless set.
+    pub fn corner_smoothing(&self) -> f32 {
+        self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// Whether a round button outside the input row opens the page in the browser, or the
+    /// answer in the answer window, while one shows.
+    pub fn open_button(&self) -> bool {
+        self.root.get("openButton").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// What counts as the shake that puts the launcher back in the middle: how far each swing
     /// goes ("shakeSwing", DIPs), how many turns ("shakeTurns") within how long ("shakeTime", ms).
     pub fn shake_rules(&self) -> crate::drag::Rules {

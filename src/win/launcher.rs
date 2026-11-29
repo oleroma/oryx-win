@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme, Root, Sizable};
+use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
@@ -662,14 +662,88 @@ impl Launcher {
         if lines > 0 {
             height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
         }
-        let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-        if deck_rows > 0 {
-            height += deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0;
-        }
+        height += self.deck_height();
         if self.status.is_some() {
             height += STATUS_HEIGHT;
         }
         height
+    }
+
+    /// The deck's height above the input, with its padding; nothing without a deck.
+    fn deck_height(&self) -> f32 {
+        let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
+        if deck_rows > 0 { deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0 } else { 0.0 }
+    }
+
+    /// The round button outside the input row's end, while a page or an answer shows: it opens
+    /// the page in the browser, as Return does, or the answer in the answer window.
+    fn open_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let config = &Store::get(cx).config;
+        let page = self.page.is_some();
+        if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
+            return None;
+        }
+        let theme = cx.theme();
+        let look = super::shape::Look::round(
+            config.corner_smoothing(),
+            theme.background,
+            theme.secondary_hover,
+            Some(theme.border),
+        );
+        let (icon, tip) = if page {
+            (IconName::ExternalLink, "Open in the browser")
+        } else {
+            (IconName::Maximize, "Open in the answer window")
+        };
+        let button = super::shape::button("open-button", OPEN_BUTTON, OPEN_BUTTON, look)
+            .cursor_pointer()
+            .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.page.is_some() {
+                    this.submit(window, cx);
+                } else {
+                    this.open_answers(window, cx);
+                }
+            }));
+        Some(
+            div()
+                .absolute()
+                .right(px((reveal::MARGIN - OPEN_BUTTON) / 2.0))
+                .top(px(reveal::MARGIN_TOP + self.deck_height() + (INPUT_HEIGHT - OPEN_BUTTON) / 2.0))
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
+    /// The round Esc button outside the input row's start, when the launcher stays open until
+    /// Esc: a click does what Esc does, closing the popup first, then the launcher.
+    fn esc_button(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let config = &Store::get(cx).config;
+        if config.stay_open() != "always" {
+            return None;
+        }
+        let theme = cx.theme();
+        let look = super::shape::Look::round(
+            config.corner_smoothing(),
+            theme.background,
+            theme.secondary_hover,
+            Some(theme.border),
+        );
+        let button = super::shape::button("esc-button", OPEN_BUTTON, OPEN_BUTTON, look)
+            .cursor_pointer()
+            .child(div().text_size(px(9.0)).text_color(theme.muted_foreground).child("esc"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)));
+        Some(
+            div()
+                .absolute()
+                .left(px((reveal::MARGIN - OPEN_BUTTON) / 2.0))
+                .top(px(reveal::MARGIN_TOP + self.deck_height() + (INPUT_HEIGHT - OPEN_BUTTON) / 2.0))
+                .child(button)
+                .into_any_element(),
+        )
     }
 
     /// One to three dots, stepping every 400 ms while the answer is on its way.
@@ -2418,6 +2492,8 @@ impl Render for Launcher {
         // Made first: it takes the context, which the theme borrows from here on.
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let move_handle = move_handle(border, muted, cx);
+        let open_button = self.open_button(cx);
+        let esc_button = self.esc_button(cx);
         let theme = cx.theme();
         let highlighted = self.highlighted(cx);
         let pins = Store::get(cx).config.pins();
@@ -2543,6 +2619,8 @@ impl Render for Launcher {
             )
             .children(answer_after_text)
             .child(move_handle)
+            .children(open_button)
+            .children(esc_button)
             .relative()
             .size_full()
             .flex()
@@ -3038,6 +3116,9 @@ struct Move {
     home: bool,
     began: std::time::Instant,
 }
+
+/// The round open button's size, in DIPs: it fits in the see-through room beside the panel.
+const OPEN_BUTTON: f32 = 26.0;
 
 /// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
 /// DIPs, so a drag meant up or down doesn't nudge it.

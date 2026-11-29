@@ -1486,7 +1486,8 @@ impl SettingsWindow {
         )
         .description(
             "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
-             Esc, or opening something from it, closes it.",
+             Esc, or opening something from it, closes it. Staying open until Esc, a round esc button beside the input \
+             does the same as the key.",
         );
         let show_on = SettingItem::new(
             "Show the launcher on",
@@ -1501,6 +1502,21 @@ impl SettingsWindow {
             ),
         )
         .description("With the desktop in front and no window in use, the cursor decides.");
+        let open_button = switch(
+            "Open button",
+            "A round button outside the input row's end, while a page or an answer shows: it opens the page in the \
+             browser, as Return does, or the answer in the answer window.",
+            Config::open_button,
+            "openButton",
+        );
+        let smoothing = number_choice(
+            "Button corners",
+            "How the corners of round buttons blend into their sides: plain quarter circles, or a smooth blend with \
+             no visible seam where the curve begins.",
+            &[("0", "Round"), ("30", "Slightly smooth"), ("60", "Smooth"), ("100", "Smoothest")],
+            |config| (config.corner_smoothing() * 100.0).round() as u64,
+            "cornerSmoothing",
+        );
         let side = switch(
             "Drag the launcher sideways",
             "Dragging the handle under the answer left or right moves the launcher, and it opens there from then on. \
@@ -1542,8 +1558,8 @@ impl SettingsWindow {
             "shakeTime",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay]))
-            .group(SettingGroup::new().title("Answer popup").items([popup, push, side]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay, smoothing]))
+            .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()
                     .title("Moving the launcher")

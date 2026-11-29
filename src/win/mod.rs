@@ -26,6 +26,7 @@ mod remapper;
 mod reveal;
 mod scan;
 mod settings_window;
+mod shape;
 mod shell;
 #[cfg(feature = "snapshot")]
 mod snapshot;

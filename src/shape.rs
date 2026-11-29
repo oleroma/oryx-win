@@ -1,0 +1,224 @@
+//! The outline of Oryx's buttons and panels: a rectangle with rounded corners. With equal
+//! sides and a corner radius of half a side it's a circle; any other sides and radius morph it
+//! into any rounded rectangle.
+//!
+//! A plain round corner is a quarter circle: where it meets the straight side, the curvature
+//! jumps from none to the circle's, which the eye catches as a slight kink. `smoothing` blends
+//! each corner into its sides instead, so the curvature grows smoothly from the straight side
+//! into the corner and back (curvature continuous, the corners Apple's and Figma's designs use):
+//! 0 is the plain quarter circle, 1 the smoothest blend. The blend takes room along the sides,
+//! so where a side is too short for it, it's blended less; a circle has none to spare and stays
+//! a circle.
+
+/// A point, in whatever units the rectangle is given in, x to the right and y down.
+pub type Point = (f32, f32);
+
+/// One piece of the outline, from where the last one ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Line(Point),
+    /// A cubic Bézier curve through its two control points to its end.
+    Cubic(Point, Point, Point),
+}
+
+/// The outline of a `width` by `height` rectangle with corners of `radius`, blended by
+/// `smoothing` (0 to 1), clockwise from the top side. Starts at the first point, ends back
+/// there.
+pub fn outline(width: f32, height: f32, radius: f32, smoothing: f32) -> (Point, Vec<Segment>) {
+    let (width, height) = (width.max(0.0), height.max(0.0));
+    let budget = width.min(height) / 2.0;
+    let radius = radius.clamp(0.0, budget);
+    let corner = Corner::new(radius, smoothing.clamp(0.0, 1.0), budget);
+    // Each corner: where it is, the way along the side into it, and the way out along the next.
+    let corners = [
+        ((width, 0.0), (1.0, 0.0), (0.0, 1.0)),
+        ((width, height), (0.0, 1.0), (-1.0, 0.0)),
+        ((0.0, height), (-1.0, 0.0), (0.0, -1.0)),
+        ((0.0, 0.0), (0.0, -1.0), (1.0, 0.0)),
+    ];
+    let start_of = |(at, into, _): (Point, Point, Point)| (at.0 - into.0 * corner.reach, at.1 - into.1 * corner.reach);
+    let start = start_of(corners[0]);
+    let mut segments = Vec::with_capacity(16);
+    for (i, &(_, into, out)) in corners.iter().enumerate() {
+        let from = start_of(corners[i]);
+        if i > 0 {
+            segments.push(Segment::Line(from));
+        }
+        // From the corner's own frame (along the side, then across it) to the rectangle's.
+        let place = |(x, y): Point| (from.0 + into.0 * x + out.0 * y, from.1 + into.1 * x + out.1 * y);
+        for piece in corner.pieces() {
+            segments.push(match piece {
+                Segment::Line(p) => Segment::Line(place(p)),
+                Segment::Cubic(a, b, c) => Segment::Cubic(place(a), place(b), place(c)),
+            });
+        }
+    }
+    segments.push(Segment::Line(start));
+    (start, segments)
+}
+
+/// One corner's shape, after Figma's corner smoothing: a straight-to-curved blend, the middle
+/// of the circle, and the blend back out, symmetric about the corner's diagonal.
+#[derive(Clone, Copy, Debug)]
+struct Corner {
+    radius: f32,
+    /// How far from the corner along each side the corner begins.
+    reach: f32,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    /// How much of the quarter circle is left in the middle, in radians.
+    arc: f32,
+}
+
+impl Corner {
+    fn new(radius: f32, smoothing: f32, budget: f32) -> Self {
+        // The blend reaches further along the sides; where they're too short, it blends less.
+        let smoothing = if radius > 0.0 { smoothing.min((budget / radius - 1.0).max(0.0)) } else { 0.0 };
+        let reach = ((1.0 + smoothing) * radius).min(budget.max(radius));
+        let arc = std::f32::consts::FRAC_PI_2 * (1.0 - smoothing);
+        let chord = (arc / 2.0).sin() * radius * std::f32::consts::SQRT_2;
+        let alpha = (std::f32::consts::FRAC_PI_2 - arc) / 2.0;
+        let to_arc = radius * (alpha / 2.0).tan();
+        let beta = std::f32::consts::FRAC_PI_4 * smoothing;
+        let c = to_arc * beta.cos();
+        let d = c * beta.tan();
+        let b = ((reach - chord - c - d) / 3.0).max(0.0);
+        Self { radius, reach, a: 2.0 * b, b, c, d, arc }
+    }
+
+    /// The corner in its own frame: x along the side into it, from where it begins, and y across,
+    /// into the shape.
+    fn pieces(&self) -> Vec<Segment> {
+        let Corner { radius, reach, a, b, c, d, arc } = *self;
+        if radius <= 0.0 {
+            return vec![Segment::Line((reach, 0.0))];
+        }
+        let mut pieces = Vec::with_capacity(4);
+        // Into the curve.
+        let arc_from = (a + b + c, d);
+        if a + b + c > 0.0 {
+            pieces.push(Segment::Cubic((a, 0.0), (a + b, 0.0), arc_from));
+        }
+        // The circle's middle part, around its centre, as one cubic (a quarter circle at most).
+        let centre = (reach - radius, radius);
+        let from = -std::f32::consts::FRAC_PI_2 + (std::f32::consts::FRAC_PI_2 - arc) / 2.0;
+        let to = from + arc;
+        if arc > 0.0 {
+            let k = 4.0 / 3.0 * (arc / 4.0).tan() * radius;
+            let at = |t: f32| (centre.0 + radius * t.cos(), centre.1 + radius * t.sin());
+            let (p, q) = (at(from), at(to));
+            pieces.push(Segment::Cubic(
+                (p.0 - k * from.sin(), p.1 + k * from.cos()),
+                (q.0 + k * to.sin(), q.1 - k * to.cos()),
+                q,
+            ));
+        }
+        // And out of it: the way in, mirrored across the corner's diagonal and run backwards.
+        if a + b + c > 0.0 {
+            pieces.push(Segment::Cubic((reach, reach - a - b), (reach, reach - a), (reach, reach)));
+        }
+        pieces
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Points along the outline, a few per piece.
+    fn trace(start: Point, segments: &[Segment]) -> Vec<Point> {
+        let mut points = vec![start];
+        let mut at = start;
+        for segment in segments {
+            match *segment {
+                Segment::Line(to) => {
+                    points.push(to);
+                    at = to;
+                }
+                Segment::Cubic(p, q, to) => {
+                    for i in 1..=16 {
+                        let t = i as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let mix = |a: f32, b: f32, c: f32, d: f32| {
+                            u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                        };
+                        points.push((mix(at.0, p.0, q.0, to.0), mix(at.1, p.1, q.1, to.1)));
+                    }
+                    at = to;
+                }
+            }
+        }
+        points
+    }
+
+    fn end(segment: &Segment) -> Point {
+        match *segment {
+            Segment::Line(to) | Segment::Cubic(_, _, to) => to,
+        }
+    }
+
+    #[test]
+    fn equal_sides_and_half_a_side_make_a_circle() {
+        for smoothing in [0.0, 0.6, 1.0] {
+            let (start, segments) = outline(40.0, 40.0, 20.0, smoothing);
+            for (x, y) in trace(start, &segments) {
+                let off = ((x - 20.0).powi(2) + (y - 20.0).powi(2)).sqrt() - 20.0;
+                assert!(off.abs() < 0.02, "{smoothing}: {off} off the circle at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn stays_closed_inside_its_rectangle_and_joins_smoothly() {
+        for (w, h, r, s) in
+            [(120.0, 36.0, 10.0, 0.6), (120.0, 36.0, 18.0, 1.0), (80.0, 80.0, 0.0, 1.0), (50.0, 30.0, 8.0, 0.0)]
+        {
+            let (start, segments) = outline(w, h, r, s);
+            assert_eq!(end(segments.last().unwrap()), start);
+            for (x, y) in trace(start, &segments) {
+                assert!((-0.01..=w + 0.01).contains(&x) && (-0.01..=h + 0.01).contains(&y), "{x},{y} outside");
+            }
+            // Where one piece meets the next, both go the same way: no kinks.
+            let mut from = start;
+            let mut ways = Vec::new();
+            for segment in &segments {
+                let (first, last, to) = match *segment {
+                    Segment::Line(to) => (to, from, to),
+                    Segment::Cubic(p, q, to) => (p, q, to),
+                };
+                let way = |a: Point, b: Point| {
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len < 1e-4 { None } else { Some((dx / len, dy / len)) }
+                };
+                ways.push((way(from, first), way(last, to)));
+                from = to;
+            }
+            for pair in ways.windows(2) {
+                if let (Some(out), Some(into)) = (pair[0].1, pair[1].0) {
+                    assert!(out.0 * into.0 + out.1 * into.1 > 0.999, "kink: {out:?} then {into:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smoothing_reaches_further_along_the_sides() {
+        let plain = Corner::new(10.0, 0.0, 50.0);
+        let smooth = Corner::new(10.0, 0.6, 50.0);
+        assert!((plain.reach - 10.0).abs() < 1e-4);
+        assert!((smooth.reach - 16.0).abs() < 1e-4);
+        // The circle's part ends where the way out begins.
+        for corner in [plain, smooth, Corner::new(10.0, 1.0, 50.0)] {
+            let pieces = corner.pieces();
+            let Segment::Cubic(_, _, arc_end) = pieces[pieces.len().saturating_sub(2).min(1)] else { panic!() };
+            let Corner { reach, a, b, c, d, .. } = corner;
+            let want = if a + b + c > 0.0 { (reach - d, reach - a - b - c) } else { (reach, reach) };
+            assert!((arc_end.0 - want.0).abs() < 1e-3 && (arc_end.1 - want.1).abs() < 1e-3, "{arc_end:?} {want:?}");
+        }
+        // With too little side for the blend, it blends less.
+        assert!((Corner::new(10.0, 1.0, 12.0).reach - 12.0).abs() < 1e-4);
+    }
+}

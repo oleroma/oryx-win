@@ -18,6 +18,7 @@ pub mod rates;
 pub mod remap;
 pub mod search;
 pub mod settings;
+pub mod shape;
 pub mod shellcmd;
 pub mod system;
 pub mod taps;
