@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow,
+    MonitorFromWindow, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -382,11 +382,14 @@ pub fn set_left_and_width(hwnd: HWND, left: f32, width: f32) {
             window.bottom - window.top,
             SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
+        _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
     }
 }
 
 /// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
-/// `height` DIPs tall, in one step, so its bottom doesn't jump.
+/// `height` DIPs tall, in one step, so its bottom doesn't jump: the bottom is rounded to its
+/// own pixel, not the top's plus the height's, and the window draws its new layout at once,
+/// before Windows shows the old one at the new size.
 pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
     unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -398,7 +401,10 @@ pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let x = info.rcWork.left + (left * scale).round() as i32;
         let y = info.rcWork.top + (top * scale).round() as i32;
-        let h = (height * scale).round() as i32;
+        let h = info.rcWork.top + ((top + height) * scale).round() as i32 - y;
+        if (x, y, h) == (window.left, window.top, window.bottom - window.top) {
+            return;
+        }
         _ = SetWindowPos(
             hwnd,
             None,
@@ -408,6 +414,7 @@ pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
             h,
             SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
         );
+        _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
     }
 }
 
