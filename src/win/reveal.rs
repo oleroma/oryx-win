@@ -616,10 +616,10 @@ thread_local! {
 const EDGE_ROOM: f32 = 1.5;
 
 pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>]) {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
     };
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     unsafe {
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;

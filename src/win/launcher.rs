@@ -326,6 +326,8 @@ pub struct Launcher {
     widening: Option<Widen>,
     /// A drag of one of the corners, changing how round they all are.
     rounding: Option<Round>,
+    /// The corner grips the cursor is over, each as (grip, corner): their corner's mark lights.
+    corner_hover: std::collections::HashSet<(usize, usize)>,
     /// While a handle is dragged, the window stays put, as tall as the launcher could reach,
     /// and the launcher is drawn inside it from `frame_top`: moving and resizing are then only
     /// drawing, with no window moved or resized a frame before it's drawn again, which made
@@ -542,6 +544,7 @@ impl Launcher {
             moving: None,
             widening: None,
             rounding: None,
+            corner_hover: Default::default(),
             frame: None,
             pinned: false,
             pins: HashMap::new(),
@@ -932,6 +935,8 @@ impl Launcher {
 
     /// Ends a drag of a corner, keeping the radius.
     fn end_round(&mut self, cx: &mut Context<Self>) {
+        // Grips come and go as the corners change, so one left under the cursor isn't lit.
+        self.corner_hover.clear();
         if let Some(round) = self.rounding.take() {
             Store::update_config(cx, |config| config.set_number("panelRadius", round.now.round() as u64));
         }
@@ -3350,15 +3355,26 @@ impl Render for Launcher {
             }
             let hwnd = self.hwnd;
             cx.foreground_executor().spawn(async move { reveal::clip(HWND(hwnd as _), &parts, &keep) }).detach();
-            along
+            // A bar along the middle of each curve, as the other handles have: lit while the
+            // cursor is on that corner's grips, or a corner is being dragged.
+            let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
+            let shift = top - self.root_y();
+            let marks = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
                 .into_iter()
                 .enumerate()
-                .map(|(n, (at, corner))| {
+                .filter(|(_, mark)| mark.len() >= 2)
+                .map(|(corner, mark)| {
+                    let on = self.rounding.is_some() || self.corner_hover.iter().any(|&(_, c)| c == corner);
+                    (mark.into_iter().map(|(x, y)| (x + left, y + shift)).collect(), if on { lit } else { dim })
+                })
+                .collect::<Vec<_>>();
+            std::iter::once(super::shape::lines(marks, CORNER_MARK_WIDTH))
+                .chain(along.into_iter().enumerate().map(|(n, (at, corner))| {
                     let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
                     // The cut ends at the curve, so the grip sits mostly inside it.
                     let at = (at.0 + inward.0 * CORNER_GRIP / 4.0, at.1 + inward.1 * CORNER_GRIP / 4.0);
-                    corner_handle(inward, (at.0 + left, at.1 + top - self.root_y()), n, cx)
-                })
+                    corner_handle(inward, (at.0 + left, at.1 + shift), (n, corner), cx)
+                }))
                 .collect::<Vec<_>>()
         };
         let results_wheel = wheel_catcher(cx, Wheel::Results);
@@ -4177,41 +4193,63 @@ struct Round {
 
 /// A square grip on one of the outer corners: `inward` points toward the panel's middle, and
 /// `bottom` is how far above the window's bottom the corner is, for the bottom ones.
-fn corner_handle(inward: (f32, f32), at: (f32, f32), n: usize, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+fn corner_handle(
+    inward: (f32, f32),
+    at: (f32, f32),
+    (n, corner): (usize, usize),
+    cx: &mut Context<Launcher>,
+) -> gpui::AnyElement {
     let id = ("corner-grip", n);
     let cursor = if inward.0 * inward.1 > 0.0 {
         gpui::CursorStyle::ResizeUpLeftDownRight
     } else {
         gpui::CursorStyle::ResizeUpRightDownLeft
     };
-    let grip = div().id(id).absolute().size(px(CORNER_GRIP)).cursor(cursor).on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            if event.click_count >= 2 {
-                this.rounding = None;
-                Store::update_config(cx, |config| config.set_number("panelRadius", PANEL_RADIUS as u64));
+    let grip = div()
+        .id(id)
+        .absolute()
+        .size(px(CORNER_GRIP))
+        .cursor(cursor)
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            let changed =
+                if *hovered { this.corner_hover.insert((n, corner)) } else { this.corner_hover.remove(&(n, corner)) };
+            if changed {
                 cx.notify();
-                return;
             }
-            let Some(spot) = reveal::spot(this.hwnd()) else { return };
-            let radius = this.corner_radius(cx);
-            this.rounding = Some(Round {
-                from: (spot.cursor_x, spot.cursor),
-                last: (spot.cursor_x, spot.cursor),
-                radius,
-                now: radius,
-                inward,
-            });
-            this.follow_drag(window, cx);
-        }),
-    );
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    this.rounding = None;
+                    Store::update_config(cx, |config| config.set_number("panelRadius", PANEL_RADIUS as u64));
+                    cx.notify();
+                    return;
+                }
+                let Some(spot) = reveal::spot(this.hwnd()) else { return };
+                let radius = this.corner_radius(cx);
+                this.rounding = Some(Round {
+                    from: (spot.cursor_x, spot.cursor),
+                    last: (spot.cursor_x, spot.cursor),
+                    radius,
+                    now: radius,
+                    inward,
+                });
+                this.follow_drag(window, cx);
+            }),
+        );
     // `at` is on the shape's edge, in the window.
     grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
 }
 
 /// How big the grips along each corner are, in DIPs, mostly inside the panel's curve.
 const CORNER_GRIP: f32 = 18.0;
+/// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
+/// in DIPs, as thick as the other handles' bars.
+const CORNER_MARK_INSET: f32 = 5.0;
+const CORNER_MARK_LENGTH: f32 = 36.0;
+const CORNER_MARK_WIDTH: f32 = 4.0;
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
 /// cursor and the window started, and where the cursor was last.

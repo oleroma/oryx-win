@@ -267,6 +267,37 @@ impl Corner {
     }
 }
 
+/// The middle stretch of each corner's curve on `polygon` (the outline of a `width` by
+/// `height` rectangle), moved `inset` inward: at most `length` long, for a corner's handle to
+/// be drawn along. Indexed by corner as `along_corners`; a square corner has none.
+pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, length: f32) -> [Vec<Point>; 4] {
+    let inner = grow(polygon, -inset);
+    let mut curves: [Vec<Point>; 4] = Default::default();
+    for (&(x, y), &moved) in polygon.iter().zip(&inner) {
+        let straight = x.abs() < 0.5 || y.abs() < 0.5 || (x - width).abs() < 0.5 || (y - height).abs() < 0.5;
+        if straight {
+            continue;
+        }
+        let corner = match (x < width / 2.0, y < height / 2.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        curves[corner].push(moved);
+    }
+    curves.map(|curve| {
+        let mut along = vec![0.0f32];
+        for pair in curve.windows(2) {
+            let step = ((pair[1].0 - pair[0].0).powi(2) + (pair[1].1 - pair[0].1).powi(2)).sqrt();
+            along.push(along.last().copied().unwrap_or(0.0) + step);
+        }
+        let total = along.last().copied().unwrap_or(0.0);
+        let (from, to) = ((total - length) / 2.0, (total + length) / 2.0);
+        curve.into_iter().zip(along).filter(|(_, at)| *at >= from && *at <= to).map(|(p, _)| p).collect()
+    })
+}
+
 /// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
 /// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
 pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
@@ -451,6 +482,19 @@ mod tests {
             assert!(close(xs.iter().cloned().fold(f32::MIN, f32::max), 11.0));
             assert!(close(ys.iter().cloned().fold(f32::MAX, f32::min), -1.0));
             assert!(close(ys.iter().cloned().fold(f32::MIN, f32::max), 11.0));
+        }
+    }
+
+    #[test]
+    fn corner_marks_sit_inside_each_curve() {
+        let (start, segments) = super::outline_corners(200.0, 100.0, [30.0; 4], 0.6);
+        let polygon = super::points(start, &segments, 32);
+        let marks = super::corner_marks(&polygon, 200.0, 100.0, 5.0, 20.0);
+        for (corner, mark) in marks.iter().enumerate() {
+            assert!(mark.len() >= 3, "corner {corner} has a mark");
+            for &(x, y) in mark {
+                assert!(x > 0.0 && x < 200.0 && y > 0.0 && y < 100.0);
+            }
         }
     }
 }

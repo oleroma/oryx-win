@@ -257,3 +257,37 @@ pub fn polygon_button(id: &'static str, width: f32, height: f32, polygon: Vec<Po
                 .child(backdrop(polygon, look.hover)),
         )
 }
+
+/// Open lines over the whole of its parent, each `(points, colour)` in the parent's DIPs,
+/// stroked `width` wide; it takes no clicks.
+pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    for (line, color) in &lines {
+                        let Some((first, rest)) = line.split_first() else { continue };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        let at = |&(x, y): &Point| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                        let mut path = PathBuilder::stroke(px(width));
+                        path.move_to(at(first));
+                        for p in rest {
+                            path.line_to(at(p));
+                        }
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, *color);
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
