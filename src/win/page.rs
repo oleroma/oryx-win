@@ -714,6 +714,12 @@ fn touched() -> bool {
     GESTURE.with(Cell::get).is_some_and(|at| at.elapsed() <= GESTURE_LASTS)
 }
 
+/// Whether an address is one the page view loads itself, rather than a link to an app.
+fn is_web(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http:", "https:", "about:", "data:", "blob:", "file:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
 /// A new page in front starts untouched.
 fn untouched() {
     GESTURE.with(|g| g.set(None));
@@ -783,6 +789,11 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 }
             })
             .with_navigation_handler(move |to| {
+                // Only web pages load in the view; a link to an app is never followed.
+                if !is_web(&to) {
+                    log::info!("page: kept a page from going to an app link");
+                    return false;
+                }
                 // A page loading behind goes where it leads; it's checked once it's in front.
                 if !is_front(id) {
                     return true;
@@ -954,6 +965,24 @@ fn quiet_dialogs(view: &WebView) {
         let mut token = 0;
         if let Err(err) = core.add_ScriptDialogOpening(&handler, &mut token) {
             log::warn!("page: page dialogs stay on: {err}");
+        }
+        // Links to apps (steam:, zoommtg:, ms-...:) never start the app or ask to: a page in
+        // the popup can't reach outside it.
+        use webview2_com::LaunchingExternalUriSchemeEventHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_18;
+        use windows::core::Interface;
+        if let Ok(core) = core.cast::<ICoreWebView2_18>() {
+            let handler = LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    args.SetCancel(true)?;
+                    log::info!("page: kept a page from opening an app");
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            if let Err(err) = core.add_LaunchingExternalUriScheme(&handler, &mut token) {
+                log::warn!("page: pages may open apps: {err}");
+            }
         }
     }
 }

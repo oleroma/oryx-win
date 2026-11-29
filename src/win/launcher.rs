@@ -2168,7 +2168,13 @@ impl Launcher {
         if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned()
             && !query.is_empty()
         {
-            self.run_item(item, query, window, cx);
+            // Only ever shown here: landing on an item whose page already shows (the wheel or
+            // Tab coming back round to it) must not open it in the browser, as Return would.
+            let amazon = handoff::amazon_domain(Store::get(cx).config.amazon());
+            let url = deck::link_target(&item.template.replace("{amazon}", &amazon), &query);
+            if url.is_some_and(|url| self.page.as_ref().is_none_or(|(shown, _)| *shown != url)) {
+                self.run_item(item, query, window, cx);
+            }
             return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned()
