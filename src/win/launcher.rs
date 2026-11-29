@@ -2643,6 +2643,10 @@ impl Launcher {
     }
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        // A pinned chip keeps its page or answer: Esc only hides the launcher.
+        if self.pinned {
+            return self.hide(window, cx);
+        }
         let page = self.page.is_some();
         if page {
             self.close_page();
