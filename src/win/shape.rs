@@ -259,7 +259,7 @@ pub fn polygon_button(id: &'static str, width: f32, height: f32, polygon: Vec<Po
 }
 
 /// Open lines over the whole of its parent, each `(points, colour)` in the parent's DIPs,
-/// stroked `width` wide; it takes no clicks.
+/// stroked `width` wide with round ends; it takes no clicks.
 pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
     div()
         .absolute()
@@ -283,6 +283,19 @@ pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
                         }
                         if let Ok(path) = path.build() {
                             window.paint_path(path, *color);
+                        }
+                        // Round ends: a disc as wide as the line on each.
+                        for &(x, y) in [first, line.last().unwrap_or(first)] {
+                            let mut cap = PathBuilder::fill();
+                            for i in 0..=16 {
+                                let turn = std::f32::consts::TAU * i as f32 / 16.0;
+                                let at = at(&(x + turn.cos() * width / 2.0, y + turn.sin() * width / 2.0));
+                                if i == 0 { cap.move_to(at) } else { cap.line_to(at) }
+                            }
+                            cap.close();
+                            if let Ok(cap) = cap.build() {
+                                window.paint_path(cap, *color);
+                            }
                         }
                     }
                 },

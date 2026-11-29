@@ -4515,7 +4515,7 @@ const CORNER_GRIP: f32 = 18.0;
 /// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
 /// in DIPs, as thick as the other handles' bars.
 const CORNER_MARK_INSET: f32 = 5.0;
-const CORNER_MARK_LENGTH: f32 = 36.0;
+const CORNER_MARK_LENGTH: f32 = 18.0;
 const CORNER_MARK_WIDTH: f32 = 4.0;
 
 /// A drag of the handle above the panel, in DIPs from the top left of the work area: where the
