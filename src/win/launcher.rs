@@ -825,8 +825,9 @@ impl Launcher {
             // Up as far as the screen's top when it grows; back down as far as it went up
             // when it shrinks.
             let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+            // A whole row at a time, while there's a whole row of room above.
             let up = if by > 0.0 {
-                spot.top.clamp(0.0, by)
+                if spot.top + 0.5 >= by { by } else { 0.0 }
             } else if std::mem::take(&mut this.input_capping) {
                 0.0
             } else {
@@ -3396,6 +3397,8 @@ impl Render for Launcher {
         let shape_radii = if popup_shows { [r; 4] } else { panel_radii };
         let round = outline.round();
         let lag = self.input_lag;
+        // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
+        let input_shade = Store::get(cx).config.edge_shadow_depth().max(INPUT_SHADE);
         let chip_row = self.chip_row();
         let (chip_inline, chip_own) = if chip_row > 0.0 { (None, chip) } else { (chip, None) };
         let split_room = self.split > 0.0;
@@ -3766,15 +3769,7 @@ impl Render for Launcher {
                                     .child(input_measure),
                             )
                             .children(answer_beside.map(first_line))
-                            .when(lag > 0.0 || self.input_capped, |row| {
-                                row.child(div().absolute().top_0().left_0().right_0().h(px(INPUT_SHADE)).bg(
-                                    gpui::linear_gradient(
-                                        180.0,
-                                        gpui::linear_color_stop(theme.background, 0.0),
-                                        gpui::linear_color_stop(theme.background.opacity(0.0), 1.0),
-                                    ),
-                                ))
-                            }),
+                            .when(lag > 0.0 || self.input_capped, |row| row.child(deck_shadow(input_shade))),
                     )
                     // Narrow, the chip gets its own row under the prompt.
                     .when_some(chip_own, |this, chip| {
@@ -4622,6 +4617,27 @@ const INPUT_PAD: f32 = 4.0;
 /// corner and the chip or text beside it.
 const ROW_END_PAD: f32 = 12.0;
 const ROW_CLEAR: f32 = 6.0;
+/// The shadow the deck casts over the prompt's top: black right at the line between them, so
+/// the text goes under the deck, falling off as the square of the way down over `depth` DIPs,
+/// as the edges' shade does.
+fn deck_shadow(depth: f32) -> gpui::AnyElement {
+    let step = (depth / 24.0).max(1.0);
+    let bands = (depth / step).ceil() as usize;
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(depth))
+        .flex()
+        .flex_col()
+        .children((0..bands).map(|i| {
+            let into = (i as f32 + 0.5) / bands as f32;
+            div().flex_none().h(px(step)).bg(gpui::black().opacity((1.0 - into).powi(2)))
+        }))
+        .into_any_element()
+}
+
 /// The chip's own row under the prompt while the launcher is narrow, in DIPs: the chip's line,
 /// and room under it.
 const CHIP_ROW: f32 = INPUT_HEIGHT - INPUT_PAD;
