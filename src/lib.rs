@@ -15,6 +15,7 @@ pub mod icons;
 pub mod kiwix;
 pub mod latency;
 pub mod meaning;
+pub mod presence;
 pub mod rates;
 pub mod remap;
 pub mod search;

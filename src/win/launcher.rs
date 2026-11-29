@@ -2869,6 +2869,7 @@ impl Launcher {
             Ok(true) => {
                 super::remapper::set(Store::get(cx).config.active_remaps());
                 super::apply_taps(&Store::get(cx).config);
+                super::presence::set(super::presence::Setup::from(&Store::get(cx).config));
             }
             Ok(false) => {}
             Err(error) => {

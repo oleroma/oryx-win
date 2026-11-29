@@ -288,7 +288,7 @@ impl SettingsWindow {
         }
         // The AI page shows the model server as it is: looked at every couple of seconds while open.
         cx.spawn(async move |this, cx| {
-            let mut seen = (ai::version(), kiwix::version());
+            let mut seen = (ai::version(), kiwix::version(), super::presence::version());
             loop {
                 let setup = cx.update(|cx| ai::Setup::from(&Store::get(cx).config));
                 ai::look(setup);
@@ -296,7 +296,7 @@ impl SettingsWindow {
                 if this.upgrade().is_none() {
                     break;
                 }
-                let now = (ai::version(), kiwix::version());
+                let now = (ai::version(), kiwix::version(), super::presence::version());
                 if now != seen {
                     seen = now;
                     cx.update(|cx| cx.refresh_windows());
@@ -1024,6 +1024,90 @@ impl SettingsWindow {
         .description("Each tap must come at most this soon after the one before.");
         let taps = SettingGroup::new().title("Hotkey taps").items([taps_do, taps_count, taps_gap]);
         SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(taps).group(remaps)
+    }
+
+    fn presence_page(&self) -> SettingPage {
+        fn apply(cx: &mut App) {
+            super::presence::set(super::presence::Setup::from(&Store::get(cx).config));
+        }
+        let on = SettingItem::new(
+            "Presence",
+            SettingField::switch(
+                |cx: &App| Store::get(cx).config.presence_on(),
+                |on, cx: &mut App| {
+                    save(cx, |config| config.set_flag("presenceOn", on));
+                    apply(cx);
+                },
+            ),
+        )
+        .description(
+            "Oryx looks through the camera for your face, only after a few seconds without typing or mouse moves, and does what's set below when you leave. Nothing is saved or sent anywhere.",
+        );
+        let status = super::presence::status();
+        let now = SettingItem::new("Now", SettingField::render(|_, _, _| div()))
+            .description(SharedString::from(if status.is_empty() { "Off.".to_string() } else { status }));
+        let dim = SettingItem::new(
+            "Dim the screen",
+            SettingField::dropdown(
+                options([
+                    ("0", "Never"),
+                    ("10", "10 s after you leave"),
+                    ("15", "15 s after you leave"),
+                    ("30", "30 s after you leave"),
+                    ("60", "1 min after you leave"),
+                ]),
+                |cx: &App| Store::get(cx).config.presence_dim().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_number("presenceDim", value.parse().unwrap_or(15)));
+                    apply(cx);
+                },
+            ),
+        )
+        .description("Any key, mouse move or your face back takes the dim away.");
+        let lock = SettingItem::new(
+            "Lock the PC",
+            SettingField::dropdown(
+                options([
+                    ("0", "Never"),
+                    ("30", "30 s after you leave"),
+                    ("60", "1 min after you leave"),
+                    ("120", "2 min after you leave"),
+                    ("300", "5 min after you leave"),
+                ]),
+                |cx: &App| Store::get(cx).config.presence_lock().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_number("presenceLock", value.parse().unwrap_or(30)));
+                    apply(cx);
+                },
+            ),
+        )
+        .description("Windows Hello signs you back in when you return.");
+        let awake = SettingItem::new(
+            "Keep the screen on while you're here",
+            SettingField::switch(
+                |cx: &App| Store::get(cx).config.presence_awake(),
+                |on, cx: &mut App| {
+                    save(cx, |config| config.set_flag("presenceAwake", on));
+                    apply(cx);
+                },
+            ),
+        )
+        .description("Windows doesn't turn the screen off while the camera sees you reading.");
+        let camera = SettingItem::new(
+            "Camera",
+            SettingField::dropdown(
+                options([("ir", "IR camera (sees in the dark)"), ("color", "Webcam")]),
+                |cx: &App| Store::get(cx).config.presence_camera().to_string().into(),
+                |value: SharedString, cx: &mut App| {
+                    save(cx, |config| config.set_text("presenceCamera", if value == "ir" { "" } else { &value }));
+                    apply(cx);
+                },
+            ),
+        )
+        .description("Both are shared, so Windows Hello and video calls keep working.");
+        SettingPage::new("Presence")
+            .group(SettingGroup::new().items([on, now]))
+            .group(SettingGroup::new().title("When you leave").items([dim, lock, awake, camera]))
     }
 
     fn ai_page(&self, view: &View, cx: &App) -> SettingPage {
@@ -3025,6 +3109,7 @@ impl Render for SettingsWindow {
             self.general_page(&view),
             self.search_page(),
             self.keyboard_page(&view),
+            self.presence_page(),
             self.ai_page(&view, cx),
             self.sources_page(&view, cx),
             self.look_page(),

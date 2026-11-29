@@ -601,6 +601,44 @@ impl Config {
         self.root.get("aiMemoryMargin").and_then(Value::as_u64).map_or(2048, |n| n.clamp(512, 6144))
     }
 
+    /// Whether Oryx watches the camera for you leaving and coming back (Settings → Presence). Off
+    /// unless turned on.
+    pub fn presence_on(&self) -> bool {
+        self.root.get("presenceOn").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// Which camera presence looks through: "ir" (the default, works in the dark) or "color".
+    pub fn presence_camera(&self) -> &str {
+        match self.root.get("presenceCamera").and_then(Value::as_str) {
+            Some("color") => "color",
+            _ => "ir",
+        }
+    }
+
+    /// Seconds gone before the screen dims: 15 unless set, 0 for never.
+    pub fn presence_dim(&self) -> u64 {
+        self.root.get("presenceDim").and_then(Value::as_u64).map_or(15, |n| n.min(3600))
+    }
+
+    /// Seconds gone before the PC locks: 30 unless set, 0 for never.
+    pub fn presence_lock(&self) -> u64 {
+        self.root.get("presenceLock").and_then(Value::as_u64).map_or(30, |n| n.min(3600))
+    }
+
+    /// Whether the screen stays on while the camera sees you. On unless turned off.
+    pub fn presence_awake(&self) -> bool {
+        self.root.get("presenceAwake").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Presence's rules as set, or None when it's off.
+    pub fn presence(&self) -> Option<crate::presence::Rules> {
+        self.presence_on().then(|| crate::presence::Rules {
+            dim_after: self.presence_dim() * 1000,
+            lock_after: self.presence_lock() * 1000,
+            ..Default::default()
+        })
+    }
+
     /// Minutes unused after which a model is put to sleep, giving back its memory: 15 unless
     /// set, 0 for never.
     pub fn ai_sleep_minutes(&self) -> u64 {

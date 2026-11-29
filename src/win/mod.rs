@@ -5,6 +5,7 @@ mod answer_window;
 mod answers;
 mod assets;
 mod autostart;
+mod camera;
 mod catalog;
 mod command;
 mod file_icon;
@@ -21,6 +22,7 @@ mod meaning;
 mod open_app;
 mod page;
 mod paths;
+mod presence;
 mod rates;
 mod remapper;
 mod reveal;
@@ -94,6 +96,7 @@ pub fn run() {
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
     remapper::start(config.active_remaps());
     apply_taps(&config);
+    presence::set(presence::Setup::from(&config));
     if loaded.error.is_some() {
         shell.notify("Oryx settings were broken", "Oryx started with defaults and kept a copy of the old file.", true);
     }
