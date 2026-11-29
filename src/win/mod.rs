@@ -88,7 +88,7 @@ pub fn run() {
     autostart::sync(config.autostart());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
-    if start == Start::Show {
+    if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
     let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
@@ -196,11 +196,16 @@ pub fn run() {
                             app.rescan_if_stale();
                             shown
                         }
-                        // Not while the launcher is open (asked again in a couple of seconds); an
-                        // open settings window opens again in the new Oryx.
+                        // Not while the launcher is open (asked again in a couple of seconds),
+                        // unless it's kept open until Esc and left alone a while: then the new
+                        // Oryx opens it again, as it does an open settings window.
                         ShellEvent::Update => {
-                            let settings = cx.update(settings_window::is_open);
-                            if !reveal::is_visible(hwnd) && update::apply(settings) {
+                            let (settings, pinned) = cx.update(|cx| {
+                                (settings_window::is_open(cx), Store::get(cx).config.stay_open() == "always")
+                            });
+                            let visible = reveal::is_visible(hwnd);
+                            let idle = pinned && update::idle() >= update::IDLE_FOR && !reveal::main_button_down();
+                            if (!visible || idle) && update::apply(settings, visible) {
                                 cx.update(|cx| app.handle(ShellEvent::Quit, cx));
                             }
                             continue;
