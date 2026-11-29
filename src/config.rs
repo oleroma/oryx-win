@@ -243,6 +243,35 @@ impl Config {
         }
     }
 
+    /// How round the deck's icon tiles are, as a share of their side, 0 to 0.5 (a circle):
+    /// "tileRadius" in percent, 25 unless set.
+    pub fn tile_radius(&self) -> f32 {
+        self.root.get("tileRadius").and_then(Value::as_u64).map_or(25, |percent| percent.min(50)) as f32 / 100.0
+    }
+
+    /// How the icon tiles' corners blend into their sides, 0 to 1: "tileSmoothing" in percent, 60
+    /// unless set.
+    pub fn tile_smoothing(&self) -> f32 {
+        self.root.get("tileSmoothing").and_then(Value::as_u64).map_or(60, |percent| percent.min(100)) as f32 / 100.0
+    }
+
+    /// The deck's icon tiles' side, in DIPs: "tileSize", 30 unless set.
+    pub fn tile_size(&self) -> f32 {
+        self.root.get("tileSize").and_then(Value::as_u64).map_or(30, |size| size.clamp(20, 64)) as f32
+    }
+
+    /// The room around each icon tile inside its deck cell, where the chosen item's highlight
+    /// shows, in DIPs: "tileRoom", 7 unless set.
+    pub fn tile_room(&self) -> f32 {
+        self.root.get("tileRoom").and_then(Value::as_u64).map_or(7, |room| room.min(24)) as f32
+    }
+
+    /// Whether the chosen item's chip in the input shows its name beside its icon: "chipLabel",
+    /// on unless set.
+    pub fn chip_label(&self) -> bool {
+        self.root.get("chipLabel").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     pub fn deck_labels(&self) -> bool {
         self.root.get("deckLabels").and_then(Value::as_bool).unwrap_or(true)
     }

@@ -78,6 +78,25 @@ pub fn surface(radii: [f32; 4], smoothing: f32, fill: Hsla, border: Hsla) -> gpu
         .into_any_element()
 }
 
+/// The shape filled with `color`, filling its parent, behind what's in it.
+pub fn fill(radii: [f32; 4], smoothing: f32, color: Hsla) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+                    paint(window, bounds, radii, smoothing, color)
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 /// How a button looks: its corners, its fill and the fill under the mouse, and its border.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {

@@ -62,16 +62,50 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
-const DECK_CELL_WIDTH: f32 = 68.0;
-const DECK_CELL_HEIGHT: f32 = 60.0;
-/// A cell without its label under the icon.
-const DECK_CELL_HEIGHT_BARE: f32 = 44.0;
-
-fn deck_cell_height(labels: bool) -> f32 {
-    if labels { DECK_CELL_HEIGHT } else { DECK_CELL_HEIGHT_BARE }
-}
-const DECK_ICON: f32 = 30.0;
+/// The narrowest a deck cell with a name under its icon is, so the name has room.
+const DECK_LABEL_WIDTH: f32 = 68.0;
+/// The name's line under the icon, with the room above it.
+const DECK_LABEL_HEIGHT: f32 = 18.0;
 const DECK_PADDING: f32 = 6.0;
+
+/// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
+/// its cell, with the same room all round it, and the chosen item's highlight follows the
+/// tile's shape that much further out, so everything lines up around the tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DeckLook {
+    labels: bool,
+    tile: f32,
+    room: f32,
+    /// The tile's corner radius as a share of its side.
+    round: f32,
+    smoothing: f32,
+}
+
+impl DeckLook {
+    fn from(config: &oryx_win::config::Config) -> Self {
+        DeckLook {
+            labels: config.deck_labels(),
+            tile: config.tile_size(),
+            room: config.tile_room(),
+            round: config.tile_radius(),
+            smoothing: config.tile_smoothing(),
+        }
+    }
+
+    fn cell_width(self) -> f32 {
+        let bare = self.tile + self.room * 2.0;
+        if self.labels { bare.max(DECK_LABEL_WIDTH) } else { bare }
+    }
+
+    fn cell_height(self) -> f32 {
+        self.tile + self.room * 2.0 + if self.labels { DECK_LABEL_HEIGHT } else { 0.0 }
+    }
+
+    /// The highlight's corners: the tile's, grown by the room around it.
+    fn highlight_radius(self) -> f32 {
+        self.tile * self.round + self.room
+    }
+}
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 /// The least room an answer takes, in DIPs; it grows with its text up to the screen's bottom.
 const ANSWER_MIN: f32 = 90.0;
@@ -184,7 +218,7 @@ pub struct Launcher {
     /// The config version last shown, to pick up changes made elsewhere.
     config_version: u64,
     /// Whether deck cells show their names, from the config.
-    deck_labels: bool,
+    deck_look: DeckLook,
     /// Shown instead of results while a `!cmd` is typed.
     hint: Option<String>,
     suggestions: Vec<String>,
@@ -391,7 +425,7 @@ impl Launcher {
             answer: None,
             answer_at: Default::default(),
             config_version: 0,
-            deck_labels: true,
+            deck_look: DeckLook::from(&oryx_win::config::Config::default()),
             hint: None,
             suggestions: Vec::new(),
             suggested_for: String::new(),
@@ -817,7 +851,7 @@ impl Launcher {
     /// The deck's height above the input, with its padding; nothing without a deck.
     fn deck_height(&self) -> f32 {
         let deck_rows = self.deck.rows().iter().filter(|row| !row.is_empty()).count();
-        if deck_rows > 0 { deck_rows as f32 * deck_cell_height(self.deck_labels) + DECK_PADDING * 2.0 } else { 0.0 }
+        if deck_rows > 0 { deck_rows as f32 * self.deck_look.cell_height() + DECK_PADDING * 2.0 } else { 0.0 }
     }
 
     /// The button outside the input row's end, while a page or an answer shows: the esc button
@@ -1032,7 +1066,7 @@ impl Launcher {
     /// The deck from the config. A config without one gets the default deck, saved once the app
     /// list is known, so it can include the installed apps that have a preset.
     fn load_deck(&mut self, cx: &mut Context<Self>) {
-        self.deck_labels = Store::get(cx).config.deck_labels();
+        self.deck_look = DeckLook::from(&Store::get(cx).config);
         match Store::get(cx).config.deck() {
             Some(deck) => self.deck = deck,
             None => {
@@ -2488,14 +2522,11 @@ impl Launcher {
     }
 
     fn item_face(&self, item: &DeckItem, size: f32, cx: &App) -> gpui::AnyElement {
-        let tile = div()
-            .size(px(size))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(size / 4.0))
-            .bg(cx.theme().border);
+        let config = &Store::get(cx).config;
+        let tile =
+            div().relative().size(px(size)).flex_none().flex().items_center().justify_center().child(
+                super::shape::fill([size * config.tile_radius(); 4], config.tile_smoothing(), cx.theme().border),
+            );
         if let Some(image) = deck::icon_file(item).and_then(|path| Store::get(cx).file_icons.get(path)) {
             return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
         }
@@ -2519,7 +2550,8 @@ impl Launcher {
             return None;
         }
         let theme = cx.theme().clone();
-        let labels = Store::get(cx).config.deck_labels();
+        let look = DeckLook::from(&Store::get(cx).config);
+        let labels = look.labels;
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll();
             if let Some(scroll) = self.deck_scrolls.get(row_index) {
@@ -2530,19 +2562,30 @@ impl Launcher {
                 let chosen = self.chip.as_ref() == Some(&item.id);
                 div()
                     .id(("deck", index))
-                    .w(px(DECK_CELL_WIDTH))
-                    .h(px(deck_cell_height(labels)))
+                    .relative()
+                    .w(px(look.cell_width()))
+                    .h(px(look.cell_height()))
                     .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .rounded(px(8.0))
-                    .when(chosen, |cell| cell.bg(theme.accent).text_color(theme.accent_foreground))
-                    .child(self.item_icon(item, DECK_ICON, cx))
+                    .pt(px(look.room))
+                    .when(chosen, |cell| {
+                        cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
+                            .text_color(theme.accent_foreground)
+                    })
+                    .child(self.item_icon(item, look.tile, cx))
                     .when(labels, |cell| {
-                        cell.child(div().w_full().px_1().text_xs().text_center().truncate().child(item.label.clone()))
+                        cell.child(
+                            div()
+                                .w_full()
+                                .px_1()
+                                .pt(px(look.room / 2.0))
+                                .text_xs()
+                                .text_center()
+                                .truncate()
+                                .child(item.label.clone()),
+                        )
                     })
                     .when(!labels, |cell| {
                         let label = SharedString::from(item.label.clone());
@@ -2612,9 +2655,14 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
+        self.deck_look = DeckLook::from(&Store::get(cx).config);
         let theme = cx.theme().clone();
+        // The chip sits on the input's bottom line, the one that stays put while a wrapped
+        // prompt grows upward, so the chip never moves; without its name it's a circle round
+        // the icon.
+        let named = Store::get(cx).config.chip_label();
         let chip = self.chip_item().map(|item| {
-            div()
+            let chip = div()
                 .id("chip")
                 .flex_none()
                 .flex()
@@ -2622,14 +2670,21 @@ impl Render for Launcher {
                 .gap_2()
                 .h(px(32.0))
                 .pl_1()
-                .pr_3()
+                .when(named, |chip| chip.pr_3())
+                .when(!named, |chip| chip.pr_1())
                 .rounded(px(16.0))
                 .bg(theme.secondary)
                 .text_color(theme.secondary_foreground)
                 .child(self.item_icon(item, 24.0, cx))
-                .child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
-                .into_any_element()
+                .when(named, |chip| chip.child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config))))
+                .when(!named, |chip| {
+                    let label = SharedString::from(ai::chip_label(item, &Store::get(cx).config));
+                    chip.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)));
+            first_line(chip.into_any_element())
         });
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
@@ -2918,13 +2973,21 @@ impl Render for Launcher {
                             .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .gap_2()
                             .px_3()
                             .py(px(INPUT_PAD))
                             .children(chip)
-                            .child(div().flex_1().min_w_0().child(input))
-                            .children(answer_beside)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().child(input)),
+                            )
+                            .children(answer_beside.map(first_line))
                             .child(input_measure),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
@@ -3327,6 +3390,12 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
 
 /// The handle above the panel, in the see-through room over it: dragging it moves the whole
 /// launcher, and a double click puts it back in its place.
+/// Something beside the input, in the middle of a line's height at the row's bottom: where the
+/// input's first line was, which stays put as a wrapped prompt grows upward.
+fn first_line(element: gpui::AnyElement) -> gpui::AnyElement {
+    div().flex_none().h(px(INPUT_HEIGHT - INPUT_PAD * 2.0)).flex().items_center().child(element).into_any_element()
+}
+
 /// A half-pill plate under a handle, its flat side toward the panel.
 #[derive(Clone, Copy)]
 struct Plate {

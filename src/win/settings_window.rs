@@ -124,7 +124,8 @@ struct CornerKnob {
     get: fn(&Config) -> f32,
 }
 
-const CORNER_KNOBS: [CornerKnob; 4] = [
+/// The first four are the corners', the rest the deck icons'.
+const CORNER_KNOBS: [CornerKnob; 8] = [
     CornerKnob {
         key: "panelRadius",
         title: "Panel corners",
@@ -163,6 +164,43 @@ const CORNER_KNOBS: [CornerKnob; 4] = [
         max: 100.0,
         unit: "%",
         get: |config| config.corner_smoothing() * 100.0,
+    },
+    CornerKnob {
+        key: "tileSize",
+        title: "Icon tiles",
+        description: "How big the tiles behind the deck's icons are.",
+        min: 20.0,
+        max: 64.0,
+        unit: " px",
+        get: Config::tile_size,
+    },
+    CornerKnob {
+        key: "tileRoom",
+        title: "Room around tiles",
+        description: "The room around each tile in its cell; the chosen item's highlight fills it, following the tile's \
+                      shape.",
+        min: 0.0,
+        max: 24.0,
+        unit: " px",
+        get: Config::tile_room,
+    },
+    CornerKnob {
+        key: "tileRadius",
+        title: "Tile corners",
+        description: "How round the tiles are, as a share of their side: all the way up makes circles.",
+        min: 0.0,
+        max: 50.0,
+        unit: "%",
+        get: |config| config.tile_radius() * 100.0,
+    },
+    CornerKnob {
+        key: "tileSmoothing",
+        title: "Tile corner blend",
+        description: "How the tiles' corners blend into their sides.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |config| config.tile_smoothing() * 100.0,
     },
 ];
 
@@ -1643,7 +1681,7 @@ impl SettingsWindow {
             "moveSetsHeight",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
+            .group(SettingGroup::new().items([theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()
@@ -1654,14 +1692,15 @@ impl SettingsWindow {
                     )
                     .items([keep_bottom]),
             )
+            .group(self.deck_group(labels))
             .group(self.corners_group(plates))
             .group(self.glow_group())
     }
 
-    /// The corners' settings, as sliders.
-    fn corners_group(&self, plates: SettingItem) -> SettingGroup {
+    /// Sliders for the knobs `from..to` of `CORNER_KNOBS`.
+    fn knob_items(&self, from: usize, to: usize) -> Vec<SettingItem> {
         let mut items = Vec::new();
-        for (knob, slider) in CORNER_KNOBS.iter().zip(&self.corner_sliders) {
+        for (knob, slider) in CORNER_KNOBS.iter().zip(&self.corner_sliders).take(to).skip(from) {
             let slider = slider.clone();
             let unit = knob.unit;
             let field = SettingField::render(move |_, _, cx| {
@@ -1674,6 +1713,25 @@ impl SettingsWindow {
             });
             items.push(SettingItem::new(knob.title, field).description(knob.description));
         }
+        items
+    }
+
+    /// The deck's icons: their tiles, and the names under them and in the chip.
+    fn deck_group(&self, labels: SettingItem) -> SettingGroup {
+        let mut items = vec![labels];
+        items.push(switch(
+            "Name in the chip",
+            "The chosen item's chip in the input shows its name beside its icon; off, it's just the icon in a circle.",
+            Config::chip_label,
+            "chipLabel",
+        ));
+        items.extend(self.knob_items(4, 8));
+        SettingGroup::new().title("Deck icons").items(items)
+    }
+
+    /// The corners' settings, as sliders.
+    fn corners_group(&self, plates: SettingItem) -> SettingGroup {
+        let mut items = self.knob_items(0, 4);
         items.push(plates);
         let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];
         items.push(number_choice(
