@@ -4007,6 +4007,9 @@ impl Render for Launcher {
                     .collect::<Vec<_>>(),
             )
         };
+        // A match's background nests in the panel's corner: one centre, as far in as the list's
+        // padding and the border put it.
+        let match_round = (self.corner_radius(cx) - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0);
         let slices = (ROW_HEIGHT * window.scale_factor()).ceil() as usize;
         let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
             let on = highlighted == Some(row);
@@ -4037,7 +4040,7 @@ impl Render for Launcher {
                     .items_center()
                     .gap_3()
                     .px_3()
-                    .rounded(px(8.0))
+                    .rounded(px(match_round))
                     .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
                     .child(icon)
                     .child(div().flex_1().truncate().child(label.clone()))
