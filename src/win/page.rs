@@ -117,7 +117,8 @@ enum Ask {
     /// The popup's width has rested past the phone line: the page reloads as a phone's or a
     /// computer's.
     Agent,
-    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to.
+    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to; its sound
+    /// and video play on.
     Park(String),
     /// Shows a page kept for a pinned item again, as it was.
     Unpark {
@@ -604,7 +605,8 @@ fn work() {
                     SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
                     continue;
                 }
-                mute(&front.view, true);
+                // Out of sight but still playing: a pinned item's music or video goes on in the
+                // background until it's unpinned.
                 _ = front.view.focus_parent();
                 _ = front.view.set_visible(false);
                 let (local, home) = CURRENT.with(|c| {
@@ -1207,7 +1209,7 @@ fn quiet_dialogs(view: &WebView) {
     }
 }
 
-/// Mutes or unmutes a page, so only the page shown makes sound.
+/// Mutes or unmutes a page, so only the page shown, and pinned pages, make sound.
 fn mute(view: &WebView, muted: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
     use windows::core::Interface;
