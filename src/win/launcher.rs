@@ -362,9 +362,13 @@ pub struct Launcher {
     /// The frame's top from when it's asked for until it's let go, while `frame` may still be
     /// on its way.
     held: Option<f32>,
-    /// The input row's height as last laid out, and how much taller than one line it has made
-    /// the panel: a wrapped prompt grows the launcher upward.
-    input_measured: std::rc::Rc<std::cell::Cell<f32>>,
+    /// How tall the prompt's text box is with one line, as laid out: what the text needs is
+    /// worked out from it and the text's lines before each frame, never a frame behind.
+    input_one: std::rc::Rc<std::cell::Cell<f32>>,
+    /// How much taller than one line the prompt's text wants the input row now.
+    input_wanted: f32,
+    /// How much taller than one line the input row is: a wrapped prompt grows the launcher
+    /// upward.
     input_extra: f32,
     /// How far the launcher has gone up for the prompt's extra lines.
     input_raised: f32,
@@ -372,8 +376,6 @@ pub struct Launcher {
     /// DIPs: it slides up to it, and the deck with it, uncovering the new line from under the
     /// deck's shade. 0 when settled.
     input_lag: f32,
-    /// Whether the window is held still while the panel rises for a growing prompt.
-    rising: bool,
     /// Whether the window was opened tall, from the push zone's line near the screen's top to
     /// the one near its bottom, and holds still around the launcher until it hides: it grows,
     /// shrinks and moves up and down only drawn inside it.
@@ -383,28 +385,24 @@ pub struct Launcher {
     /// where it went.
     clip_span: std::cell::Cell<((f32, f32), std::time::Instant)>,
     clip_span_task: Option<Task<()>>,
-    /// A rise for new lines of the prompt, waiting for the window to be held still.
-    rise: Option<Rise>,
     /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
     /// in DIPs from the panel's top-left. Its tab rises from the input to there.
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
-    lag_task: Option<Task<()>>,
-    /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
-    /// screen's; past them it scrolls, under the shade at the input's top.
-    input_lines: usize,
-    /// Whether the prompt has more lines than fit, so it scrolls.
+    /// The lag the deck started sliding up from, and when.
+    lag_from: Option<(f32, std::time::Instant)>,
+    /// Whether the prompt has more lines than the row has room for, the first ones under the
+    /// deck.
     input_capped: bool,
+    /// The prompt's row as last noted in the log.
+    prompt_logged: (usize, oryx_win::prompt::Rows),
     /// How tall the input row is while a popup shows, in DIPs: set as the popup opens to what
     /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
     /// it instead of taking room from the popup. 0 while no popup shows.
     split: f32,
     /// A drag of the split between the input and the popup.
     split_drag: Option<SplitDrag>,
-    /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
-    /// panel's top where it is instead of bringing it back down.
-    input_capping: bool,
     /// The wheel's movement counted out into item steps.
     wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
@@ -606,21 +604,19 @@ impl Launcher {
             pin_restored: false,
             frame_top: 0.0,
             held: None,
-            input_measured: Default::default(),
+            input_one: Default::default(),
+            input_wanted: 0.0,
             input_extra: 0.0,
             input_raised: 0.0,
             input_lag: 0.0,
-            rising: false,
             tall: false,
             clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
             clip_span_task: None,
-            rise: None,
             tab_at: Default::default(),
             pin_spots: Default::default(),
-            lag_task: None,
-            input_lines: INPUT_LINES,
+            lag_from: None,
+            prompt_logged: Default::default(),
             input_capped: false,
-            input_capping: false,
             split: 0.0,
             split_drag: None,
             wheel_steps: Default::default(),
@@ -823,109 +819,100 @@ impl Launcher {
         cx.notify();
     }
 
-    /// A wrapped prompt grew or lost a line: the launcher grows or shrinks upward by as much, so
-    /// the line being typed stays where it is and the deck moves, up to the push zone's line
-    /// near the screen's top; past it, the row holds still and the earlier lines go on up
-    /// under the deck, as a console's do.
-    fn follow_input_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let measured = self.input_measured.get();
-        if measured <= 0.0 {
-            return;
+    /// The sizes the prompt's row is worked out from.
+    fn prompt_sizes(&self, cx: &App) -> oryx_win::prompt::Sizes {
+        let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+        oryx_win::prompt::Sizes { one: INPUT_HEIGHT, line, split_room: SPLIT_ROOM }
+    }
+
+    /// The prompt's lines as wrapped now, and how much taller than one line's they want the
+    /// input row. The text is wrapped as it's typed, so this is known before the frame that
+    /// shows it is laid out.
+    fn prompt_wanted(&self, cx: &App) -> (usize, f32) {
+        let one = self.input_one.get();
+        if one <= 0.0 || !Store::get(cx).config.wrap_prompts() {
+            return (1, 0.0);
         }
-        let extra = (measured - INPUT_HEIGHT).max(0.0);
-        let by = extra - self.input_extra;
-        if by.abs() < 0.5 {
-            return;
+        let input = self.input.read(cx);
+        let Some(line) = input.line_height().map(f32::from).filter(|line| *line > 0.0) else { return (1, 0.0) };
+        let rows = input.display_map().wrap_row_count().clamp(1, INPUT_LINES);
+        let field = INPUT_HEIGHT - INPUT_PAD * 2.0;
+        (rows, (one + (rows - 1) as f32 * line + input_below(one)).max(field) - field)
+    }
+
+    /// Gives the input row the room the prompt's text wants in the frame about to be drawn,
+    /// so the line being typed stays where it is: the launcher's top goes up inside the window
+    /// by a new line's height and the deck lags as much, sliding up from where it was, up to
+    /// the push zone's line near the screen's top; past it the row holds still and the earlier
+    /// lines go on up under the deck, as a console's do. Beside a popup the row grows the same
+    /// way and the popup keeps its size.
+    fn follow_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use oryx_win::prompt::Rows;
+        let sizes = self.prompt_sizes(cx);
+        if let Some((from, since)) = self.lag_from {
+            self.input_lag = Rows::slide(from, since.elapsed().as_secs_f32(), INPUT_SLIDE.as_secs_f32());
+            if self.input_lag > 0.0 {
+                window.request_animation_frame();
+            } else {
+                self.lag_from = None;
+            }
         }
-        // Moving the window sends messages GPUI can't take while it draws: after this frame.
-        cx.defer_in(window, move |this, window, cx| {
-            let extra = (this.input_measured.get() - INPUT_HEIGHT).max(0.0);
-            // What a rise on its way will make it, so it's only asked for once.
-            let (was, split) = this.rise.map_or((this.input_extra, this.split), |rise| (rise.extra, rise.split));
-            let by = extra - was;
-            if by.abs() < 0.5 {
-                return;
-            }
-            let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-            let busy =
-                this.resizing.is_some() || this.moving.is_some() || (this.held.is_some() && !this.rising && !this.tall);
-            let spot = this.spot().filter(|_| this.visible() && !busy);
-            // Growing, the panel rises inside the window held still: the deck stays where it is
-            // with the new line under its shadow, then slides up just enough to show it, a row
-            // at a time, up to the top margin. Beside a popup the input row grows the same way,
-            // into the room a dragged split leaves it first; the popup keeps its size.
-            let grow = if split > 0.0 { INPUT_HEIGHT + extra + SPLIT_ROOM - split } else { by };
-            if by > 0.0
-                && grow > 0.5
-                && let Some(spot) = spot
-            {
-                let top = this.launcher_top(&spot) - this.rise.map_or(0.0, |rise| rise.up);
-                let room = this.room_above(top, &spot, cx);
-                let up = if grow <= room + 0.5 { grow } else { ((room / line).floor() * line).max(0.0) };
-                if up > 0.5 {
-                    let rise = this.rise.get_or_insert(Rise { extra: was, split, up: 0.0, snap: false });
-                    // Only the room it rose for: past the top margin the prompt goes on up under
-                    // the deck instead.
-                    rise.extra = if split > 0.0 { extra } else { (rise.extra + up).min(extra) };
-                    if split > 0.0 {
-                        rise.split = split + up;
-                    }
-                    rise.up += up;
-                    // A paste jumps straight there.
-                    rise.snap |= grow > line * 1.5;
-                    if this.held.is_none() {
-                        this.rising = true;
-                        this.open_frame(&spot, spot.top, true, cx);
-                    }
-                    this.apply_rise(cx);
-                    this.cap_input_lines(top - up, &spot, line, cx);
-                    cx.notify();
-                    return;
-                }
-            }
-            if this.rise.is_some() {
-                // Taken once the rise lands, as far as it rose for.
-                if let Some(rise) = this.rise.as_mut()
-                    && (by < 0.0 || split > 0.0)
-                {
-                    rise.extra = extra;
-                }
-                return;
-            }
-            // Growing with no room left above, the row holds its height and the prompt grows on
-            // up under the deck's shadow, the line being typed staying where it is.
-            if by > 0.0 && split <= 0.0 && spot.is_some() && !this.rising {
-                this.input_capped = true;
-                cx.notify();
-                return;
-            }
-            this.input_extra = extra;
-            if this.split > 0.0 {
+        let mut rows =
+            Rows { extra: self.input_extra, split: self.split, raised: self.input_raised, lag: self.input_lag };
+        if self.popup_open() {
+            rows.open_split(sizes);
+        } else if self.split_drag.is_none() {
+            rows.close_split(sizes);
+        }
+        let (lines, wanted) = self.prompt_wanted(cx);
+        let grew = wanted > self.input_wanted + 0.5;
+        self.input_wanted = wanted;
+        let grow = wanted - rows.room(sizes);
+        let busy = self.moving.is_some() || self.resizing.is_some() || self.split_drag.is_some();
+        // Beside a popup the row follows the text only as it grows, so a split dragged up over
+        // the prompt's first lines stays where it was put.
+        if !self.visible() || busy || (rows.split > 0.0 && !grew) || grow.abs() <= 0.5 {
+            self.input_capped = grow > 0.5;
+        } else {
+            // The launcher only moves where the window stands still around it.
+            let held = self.tall && self.held.is_some() && self.frame.is_some() && !self.framing;
+            let spot = self.spot().filter(|_| held);
+            let above = spot.as_ref().map_or(0.0, |spot| self.room_above(self.frame_top, spot, cx));
+            let lag = rows.lag;
+            let followed = rows.follow(wanted, above, sizes);
+            self.input_capped = followed.capped;
+            if followed.up != 0.0 {
+                self.frame_top -= followed.up;
                 if let Some(spot) = spot {
-                    this.cap_input_lines(this.launcher_top(&spot), &spot, line, cx);
+                    let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+                    self.max_height =
+                        reveal::max_height_for(self.frame_top - self.lift, spot.work_height, zone) + self.lift;
                 }
-                cx.notify();
-                return;
             }
-            let Some(spot) = spot.filter(|_| !this.rising) else {
-                if !this.rising {
-                    this.input_raised = 0.0;
-                    this.fit(window);
+            if rows.lag != lag {
+                self.lag_from = (rows.lag > 0.0).then(|| (rows.lag, std::time::Instant::now()));
+                if rows.lag > 0.0 {
+                    window.request_animation_frame();
                 }
-                cx.notify();
-                return;
-            };
-            // Shrinking, it goes back down as far as it went up, at once.
-            let down =
-                if by < 0.0 && !std::mem::take(&mut this.input_capping) { (-by).min(this.input_raised) } else { 0.0 };
-            this.input_raised -= down;
-            let top = spot.top + down;
-            this.cap_input_lines(top, &spot, line, cx);
-            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-            this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
-            this.put(spot.left, top, cx);
-            cx.notify();
-        });
+            }
+        }
+        (self.input_extra, self.split, self.input_raised, self.input_lag) =
+            (rows.extra, rows.split, rows.raised, rows.lag);
+        // Each change of the row's room, to tell from the log how a new line was followed.
+        let settled = Rows { lag: 0.0, ..rows };
+        if self.prompt_logged != (lines, settled) {
+            self.prompt_logged = (lines, settled);
+            log::info!(
+                target: "oryx::prompt",
+                "{lines} lines want {wanted}: row +{} split {} raised {} lag {} top {} capped {}",
+                rows.extra,
+                rows.split,
+                rows.raised,
+                rows.lag,
+                self.frame_top,
+                self.input_capped,
+            );
+        }
     }
 
     /// The part of the window its cut keeps: the launcher's own box in a window held around it,
@@ -974,63 +961,6 @@ impl Launcher {
         Some(spot)
     }
 
-    /// Where the launcher's top is now: inside the window while it's held still, else the
-    /// window's.
-    fn launcher_top(&self, spot: &reveal::Spot) -> f32 {
-        if self.held.is_some() { self.frame_top } else { spot.top }
-    }
-
-    /// Whether the prompt is taller than its row, its first lines under the deck's shadow; it
-    /// grows to its full height, never scrolling inside itself.
-    fn cap_input_lines(&mut self, _top: f32, _spot: &reveal::Spot, _line: f32, cx: &mut Context<Self>) {
-        let measured = (self.input_measured.get() - INPUT_HEIGHT).max(0.0);
-        let room = if self.split > 0.0 { (self.split - INPUT_HEIGHT - SPLIT_ROOM).max(0.0) } else { self.input_extra };
-        self.input_capped = measured > room + 0.5;
-        if self.input_lines != INPUT_LINES {
-            self.input_lines = INPUT_LINES;
-            if Store::get(cx).config.wrap_prompts() {
-                self.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
-            }
-        }
-    }
-
-    /// Takes a rise on its way once the window is held still for it: the launcher's top goes up
-    /// by it inside the window and the input takes the new lines, while the deck's lag keeps
-    /// what shows where it was, sliding up from there.
-    fn apply_rise(&mut self, cx: &mut Context<Self>) {
-        if self.frame.is_none() || self.framing {
-            return;
-        }
-        let Some(rise) = self.rise.take() else { return };
-        self.input_extra = rise.extra;
-        if rise.split > 0.0 {
-            self.split = rise.split;
-        }
-        self.frame_top -= rise.up;
-        self.input_raised += rise.up;
-        if let Some(spot) = self.spot() {
-            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-            self.max_height = reveal::max_height_for(self.frame_top - self.lift, spot.work_height, zone) + self.lift;
-        }
-        if rise.snap {
-            self.input_lag = 0.0;
-            self.lag_task = None;
-            self.end_rise(cx);
-        } else {
-            self.slide_input(self.input_lag + rise.up, cx);
-        }
-        cx.notify();
-    }
-
-    /// Once the deck has slid all the way and no rise is on its way, the window lets go and
-    /// takes the launcher's own size where it now is.
-    fn end_rise(&mut self, cx: &mut Context<Self>) {
-        if self.rising && self.rise.is_none() && self.input_lag <= 0.0 {
-            self.rising = false;
-            self.close_frame(cx);
-        }
-    }
-
     /// The panel's shape from `from` down, in the shape's DIPs: what's under the input, the
     /// results or the popup's top, in the frame's colour.
     fn below_input(&self, radii: [f32; 4], smoothing: f32, from: f32) -> Vec<(f32, f32)> {
@@ -1062,41 +992,6 @@ impl Launcher {
         if self.split > 0.0 { self.split.max(least) } else { least + self.input_extra }
     }
 
-    /// As a popup opens, the input row keeps the room the prompt took, and the popup gets the
-    /// rest however the prompt grows; as it closes, the prompt grows the panel again.
-    fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup_open() {
-            if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + self.input_extra + SPLIT_ROOM;
-                self.input_lag = 0.0;
-                self.lag_task = None;
-                cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
-            }
-        } else if self.split > 0.0 && self.split_drag.is_none() {
-            self.split = 0.0;
-            self.input_capped = false;
-            cx.defer_in(window, |this, _, cx| {
-                this.input_lines = INPUT_LINES;
-                if Store::get(cx).config.wrap_prompts() {
-                    this.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
-                }
-            });
-        }
-    }
-
-    /// The prompt grows to as many lines as the split's room holds and the room above it, then
-    /// scrolls.
-    fn cap_input_to_split(&mut self, cx: &mut Context<Self>) {
-        if self.split <= 0.0 {
-            return;
-        }
-        let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-        if let Some(spot) = self.spot().filter(|_| self.visible()) {
-            let top = self.launcher_top(&spot);
-            self.cap_input_lines(top, &spot, line, cx);
-        }
-    }
-
     /// Follows a drag of the split between the input and the popup: the split follows the
     /// cursor, the input row taking the room the popup gives up; the deck and the popup's
     /// bottom stay where they are.
@@ -1110,35 +1005,7 @@ impl Launcher {
         }
         self.split = room;
         self.answer_size = (drag.popup - (room - drag.room)).max(ANSWER_MIN);
-        self.cap_input_to_split(cx);
         cx.notify();
-    }
-
-    /// Slides the panel's top, and the deck, up to where the prompt's new line put it, from
-    /// `from` DIPs below it, easing out.
-    fn slide_input(&mut self, from: f32, cx: &mut Context<Self>) {
-        self.input_lag = from;
-        let start = std::time::Instant::now();
-        self.lag_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(8)).await;
-                let done = start.elapsed().as_secs_f32() / INPUT_SLIDE.as_secs_f32();
-                let going = this.update(cx, |this, cx| {
-                    let left = (1.0 - done).clamp(0.0, 1.0);
-                    // Ease out: quick at first, settling gently.
-                    this.input_lag = from * left * left * left;
-                    if done >= 1.0 {
-                        this.input_lag = 0.0;
-                        this.end_rise(cx);
-                    }
-                    cx.notify();
-                    done < 1.0
-                });
-                if !matches!(going, Ok(true)) {
-                    break;
-                }
-            }
-        }));
     }
 
     /// Moves the window's corner to `left` and `top` on its display and makes it as tall as
@@ -1331,11 +1198,9 @@ impl Launcher {
                     config.set_number("answerHeight", height);
                 }
             });
-            self.close_frame(cx);
             // Moved lower, a prompt that stopped growing at the top margin grows again into
-            // the room the move made, rising until it reaches the margin once more.
-            let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-            self.cap_input_lines(top, &spot, line, cx);
+            // the room the move made, as the next frame is drawn.
+            self.close_frame(cx);
         }
     }
 
@@ -3098,9 +2963,7 @@ impl Launcher {
         self.widening = None;
         self.input_raised = 0.0;
         self.input_lag = 0.0;
-        self.lag_task = None;
-        self.rising = false;
-        self.rise = None;
+        self.lag_from = None;
         if self.resizing.take().is_some() {
             hold::stop();
         }
@@ -3125,7 +2988,7 @@ impl Launcher {
             self.input.update(cx, |input, cx| {
                 input.set_soft_wrap(wrap, window, cx);
                 if wrap {
-                    input.set_auto_grow(1, self.input_lines, cx);
+                    input.set_auto_grow(1, INPUT_LINES, cx);
                 } else {
                     input.set_rows(1, cx);
                 }
@@ -3626,8 +3489,7 @@ impl Render for Launcher {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
-        self.apply_rise(cx);
-        self.follow_popup_split(window, cx);
+        self.follow_prompt(window, cx);
         self.outline = self.measure_outline(window, cx);
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
@@ -3712,7 +3574,7 @@ impl Render for Launcher {
         // corner alike, lit from within along its whole edge; under it, the panel in the
         // frame's colour for the results.
         let body_top = 1.0 + self.deck_height();
-        let input_bottom = body_top + if split_room { self.input_row() } else { self.input_row() - lag };
+        let input_bottom = body_top + self.input_row() - lag;
         let well = {
             // The tab is the chosen pill's own shape at its top, round as the pill.
             let round = self.deck_look.pill_round();
@@ -3851,14 +3713,17 @@ impl Render for Launcher {
         let (open_button, open_shape) = self.open_button(cx).unzip();
         let (esc_button, esc_shape) = self.esc_button(cx).unzip();
         let keep: Vec<Vec<(f32, f32)>> = open_shape.into_iter().chain(esc_shape).collect();
+        // The text box's height with one line, from how it's laid out with the lines it has.
         let input_measure = {
-            let measured = self.input_measured.clone();
+            let (one, input) = (self.input_one.clone(), self.input.clone());
             gpui::canvas(
-                move |bounds, window, _| {
-                    // The lines' own box, and the row's room above and below them.
-                    let height = f32::from(bounds.size.height) + INPUT_PAD * 2.0;
-                    if (measured.get() - height).abs() > 0.5 {
-                        measured.set(height);
+                move |bounds, window, cx| {
+                    let input = input.read(cx);
+                    let Some(line) = input.line_height().map(f32::from) else { return };
+                    let rows = input.display_map().wrap_row_count().clamp(1, INPUT_LINES);
+                    let height = f32::from(bounds.size.height) - (rows - 1) as f32 * line;
+                    if (one.get() - height).abs() > 0.5 {
+                        one.set(height);
                         window.refresh();
                     }
                 },
@@ -3869,7 +3734,7 @@ impl Render for Launcher {
             .left_0()
             .size_full()
         };
-        self.follow_input_height(window, cx);
+        let input_below = input_below(self.input_one.get());
         // Along the panel and the popup under it both, so either side widens the whole shape.
         let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
         let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
@@ -4137,12 +4002,12 @@ impl Render for Launcher {
                             .pr(px(row_pad.1))
                             // Beside a popup, the split's bar has room of its own under the text.
                             .when(split_room, |row| row.pb(px(INPUT_PAD + SPLIT_ROOM)))
-                            // While the panel's top slides up to a new line, the row shows only
-                            // what's below the deck, the new line still in the deck's shade.
-                            .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
-                            // Fixed to the lines it has room for, so a new line waits at the top,
-                            // under the deck's shadow, until the panel has risen for it.
-                            .when(!split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
+                            // Fixed to the lines it has room for, less what the deck still
+                            // covers while it slides up to a new line: the row's bottom, and
+                            // the line being typed on it, stay where they are, and a line there's
+                            // no room for goes up under the deck's shadow.
+                            .h(px(self.input_row() - lag))
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .relative()
@@ -4150,9 +4015,11 @@ impl Render for Launcher {
                                     .min_w_0()
                                     .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
                                     .flex()
-                                    .items_center()
-                                    .child(div().w_full().child(input))
-                                    .child(input_measure),
+                                    // One line sits in the row's middle; with more, the last
+                                    // keeps that place and the others stack above it.
+                                    .items_end()
+                                    .pb(px(input_below))
+                                    .child(div().relative().w_full().child(input).child(input_measure)),
                             )
                             .children(answer_beside.map(first_line)),
                     )
@@ -4825,17 +4692,6 @@ fn end_label(right: bool, round: f32, label: impl IntoElement) -> gpui::AnyEleme
 /// crowd it against the end.
 const END_LABEL_MIN: f32 = 28.0;
 
-/// New lines of the prompt the panel rises for, in DIPs: the input's height past one line and
-/// the split's (0 without a popup) once it lands, how far the top goes up, and whether it
-/// jumps there instead of sliding.
-#[derive(Clone, Copy, Debug)]
-struct Rise {
-    extra: f32,
-    split: f32,
-    up: f32,
-    snap: bool,
-}
-
 /// A drag of the split between the input and the popup, in DIPs: where the cursor started, and
 /// the input row's and the popup's heights then.
 #[derive(Clone, Copy, Debug)]
@@ -4882,12 +4738,11 @@ fn split_handle(
                 if event.click_count >= 2 {
                     this.split_drag = None;
                     let least = INPUT_HEIGHT + SPLIT_ROOM;
-                    let room = least + this.input_extra;
+                    let room = least + this.input_wanted;
                     let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
                     this.answer_size = (popup - (room - this.split)).max(ANSWER_MIN);
                     this.split = room;
-                    this.cap_input_to_split(cx);
                     cx.notify();
                     return;
                 }
@@ -5038,6 +4893,13 @@ fn wheel_catcher(cx: &mut Context<Launcher>, over: Wheel) -> Option<gpui::AnyEle
 
 /// The most lines a wrapped prompt grows to before it scrolls, however much room is above.
 const INPUT_LINES: usize = 60;
+
+/// The room under the prompt's text box in its field, in DIPs: what centres a box `one` tall,
+/// a single line's, in a one-line row. The box keeps it with more lines, so the last line
+/// stays where the only one was.
+fn input_below(one: f32) -> f32 {
+    if one <= 0.0 { 0.0 } else { ((INPUT_HEIGHT - INPUT_PAD * 2.0 - one) / 2.0).max(0.0) }
+}
 /// How long the panel's top takes to slide up to a new line of the prompt.
 const INPUT_SLIDE: Duration = Duration::from_millis(320);
 /// Room above and below the prompt's lines in the input row, in DIPs; one line still fits in
