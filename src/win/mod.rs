@@ -184,6 +184,7 @@ pub fn run() {
                                     shift: config.side_shift(),
                                     drop: config.top_shift(),
                                     width: config.panel_width(),
+                                    zone: config.push_zone() as f32 / 100.0,
                                 };
                                 (launcher.read(cx).desired_height(), at)
                             });

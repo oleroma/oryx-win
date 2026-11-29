@@ -123,6 +123,12 @@ impl Config {
         self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Whether a long prompt wraps onto more lines at the panel's width, growing upward,
+    /// instead of running on along one line.
+    pub fn wrap_prompts(&self) -> bool {
+        self.root.get("wrapPrompts").and_then(Value::as_bool).unwrap_or(true)
+    }
+
     /// The launcher's panel width in DIPs, dragged by its sides: 680 unless set.
     pub fn panel_width(&self) -> f32 {
         self.root.get("panelWidth").and_then(Value::as_u64).map_or(680, |width| width.clamp(420, 4000)) as f32

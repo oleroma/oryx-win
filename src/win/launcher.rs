@@ -12,7 +12,7 @@ use gpui::{
     Subscription, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions, anchored, deferred,
     div, img, point, px, size,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
@@ -165,7 +165,7 @@ enum Row {
 
 pub struct Launcher {
     hwnd: isize,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     /// Set from show until the first frame is on screen.
     cloaked: bool,
     stats: LatencyStats,
@@ -215,6 +215,12 @@ pub struct Launcher {
     moving: Option<Move>,
     /// A drag of one of the panel's sides, which widens or narrows it about its middle.
     widening: Option<Widen>,
+    /// The input row's height as last laid out, and how much taller than one line it has made
+    /// the panel: a wrapped prompt grows the launcher upward.
+    input_measured: std::rc::Rc<std::cell::Cell<f32>>,
+    input_extra: f32,
+    /// How far the launcher has gone up for the prompt's extra lines.
+    input_raised: f32,
     /// The wheel's movement counted out into item steps.
     wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
@@ -325,7 +331,13 @@ impl Launcher {
         reveal::round_corners(HWND(hwnd as _));
         reveal::clear_accent(HWND(hwnd as _));
         store::apply_theme(Some(window), cx);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
+        let wrap = Store::get(cx).config.wrap_prompts();
+        // A text area that sends on Return, one line tall, or growing a line at a time as a long
+        // prompt wraps (Settings → Look).
+        let input = cx.new(|cx| {
+            let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
+            if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) }
+        });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.refresh_results(window, cx),
@@ -396,6 +408,9 @@ impl Launcher {
             lift: 0.0,
             moving: None,
             widening: None,
+            input_measured: Default::default(),
+            input_extra: 0.0,
+            input_raised: 0.0,
             wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
@@ -532,6 +547,7 @@ impl Launcher {
         }
         moving.last = (spot.cursor_x, spot.cursor);
         let config = &Store::get(cx).config;
+        let zone = spot.work_height * config.push_zone() as f32 / 100.0;
         let (left, top) = if moving.home {
             (spot.middle(), spot.home_top())
         } else if config.shake_centers() && moving.shake.moved(spot.cursor_x, moving.began.elapsed().as_millis() as u64)
@@ -540,7 +556,6 @@ impl Launcher {
             moving.home = true;
             (spot.middle(), spot.home_top())
         } else {
-            let panel = reveal::MARGIN_TOP + self.panel_height() + reveal::MARGIN_BOTTOM;
             (
                 oryx_win::drag::keep_in(
                     moving.left + spot.cursor_x - moving.from.0,
@@ -548,25 +563,63 @@ impl Launcher {
                     spot.work_width,
                     reveal::MARGIN,
                 ),
-                oryx_win::drag::between(
-                    moving.top + spot.cursor - moving.from.1,
-                    panel,
-                    spot.work_height,
-                    reveal::MARGIN_TOP,
-                    0.0,
-                ),
+                // No nearer the top or the bottom than the push zone.
+                reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone),
             )
         };
         self.moving = Some(moving);
         // Where it is now is its place: nothing is lifted, and the answer has the room below it.
         self.lift = 0.0;
         let was = self.desired_height();
-        self.max_height = reveal::max_height_for(top, spot.work_height);
+        self.max_height = reveal::max_height_for(top, spot.work_height, zone);
         if self.page.is_some() {
             super::page::stretch((self.desired_height() - was) * spot.scale);
         }
         reveal::set_spot(self.hwnd(), left, top, self.desired_height());
         cx.notify();
+    }
+
+    /// A wrapped prompt grew or lost a line: the launcher grows or shrinks upward by as much, so
+    /// the line being typed stays where it is and the deck moves, up to the push zone's line
+    /// near the screen's top; past it, it grows downward.
+    fn follow_input_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let measured = self.input_measured.get();
+        if measured <= 0.0 {
+            return;
+        }
+        let extra = (measured - INPUT_HEIGHT).max(0.0);
+        let by = extra - self.input_extra;
+        if by.abs() < 0.5 {
+            return;
+        }
+        // Moving the window sends messages GPUI can't take while it draws: after this frame.
+        cx.defer_in(window, move |this, window, cx| {
+            let extra = (this.input_measured.get() - INPUT_HEIGHT).max(0.0);
+            let by = extra - this.input_extra;
+            if by.abs() < 0.5 {
+                return;
+            }
+            this.input_extra = extra;
+            let Some(spot) = reveal::spot(this.hwnd()).filter(|_| this.visible() && this.resizing.is_none()) else {
+                this.input_raised = 0.0;
+                this.fit(window);
+                cx.notify();
+                return;
+            };
+            let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+            // Up as far as the zone allows when it grows; back down as far as it went up when
+            // it shrinks.
+            let up = if by > 0.0 {
+                (spot.top - (zone - reveal::MARGIN_TOP)).clamp(0.0, by)
+            } else {
+                -(-by).min(this.input_raised)
+            };
+            this.input_raised += up;
+            let top = spot.top - up;
+            this.max_height = reveal::max_height_for(top - this.lift, spot.work_height, zone) + this.lift;
+            reveal::set_spot(this.hwnd(), spot.left, top, this.desired_height());
+            cx.notify();
+        });
     }
 
     /// Follows a drag of one of the panel's sides: the other side moves as much the other way,
@@ -690,7 +743,7 @@ impl Launcher {
 
     /// The main panel's height: the input, the deck, and the results.
     fn panel_height(&self) -> f32 {
-        let mut height = INPUT_HEIGHT;
+        let mut height = INPUT_HEIGHT + self.input_extra;
         let lines = if self.reply.is_some() || self.page.is_some() {
             0
         } else if self.hint.is_some() {
@@ -2135,6 +2188,7 @@ impl Launcher {
         self.lift = 0.0;
         self.moving = None;
         self.widening = None;
+        self.input_raised = 0.0;
         if self.resizing.take().is_some() {
             hold::stop();
         }
@@ -2155,6 +2209,15 @@ impl Launcher {
         let version = Store::get(cx).version;
         if version != self.config_version {
             self.config_version = version;
+            let wrap = Store::get(cx).config.wrap_prompts();
+            self.input.update(cx, |input, cx| {
+                input.set_soft_wrap(wrap, window, cx);
+                if wrap {
+                    input.set_auto_grow(1, INPUT_LINES, cx);
+                } else {
+                    input.set_rows(1, cx);
+                }
+            });
             let settings = catalog::settings_entries(Store::get(cx).config.shortcuts());
             if settings.len() != self.catalog.settings.len() {
                 let apps = std::mem::take(&mut self.catalog.apps);
@@ -2566,6 +2629,24 @@ impl Render for Launcher {
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let move_handle = move_handle(border, muted, cx);
         let open_button = self.open_button(cx);
+        let input_measure = {
+            let measured = self.input_measured.clone();
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let height = f32::from(bounds.size.height);
+                    if (measured.get() - height).abs() > 0.5 {
+                        measured.set(height);
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        self.follow_input_height(window, cx);
         let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
         let esc_button = self.esc_button(cx);
         let results_wheel = wheel_catcher(cx, Wheel::Results);
@@ -2628,7 +2709,8 @@ impl Render for Launcher {
                     cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
                 )
         });
-        let mut input = Input::new(&self.input).appearance(false).large();
+        let input = Textarea::new(&self.input).appearance(false).large();
+        let mut answer_beside = None;
         // The answer sits right after the typed text, where the last frame laid its end out; at
         // the input's right edge when the text runs too long for it to fit.
         let mut answer_after_text = None;
@@ -2657,7 +2739,11 @@ impl Render for Launcher {
                         window.refresh();
                     }
                 }
-                _ => input = input.suffix(div().text_color(theme.muted_foreground).child(label)),
+                _ => {
+                    answer_beside = Some(
+                        div().flex_none().text_lg().text_color(theme.muted_foreground).child(label).into_any_element(),
+                    )
+                }
             }
         } else {
             self.answer_at.set(None);
@@ -2721,14 +2807,18 @@ impl Render for Launcher {
                     .children(deck)
                     .child(
                         div()
-                            .h(px(INPUT_HEIGHT))
+                            .relative()
+                            .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
                             .px_3()
+                            .py(px(INPUT_PAD))
                             .children(chip)
-                            .child(div().flex_1().min_w_0().child(input)),
+                            .child(div().flex_1().min_w_0().child(input))
+                            .children(answer_beside)
+                            .child(input_measure),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
@@ -3164,8 +3254,9 @@ fn move_handle(color: gpui::Hsla, hover: gpui::Hsla, cx: &mut Context<Launcher>)
                         config.set_side_shift(0.0);
                         config.set_top_shift(0.0);
                     });
-                    let top = spot.home_top();
-                    this.max_height = reveal::max_height_for(top, spot.work_height);
+                    let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
+                    let top = reveal::keep_top(spot.home_top(), this.panel_height(), spot.work_height, zone);
+                    this.max_height = reveal::max_height_for(top, spot.work_height, zone);
                     reveal::set_spot(this.hwnd(), spot.middle(), top, this.desired_height());
                     cx.notify();
                     return;
@@ -3299,6 +3390,12 @@ fn wheel_catcher(cx: &mut Context<Launcher>, over: Wheel) -> Option<gpui::AnyEle
         .into_any_element(),
     )
 }
+
+/// The most lines a wrapped prompt grows to before it scrolls.
+const INPUT_LINES: usize = 8;
+/// Room above and below the prompt's lines in the input row, in DIPs; one line still fits in
+/// `INPUT_HEIGHT`.
+const INPUT_PAD: f32 = 4.0;
 
 /// The round open button's size, in DIPs: it fits in the see-through room beside the panel.
 const OPEN_BUTTON: f32 = 26.0;

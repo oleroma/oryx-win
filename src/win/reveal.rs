@@ -176,12 +176,22 @@ pub struct Place {
     pub drop: f32,
     /// The panel's width, in DIPs.
     pub width: f32,
+    /// The push zone, as a share of the display's height: the panels keep this far from its
+    /// top and bottom.
+    pub zone: f32,
 }
 
 /// The tallest the window may be with its top `top` DIPs down a work area `work_height` tall:
-/// a share of the work area, and no further than its bottom.
-pub fn max_height_for(top: f32, work_height: f32) -> f32 {
-    (work_height * MAX_HEIGHT).min(work_height - top).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
+/// a share of the work area, and its panels no lower than `zone` DIPs above the bottom (the
+/// push zone, Settings → Look).
+pub fn max_height_for(top: f32, work_height: f32, zone: f32) -> f32 {
+    (work_height * MAX_HEIGHT).min(work_height - zone - top + MARGIN_BOTTOM).max(MARGIN_TOP + MARGIN_BOTTOM + 60.0)
+}
+
+/// The window's top kept where its panel, `panel` DIPs tall, stays at least `zone` DIPs from
+/// the work area's top and bottom.
+pub fn keep_top(top: f32, panel: f32, work_height: f32, zone: f32) -> f32 {
+    oryx_win::drag::between(top, MARGIN_TOP + panel, work_height, MARGIN_TOP - zone, -zone)
 }
 
 fn monitor_at_cursor() -> Option<HMONITOR> {
@@ -217,8 +227,8 @@ fn monitor_for(on: Screen) -> Option<(RECT, f32, u32)> {
 }
 
 /// The height limit for the window where it is now, in DIPs.
-pub fn current_max_height(hwnd: HWND) -> f32 {
-    spot(hwnd).map_or(600.0, |spot| max_height_for(spot.top, spot.work_height))
+pub fn current_max_height(hwnd: HWND, zone: f32) -> f32 {
+    spot(hwnd).map_or(600.0, |spot| max_height_for(spot.top, spot.work_height, spot.work_height * zone))
 }
 
 /// Whether the cursor is on another monitor than the window.
@@ -397,8 +407,9 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> f32 {
     // Its place, or as far down or up from it as it was dragged, as far as this display has
     // room for the panel.
     let home = work_h / scale * TOP - MARGIN_TOP;
-    let top = oryx_win::drag::between(home + at.drop, height, work_h / scale, MARGIN_TOP, 0.0);
-    let max_height = max_height_for(top, work_h / scale);
+    let zone = work_h / scale * at.zone;
+    let top = keep_top(home + at.drop, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone);
+    let max_height = max_height_for(top, work_h / scale, zone);
     let h = (height.min(max_height) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
@@ -482,7 +493,7 @@ pub fn begin_show(hwnd: HWND, height: f32, at: Place, heard: Instant, by: &'stat
         set_cloaked(hwnd, true);
         place_and_show(hwnd, height, at)
     } else {
-        current_max_height(hwnd)
+        current_max_height(hwnd, at.zone)
     };
     let in_front = bring_to_front(hwnd);
     Shown { heard, by, cloaked, in_front, max_height }

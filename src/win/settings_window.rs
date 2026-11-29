@@ -1517,6 +1517,14 @@ impl SettingsWindow {
             |config| (config.corner_smoothing() * 100.0).round() as u64,
             "cornerSmoothing",
         );
+        let wrap = switch(
+            "Wrap long prompts",
+            "A prompt longer than the input wraps onto more lines at the launcher's width, up to 8, instead of running \
+             on along one line. The line you type on stays put: the launcher grows upward, moving the deck up, as far as \
+             the push zone's line near the top of the screen.",
+            Config::wrap_prompts,
+            "wrapPrompts",
+        );
         let wheel = switch(
             "Wheel steps through items",
             "Each notch of the mouse wheel moves to the next item instead of scrolling: over the deck as Tab does, \
@@ -1565,7 +1573,7 @@ impl SettingsWindow {
             "shakeTime",
         );
         SettingPage::new("Look")
-            .group(SettingGroup::new().items([theme, labels, show_on, stay, wheel, smoothing]))
+            .group(SettingGroup::new().items([theme, labels, show_on, stay, wrap, wheel, smoothing]))
             .group(SettingGroup::new().title("Answer popup").items([popup, open_button, push, side]))
             .group(
                 SettingGroup::new()
