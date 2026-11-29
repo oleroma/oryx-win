@@ -62,10 +62,10 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
-/// The narrowest a deck cell with a name under its icon is, so the name has room.
-const DECK_LABEL_WIDTH: f32 = 68.0;
-/// The name's line under the icon, with the room above it.
-const DECK_LABEL_HEIGHT: f32 = 18.0;
+/// How much wider a deck pill is for its label, right of the icon, in DIPs.
+const PILL_LABEL_WIDTH: f32 = 84.0;
+/// Room between neighbouring deck pills, in DIPs, half each side.
+const PILL_GAP: f32 = 4.0;
 const DECK_PADDING: f32 = 6.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
@@ -154,18 +154,14 @@ impl DeckLook {
         }
     }
 
+    /// A pill's room: the icon with its label to the right, or the icon alone, a circle.
     fn cell_width(self) -> f32 {
         let bare = self.tile + self.room * 2.0;
-        if self.labels { bare.max(DECK_LABEL_WIDTH) } else { bare }
+        if self.labels { bare + PILL_LABEL_WIDTH } else { bare }
     }
 
     fn cell_height(self) -> f32 {
-        self.tile + self.room * 2.0 + if self.labels { DECK_LABEL_HEIGHT } else { 0.0 }
-    }
-
-    /// The highlight's corners: the tile's, grown by the room around it.
-    fn highlight_radius(self) -> f32 {
-        self.tile * self.round + self.room
+        self.tile + self.room * 2.0
     }
 }
 const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
@@ -372,11 +368,6 @@ pub struct Launcher {
     /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
     /// it instead of taking room from the popup. 0 while no popup shows.
     split: f32,
-    /// Whether the launcher is as narrow as a phone (Settings → Look, "Phone pages in a narrow
-    /// popup"): the chip then gets its own row under the prompt.
-    narrow: bool,
-    /// The chip row's height last drawn, so a change fits the window to it.
-    chip_row_was: f32,
     /// A drag of the split between the input and the popup.
     split_drag: Option<SplitDrag>,
     /// Set as the most lines is lowered: the prompt then shrinks to them, which leaves the
@@ -594,8 +585,6 @@ impl Launcher {
             input_capped: false,
             input_capping: false,
             split: 0.0,
-            narrow: false,
-            chip_row_was: 0.0,
             split_drag: None,
             wheel_steps: Default::default(),
             answer_size: 0.0,
@@ -825,7 +814,7 @@ impl Launcher {
             // with the new line under its shadow, then slides up just enough to show it, a row
             // at a time, up to the top margin. Beside a popup the input row grows the same way,
             // into the room a dragged split leaves it first; the popup keeps its size.
-            let grow = if split > 0.0 { INPUT_HEIGHT + extra + this.chip_row() - split } else { by };
+            let grow = if split > 0.0 { INPUT_HEIGHT + extra - split } else { by };
             if by > 0.0
                 && grow > 0.5
                 && let Some(spot) = spot
@@ -898,11 +887,7 @@ impl Launcher {
     /// up to the top margin; past them it scrolls, under the deck's shadow.
     fn cap_input_lines(&mut self, top: f32, spot: &reveal::Spot, line: f32, cx: &mut Context<Self>) {
         let above = self.room_above(top, spot, cx);
-        let room = if self.split > 0.0 {
-            self.split.max(INPUT_HEIGHT + self.chip_row()) - self.chip_row() - INPUT_HEIGHT
-        } else {
-            self.input_extra
-        };
+        let room = if self.split > 0.0 { self.split.max(INPUT_HEIGHT) - INPUT_HEIGHT } else { self.input_extra };
         let fits = (1 + ((room + above) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
         self.input_capped = self.input_extra > 0.0 && above < line && self.input_extra + 0.5 >= room;
         if fits != self.input_lines {
@@ -966,13 +951,8 @@ impl Launcher {
     /// The input row's height: the prompt's lines, or the room the split gives it beside a
     /// popup.
     fn input_row(&self) -> f32 {
-        let least = INPUT_HEIGHT + self.chip_row();
+        let least = INPUT_HEIGHT;
         if self.split > 0.0 { self.split.max(least) } else { least + self.input_extra }
-    }
-
-    /// The chip's own row under the prompt, while the launcher is narrow; 0 otherwise.
-    fn chip_row(&self) -> f32 {
-        if self.narrow && self.chip_item().is_some() { CHIP_ROW } else { 0.0 }
     }
 
     /// As a popup opens, the input row keeps the room the prompt took, and the popup gets the
@@ -980,7 +960,7 @@ impl Launcher {
     fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup_open() {
             if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + self.input_extra + self.chip_row();
+                self.split = INPUT_HEIGHT + self.input_extra;
                 self.input_lag = 0.0;
                 self.lag_task = None;
                 cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
@@ -1015,7 +995,7 @@ impl Launcher {
     /// bottom stay where they are.
     fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
         let Some(spot) = reveal::spot(self.hwnd()) else { return };
-        let least = INPUT_HEIGHT + self.chip_row();
+        let least = INPUT_HEIGHT;
         let most = (drag.room + drag.popup - ANSWER_MIN).max(least);
         let room = (drag.room + spot.cursor - drag.from).clamp(least, most);
         if (room - self.split).abs() < 0.01 {
@@ -3314,6 +3294,13 @@ impl Launcher {
                 } else {
                     1.0
                 };
+                // A pill: the icon, its label to the right; the chosen one filled, and ringed
+                // while pinned.
+                let pill = super::shape::fill(
+                    [look.cell_height() / 2.0 - PILL_GAP / 2.0; 4],
+                    look.smoothing,
+                    if chosen { theme.accent } else { theme.secondary },
+                );
                 div()
                     .id(("deck", index))
                     .opacity(shown)
@@ -3321,27 +3308,26 @@ impl Launcher {
                     .w(px(look.cell_width()))
                     .h(px(look.cell_height()))
                     .flex_none()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(px(look.room))
-                    .when(chosen, |cell| {
-                        cell.child(super::shape::fill([look.highlight_radius(); 4], look.smoothing, theme.accent))
-                            .text_color(theme.accent_foreground)
-                    })
-                    .child(self.item_icon(item, look.tile, cx))
-                    .when(labels, |cell| {
-                        cell.child(
-                            div()
-                                .w_full()
-                                .px_1()
-                                .pt(px(look.room / 2.0))
-                                .text_xs()
-                                .text_center()
-                                .truncate()
-                                .child(item.label.clone()),
-                        )
-                    })
+                    .p(px(PILL_GAP / 2.0))
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(look.room))
+                            .px(px(look.room - PILL_GAP / 2.0))
+                            .child(pill)
+                            .when(chosen && self.pinned, |this| {
+                                this.border_2().border_color(theme.ring).rounded(px(look.cell_height() / 2.0))
+                            })
+                            .when(chosen, |this| this.text_color(theme.accent_foreground))
+                            .child(self.item_icon(item, look.tile, cx))
+                            .when(labels, |this| {
+                                this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
+                            }),
+                    )
                     .when(!labels, |cell| {
                         let label = SharedString::from(item.label.clone());
                         cell.tooltip(move |window, cx| {
@@ -3355,7 +3341,15 @@ impl Launcher {
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| this.edit_item(index, window, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                // On the chosen pill it pins it, as the chip's did; elsewhere it
+                                // edits the item.
+                                if this.chip.as_ref() == Some(&this.deck.items[index].id) {
+                                    this.toggle_chip_pin(cx);
+                                } else {
+                                    this.edit_item(index, window, cx);
+                                }
+                            }),
                         )
                     })
             }));
@@ -3416,38 +3410,6 @@ impl Render for Launcher {
         self.apply_rise(cx);
         self.follow_popup_split(window, cx);
         self.outline = self.measure_outline(window, cx);
-        let theme = cx.theme().clone();
-        // The chip sits on the input's bottom line, the one that stays put while a wrapped
-        // prompt grows upward, so the chip never moves; without its name it's a circle round
-        // the icon.
-        let named = Store::get(cx).config.chip_label();
-        let chip = self.chip_item().map(|item| {
-            let chip = div()
-                .id("chip")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(32.0))
-                .pl_1()
-                .when(named, |chip| chip.pr_3())
-                .when(!named, |chip| chip.pr_1())
-                .rounded(px(16.0))
-                .bg(theme.secondary)
-                .text_color(theme.secondary_foreground)
-                .child(self.item_icon(item, 24.0, cx))
-                .when(named, |chip| chip.child(div().text_sm().child(ai::chip_label(item, &Store::get(cx).config))))
-                .when(!named, |chip| {
-                    let label = SharedString::from(ai::chip_label(item, &Store::get(cx).config));
-                    chip.tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-                    })
-                })
-                .when(self.pinned, |chip| chip.border_2().border_color(theme.ring))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.set_chip(None, window, cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.toggle_chip_pin(cx)));
-            first_line(chip.into_any_element())
-        });
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
         let deck = self.render_deck(cx);
@@ -3474,22 +3436,12 @@ impl Render for Launcher {
         let popup_joins = answer_below && square_popup;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
-        // A narrow popup asks sites for their phone pages, if set to, and the chip moves under
-        // the prompt.
+        // A narrow popup asks sites for their phone pages, if set to.
         let (width, below) = (
             f32::from(window.viewport_size().width) - reveal::margin() * 2.0,
             Store::get(cx).config.mobile_below() as f32,
         );
         super::page::set_width(width, below);
-        self.narrow = oryx_win::agent::wants_mobile(width, below, 24.0, self.narrow);
-        // The chip's row coming or going changes the panel's height: the window follows.
-        if (self.chip_row() - self.chip_row_was).abs() > 0.5 {
-            self.chip_row_was = self.chip_row();
-            cx.defer_in(window, |this, window, cx| {
-                this.fit(window);
-                cx.notify();
-            });
-        }
         // The side buttons follow the panel's curve, so its corners stay round beside them.
         let panel_radii = [r, r, if popup_joins { 0.0 } else { r }, if popup_joins { 0.0 } else { r }];
         let outline = self.outline;
@@ -3501,8 +3453,6 @@ impl Render for Launcher {
         let lag = self.input_lag;
         // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
         let input_shade = Store::get(cx).config.edge_shadow_depth().max(INPUT_SHADE);
-        let chip_row = self.chip_row();
-        let (chip_inline, chip_own) = if chip_row > 0.0 { (None, chip) } else { (chip, None) };
         let split_room = self.split > 0.0;
         // Room at the input row's ends: enough that the chip and the text clear the curve beside
         // the line they sit on, however round the corners are.
@@ -3890,11 +3840,10 @@ impl Render for Launcher {
                             .pr(px(row_pad.1))
                             // While the panel's top slides up to a new line, the row shows only
                             // what's below the deck, the new line still in the deck's shade.
-                            .when(split_room, |row| row.h(px(self.input_row() - chip_row)).overflow_hidden())
+                            .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
                             // Fixed to the lines it has room for, so a new line waits at the top,
                             // under the deck's shadow, until the panel has risen for it.
-                            .when(!split_room, |row| row.h(px(self.input_row() - chip_row - lag)).overflow_hidden())
-                            .children(chip_inline)
+                            .when(!split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
                             .child(
                                 div()
                                     .relative()
@@ -3909,20 +3858,6 @@ impl Render for Launcher {
                             .children(answer_beside.map(first_line))
                             .when(lag > 0.0 || self.input_capped, |row| row.child(deck_shadow(input_shade))),
                     )
-                    // Narrow, the chip gets its own row under the prompt.
-                    .when_some(chip_own, |this, chip| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .h(px(CHIP_ROW))
-                                .pb(px(INPUT_PAD))
-                                .pl(px(row_pad.0))
-                                .pr(px(row_pad.1))
-                                .flex()
-                                .items_center()
-                                .child(chip),
-                        )
-                    })
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
                             div()
@@ -4602,7 +4537,7 @@ fn split_handle(
                 let popup = this.answer_height() - HANDLE_HEIGHT;
                 if event.click_count >= 2 {
                     this.split_drag = None;
-                    let least = INPUT_HEIGHT + this.chip_row();
+                    let least = INPUT_HEIGHT;
                     let room = least + this.input_extra;
                     let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
@@ -4784,9 +4719,6 @@ fn deck_shadow(depth: f32) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The chip's own row under the prompt while the launcher is narrow, in DIPs: the chip's line,
-/// and room under it.
-const CHIP_ROW: f32 = INPUT_HEIGHT - INPUT_PAD;
 /// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
 /// of it, and a prompt too long to fit scrolls into it.
 const INPUT_SHADE: f32 = 14.0;
