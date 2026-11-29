@@ -126,17 +126,6 @@ impl Outline {
     fn popup_cut(self) -> super::shape::Cut {
         super::shape::Cut { top: self.panel + self.gap, height: self.height() }
     }
-
-    /// Where the top left corner's curve meets the straight top, from the panel's left: the
-    /// middle of the top on a pill.
-    fn attach(self) -> f32 {
-        let (start, segments) = oryx_win::shape::outline(self.width, self.height(), self.round(), self.smoothing);
-        oryx_win::shape::points(start, &segments, 8)
-            .into_iter()
-            .filter(|&(_, y)| y < 0.01)
-            .map(|(x, _)| x)
-            .fold(self.width / 2.0, f32::min)
-    }
 }
 
 /// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
@@ -389,6 +378,8 @@ pub struct Launcher {
     /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
     /// in DIPs from the panel's top-left. Its tab rises from the input to there.
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
+    /// The last Tab went back (Shift+Tab): a long row then shows the chosen pill at its right.
+    cycled_back: bool,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     /// The shape the last frame was planned with, and how many times a frame came out
@@ -619,6 +610,7 @@ impl Launcher {
             clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
             clip_span_task: None,
             tab_at: Default::default(),
+            cycled_back: false,
             pin_spots: Default::default(),
             planned: Outline::default(),
             missed: 0,
@@ -2783,6 +2775,7 @@ impl Launcher {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
+        self.cycled_back = !forward;
         self.set_chip(next, window, cx);
         self.preview_chip(window, cx);
     }
@@ -3391,9 +3384,26 @@ impl Launcher {
             .flatten()
             .find(|&&i| self.chip.as_ref() == Some(&self.deck.items[i].id))
             .map(|&i| width(i));
-        let tab_x = chosen_width.map(|chosen| {
-            let first = 1.0 + pad + chosen / 2.0;
-            outline.attach().clamp(first, (outline.width - first).max(first))
+        // Where the chosen pill's middle goes, from the panel's left, and how far its row
+        // slides for that: a row longer than the panel brings the chosen pill to its left end
+        // as Tab goes forward, to its right end as Shift+Tab goes back, so the items still to
+        // come show; a row that fits stays where it is.
+        let room = outline.width - 2.0 - pad * 2.0;
+        let back = self.cycled_back;
+        let place = |row: &[usize], at: usize| -> (Option<f32>, f32) {
+            let length: f32 = row.iter().map(|&i| width(i)).sum();
+            let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
+            let half = width(row[at]) / 2.0;
+            if length <= room + 0.5 {
+                return (None, 1.0 + pad + ((room - length) / 2.0).max(0.0) + before + half);
+            }
+            let first = 1.0 + pad + half;
+            let centre = if back { (outline.width - first).max(first) } else { first };
+            (Some(centre - (1.0 + pad) - (before + half)), centre)
+        };
+        let tab_x = self.deck_rows().iter().find_map(|row| {
+            let at = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id))?;
+            Some(place(row, at).1)
         });
         self.tab_at.set(None);
         self.pin_spots.borrow_mut().clear();
@@ -3413,7 +3423,6 @@ impl Launcher {
             // shorter than the deck sits in its middle. The chosen item's row slides so the
             // item sits where the left corner's curve meets the top, which on a pill is the
             // middle.
-            let room = outline.width - 2.0 - pad * 2.0;
             // Where each pill starts along the row, and the row's whole length.
             let mut lefts = Vec::with_capacity(row.len());
             let mut length = 0.0;
@@ -3422,12 +3431,7 @@ impl Launcher {
                 length += width(index);
             }
             let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
-            let shift = chosen_at.map(|at| {
-                let half = width(row[at]) / 2.0;
-                let first = 1.0 + pad + half;
-                let centre = outline.attach().clamp(first, (outline.width - first).max(first));
-                centre - (1.0 + pad) - (lefts[at] + half)
-            });
+            let shift = chosen_at.and_then(|at| place(&row, at).0);
             let start = match shift {
                 Some(shift) => 1.0 + pad + shift,
                 None => 1.0 + pad + ((room - length) / 2.0).max(0.0) + scrolled,
