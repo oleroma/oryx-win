@@ -1033,6 +1033,12 @@ impl Launcher {
     /// shape's DIPs: the shape below the deck, with the tab rising out of it to the chosen
     /// pill. Without a chosen item, just the part below the deck.
     fn tab_frame(&self, radii: [f32; 4], smoothing: f32) -> Vec<(f32, f32)> {
+        self.tab_frame_to(radii, smoothing, None)
+    }
+
+    /// The tab's frame down to `bottom` in the shape's DIPs only, given one: the tab and the
+    /// input row under it.
+    fn tab_frame_to(&self, radii: [f32; 4], smoothing: f32, bottom: Option<f32>) -> Vec<(f32, f32)> {
         let outline = self.outline;
         let (w, h) = (outline.width, outline.height());
         if w <= 0.0 || h <= 0.0 {
@@ -1041,10 +1047,11 @@ impl Launcher {
         let (start, segments) = oryx_win::shape::outline_corners(w, h, radii, smoothing);
         let shape = oryx_win::shape::points(start, &segments, 32);
         let body_top = 1.0 + self.deck_height();
+        let bottom = bottom.map_or(h, |b| b.min(h).max(body_top.min(h)));
         if body_top <= 1.5 {
-            return shape;
+            return if bottom < h { oryx_win::shape::band(&shape, 0.0, bottom) } else { shape };
         }
-        let body = oryx_win::shape::band(&shape, body_top, h);
+        let body = oryx_win::shape::band(&shape, body_top, bottom);
         match self.tab_at.get() {
             Some(tab) => {
                 let round = self.deck_look.pill_round();
@@ -3680,20 +3687,19 @@ impl Render for Launcher {
         // deck's darker strip.
         let frame = self.tab_frame(shape_radii, smoothing);
         let strip = deck_strip(cx);
-        // The glow shines in only where things happen: the popup, from its edge, with none
-        // along where it joins the panel.
-        let frame_glow = popup_shows.then(|| {
+        // The chosen tab and the input under it are one frame, lit from within along its whole
+        // edge; the popup and the tab's outside get none.
+        let frame_glow = {
             let shift = (outline.left, outline.top - self.root_y());
-            let (start, segments) =
-                oryx_win::shape::outline_corners(outline.width, outline.height(), shape_radii, smoothing);
-            let placed = oryx_win::shape::points(start, &segments, 16)
+            let row = if split_room { self.input_row() } else { self.input_row() - lag };
+            let placed = self
+                .tab_frame_to(shape_radii, smoothing, Some(1.0 + self.deck_height() + row))
                 .into_iter()
                 .map(|(x, y)| (x + shift.0, y + shift.1))
                 .collect();
-            let band = (shift.1 + outline.panel + outline.gap, shift.1 + outline.height());
-            super::shape::polygon_glow(placed, Some(band), glow.light_layers(), glow.flicker())
-        });
-        // Neon light from behind the chosen tab, and dimmer behind pinned pills, where
+            super::shape::polygon_glow(placed, None, glow.light_layers(), glow.flicker())
+        };
+        // Neon light from behind pinned pills, where
         // something is kept going. It moves with the glow while that's on, else stands still.
         let halos = {
             let config = &Store::get(cx).config;
@@ -3705,7 +3711,7 @@ impl Render for Launcher {
                 let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
                 oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
             };
-            let mut spots: Vec<super::shape::Halo> = self
+            let spots: Vec<super::shape::Halo> = self
                 .pin_spots
                 .borrow()
                 .iter()
@@ -3713,17 +3719,12 @@ impl Render for Launcher {
                     (pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style))
                 })
                 .collect();
-            if let Some(spot) = self.tab_at.get() {
-                spots.push((pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, TAB_HALO, style)));
-            }
             super::shape::halos(spots)
         };
         if self.page.is_some() {
-            // The page picks the one that suits it: the light on a dark page, the deep colour on
-            // a light one.
-            let layers = glow.layers();
-            let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
-            super::page::glow(dark, light, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
+            // No light over the page: only the tab and the input glow.
+            let none = oryx_win::glow::css(&[]);
+            super::page::glow(none.clone(), none, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
         }
         // Where the bottom corners' handles' bars are, in the window: the page leaves them to
         // the launcher. Start, middle and end of each.
@@ -4095,6 +4096,16 @@ impl Render for Launcher {
                             // Fixed to the lines it has room for, so a new line waits at the top,
                             // under the deck's shadow, until the panel has risen for it.
                             .when(!split_room, |row| row.h(px(self.input_row() - lag)).overflow_hidden())
+                            // The prompt sits in a well set in from the frame's edges, the deck's
+                            // shadow falling into it from its top: deeper while a new line slides
+                            // out from under the deck or the prompt scrolls under it.
+                            .child(div().absolute().inset(px(INPUT_WELL_INSET)).child(super::shape::well(
+                                (round - INPUT_WELL_INSET).max(INPUT_WELL_INSET),
+                                smoothing,
+                                gpui::black().opacity(0.14),
+                                theme.border.opacity(0.6),
+                                Some((if lag > 0.0 || self.input_capped { 1.0 } else { 0.4 }, input_shade)),
+                            )))
                             .child(
                                 div()
                                     .relative()
@@ -4106,8 +4117,7 @@ impl Render for Launcher {
                                     .child(div().w_full().child(input))
                                     .child(input_measure),
                             )
-                            .children(answer_beside.map(first_line))
-                            .when(lag > 0.0 || self.input_capped, |row| row.child(deck_shadow(input_shade))),
+                            .children(answer_beside.map(first_line)),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
@@ -4244,7 +4254,7 @@ impl Render for Launcher {
                     measure(self.laid_out.clone(), 4),
                 ))
             })
-            .children(frame_glow)
+            .child(frame_glow)
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
@@ -4272,7 +4282,6 @@ pub enum Glow {
 }
 
 /// How bright the light behind the chosen tab and behind pinned pills is.
-const TAB_HALO: f32 = 0.85;
 const PIN_HALO: f32 = 0.5;
 
 /// How long the pulse on choosing a deck item lasts.
@@ -4997,26 +5006,8 @@ const INPUT_PAD: f32 = 4.0;
 /// corner and the chip or text beside it.
 const ROW_END_PAD: f32 = 12.0;
 const ROW_CLEAR: f32 = 6.0;
-/// The shadow the deck casts over the prompt's top: black right at the line between them, so
-/// the text goes under the deck, falling off as the square of the way down over `depth` DIPs,
-/// as the edges' shade does.
-fn deck_shadow(depth: f32) -> gpui::AnyElement {
-    let step = (depth / 24.0).max(1.0);
-    let bands = (depth / step).ceil() as usize;
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(depth))
-        .flex()
-        .flex_col()
-        .children((0..bands).map(|i| {
-            let into = (i as f32 + 0.5) / bands as f32;
-            div().flex_none().h(px(step)).bg(gpui::black().opacity((1.0 - into).powi(2)))
-        }))
-        .into_any_element()
-}
+/// How far the prompt's well is set in from the input row's edges, in DIPs.
+const INPUT_WELL_INSET: f32 = 4.0;
 
 /// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
 /// of it, and a prompt too long to fit scrolls into it.

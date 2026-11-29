@@ -126,6 +126,35 @@ pub fn shade(
     picture
 }
 
+/// The shade a thing above casts into `polygon` over its top: darkest along the top edge and
+/// following its curve, falling off as the square of the way down over `depth` pixels, with
+/// none along the sides or the bottom.
+pub fn top_shade(polygon: &[Point], width: u32, height: u32, depth: f32, strength: f32, color: Rgba) -> Picture {
+    let mut picture = Picture::new(width, height);
+    if depth <= 0.0 || strength <= 0.0 || width == 0 || height == 0 {
+        return picture;
+    }
+    let field = signed_field(polygon, width, height, 2.0);
+    let (w, h) = (width as usize, height as usize);
+    for x in 0..w {
+        // Where the shape starts down this column, to a fraction of a pixel.
+        let Some(first) = (0..h).find(|&y| field[y * w + x] > -0.5) else { continue };
+        let top = first as f32 + 0.5 - field[first * w + x].clamp(-0.5, 1.0);
+        for y in first..h {
+            let into = (y as f32 + 0.5 - top) / depth;
+            if into >= 1.0 {
+                break;
+            }
+            let shown = coverage(field[y * w + x]);
+            let a = color.a * strength * (1.0 - into.max(0.0)).powi(2) * shown;
+            if a > 0.0 {
+                picture.put(y * w + x, (color.r * a, color.g * a, color.b * a), a);
+            }
+        }
+    }
+    picture
+}
+
 /// One layer of light shining in from an edge: full over `spread` pixels in, then fading out
 /// over `blur` more as the square of the way, in `color`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -412,6 +441,19 @@ mod tests {
 
     fn rect(l: f32, t: f32, r: f32, b: f32) -> Vec<Point> {
         vec![(l, t), (r, t), (r, b), (l, b)]
+    }
+
+    #[test]
+    fn top_shade_falls_off_downward_with_none_on_the_sides() {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let picture = top_shade(&rect(0.0, 2.0, 20.0, 20.0), 20, 20, 8.0, 1.0, black);
+        assert_eq!(picture.alpha(10, 0), 0);
+        assert!(picture.alpha(10, 2) > 200);
+        assert!(picture.alpha(10, 2) > picture.alpha(10, 5));
+        assert!(picture.alpha(10, 5) > picture.alpha(10, 8));
+        assert_eq!(picture.alpha(10, 12), 0);
+        // Same down every column: nothing from the sides.
+        assert_eq!(picture.alpha(0, 5), picture.alpha(10, 5));
     }
 
     #[test]
