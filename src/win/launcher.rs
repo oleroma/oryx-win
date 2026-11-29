@@ -3149,6 +3149,7 @@ impl Launcher {
             smoothing: 0.0,
             shape_top: 0.0,
             shape_height: 0.0,
+            holes: [[0.0; 4]; 2],
         };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -3534,6 +3535,25 @@ impl Render for Launcher {
             let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
             super::page::glow(dark, light, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
         }
+        // Where the bottom corners' handles are, in the window: the page leaves them to the
+        // launcher.
+        let bottom_grips: [[f32; 4]; 2] = {
+            let (w, h) = (outline.width, outline.height());
+            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+            let polygon = oryx_win::shape::points(start, &segments, 24);
+            let bars = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
+            [&bars[3], &bars[2]].map(|bar| {
+                if bar.len() < 2 {
+                    return [0.0; 4];
+                }
+                let reach = CORNER_GRIP / 2.0;
+                let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for &(x, y) in bar {
+                    (l, t, r, b) = (l.min(x - reach), t.min(y - reach), r.max(x + reach), b.max(y + reach));
+                }
+                [l + outline.left, t + outline.top, r + outline.left, b + outline.top]
+            })
+        };
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
         let page = self.page.as_ref().map(|_| {
             gpui::canvas(
@@ -3549,6 +3569,10 @@ impl Render for Launcher {
                         smoothing,
                         shape_top: (outline.panel + outline.gap) * scale,
                         shape_height: (outline.height() - inset * 2.0) * scale,
+                        holes: bottom_grips.map(|[l, t, r, b]| {
+                            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                            [(l - x) * scale, (t - y) * scale, (r - x) * scale, (b - y) * scale]
+                        }),
                     });
                 },
                 |_, _, _, _| {},

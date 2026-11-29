@@ -25,7 +25,9 @@ use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreatePolygonRgn, SetWindowRgn, WINDING};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn, WINDING,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
@@ -64,6 +66,10 @@ pub struct Bounds {
     /// how far below that shape's top, and the shape's height; 0 and 0 for a shape of its own.
     pub shape_top: f32,
     pub shape_height: f32,
+    /// Boxes left out of the page, left, top, right and bottom from the page's own top-left:
+    /// where the launcher's corner handles are, so the page doesn't take their clicks. An
+    /// empty box leaves nothing out.
+    pub holes: [[f32; 4]; 2],
 }
 
 impl Bounds {
@@ -540,7 +546,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0 };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0, holes: [[0.0; 4]; 2] };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -622,6 +628,7 @@ fn work() {
                         smoothing: 0.0,
                         shape_top: 0.0,
                         shape_height: 0.0,
+                        holes: [[0.0; 4]; 2],
                     });
                     SHOWN.with(|shown| {
                         *shown.borrow_mut() =
@@ -1237,6 +1244,14 @@ fn round(view: &WebView, bounds: Bounds) {
             })
             .collect();
         let region = CreatePolygonRgn(&points, WINDING);
+        for [left, top, right, bottom] in bounds.holes {
+            if right > left && bottom > top {
+                let hole =
+                    CreateRectRgn(left.round() as i32, top.round() as i32, right.round() as i32, bottom.round() as i32);
+                CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
+                _ = DeleteObject(hole.into());
+            }
+        }
         SetWindowRgn(hwnd, Some(region), true);
     }
 }
