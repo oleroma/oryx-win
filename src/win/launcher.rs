@@ -3643,7 +3643,7 @@ impl Render for Launcher {
             }
         };
         // The chosen item's tab and the input and popup under it, as one frame: drawn over the
-        // deck's darker strip, and its edge is where the glow shines in from.
+        // deck's darker strip.
         let frame = self.tab_frame(shape_radii, smoothing);
         let strip = {
             let bg = cx.theme().background;
@@ -3653,9 +3653,15 @@ impl Render for Launcher {
                 gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
             }
         };
+        // The glow shines in from the whole panel's edge, deck and all, not only the tab's.
         let frame_glow = {
             let shift = (outline.left, outline.top - self.root_y());
-            let placed = frame.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
+            let (start, segments) =
+                oryx_win::shape::outline_corners(outline.width, outline.height(), shape_radii, smoothing);
+            let placed = oryx_win::shape::points(start, &segments, 16)
+                .into_iter()
+                .map(|(x, y)| (x + shift.0, y + shift.1))
+                .collect();
             super::shape::polygon_glow(placed, glow.light_layers())
         };
         if self.page.is_some() {
