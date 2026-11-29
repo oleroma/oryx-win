@@ -330,6 +330,7 @@ fn work() {
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
         match what {
             Ask::Show { parent, url, local, bounds, background, send } => {
+                untouched();
                 // A new search on a heavy web app shown already, like YouTube, runs inside it,
                 // as typing in its own search box would, instead of loading the whole app again.
                 let in_app = !local
@@ -423,6 +424,7 @@ fn work() {
                 }
             }
             Ask::Load(url) => SHOWN.with(|shown| {
+                untouched();
                 if let Some(shown) = shown.borrow_mut().as_mut() {
                     _ = shown.view.load_url(&url);
                     shown.url = url;
@@ -670,8 +672,33 @@ const SCRIPT: &str = r#"
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') { e.preventDefault(); window.ipc.postMessage('close'); }
   }, true);
+  // A real click or key in the page: what follows it may open the browser. A page that
+  // leaves or opens a window by itself, with nobody touching it, is kept from doing so.
+  ['pointerdown', 'keydown'].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (e.isTrusted && e.key !== 'Tab' && e.key !== 'Escape') window.ipc.postMessage('gesture');
+    }, true);
+  });
 })();
 "#;
+
+thread_local! {
+    /// When the person last clicked or typed in the page in front.
+    static GESTURE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// How long after a click or key in the page what the page does counts as the person's doing.
+const GESTURE_LASTS: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Whether the person clicked or typed in the page just now.
+fn touched() -> bool {
+    GESTURE.with(Cell::get).is_some_and(|at| at.elapsed() <= GESTURE_LASTS)
+}
+
+/// A new page in front starts untouched.
+fn untouched() {
+    GESTURE.with(|g| g.set(None));
+}
 
 /// The launcher window, as the page view's parent.
 struct Parent(isize);
@@ -715,6 +742,10 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !is_front(id) {
                     return;
                 }
+                if body == "gesture" {
+                    GESTURE.with(|g| g.set(Some(std::time::Instant::now())));
+                    return;
+                }
                 if body == "close" {
                     tell(PageEvent::Close);
                 } else if let Some(href) = body.strip_prefix("tab ") {
@@ -747,7 +778,13 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !shown || !loaded || stays || to.starts_with("about:") {
                     return true;
                 }
-                tell(PageEvent::Open(to));
+                // Leaving its site by itself, as a sign-in page does, it stays where it is: only
+                // what the person clicked goes to the browser.
+                if touched() {
+                    tell(PageEvent::Open(to));
+                } else {
+                    log::info!("page: kept a page from leaving for {} by itself", origin(&to));
+                }
                 false
             })
             .with_on_page_load_handler(move |event, url| {
@@ -774,8 +811,13 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                     return NewWindowResponse::Deny;
                 }
                 // Pages that open links in a new window themselves; a middle click comes
-                // through the script instead.
-                tell(PageEvent::Open(to));
+                // through the script instead. Only after a click or key in the page: passing an
+                // item with Tab must never open a browser window, whatever its page tries.
+                if touched() {
+                    tell(PageEvent::Open(to));
+                } else {
+                    log::info!("page: kept a page from opening {} by itself", origin(&to));
+                }
                 NewWindowResponse::Deny
             })
             .build_as_child(&Parent(parent))
@@ -856,6 +898,7 @@ fn swap() {
             _ = front.view.set_visible(false);
         }
         _ = front.view.load_url("about:blank");
+        untouched();
         std::mem::swap(&mut front.view, &mut back.view);
         std::mem::swap(&mut front.id, &mut back.id);
         front.url = url.clone();
