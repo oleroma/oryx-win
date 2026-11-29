@@ -40,12 +40,15 @@ pub struct Style {
     pub shimmer: f32,
     /// How hot and white the line right at the rim burns, 0 (none) to 1.
     pub burn: f32,
+    /// How unevenly the light burns along the rim, brighter and dimmer patches drifting like a
+    /// low fire, 0 (even) to 1.
+    pub flicker: f32,
 }
 
 impl Default for Style {
     /// A slight neon light all around the rim, crisp and smooth.
     fn default() -> Self {
-        Style { brightness: 0.6, depth: 14.0, shimmer: 0.25, burn: 0.5 }
+        Style { brightness: 0.6, depth: 14.0, shimmer: 0.25, burn: 0.5, flicker: 0.4 }
     }
 }
 
@@ -60,6 +63,7 @@ impl Style {
             depth: self.depth.clamp(Self::DEPTH_MIN, Self::DEPTH_MAX),
             shimmer: self.shimmer.clamp(0.0, 1.0),
             burn: self.burn.clamp(0.0, 1.0),
+            flicker: self.flicker.clamp(0.0, 1.0),
         }
     }
 }

@@ -32,18 +32,14 @@ pub const WIDTH_MIN: f32 = 420.0;
 const MARGIN: f32 = 32.0;
 /// The see-through room at the sides now: wider when a button sticks out from the panel.
 static SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MARGIN.to_bits());
-/// Room between the panel and the side buttons, the handles' plates and the popup, in DIPs, as
-/// laid out: a part joined to the panel (a gap of 0) overlaps it by its border, so the two share
-/// one line.
-static GAPS: [std::sync::atomic::AtomicU32; 3] = [
-    std::sync::atomic::AtomicU32::new(0x40c0_0000),
-    std::sync::atomic::AtomicU32::new(0x40c0_0000),
-    std::sync::atomic::AtomicU32::new(0x40c0_0000),
-];
+/// Room between the panel and the side buttons and the handles' plates, in DIPs, as laid out:
+/// a part joined to the panel (a gap of 0) overlaps it by its border, so the two share one line.
+static GAPS: [std::sync::atomic::AtomicU32; 2] =
+    [std::sync::atomic::AtomicU32::new(0x40c0_0000), std::sync::atomic::AtomicU32::new(0x40c0_0000)];
 
 /// Takes the gaps from the settings.
 pub fn set_gaps(config: &oryx_win::config::Config) {
-    for (slot, key) in GAPS.iter().zip(["buttonGap", "handleGap", "popupGap"]) {
+    for (slot, key) in GAPS.iter().zip(["buttonGap", "handleGap"]) {
         let gap = config.gap_for(key);
         let laid = if gap <= 0.0 { -1.0f32 } else { gap };
         slot.store(laid.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -64,9 +60,10 @@ pub fn handle_gap() -> f32 {
     gap(1)
 }
 
-/// Room between the panel and the popup; -1 when joined.
+/// Room between the panel and the popup: none, as the two are one shape, one window drawn
+/// round both.
 pub fn popup_gap() -> f32 {
-    gap(2)
+    0.0
 }
 
 /// The see-through room at each side of the panel, in DIPs.
@@ -501,7 +498,8 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> (f32, Option<(f32, 
     let zone = work_h / scale * at.zone;
     let top = keep_top(home + at.drop, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone);
     let max_height = max_height_for(top, work_h / scale, zone);
-    let highest = keep_top(f32::MIN / 4.0, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone).min(top);
+    let highest =
+        keep_top(f32::MIN / 4.0, (height - MARGIN_TOP - MARGIN_BOTTOM).max(0.0), work_h / scale, zone).min(top);
     let h = (max_height_for(highest, work_h / scale, zone) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
@@ -650,7 +648,9 @@ fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
 /// corners. The rest of the window stays as it is, and so do the `keep` shapes (outlines in
 /// DIPs in the window), even where they're in a part's box.
 /// How far outside the panels' drawn edge the window's cut runs, in DIPs.
-const EDGE_ROOM: f32 = 1.5;
+// One DIP: past half a pixel out, nothing of the edge's smoothing is drawn, and what goes on
+// under the edge (the deck's pills) shows past it no further.
+const EDGE_ROOM: f32 = 1.0;
 
 /// Only the launcher's own box, `span` (its top and bottom in DIPs in the window), is kept: the
 /// window around it lets the mouse through to what's under it.

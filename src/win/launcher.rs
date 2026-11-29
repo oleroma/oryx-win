@@ -62,15 +62,29 @@ const ICON: f32 = 28.0;
 /// Space around the results list and the status line.
 const LIST_PADDING: f32 = 6.0;
 const STATUS_HEIGHT: f32 = 30.0;
+/// The colour of the deck's strip, darker than the frame standing out of it.
+fn deck_strip(cx: &App) -> gpui::Hsla {
+    let bg = cx.theme().background;
+    if cx.theme().mode.is_dark() {
+        gpui::Hsla { l: bg.l * 0.5, ..bg }
+    } else {
+        gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
+    }
+}
+
+/// How much dimmer each pill is, a pill further from the chosen tab, and the dimmest they get.
+const PILL_FADE_STEP: f32 = 0.18;
+const PILL_FADE_LEAST: f32 = 0.3;
+/// How far in the deck's row fades from each end, in pill heights.
+const ROW_FADE: f32 = 3.0;
+
 /// The deepest the chosen tab's shadow on its neighbours reaches, in DIPs.
 const TAB_SHADOW_MAX: f32 = 12.0;
-/// How round the bends are where the chosen item's tab meets the input, in DIPs.
-const TAB_FILLET: f32 = 8.0;
-/// How much wider a deck pill is for its label, right of the icon, in DIPs.
-const PILL_LABEL_WIDTH: f32 = 84.0;
+/// The widest a deck pill's label gets, in DIPs; a longer one is cut short.
+const PILL_LABEL_MAX: f32 = 160.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
-const DECK_PADDING: f32 = 6.0;
+const DECK_PADDING: f32 = 3.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
 /// its own top left, in DIPs.
@@ -123,11 +137,6 @@ impl Outline {
             .map(|(x, _)| x)
             .fold(self.width / 2.0, f32::min)
     }
-
-    /// How far inside the whole shape a point of the panel is, negative outside.
-    fn depth(self, at: (f32, f32)) -> f32 {
-        oryx_win::shape::depth_inside(self.width, self.height(), self.round(), at)
-    }
 }
 
 /// How the deck's cells are laid out (Settings → Look): each icon tile sits in the middle of
@@ -156,12 +165,6 @@ impl DeckLook {
             smoothing: config.tile_smoothing(),
             pad: DECK_PADDING,
         }
-    }
-
-    /// A pill's room: the icon with its label to the right, or the icon alone, a circle.
-    fn cell_width(self) -> f32 {
-        let bare = self.tile + self.room * 2.0;
-        if self.labels { bare + PILL_LABEL_WIDTH } else { bare }
     }
 
     fn cell_height(self) -> f32 {
@@ -385,6 +388,8 @@ pub struct Launcher {
     /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
     /// in DIPs from the panel's top-left. Its tab rises from the input to there.
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
+    /// Where the pinned items' pills other than the chosen one are, the same way.
+    pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     lag_task: Option<Task<()>>,
     /// The most lines the prompt grows to now: as many as fit with the panel's top up at the
     /// screen's; past them it scrolls, under the shade at the input's top.
@@ -611,6 +616,7 @@ impl Launcher {
             clip_span_task: None,
             rise: None,
             tab_at: Default::default(),
+            pin_spots: Default::default(),
             lag_task: None,
             input_lines: INPUT_LINES,
             input_capped: false,
@@ -819,7 +825,8 @@ impl Launcher {
 
     /// A wrapped prompt grew or lost a line: the launcher grows or shrinks upward by as much, so
     /// the line being typed stays where it is and the deck moves, up to the push zone's line
-    /// near the screen's top; past it, it grows downward.
+    /// near the screen's top; past it, the row holds still and the earlier lines go on up
+    /// under the deck, as a console's do.
     fn follow_input_height(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let measured = self.input_measured.get();
         if measured <= 0.0 {
@@ -840,15 +847,14 @@ impl Launcher {
                 return;
             }
             let line = this.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
-            let busy = this.resizing.is_some()
-                || this.moving.is_some()
-                || (this.held.is_some() && !this.rising && !this.tall);
+            let busy =
+                this.resizing.is_some() || this.moving.is_some() || (this.held.is_some() && !this.rising && !this.tall);
             let spot = this.spot().filter(|_| this.visible() && !busy);
             // Growing, the panel rises inside the window held still: the deck stays where it is
             // with the new line under its shadow, then slides up just enough to show it, a row
             // at a time, up to the top margin. Beside a popup the input row grows the same way,
             // into the room a dragged split leaves it first; the popup keeps its size.
-            let grow = if split > 0.0 { INPUT_HEIGHT + extra - split } else { by };
+            let grow = if split > 0.0 { INPUT_HEIGHT + extra + SPLIT_ROOM - split } else { by };
             if by > 0.0
                 && grow > 0.5
                 && let Some(spot) = spot
@@ -858,7 +864,9 @@ impl Launcher {
                 let up = if grow <= room + 0.5 { grow } else { ((room / line).floor() * line).max(0.0) };
                 if up > 0.5 {
                     let rise = this.rise.get_or_insert(Rise { extra: was, split, up: 0.0, snap: false });
-                    rise.extra = extra;
+                    // Only the room it rose for: past the top margin the prompt goes on up under
+                    // the deck instead.
+                    rise.extra = if split > 0.0 { extra } else { (rise.extra + up).min(extra) };
                     if split > 0.0 {
                         rise.split = split + up;
                     }
@@ -876,10 +884,19 @@ impl Launcher {
                 }
             }
             if this.rise.is_some() {
-                // Taken once the rise lands.
-                if let Some(rise) = this.rise.as_mut() {
+                // Taken once the rise lands, as far as it rose for.
+                if let Some(rise) = this.rise.as_mut()
+                    && (by < 0.0 || split > 0.0)
+                {
                     rise.extra = extra;
                 }
+                return;
+            }
+            // Growing with no room left above, the row holds its height and the prompt grows on
+            // up under the deck's shadow, the line being typed staying where it is.
+            if by > 0.0 && split <= 0.0 && spot.is_some() && !this.rising {
+                this.input_capped = true;
+                cx.notify();
                 return;
             }
             this.input_extra = extra;
@@ -963,18 +980,16 @@ impl Launcher {
         if self.held.is_some() { self.frame_top } else { spot.top }
     }
 
-    /// The most lines the prompt grows to, with the launcher's top at `top`: as many as fit
-    /// up to the top margin; past them it scrolls, under the deck's shadow.
-    fn cap_input_lines(&mut self, top: f32, spot: &reveal::Spot, line: f32, cx: &mut Context<Self>) {
-        let above = self.room_above(top, spot, cx);
-        let room = if self.split > 0.0 { self.split.max(INPUT_HEIGHT) - INPUT_HEIGHT } else { self.input_extra };
-        let fits = (1 + ((room + above) / line + 0.01).floor() as usize).clamp(1, INPUT_LINES);
-        self.input_capped = self.input_extra > 0.0 && above < line && self.input_extra + 0.5 >= room;
-        if fits != self.input_lines {
-            self.input_capping = fits < self.input_lines;
-            self.input_lines = fits;
+    /// Whether the prompt is taller than its row, its first lines under the deck's shadow; it
+    /// grows to its full height, never scrolling inside itself.
+    fn cap_input_lines(&mut self, _top: f32, _spot: &reveal::Spot, _line: f32, cx: &mut Context<Self>) {
+        let measured = (self.input_measured.get() - INPUT_HEIGHT).max(0.0);
+        let room = if self.split > 0.0 { (self.split - INPUT_HEIGHT - SPLIT_ROOM).max(0.0) } else { self.input_extra };
+        self.input_capped = measured > room + 0.5;
+        if self.input_lines != INPUT_LINES {
+            self.input_lines = INPUT_LINES;
             if Store::get(cx).config.wrap_prompts() {
-                self.input.update(cx, |input, cx| input.set_auto_grow(1, fits, cx));
+                self.input.update(cx, |input, cx| input.set_auto_grow(1, INPUT_LINES, cx));
             }
         }
     }
@@ -1016,29 +1031,16 @@ impl Launcher {
         }
     }
 
-    /// The frame the chosen item's tab makes with the input and the popup under it, in the
-    /// shape's DIPs: the shape below the deck, with the tab rising out of it to the chosen
-    /// pill. Without a chosen item, just the part below the deck.
-    fn tab_frame(&self, radii: [f32; 4], smoothing: f32) -> Vec<(f32, f32)> {
+    /// The panel's shape from `from` down, in the shape's DIPs: what's under the input, the
+    /// results or the popup's top, in the frame's colour.
+    fn below_input(&self, radii: [f32; 4], smoothing: f32, from: f32) -> Vec<(f32, f32)> {
         let outline = self.outline;
         let (w, h) = (outline.width, outline.height());
-        if w <= 0.0 || h <= 0.0 {
+        if w <= 0.0 || h <= from + 0.5 {
             return Vec::new();
         }
         let (start, segments) = oryx_win::shape::outline_corners(w, h, radii, smoothing);
-        let shape = oryx_win::shape::points(start, &segments, 32);
-        let body_top = 1.0 + self.deck_height();
-        if body_top <= 1.5 {
-            return shape;
-        }
-        let body = oryx_win::shape::band(&shape, body_top, h);
-        match self.tab_at.get() {
-            Some(tab) => {
-                let round = self.deck_look.pill_round();
-                oryx_win::shape::with_tab(&body, body_top, tab, round, TAB_FILLET)
-            }
-            None => body,
-        }
+        oryx_win::shape::band(&oryx_win::shape::points(start, &segments, 32), from.max(0.0), h)
     }
 
     /// How far the panel's top may still rise from the launcher's `top` for a growing prompt:
@@ -1065,7 +1067,7 @@ impl Launcher {
     fn follow_popup_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup_open() {
             if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + self.input_extra;
+                self.split = INPUT_HEIGHT + self.input_extra + SPLIT_ROOM;
                 self.input_lag = 0.0;
                 self.lag_task = None;
                 cx.defer_in(window, |this, _, cx| this.cap_input_to_split(cx));
@@ -1100,7 +1102,7 @@ impl Launcher {
     /// bottom stay where they are.
     fn drag_split(&mut self, drag: SplitDrag, cx: &mut Context<Self>) {
         let Some(spot) = self.spot() else { return };
-        let least = INPUT_HEIGHT;
+        let least = INPUT_HEIGHT + SPLIT_ROOM;
         let most = (drag.room + drag.popup - ANSWER_MIN).max(least);
         let room = (drag.room + spot.cursor - drag.from).clamp(least, most);
         if (room - self.split).abs() < 0.01 {
@@ -1330,6 +1332,10 @@ impl Launcher {
                 }
             });
             self.close_frame(cx);
+            // Moved lower, a prompt that stopped growing at the top margin grows again into
+            // the room the move made, rising until it reaches the margin once more.
+            let line = self.input.read(cx).line_height().map(f32::from).filter(|line| *line > 0.0).unwrap_or(24.0);
+            self.cap_input_lines(top, &spot, line, cx);
         }
     }
 
@@ -1494,7 +1500,8 @@ impl Launcher {
             .map(|(x, y)| (x + from - stick, y + top))
             .collect();
         let (mut outer, mut inner) = (Vec::new(), Vec::new());
-        let steps = tall.ceil() as usize;
+        // Four rows a DIP, so the round outer end stays round where it turns flat.
+        let steps = (tall * 4.0).ceil() as usize;
         for step in 0..=steps {
             let y = top + tall * step as f32 / steps as f32;
             let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
@@ -3268,7 +3275,7 @@ impl Launcher {
             smoothing: 0.0,
             shape_top: 0.0,
             shape_height: 0.0,
-            holes: [[0.0; 4]; 2],
+            holes: [[0.0; 7]; 2],
         };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -3352,18 +3359,23 @@ impl Launcher {
     /// Images sit inside the tile whole.
     fn item_icon(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
         let icon = self.item_face(item, size, round, cx);
-        match ai::ask_badge(item, &Store::get(cx).config) {
+        let icon = match ai::ask_badge(item, &Store::get(cx).config) {
             Some((_, version)) if !version.is_empty() => badged(icon, version, size, cx),
             _ => icon,
-        }
+        };
+        if self.pins.contains_key(&item.id) { pin_badged(icon, size, cx) } else { icon }
     }
 
     fn item_face(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
         let config = &Store::get(cx).config;
-        let tile =
-            div().relative().size(px(size)).flex_none().flex().items_center().justify_center().child(
-                super::shape::fill([round; 4], config.tile_smoothing(), cx.theme().border),
-            );
+        let tile = div()
+            .relative()
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(super::shape::fill([round; 4], config.tile_smoothing(), cx.theme().border));
         if let Some(image) = deck::icon_file(item).and_then(|path| Store::get(cx).file_icons.get(path)) {
             return tile.child(img(image.clone()).size(px(size * 0.7))).into_any_element();
         }
@@ -3381,7 +3393,33 @@ impl Launcher {
         tile.text_size(px(size * 0.5)).child(deck::glyph(item)).into_any_element()
     }
 
-    fn render_deck(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// Each deck item's pill width, by its index: the icon, and its label as wide as its text,
+    /// up to a limit past which it's cut short.
+    fn pill_widths(&self, window: &Window, cx: &App) -> Vec<f32> {
+        let look = self.deck_look;
+        let bare = look.tile + look.room * 2.0;
+        if !look.labels {
+            return vec![bare; self.deck.items.len()];
+        }
+        let text = cx.text_system();
+        let font = text.resolve_font(&gpui::font(cx.theme().font_family.clone()));
+        let size = window.rem_size() * 0.875;
+        self.deck
+            .items
+            .iter()
+            .map(|item| {
+                let label: f32 = item
+                    .label
+                    .chars()
+                    .map(|ch| text.advance(font, size, ch).map_or(f32::from(size) * 0.55, |a| f32::from(a.width)))
+                    .sum();
+                // The label ends on the centre of the pill's round end.
+                look.room * 2.0 + look.tile + label.ceil().min(PILL_LABEL_MAX) + PILL_GAP / 2.0 + look.pill_round()
+            })
+            .collect()
+    }
+
+    fn render_deck(&self, widths: &[f32], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let rows = self.deck_rows();
         if rows.is_empty() {
             return None;
@@ -3391,11 +3429,21 @@ impl Launcher {
         let labels = look.labels;
         let pad = look.pad;
         let outline = self.outline;
-        // Items the corners' curve comes near go into the shade along the edge, and out of
-        // sight once they'd reach past it.
-        let fade_over = Store::get(cx).config.edge_shadow_depth().max(4.0);
-        let reach = look.tile / 2.0 + look.room / 2.0;
+        // Pills further from the chosen tab fade, so the eye stays on it; at the panel's edge
+        // they go on under the frame, into the shade along it, which is drawn over them.
+        let width = |index: usize| widths.get(index).copied().unwrap_or(look.cell_height());
+        let chosen_width = self
+            .deck_rows()
+            .iter()
+            .flatten()
+            .find(|&&i| self.chip.as_ref() == Some(&self.deck.items[i].id))
+            .map(|&i| width(i));
+        let tab_x = chosen_width.map(|chosen| {
+            let first = 1.0 + pad + chosen / 2.0;
+            outline.attach().clamp(first, (outline.width - first).max(first))
+        });
         self.tab_at.set(None);
+        self.pin_spots.borrow_mut().clear();
         let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().overflow_x_scroll().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
@@ -3407,16 +3455,23 @@ impl Launcher {
             // item sits where the left corner's curve meets the top, which on a pill is the
             // middle.
             let room = outline.width - 2.0 - pad * 2.0;
-            let cell = look.cell_width();
+            // Where each pill starts along the row, and the row's whole length.
+            let mut lefts = Vec::with_capacity(row.len());
+            let mut length = 0.0;
+            for &index in &row {
+                lefts.push(length);
+                length += width(index);
+            }
             let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
             let shift = chosen_at.map(|at| {
-                let first = 1.0 + pad + cell / 2.0;
+                let half = width(row[at]) / 2.0;
+                let first = 1.0 + pad + half;
                 let centre = outline.attach().clamp(first, (outline.width - first).max(first));
-                centre - (1.0 + pad) - (at as f32 + 0.5) * cell
+                centre - (1.0 + pad) - (lefts[at] + half)
             });
             let start = match shift {
                 Some(shift) => 1.0 + pad + shift,
-                None => 1.0 + pad + ((room - row.len() as f32 * cell) / 2.0).max(0.0) + scrolled,
+                None => 1.0 + pad + ((room - length) / 2.0).max(0.0) + scrolled,
             };
             let middle = 1.0 + pad + (row_index as f32 + 0.5) * look.cell_height();
             // A row shorter than the deck sits in its middle; a longer one scrolls.
@@ -3428,17 +3483,24 @@ impl Launcher {
             let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
                 let item = &self.deck.items[index];
                 let chosen = self.chip.as_ref() == Some(&item.id);
-                let centre = (start + (at as f32 + 0.5) * look.cell_width(), middle);
+                let cell = width(index);
+                let centre = (start + lefts[at] + cell / 2.0, middle);
+                let half = cell / 2.0 - PILL_GAP / 2.0;
+                let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                 if chosen {
-                    let half = look.cell_width() / 2.0 - PILL_GAP / 2.0;
-                    let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                     self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
+                } else if self.pins.contains_key(&item.id) {
+                    self.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
                 }
-                let shown = if outline.width > 0.0 {
-                    ((outline.depth(centre) - reach) / fade_over).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                let near_tab = tab_x.map_or(1.0, |tab_x| {
+                    // Pills away from the tab: counted along its row, else by how far off.
+                    let away = match chosen_at {
+                        Some(chosen) => (at.abs_diff(chosen).max(1) - 1) as f32,
+                        None => ((centre.0 - tab_x).abs() / look.cell_height()).round().max(1.0) - 1.0,
+                    };
+                    (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
+                });
+                let shown = if chosen { 1.0 } else { near_tab };
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
                 // while pinned.
                 // The chosen one is the tab's top, filled by the tab.
@@ -3451,7 +3513,7 @@ impl Launcher {
                     .id(("deck", index))
                     .opacity(shown)
                     .relative()
-                    .w(px(look.cell_width()))
+                    .w(px(cell))
                     .h(px(look.cell_height()))
                     .flex_none()
                     .p(px(PILL_GAP / 2.0))
@@ -3465,9 +3527,6 @@ impl Launcher {
                             .gap(px(look.room))
                             .px(px(look.room - PILL_GAP / 2.0))
                             .child(pill)
-                            .when(chosen && self.pinned, |this| {
-                                this.border_2().border_color(theme.ring).rounded(px(look.pill_round()))
-                            })
                             .child(self.item_icon(item, look.tile, look.tile_round(), cx))
                             .when(labels, |this| {
                                 this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
@@ -3508,6 +3567,23 @@ impl Launcher {
                 .py(px(pad))
                 .relative()
                 .child(div().w_full().flex().flex_col().children(rows))
+                // The row fades away into the strip at each end, where the frame ends.
+                .children([90.0, 270.0].map(|angle| {
+                    let strip = deck_strip(cx);
+                    let fade = gpui::linear_gradient(
+                        angle,
+                        gpui::linear_color_stop(strip, 0.0),
+                        gpui::linear_color_stop(strip.opacity(0.0), 1.0),
+                    );
+                    // Not over the chosen tab, which stands at the left end on a round corner.
+                    let room = match tab_x {
+                        Some(tab_x) if angle < 180.0 => (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0),
+                        _ => f32::MAX,
+                    };
+                    let side =
+                        div().absolute().top_0().bottom_0().w(px((look.cell_height() * ROW_FADE).min(room))).bg(fade);
+                    if angle < 180.0 { side.left_0() } else { side.right_0() }
+                }))
                 .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),
         )
@@ -3555,7 +3631,8 @@ impl Render for Launcher {
         self.outline = self.measure_outline(window, cx);
         let rows = self.deck_rows().len();
         self.deck_scrolls.resize_with(rows, ScrollHandle::new);
-        let deck = self.render_deck(cx);
+        let widths = self.pill_widths(window, cx);
+        let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
         self.tick_glow(glow, cx);
@@ -3574,9 +3651,8 @@ impl Render for Launcher {
         // page, which GPUI can't draw on, the page draws the same light itself.
         // Where the answer sits right under the panel, the two meet square.
         let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
-        let config = &Store::get(cx).config;
-        let square_popup = config.square_joins() || reveal::popup_gap() < 0.0;
-        let popup_joins = answer_below && square_popup;
+        // The popup is one shape with the panel, so they always meet square.
+        let popup_joins = answer_below;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
         // A narrow popup asks sites for their phone pages, if set to.
@@ -3617,50 +3693,87 @@ impl Render for Launcher {
         let shade = {
             let config = &Store::get(cx).config;
             let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
+            let border = cx.theme().border;
+            // The border is drawn again over what's in the panel, so pills going on past the
+            // edge go under it.
             move |cut: super::shape::Cut| {
-                super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black())
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black()))
+                    .child(super::shape::part(shape_radii, smoothing, gpui::transparent_black(), border, cut))
+                    .into_any_element()
             }
         };
-        // The chosen item's tab and the input and popup under it, as one frame: drawn over the
-        // deck's darker strip, and its edge is where the glow shines in from.
-        let frame = self.tab_frame(shape_radii, smoothing);
-        let strip = {
-            let bg = cx.theme().background;
-            if cx.theme().mode.is_dark() {
-                gpui::Hsla { l: bg.l * 0.5, ..bg }
-            } else {
-                gpui::Hsla { l: (bg.l - 0.07).max(0.0), ..bg }
-            }
+        let strip = deck_strip(cx);
+        // The chosen tab and the input under it: one frame set in from the panel's edges, every
+        // corner alike, lit from within along its whole edge; under it, the panel in the
+        // frame's colour for the results.
+        let body_top = 1.0 + self.deck_height();
+        let input_bottom = body_top + if split_room { self.input_row() } else { self.input_row() - lag };
+        let well = {
+            // The tab is the chosen pill's own shape at its top, round as the pill.
+            let round = self.deck_look.pill_round();
+            let radius = (round - INPUT_WELL_INSET).max(2.0);
+            oryx_win::shape::inset_tab_frame(
+                outline.width,
+                (body_top + INPUT_WELL_INSET, input_bottom - if split_room { SPLIT_ROOM } else { INPUT_WELL_INSET }),
+                self.tab_at.get(),
+                radius,
+                round,
+                INPUT_WELL_INSET,
+            )
         };
+        let below = self.below_input(shape_radii, smoothing, input_bottom);
+        // The chosen tab and the input under it are one frame, lit from within along its whole
+        // edge; the popup and the tab's outside get none.
         let frame_glow = {
             let shift = (outline.left, outline.top - self.root_y());
-            let placed = frame.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
-            super::shape::polygon_glow(placed, glow.light_layers())
+            let placed = well.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
+            super::shape::polygon_glow(placed, None, glow.light_layers(), glow.flicker())
+        };
+        // Neon light from behind pinned pills, where
+        // something is kept going. It moves with the glow while that's on, else stands still.
+        let halos = {
+            let config = &Store::get(cx).config;
+            let style = config.glow_style();
+            let secs = if glow.now == Glow::Off { 0.0 } else { glow.since.elapsed().as_secs_f32() };
+            let height = self.deck_look.cell_height() - PILL_GAP;
+            let round = self.deck_look.pill_round();
+            let pill = |(left, right, top): (f32, f32, f32)| {
+                let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
+                oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
+            };
+            let spots: Vec<super::shape::Halo> = self
+                .pin_spots
+                .borrow()
+                .iter()
+                .map(|&spot| {
+                    (pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style))
+                })
+                .collect();
+            super::shape::halos(spots)
         };
         if self.page.is_some() {
-            // The page picks the one that suits it: the light on a dark page, the deep colour on
-            // a light one.
-            let layers = glow.layers();
-            let (dark, light) = (oryx_win::glow::css(&layers), oryx_win::glow::css(&oryx_win::glow::on_light(&layers)));
-            super::page::glow(dark, light, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
+            // No light over the page: only the tab and the input glow.
+            let none = oryx_win::glow::css(&[]);
+            super::page::glow(none.clone(), none, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
         }
-        // Where the bottom corners' handles are, in the window: the page leaves them to the
-        // launcher.
-        let bottom_grips: [[f32; 4]; 2] = {
+        // Where the bottom corners' handles' bars are, in the window: the page leaves them to
+        // the launcher. Start, middle and end of each.
+        let bottom_bars: [Option<[(f32, f32); 3]>; 2] = {
             let (w, h) = (outline.width, outline.height());
             let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
             let polygon = oryx_win::shape::points(start, &segments, 24);
             let bars = oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
             [&bars[3], &bars[2]].map(|bar| {
-                if bar.len() < 2 {
-                    return [0.0; 4];
+                let at = |p: (f32, f32)| (p.0 + outline.left, p.1 + outline.top);
+                match bar.as_slice() {
+                    [first, .., last] => Some([at(*first), at(bar[bar.len() / 2]), at(*last)]),
+                    _ => None,
                 }
-                let reach = CORNER_GRIP / 2.0;
-                let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for &(x, y) in bar {
-                    (l, t, r, b) = (l.min(x - reach), t.min(y - reach), r.max(x + reach), b.max(y + reach));
-                }
-                [l + outline.left, t + outline.top, r + outline.left, b + outline.top]
             })
         };
         // The page view's window goes exactly where GPUI lays out the answer panel's inside.
@@ -3676,11 +3789,14 @@ impl Render for Launcher {
                         height: f32::from(bounds.size.height) * scale,
                         radii: shape_radii.map(|r| (r - inset).max(0.0) * scale),
                         smoothing,
-                        shape_top: (outline.panel + outline.gap) * scale,
+                        shape_top: (outline.panel + outline.gap - inset) * scale,
                         shape_height: (outline.height() - inset * 2.0) * scale,
-                        holes: bottom_grips.map(|[l, t, r, b]| {
+                        holes: bottom_bars.map(|bar| {
                             let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                            [(l - x) * scale, (t - y) * scale, (r - x) * scale, (b - y) * scale]
+                            let Some([a, b, c]) = bar else { return [0.0; 7] };
+                            let to = |p: (f32, f32)| ((p.0 - x) * scale, (p.1 - y) * scale);
+                            let (a, b, c) = (to(a), to(b), to(c));
+                            [a.0, a.1, b.0, b.1, c.0, c.1, CORNER_MARK_WIDTH / 2.0 * scale]
                         }),
                     });
                 },
@@ -3727,7 +3843,7 @@ impl Render for Launcher {
         let move_handle = move_handle(border, muted, top_plate, lag, cx);
         let split = (split_room && outline.popup > 0.0).then(|| {
             let middle =
-                (outline.left + outline.width / 2.0, outline.top + outline.panel + outline.gap / 2.0 - self.root_y());
+                (outline.left + outline.width / 2.0, outline.top + outline.panel - SPLIT_ROOM / 2.0 - self.root_y());
             split_handle(middle, border, muted, cx)
         });
         // The side buttons may sit in the panel's box beside a round corner: the window keeps
@@ -3980,12 +4096,18 @@ impl Render for Launcher {
                     .relative()
                     .p(px(1.0))
                     .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
-                    // The chosen item's tab with the input under it: one frame, the popup's
-                    // colour, standing out of the deck's strip.
-                    .child(super::shape::polygon_part(
-                        oryx_win::shape::band(&frame, 0.0, outline.panel),
-                        theme.background,
-                        theme.border,
+                    .child(halos)
+                    // Under the input, the results in the frame's colour.
+                    .child(super::shape::polygon_part(below, theme.background, theme.border))
+                    // The chosen item's tab with the input under it: one frame, set in from the
+                    // panel's edges, standing out of the deck's strip, the deck's shadow falling
+                    // into it from its top: deeper while a new line slides out from under the
+                    // deck or the prompt scrolls under it.
+                    .child(super::shape::polygon_part(well.clone(), theme.background, theme.border))
+                    .child(super::shape::polygon_well(
+                        well.clone(),
+                        gpui::transparent_black(),
+                        Some((if lag > 0.0 || self.input_capped { 1.0 } else { 0.4 }, input_shade)),
                     ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
@@ -3993,8 +4115,8 @@ impl Render for Launcher {
                     .when(self.tab_at.get().is_some(), |this| {
                         let config = &Store::get(cx).config;
                         this.child(super::shape::outer_shadow(
-                            frame.clone(),
-                            1.0 + self.deck_height(),
+                            well.clone(),
+                            body_top + INPUT_WELL_INSET,
                             config.edge_shadow().max(0.2),
                             config.edge_shadow_depth().min(TAB_SHADOW_MAX),
                         ))
@@ -4005,12 +4127,16 @@ impl Render for Launcher {
                             .min_h(px(INPUT_HEIGHT))
                             .flex_none()
                             .flex()
+                            // Held to the bottom, as a console's prompt is: the line being typed
+                            // stays put and the lines before it go up, under the deck.
                             .items_end()
                             .gap_2()
                             .px_3()
                             .py(px(INPUT_PAD))
                             .pl(px(row_pad.0))
                             .pr(px(row_pad.1))
+                            // Beside a popup, the split's bar has room of its own under the text.
+                            .when(split_room, |row| row.pb(px(INPUT_PAD + SPLIT_ROOM)))
                             // While the panel's top slides up to a new line, the row shows only
                             // what's below the deck, the new line still in the deck's shade.
                             .when(split_room, |row| row.h(px(self.input_row())).overflow_hidden())
@@ -4028,8 +4154,7 @@ impl Render for Launcher {
                                     .child(div().w_full().child(input))
                                     .child(input_measure),
                             )
-                            .children(answer_beside.map(first_line))
-                            .when(lag > 0.0 || self.input_capped, |row| row.child(deck_shadow(input_shade))),
+                            .children(answer_beside.map(first_line)),
                     )
                     .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
                         this.child(
@@ -4193,6 +4318,9 @@ pub enum Glow {
     Pulse(std::time::Instant),
 }
 
+/// How bright the light behind the chosen tab and behind pinned pills is.
+const PIN_HALO: f32 = 0.5;
+
 /// How long the pulse on choosing a deck item lasts.
 const PULSE: Duration = Duration::from_millis(650);
 
@@ -4306,6 +4434,12 @@ struct GlowFrame {
 }
 
 impl GlowFrame {
+    /// How unevenly the light burns along the rim now (Settings → Look → Glow): the amount and
+    /// the seconds it has drifted for.
+    fn flicker(self) -> (f32, f32) {
+        (self.style.flicker, self.since.elapsed().as_secs_f32())
+    }
+
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = self.since.elapsed().as_secs_f32();
         let mix = self.changed.elapsed().as_secs_f32() / GLOW_SHIFT.as_secs_f32();
@@ -4457,7 +4591,9 @@ fn answer_panel(
                         .min_h_0()
                         .relative()
                         .overflow_hidden()
+                        // No border along its top, where it joins the panel as one shape.
                         .p(px(1.0))
+                        .pt_0()
                         .child(super::shape::part(shape_radii, smoothing, background, border, cut))
                         .child(content),
                 )
@@ -4488,6 +4624,34 @@ pub fn badged(icon: gpui::AnyElement, text: String, size: f32, cx: &App) -> gpui
                 .text_size(px((size * 0.3).max(8.0)))
                 .line_height(px((size * 0.4).max(10.0)))
                 .child(text),
+        )
+        .into_any_element()
+}
+
+/// An icon with a pin on its top-right corner: a pinned item, kept as it was left.
+fn pin_badged(icon: gpui::AnyElement, size: f32, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let badge = (size * 0.42).max(12.0);
+    div()
+        .relative()
+        .flex_none()
+        .child(icon)
+        .child(
+            div()
+                .absolute()
+                .top(px(-badge * 0.3))
+                .right(px(-badge * 0.3))
+                .size(px(badge))
+                .rounded_full()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(badge * 0.62))
+                .line_height(px(badge))
+                .child("📌"),
         )
         .into_any_element()
 }
@@ -4717,7 +4881,7 @@ fn split_handle(
                 let popup = this.answer_height() - HANDLE_HEIGHT;
                 if event.click_count >= 2 {
                     this.split_drag = None;
-                    let least = INPUT_HEIGHT;
+                    let least = INPUT_HEIGHT + SPLIT_ROOM;
                     let room = least + this.input_extra;
                     let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
@@ -4734,6 +4898,10 @@ fn split_handle(
         )
         .into_any_element()
 }
+
+/// The room between the input's frame and a popup under it, in DIPs: the split's bar with
+/// room above and below it.
+const SPLIT_ROOM: f32 = 16.0;
 
 /// The split handle's grip, in DIPs: wide, and taller than the gap so it's easy to catch.
 const SPLIT_GRIP_WIDTH: f32 = 96.0;
@@ -4810,8 +4978,9 @@ fn corner_handle(
     grip.left(px(at.0 - CORNER_GRIP / 2.0)).top(px(at.1 - CORNER_GRIP / 2.0)).into_any_element()
 }
 
-/// How big the grips along each corner's drawn bar are, in DIPs.
-const CORNER_GRIP: f32 = 14.0;
+/// How big the grips along each corner's drawn bar are, in DIPs: well past the bar, so it's easy
+/// to catch.
+const CORNER_GRIP: f32 = 26.0;
 /// The bar drawn along each corner's curve: how far inside the edge, how long and how thick,
 /// in DIPs, as thick as the other handles' bars.
 const CORNER_MARK_INSET: f32 = 5.0;
@@ -4878,26 +5047,9 @@ const INPUT_PAD: f32 = 4.0;
 /// corner and the chip or text beside it.
 const ROW_END_PAD: f32 = 12.0;
 const ROW_CLEAR: f32 = 6.0;
-/// The shadow the deck casts over the prompt's top: black right at the line between them, so
-/// the text goes under the deck, falling off as the square of the way down over `depth` DIPs,
-/// as the edges' shade does.
-fn deck_shadow(depth: f32) -> gpui::AnyElement {
-    let step = (depth / 24.0).max(1.0);
-    let bands = (depth / step).ceil() as usize;
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(depth))
-        .flex()
-        .flex_col()
-        .children((0..bands).map(|i| {
-            let into = (i as f32 + 0.5) / bands as f32;
-            div().flex_none().h(px(step)).bg(gpui::black().opacity((1.0 - into).powi(2)))
-        }))
-        .into_any_element()
-}
+/// How far the tab and input's frame is set in from the panel's edges, in DIPs: as far as the
+/// deck's pills are, past the panel's border, so a pill at the row's start lines up with it.
+const INPUT_WELL_INSET: f32 = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
 
 /// How deep the shade at the prompt's top is, under the deck, in DIPs: a new line slides out
 /// of it, and a prompt too long to fit scrolls into it.

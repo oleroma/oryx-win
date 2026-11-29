@@ -25,9 +25,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn, WINDING,
-};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreatePolygonRgn, DeleteObject, RGN_DIFF, SetWindowRgn, WINDING};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
@@ -66,10 +64,11 @@ pub struct Bounds {
     /// how far below that shape's top, and the shape's height; 0 and 0 for a shape of its own.
     pub shape_top: f32,
     pub shape_height: f32,
-    /// Boxes left out of the page, left, top, right and bottom from the page's own top-left:
-    /// where the launcher's corner handles are, so the page doesn't take their clicks. An
-    /// empty box leaves nothing out.
-    pub holes: [[f32; 4]; 2],
+    /// Bars left out of the page, each its start, middle and end points (x then y, from the
+    /// page's own top-left) and its half width, round-ended: where the launcher's corner
+    /// handles' bars are, so they show and take their clicks there. A width of 0 leaves
+    /// nothing out.
+    pub holes: [[f32; 7]; 2],
 }
 
 impl Bounds {
@@ -118,7 +117,8 @@ enum Ask {
     /// The popup's width has rested past the phone line: the page reloads as a phone's or a
     /// computer's.
     Agent,
-    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to.
+    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to; its sound
+    /// and video play on.
     Park(String),
     /// Shows a page kept for a pinned item again, as it was.
     Unpark {
@@ -546,7 +546,7 @@ fn work() {
             }
             Ask::Warm { parent } => {
                 if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0, holes: [[0.0; 4]; 2] };
+                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0, holes: [[0.0; 7]; 2] };
                     match make(parent, "about:blank", bounds) {
                         Ok((view, id)) => {
                             log::info!("page: page view made ahead");
@@ -605,7 +605,8 @@ fn work() {
                     SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
                     continue;
                 }
-                mute(&front.view, true);
+                // Out of sight but still playing: a pinned item's music or video goes on in the
+                // background until it's unpinned.
                 _ = front.view.focus_parent();
                 _ = front.view.set_visible(false);
                 let (local, home) = CURRENT.with(|c| {
@@ -628,7 +629,7 @@ fn work() {
                         smoothing: 0.0,
                         shape_top: 0.0,
                         shape_height: 0.0,
-                        holes: [[0.0; 4]; 2],
+                        holes: [[0.0; 7]; 2],
                     });
                     SHOWN.with(|shown| {
                         *shown.borrow_mut() =
@@ -853,7 +854,9 @@ const SCRIPT: &str = r#"
     if (!glow) {
       glow = document.createElement('div');
       glow.setAttribute('aria-hidden', 'true');
-      glow.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;' +
+      // Its top runs on above the page, where the popup joins the panel: no light along it.
+      glow.style.cssText = 'position:fixed;top:-120px;left:0;right:0;bottom:0;pointer-events:none;' +
+        'z-index:2147483647;' +
         'margin:0;padding:0;border:0;background:none;';
     }
     if (glow.parentNode !== root) root.appendChild(glow);
@@ -1206,7 +1209,7 @@ fn quiet_dialogs(view: &WebView) {
     }
 }
 
-/// Mutes or unmutes a page, so only the page shown makes sound.
+/// Mutes or unmutes a page, so only the page shown, and pinned pages, make sound.
 fn mute(view: &WebView, muted: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
     use windows::core::Interface;
@@ -1244,10 +1247,14 @@ fn round(view: &WebView, bounds: Bounds) {
             })
             .collect();
         let region = CreatePolygonRgn(&points, WINDING);
-        for [left, top, right, bottom] in bounds.holes {
-            if right > left && bottom > top {
-                let hole =
-                    CreateRectRgn(left.round() as i32, top.round() as i32, right.round() as i32, bottom.round() as i32);
+        // Only the bars themselves: a box round them would show the panel behind the page.
+        for [x0, y0, x1, y1, x2, y2, half] in bounds.holes {
+            if half > 0.0 {
+                let points: Vec<POINT> = oryx_win::shape::capsule(&[(x0, y0), (x1, y1), (x2, y2)], half)
+                    .into_iter()
+                    .map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 })
+                    .collect();
+                let hole = CreatePolygonRgn(&points, WINDING);
                 CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
                 _ = DeleteObject(hole.into());
             }

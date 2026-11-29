@@ -293,9 +293,85 @@ pub fn corner_marks(polygon: &[Point], width: f32, height: f32, inset: f32, leng
             along.push(along.last().copied().unwrap_or(0.0) + step);
         }
         let total = along.last().copied().unwrap_or(0.0);
-        let (from, to) = ((total - length) / 2.0, (total + length) / 2.0);
-        curve.into_iter().zip(along).filter(|(_, at)| *at >= from && *at <= to).map(|(p, _)| p).collect()
+        if curve.len() < 2 || total <= 0.0 {
+            return Vec::new();
+        }
+        let (from, to) = (((total - length) / 2.0).max(0.0), ((total + length) / 2.0).min(total));
+        // Points spread evenly along the stretch, between the polygon's own: on a big corner
+        // they're further apart than the stretch is long.
+        const STEPS: usize = 8;
+        (0..=STEPS)
+            .map(|i| {
+                let at = from + (to - from) * i as f32 / STEPS as f32;
+                let k = along.partition_point(|&a| a < at).clamp(1, curve.len() - 1);
+                let (a, b) = (curve[k - 1], curve[k]);
+                let span = along[k] - along[k - 1];
+                let t = if span > 0.0 { ((at - along[k - 1]) / span).clamp(0.0, 1.0) } else { 0.0 };
+                (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+            })
+            .collect()
     })
+}
+
+/// A frame set `inset` in from a `width` wide shape's sides, from `top` to `bottom` (the
+/// frame's own edges), its corners and the curves where a tab meets its top `radius` round: a
+/// rectangle with, given `tab` (`left`, `right`, `tab_top`), a tab rising from its top edge
+/// there, its top corners `tab_round` round. A tab with no room for the curves at a side runs
+/// straight down that side. Clockwise.
+pub fn inset_tab_frame(
+    width: f32,
+    (top, bottom): (f32, f32),
+    tab: Option<(f32, f32, f32)>,
+    radius: f32,
+    tab_round: f32,
+    inset: f32,
+) -> Vec<Point> {
+    const STEPS: usize = 12;
+    let (left, right) = (inset, width - inset);
+    if right - left < 1.0 || bottom - top < 1.0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Point> = Vec::new();
+    // A quarter turn round `centre` from `from` to `to` degrees, y down.
+    let arc = |out: &mut Vec<Point>, (cx, cy): Point, r: f32, from: f32, to: f32| {
+        for i in 0..=STEPS {
+            let a = (from + (to - from) * i as f32 / STEPS as f32).to_radians();
+            out.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+    let tab = tab.filter(|(l, r, t)| r - l > 1.0 && top - t > 1.0);
+    let Some((tab_left, tab_right, tab_top)) = tab else {
+        let r = radius.min((right - left) / 2.0).min((bottom - top) / 2.0).max(0.0);
+        arc(&mut out, (left + r, top + r), r, 180.0, 270.0);
+        arc(&mut out, (right - r, top + r), r, 270.0, 360.0);
+        arc(&mut out, (right - r, bottom - r), r, 0.0, 90.0);
+        arc(&mut out, (left + r, bottom - r), r, 90.0, 180.0);
+        return out;
+    };
+    let (tab_left, tab_right) = (tab_left.max(left), tab_right.min(right));
+    let round = tab_round.min((tab_right - tab_left) / 2.0).min(top - tab_top).max(0.0);
+    let r = radius.min((top - tab_top - round).max(0.0)).min((bottom - top) / 2.0).max(0.0);
+    // Room at each side for the frame's corner and the curve into the tab, else flush.
+    let flush_left = tab_left - left < r * 2.0;
+    let flush_right = right - tab_right < r * 2.0;
+    let (tab_left, tab_right) = (if flush_left { left } else { tab_left }, if flush_right { right } else { tab_right });
+    if flush_left {
+        arc(&mut out, (left + round, tab_top + round), round, 180.0, 270.0);
+    } else {
+        arc(&mut out, (left + r, top + r), r, 180.0, 270.0);
+        arc(&mut out, (tab_left - r, top - r), r, 90.0, 0.0);
+        arc(&mut out, (tab_left + round, tab_top + round), round, 180.0, 270.0);
+    }
+    if flush_right {
+        arc(&mut out, (right - round, tab_top + round), round, 270.0, 360.0);
+    } else {
+        arc(&mut out, (tab_right - round, tab_top + round), round, 270.0, 360.0);
+        arc(&mut out, (tab_right + r, top - r), r, 180.0, 90.0);
+        arc(&mut out, (right - r, top + r), r, 270.0, 360.0);
+    }
+    arc(&mut out, (right - r, bottom - r), r, 0.0, 90.0);
+    arc(&mut out, (left + r, bottom - r), r, 90.0, 180.0);
+    out
 }
 
 /// A tab rising out of the straight top edge of `body` (a clockwise polygon whose top edge
@@ -350,6 +426,61 @@ pub fn with_tab(
     out
 }
 
+/// The outline of a line through `line` drawn `half` wide each side with round ends, as a
+/// polygon: the shape a stroke with round caps covers, for a window's region.
+pub fn capsule(line: &[Point], half: f32) -> Vec<Point> {
+    let line: Vec<Point> = line.iter().copied().fold(Vec::new(), |mut kept, p| {
+        if kept.last().is_none_or(|&(x, y): &Point| (x - p.0).hypot(y - p.1) > 1e-3) {
+            kept.push(p);
+        }
+        kept
+    });
+    let Some(&first) = line.first() else { return Vec::new() };
+    if line.len() < 2 || half <= 0.0 {
+        // A dot.
+        return (0..16)
+            .map(|i| {
+                let turn = std::f32::consts::TAU * i as f32 / 16.0;
+                (first.0 + half * turn.cos(), first.1 + half * turn.sin())
+            })
+            .collect();
+    }
+    let way = |a: Point, b: Point| {
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        ((b.0 - a.0) / length, (b.1 - a.1) / length)
+    };
+    let n = line.len();
+    // Each point's offset to the left of the way the line goes, mitred where it bends.
+    let offsets: Vec<Point> = (0..n)
+        .map(|i| {
+            let before = way(line[i.saturating_sub(1).min(n - 2)], line[i.saturating_sub(1).min(n - 2) + 1]);
+            let after = way(line[i.min(n - 2)], line[i.min(n - 2) + 1]);
+            let (mx, my) = (before.0 + after.0, before.1 + after.1);
+            let length = mx.hypot(my).max(1e-4);
+            let (dx, dy) = (mx / length, my / length);
+            let cos = (dx * after.0 + dy * after.1).max(0.3);
+            (dy * half / cos, -dx * half / cos)
+        })
+        .collect();
+    const CAP: usize = 8;
+    let mut out = Vec::with_capacity(n * 2 + CAP * 2);
+    out.extend(line.iter().zip(&offsets).map(|(p, o)| (p.0 + o.0, p.1 + o.1)));
+    // Round the far end, from the left side to the right.
+    let cap = |centre: Point, from: Point, out: &mut Vec<Point>| {
+        let start = from.1.atan2(from.0);
+        for i in 1..CAP {
+            let turn = start + std::f32::consts::PI * i as f32 / CAP as f32;
+            out.push((centre.0 + half * turn.cos(), centre.1 + half * turn.sin()));
+        }
+    };
+    let last = n - 1;
+    let end_left = (offsets[last].0, offsets[last].1);
+    cap(line[last], end_left, &mut out);
+    out.extend(line.iter().zip(&offsets).rev().map(|(p, o)| (p.0 - o.0, p.1 - o.1)));
+    cap(line[0], (-offsets[0].0, -offsets[0].1), &mut out);
+    out
+}
+
 /// `polygon` pushed outward by `by` everywhere, each point along the bisector of its two
 /// edges' outward normals, so every edge moves out by `by`; works whichever way it winds.
 pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
@@ -392,6 +523,21 @@ pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inset_tab_frame_keeps_its_inset_and_goes_flush_at_the_row_start() {
+        let frame = inset_tab_frame(200.0, (40.0, 100.0), Some((54.0, 116.0, 4.0)), 10.0, 10.0, 4.0);
+        let (xs, ys): (Vec<f32>, Vec<f32>) = frame.iter().copied().unzip();
+        assert!(xs.iter().all(|x| (4.0 - 0.01..=196.01).contains(x)));
+        assert!(ys.iter().all(|y| (4.0 - 0.01..=100.01).contains(y)));
+        // The tab's sides, set in.
+        assert!(frame.iter().any(|&(x, y)| (x - 54.0).abs() < 0.01 && y < 40.0 && y > 14.0));
+        assert!(frame.iter().any(|&(x, y)| (x - 116.0).abs() < 0.01 && y < 40.0 && y > 14.0));
+        // A tab at the start runs straight down the frame's left side.
+        let flush = inset_tab_frame(200.0, (40.0, 100.0), Some((4.0, 66.0, 4.0)), 10.0, 10.0, 4.0);
+        assert!(flush.iter().filter(|p| (p.0 - 4.0).abs() < 0.01).all(|p| p.1 >= 14.0 - 0.01 && p.1 <= 90.01));
+        assert!(flush.iter().any(|&(x, y)| (x - 4.0).abs() < 0.01 && (y - 14.0).abs() < 0.01));
+    }
+
     use super::*;
 
     fn end(segment: &Segment) -> Point {
@@ -538,6 +684,18 @@ mod tests {
     }
 
     #[test]
+    fn corner_marks_stay_on_big_corners() {
+        let (w, h) = (680.0, 400.0);
+        let (start, segments) = super::outline_corners(w, h, [200.0; 4], 0.6);
+        let polygon = super::points(start, &segments, 24);
+        for mark in super::corner_marks(&polygon, w, h, 5.0, 18.0) {
+            assert!(mark.len() >= 2);
+            let length: f32 = mark.windows(2).map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1)).sum();
+            assert!((length - 18.0).abs() < 1.0, "{length}");
+        }
+    }
+
+    #[test]
     fn corner_marks_sit_inside_each_curve() {
         let (start, segments) = super::outline_corners(200.0, 100.0, [30.0; 4], 0.6);
         let polygon = super::points(start, &segments, 32);
@@ -548,6 +706,17 @@ mod tests {
                 assert!(x > 0.0 && x < 200.0 && y > 0.0 && y < 100.0);
             }
         }
+    }
+
+    #[test]
+    fn a_capsule_covers_its_line_and_round_ends() {
+        let shape = super::capsule(&[(10.0, 10.0), (20.0, 10.0), (30.0, 10.0)], 2.0);
+        let (l, t, r, b) = shape.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+            (l.min(x), t.min(y), r.max(x), b.max(y))
+        });
+        let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+        assert!(close(l, 8.0) && close(r, 32.0) && close(t, 8.0) && close(b, 12.0), "{l} {t} {r} {b}");
+        assert_eq!(super::span_at(&shape, 10.0).map(|(a, b)| (a.round(), b.round())), Some((8.0, 32.0)));
     }
 
     #[test]

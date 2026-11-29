@@ -223,7 +223,7 @@ const CORNER_KNOBS: [CornerKnob; 10] = [
     },
 ];
 
-const GLOW_KNOBS: [GlowKnob; 4] = [
+const GLOW_KNOBS: [GlowKnob; 5] = [
     GlowKnob {
         key: "glowBrightness",
         title: "Brightness",
@@ -250,6 +250,16 @@ const GLOW_KNOBS: [GlowKnob; 4] = [
         max: 100.0,
         get: |s| s.shimmer * 100.0,
         set: |s, v| s.shimmer = v / 100.0,
+    },
+    GlowKnob {
+        key: "glowFlicker",
+        title: "Flicker",
+        description: "How unevenly the light burns along the rim: brighter and dimmer patches drifting slowly, like a low \
+                      fire.",
+        min: 0.0,
+        max: 100.0,
+        get: |s| s.flicker * 100.0,
+        set: |s, v| s.flicker = v / 100.0,
     },
     GlowKnob {
         key: "glowBurn",
@@ -1799,13 +1809,10 @@ impl SettingsWindow {
         items.push(own("Handles' gap", "Room between the panels and the handles' plates.", "handleGap", |config| {
             own_gap(config, "handleGap")
         }));
-        items.push(own("Popup's gap", "Room between the launcher and the popup under it.", "popupGap", |config| {
-            own_gap(config, "popupGap")
-        }));
         items.push(switch(
             "Square corners where parts meet",
-            "With room between them, the panel's corner next to a side button, and the corners where the launcher \
-             and the popup face each other, are square. Joined parts always meet square.",
+            "With room between them, the panel's corner next to a side button is square. Joined parts always \
+             meet square.",
             Config::square_joins,
             "squareJoins",
         ));
