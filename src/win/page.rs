@@ -108,6 +108,22 @@ enum Ask {
     /// The popup's width has rested past the phone line: the page reloads as a phone's or a
     /// computer's.
     Agent,
+    /// Keeps the page shown, loaded, out of sight, for a pinned item to come back to.
+    Park(String),
+    /// Shows a page kept for a pinned item again, as it was.
+    Unpark {
+        key: String,
+        send: Rc<dyn Fn(PageEvent)>,
+    },
+    /// Lets a kept page go.
+    Unload(String),
+}
+
+/// A page kept loaded out of sight for a pinned item, and what its handlers go by.
+struct Parked {
+    shown: Shown,
+    local: bool,
+    home: String,
 }
 
 struct Shown {
@@ -168,6 +184,8 @@ thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static CURRENT: RefCell<Current> = RefCell::new(Current::default());
     static BACK: RefCell<Option<Back>> = const { RefCell::new(None) };
+    /// Pages kept loaded for pinned items, by item.
+    static PARKED: RefCell<std::collections::HashMap<String, Parked>> = RefCell::new(std::collections::HashMap::new());
     /// The id of the view in front, whose page the launcher hears from.
     static FRONT: Cell<u32> = const { Cell::new(0) };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
@@ -198,6 +216,23 @@ pub fn show(
 /// Makes the page view ahead, hidden, in the launcher window `parent`.
 pub fn warm(parent: isize) {
     ask(Ask::Warm { parent });
+}
+
+/// Keeps the page shown loaded, out of sight and silent, under `key`, for a pinned item: the
+/// next page gets a view of its own.
+pub fn park(key: &str) {
+    ask(Ask::Park(key.to_string()));
+}
+
+/// Shows the page kept under `key` again, as it was left, replacing any page shown. `send`
+/// gets what the page asks of the launcher, as with `show`.
+pub fn unpark(key: &str, send: impl Fn(PageEvent) + 'static) {
+    ask(Ask::Unpark { key: key.to_string(), send: Rc::new(send) });
+}
+
+/// Lets the page kept under `key` go, unloading it.
+pub fn unload(key: &str) {
+    ask(Ask::Unload(key.to_string()));
 }
 
 /// Moves the page when the launcher's layout changes.
@@ -552,6 +587,78 @@ fn work() {
                 draw_glow();
             }
             Ask::Glow => draw_glow(),
+            Ask::Park(key) => {
+                cancel_behind();
+                let front = SHOWN.with(|shown| shown.borrow_mut().take());
+                let Some(front) = front else { continue };
+                if !front.visible || front.url.is_empty() {
+                    SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+                    continue;
+                }
+                mute(&front.view, true);
+                _ = front.view.focus_parent();
+                _ = front.view.set_visible(false);
+                let (local, home) = CURRENT.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.send = None;
+                    (c.local, c.home.clone())
+                });
+                log::info!("page: kept {} for its pin", origin(&front.url));
+                PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, local, home }));
+                // The view behind, if any, shows the next page.
+                let back = BACK.with(|b| b.borrow_mut().take());
+                if let Some(back) = back {
+                    FRONT.with(|f| f.set(back.id));
+                    let bounds = PLACED.with(Cell::get).unwrap_or(Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        radii: [0.0; 4],
+                        smoothing: 0.0,
+                    });
+                    SHOWN.with(|shown| {
+                        *shown.borrow_mut() =
+                            Some(Shown { view: back.view, id: back.id, bounds, url: String::new(), visible: false })
+                    });
+                } else {
+                    FRONT.with(|f| f.set(0));
+                }
+            }
+            Ask::Unpark { key, send } => {
+                let Some(parked) = PARKED.with(|p| p.borrow_mut().remove(&key)) else {
+                    log::warn!("page: no page kept for a pin");
+                    continue;
+                };
+                untouched();
+                cancel_behind();
+                hide();
+                // The view shown goes behind, for the next page to load in.
+                if let Some(old) = SHOWN.with(|shown| shown.borrow_mut().take())
+                    && BACK.with(|b| b.borrow().is_none())
+                {
+                    BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
+                }
+                let Parked { shown: mut front, local, home } = parked;
+                CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home, loaded: true });
+                FRONT.with(|f| f.set(front.id));
+                if let Some(bounds) = PLACED.with(Cell::get) {
+                    front.bounds = bounds;
+                }
+                _ = front.view.set_bounds(front.bounds.rect());
+                round(&front.view, front.bounds);
+                mute(&front.view, false);
+                _ = front.view.set_visible(true);
+                front.visible = true;
+                log::info!("page: showing {} again, kept for its pin", origin(&front.url));
+                SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+                draw_glow();
+            }
+            Ask::Unload(key) => {
+                if PARKED.with(|p| p.borrow_mut().remove(&key)).is_some() {
+                    log::info!("page: let a pinned page go");
+                }
+            }
             Ask::Agent => {
                 let (width, below) = WIDTH.with(Cell::get);
                 let now = MOBILE.with(Cell::get);

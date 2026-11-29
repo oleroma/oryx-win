@@ -188,6 +188,14 @@ struct Reply {
     _task: Task<()>,
 }
 
+/// What a pinned item keeps while another item has the chip: its text, its finished answer,
+/// and its page, kept loaded out of sight.
+struct Pin {
+    text: String,
+    reply: Option<Reply>,
+    page: Option<(String, String)>,
+}
+
 impl Drop for Reply {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -270,6 +278,9 @@ pub struct Launcher {
     /// The chip is pinned (right-click it): hiding keeps it, its text, and its page or answer,
     /// and they come back after a restart.
     pinned: bool,
+    /// Every pinned item, by id, with what it keeps while another has the chip: Tab back to
+    /// it and it's as it was left.
+    pins: HashMap<String, Pin>,
     /// A frame is on its way in or out: drags only note where they are until it's there.
     framing: bool,
     /// The pinned chip from the settings has been put back since Oryx started.
@@ -475,6 +486,7 @@ impl Launcher {
             rounding: None,
             frame: None,
             pinned: false,
+            pins: HashMap::new(),
             framing: false,
             pin_restored: false,
             frame_top: 0.0,
@@ -1302,6 +1314,10 @@ impl Launcher {
         if chip != self.chip && chip.is_some() {
             self.pulse_at = Some(std::time::Instant::now());
         }
+        let changed = chip != self.chip;
+        if changed && self.pinned {
+            self.stash_pin(window, cx);
+        }
         if chip != self.chip {
             // The popup stays when the new item shows one too: its page or answer replaces
             // what's shown once it comes. Otherwise it closes.
@@ -1318,11 +1334,11 @@ impl Launcher {
                 self.close_page();
             }
         }
-        if self.pinned && chip != self.chip {
-            self.pinned = false;
-            Store::update_config(cx, |config| config.set_pinned_chip(None));
-        }
         self.chip = chip;
+        self.pinned = self.chip.as_ref().is_some_and(|id| self.pins.contains_key(id));
+        if changed && self.pinned {
+            self.unstash_pin(window, cx);
+        }
         self.scroll_to_chip();
         let placeholder = match self.chip_item() {
             Some(item) => format!("Text for {}", ai::chip_label(item, &Store::get(cx).config)),
@@ -2339,41 +2355,105 @@ impl Launcher {
     }
 
     /// Pins the chip, or unpins it (a right-click on it).
+    /// Pins the chip, or unpins it (a right-click on it). Unpinned, what it kept goes once
+    /// another item takes the chip, as for any item.
     fn toggle_chip_pin(&mut self, cx: &mut Context<Self>) {
-        if self.chip.is_none() {
-            return;
-        }
+        let Some(id) = self.chip.clone() else { return };
         self.pinned = !self.pinned;
         if self.pinned {
-            self.save_pin(cx);
+            self.pins.insert(id, Pin { text: String::new(), reply: None, page: None });
         } else {
-            Store::update_config(cx, |config| config.set_pinned_chip(None));
+            self.pins.remove(&id);
+            super::page::unload(&id);
         }
+        self.save_pin(cx);
         cx.notify();
     }
 
-    /// Keeps the pinned chip and its text in the settings.
+    /// Puts what the pinned chip shows aside as another item takes the chip: its text, its
+    /// answer if finished, and its page, kept loaded out of sight. The input starts empty for
+    /// the next item.
+    fn stash_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chip.clone() else { return };
+        let text = self.input.read(cx).value().to_string();
+        // An answer still coming is asked again on the way back.
+        let reply = self.reply.take().filter(|reply| reply.done);
+        let page = self.page.take();
+        if page.is_some() {
+            self.page_task = None;
+            super::page::park(&id);
+        }
+        self.pins.insert(id, Pin { text, reply, page });
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.save_pin(cx);
+    }
+
+    /// Brings back what a pinned item kept, now it has the chip again.
+    fn unstash_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chip.clone() else { return };
+        let Some(pin) = self.pins.get_mut(&id) else { return };
+        let (text, reply, page) = (pin.text.clone(), pin.reply.take(), pin.page.take());
+        self.answer_hold = 0.0;
+        if reply.is_some() {
+            self.reply = reply;
+        }
+        if let Some(page) = page {
+            self.close_page();
+            self.reply = None;
+            self.page = Some(page);
+            let send = self.listen_to_page(window, cx);
+            super::page::unpark(&id, send);
+        }
+        self.input.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Keeps the pinned items and their text in the settings, and which one has the chip.
     fn save_pin(&self, cx: &mut Context<Self>) {
-        let (Some(id), text) = (self.chip.clone(), self.input.read(cx).value().to_string()) else { return };
-        if Store::get(cx).config.pinned_chip() != Some((id.clone(), text.clone())) {
-            Store::update_config(cx, |config| config.set_pinned_chip(Some((&id, &text))));
+        let text = self.input.read(cx).value().to_string();
+        let mut pins: Vec<(String, String)> = self
+            .pins
+            .iter()
+            .map(|(id, pin)| {
+                let text = if self.chip.as_ref() == Some(id) { text.clone() } else { pin.text.clone() };
+                (id.clone(), text)
+            })
+            .collect();
+        pins.sort();
+        let shown = self.chip.clone().filter(|_| self.pinned).map(|id| (id, text.clone()));
+        let config = &Store::get(cx).config;
+        if config.pinned_chips() != pins || config.pinned_chip() != shown {
+            Store::update_config(cx, |config| {
+                config.set_pinned_chips(&pins);
+                config.set_pinned_chip(shown.as_ref().map(|(id, text)| (id.as_str(), text.as_str())));
+            });
         }
     }
 
-    /// After a restart, puts the pinned chip back with its text, and shows its page or answer.
+    /// After a restart, puts the pinned items back with their text, and the one that had the
+    /// chip back in it, showing its page or answer again.
     fn restore_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.pin_restored, true) {
             return;
         }
-        let Some((id, text)) = Store::get(cx).config.pinned_chip() else { return };
-        if !self.deck.items.iter().any(|item| item.id == id) {
-            Store::update_config(cx, |config| config.set_pinned_chip(None));
-            return;
+        let config = &Store::get(cx).config;
+        let mut pins = config.pinned_chips();
+        let shown = config.pinned_chip();
+        // Pinned before items had pins of their own.
+        if let Some(shown) = shown.clone().filter(|shown| !pins.iter().any(|(id, _)| *id == shown.0)) {
+            pins.push(shown);
         }
-        self.set_chip(Some(id), window, cx);
-        self.pinned = true;
-        self.input.update(cx, |input, cx| input.set_value(text, window, cx));
-        self.preview_chip(window, cx);
+        for (id, text) in pins {
+            if self.deck.items.iter().any(|item| item.id == id) {
+                self.pins.insert(id, Pin { text, reply: None, page: None });
+            }
+        }
+        if let Some((id, _)) = shown.filter(|(id, _)| self.pins.contains_key(id)) {
+            self.set_chip(Some(id), window, cx);
+            self.preview_chip(window, cx);
+        }
+        self.save_pin(cx);
     }
 
     fn backspace_chip(&mut self, _: &BackspaceChip, window: &mut Window, cx: &mut Context<Self>) {
@@ -2643,15 +2723,24 @@ impl Launcher {
         self.status = None;
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
-        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         // It's put in place once the panel is laid out (see the canvas in render).
         let unplaced = super::page::Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0 };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
-        super::page::show(self.hwnd, &url, local, unplaced, background, move |event| {
-            _ = events_tx.unbounded_send(event);
-        });
+        let send = self.listen_to_page(window, cx);
+        super::page::show(self.hwnd, &url, local, unplaced, background, send);
+        self.fit(window);
+        cx.notify();
+    }
+
+    /// Hears what the page shown asks of the launcher, until another page is shown.
+    fn listen_to_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(super::page::PageEvent) + 'static {
+        let (events_tx, mut events) = futures::channel::mpsc::unbounded();
         self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
                 let done = this.update_in(cx, |this, window, cx| match event {
@@ -2675,8 +2764,9 @@ impl Launcher {
                 }
             }
         }));
-        self.fit(window);
-        cx.notify();
+        move |event| {
+            _ = events_tx.unbounded_send(event);
+        }
     }
 
     fn close_page(&mut self) {
@@ -3908,8 +3998,6 @@ const INPUT_LINES: usize = 8;
 /// Room above and below the prompt's lines in the input row, in DIPs; one line still fits in
 /// `INPUT_HEIGHT`.
 const INPUT_PAD: f32 = 4.0;
-
-/// The round open button's size, in DIPs: it fits in the see-through room beside the panel.
 
 /// How far the mouse moves sideways in a drag of the handle before the launcher follows, in
 /// DIPs, so a drag meant up or down doesn't nudge it.

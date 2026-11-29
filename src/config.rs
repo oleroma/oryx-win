@@ -236,6 +236,25 @@ impl Config {
         Some((id, text))
     }
 
+    /// Every pinned item with the text typed for it, by id ("pinnedChips").
+    pub fn pinned_chips(&self) -> Vec<(String, String)> {
+        let Some(pins) = self.root.get("pinnedChips").and_then(Value::as_object) else { return Vec::new() };
+        let mut pins: Vec<(String, String)> =
+            pins.iter().map(|(id, text)| (id.clone(), text.as_str().unwrap_or_default().to_string())).collect();
+        pins.sort();
+        pins
+    }
+
+    pub fn set_pinned_chips(&mut self, pins: &[(String, String)]) {
+        if pins.is_empty() {
+            self.root.remove("pinnedChips");
+        } else {
+            let map: Map<String, Value> =
+                pins.iter().map(|(id, text)| (id.clone(), Value::from(text.as_str()))).collect();
+            self.root.insert("pinnedChips".into(), Value::Object(map));
+        }
+    }
+
     pub fn set_pinned_chip(&mut self, pin: Option<(&str, &str)>) {
         match pin {
             Some((id, text)) => {
