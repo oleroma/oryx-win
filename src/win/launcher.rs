@@ -3312,7 +3312,9 @@ impl Render for Launcher {
             .size_full()
         };
         self.follow_input_height(window, cx);
-        let sides = [side_handle(-1.0, self.panel_height(), cx), side_handle(1.0, self.panel_height(), cx)];
+        // Along the panel and the popup under it both, so either side widens the whole shape.
+        let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
+        let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
         // Grips all along each corner's curve, so the whole of it can be grabbed; a square
         // corner has one on its point.
         let corners = {
@@ -3490,7 +3492,6 @@ impl Render for Launcher {
             )
             .children(answer_after_text)
             .child(move_handle)
-            .children(sides)
             .relative()
             .w_full()
             .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
@@ -3681,6 +3682,7 @@ impl Render for Launcher {
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
+            .children(sides)
             .children(corners)
     }
 }
@@ -4103,12 +4105,12 @@ fn move_handle(
 /// A strip along one of the panel's sides, `side` -1 for the left and 1 for the right:
 /// dragging it widens or narrows the launcher about its middle; a double click puts the width
 /// back.
-fn side_handle(side: f32, panel_height: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
+fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> gpui::AnyElement {
     let strip = div()
         .id(if side < 0.0 { "side-left" } else { "side-right" })
         .absolute()
-        .top(px(reveal::MARGIN_TOP))
-        .h(px(panel_height))
+        .top(px(top))
+        .h(px(height))
         .w(px(SIDE_GRIP))
         .cursor(gpui::CursorStyle::ResizeLeftRight)
         .on_mouse_down(
