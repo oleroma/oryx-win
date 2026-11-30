@@ -871,15 +871,12 @@ const SCRIPT: &str = r#"
     glow.style.boxShadow = shadow;
     glow.style.display = shadow === 'none' ? 'none' : 'block';
   };
+  // A click on a link goes there in the popup, a link meant for a new window too; only a
+  // middle click opens the browser.
   document.addEventListener('click', function (e) {
-    if (e.button !== 0 || e.defaultPrevented) return;
+    if (e.button !== 0) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-    if (!a) return;
-    var raw = a.getAttribute('href') || '';
-    if (raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    window.ipc.postMessage('link ' + a.href);
+    if (a && a.target && a.target !== '_self') a.target = '_self';
   }, true);
   // The wheel turned over the page while the launcher has the keyboard: scroll what's under
   // the pointer that can scroll, else the page.
@@ -1029,13 +1026,14 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !shown || !loaded || stays || to.starts_with("about:") {
                     return true;
                 }
-                // Leaving its site by itself, as a sign-in page does, it stays where it is: only
-                // what the person clicked goes to the browser.
+                // Leaving its site by itself, as a sign-in page does, it stays where it is; what
+                // the person clicked goes there in the popup, and that site is the page's own
+                // from then on.
                 if touched() {
-                    tell(PageEvent::Open(to));
-                } else {
-                    log::info!("page: kept a page from leaving for {} by itself", origin(&to));
+                    CURRENT.with(|c| c.borrow_mut().home = origin(&to));
+                    return true;
                 }
+                log::info!("page: kept a page from leaving for {} by itself", origin(&to));
                 false
             })
             .with_on_page_load_handler(move |event, url| {
@@ -1061,11 +1059,12 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
                 if !is_front(id) {
                     return NewWindowResponse::Deny;
                 }
-                // Pages that open links in a new window themselves; a middle click comes
-                // through the script instead. Only after a click or key in the page: passing an
-                // item with Tab must never open a browser window, whatever its page tries.
+                // Pages that open links in a new window themselves go there in the popup; a
+                // middle click comes through the script instead. Only after a click or key in
+                // the page: passing an item with Tab must never take a page anywhere.
                 if touched() {
-                    tell(PageEvent::Open(to));
+                    CURRENT.with(|c| c.borrow_mut().home = origin(&to));
+                    ask(Ask::Load(to));
                 } else {
                     log::info!("page: kept a page from opening {} by itself", origin(&to));
                 }
