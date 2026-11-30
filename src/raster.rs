@@ -128,8 +128,16 @@ pub fn shade(
 
 /// The shade a thing above casts into `polygon` over its top: darkest along the top edge and
 /// following its curve, falling off as the square of the way down over `depth` pixels, with
-/// none along the sides or the bottom.
-pub fn top_shade(polygon: &[Point], width: u32, height: u32, depth: f32, strength: f32, color: Rgba) -> Picture {
+/// none along the sides or the bottom. Where `from` is given, the shade falls from that line
+/// instead wherever the shape starts above it, so a part rising above it stays clear.
+pub fn top_shade(
+    polygon: &[Point],
+    width: u32,
+    height: u32,
+    (depth, from): (f32, Option<f32>),
+    strength: f32,
+    color: Rgba,
+) -> Picture {
     let mut picture = Picture::new(width, height);
     if depth <= 0.0 || strength <= 0.0 || width == 0 || height == 0 {
         return picture;
@@ -140,6 +148,7 @@ pub fn top_shade(polygon: &[Point], width: u32, height: u32, depth: f32, strengt
         // Where the shape starts down this column, to a fraction of a pixel.
         let Some(first) = (0..h).find(|&y| field[y * w + x] > -0.5) else { continue };
         let top = first as f32 + 0.5 - field[first * w + x].clamp(-0.5, 1.0);
+        let top = from.map_or(top, |from| top.max(from));
         for y in first..h {
             let into = (y as f32 + 0.5 - top) / depth;
             if into >= 1.0 {
@@ -717,7 +726,7 @@ mod tests {
     #[test]
     fn top_shade_falls_off_downward_with_none_on_the_sides() {
         let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-        let picture = top_shade(&rect(0.0, 2.0, 20.0, 20.0), 20, 20, 8.0, 1.0, black);
+        let picture = top_shade(&rect(0.0, 2.0, 20.0, 20.0), 20, 20, (8.0, None), 1.0, black);
         assert_eq!(picture.alpha(10, 0), 0);
         assert!(picture.alpha(10, 2) > 200);
         assert!(picture.alpha(10, 2) > picture.alpha(10, 5));
@@ -725,6 +734,10 @@ mod tests {
         assert_eq!(picture.alpha(10, 12), 0);
         // Same down every column: nothing from the sides.
         assert_eq!(picture.alpha(0, 5), picture.alpha(10, 5));
+        // From a line below the top, none above it.
+        let from = top_shade(&rect(0.0, 2.0, 20.0, 20.0), 20, 20, (8.0, Some(6.0)), 1.0, black);
+        assert_eq!(from.alpha(10, 3), 0);
+        assert!(from.alpha(10, 6) > 200);
     }
 
     #[test]
