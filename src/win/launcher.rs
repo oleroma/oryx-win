@@ -1587,8 +1587,12 @@ impl Launcher {
     /// What the glow in the panel shows now.
     fn glow(&self) -> Glow {
         let glow = self.answer_glow();
+        // A pinned item glows all the time it's chosen, under any answer's own light.
+        let glow = if glow == Glow::Off && self.pinned { Glow::Pinned } else { glow };
         match self.pulse_at {
-            Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_)) => Glow::Pulse(at),
+            Some(at) if at.elapsed() < PULSE && matches!(glow, Glow::Off | Glow::Ending(_) | Glow::Pinned) => {
+                Glow::Pulse(at)
+            }
             _ => glow,
         }
     }
@@ -4432,12 +4436,17 @@ pub enum Glow {
     Waiting,
     Writing,
     Ending(std::time::Instant),
+    /// The chosen item is pinned: its neon burns on, softer than while an answer is written.
+    Pinned,
     /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
     Pulse(std::time::Instant),
 }
 
 /// How bright the light behind the chosen tab and behind pinned pills is.
 const PIN_HALO: f32 = 0.5;
+
+/// How bright a pinned item's own glow in the frame is, while it's chosen.
+const PIN_GLOW: f32 = 0.7;
 
 /// How long the pulse on choosing a deck item lasts.
 const PULSE: Duration = Duration::from_millis(650);
@@ -4527,6 +4536,7 @@ pub fn glow_layers(
         Glow::Off => Vec::new(),
         Glow::Waiting => light(Light::Waiting(tint), 1.0),
         Glow::Writing => light(Light::Writing, 1.0),
+        Glow::Pinned => light(Light::Writing, PIN_GLOW),
         Glow::Ending(at) => light(Light::Writing, fading(glow_secs(at) / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             // Up quickly, then dies away.
