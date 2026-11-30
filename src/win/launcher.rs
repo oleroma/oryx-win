@@ -439,6 +439,8 @@ pub struct Launcher {
     /// The liquid filling the chosen tab's frame, and how far it has run, in the glow's steps
     /// since `goo_since`.
     goo: oryx_win::goo::Runner,
+    /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth.
+    sound: oryx_win::sound::Sound,
     /// The liquid as drawn now: the newest the goo's thread had when it was last due.
     goo_shown: std::sync::Arc<oryx_win::goo::Field>,
     goo_secs: f32,
@@ -446,6 +448,8 @@ pub struct Launcher {
     /// A switch the liquid is still to feel, forward or back: once the new tab is laid out,
     /// so it sloshes and pours where that tab is.
     goo_switch: Option<bool>,
+    /// When the sound's clock started (its glide and tune timing count from it).
+    sound_epoch: std::time::Instant,
     /// Characters typed (or taken away) that the liquid is still to feel, and how long the
     /// text was, to tell which.
     goo_typed: Vec<bool>,
@@ -678,10 +682,12 @@ impl Launcher {
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
             goo: Default::default(),
+            sound: oryx_win::sound::Sound::new(super::audio::start()),
             goo_shown: Default::default(),
             goo_secs: 0.0,
             goo_since: std::time::Instant::now(),
             goo_switch: None,
+            sound_epoch: std::time::Instant::now(),
             goo_typed: Vec::new(),
             tab_spring: Default::default(),
             tab_spring_at: std::time::Instant::now(),
@@ -1658,6 +1664,9 @@ impl Launcher {
         if secs > self.goo_secs || regrid {
             self.goo_shown = newest;
             self.goo_secs = secs;
+            // The sound follows how the liquid churns (a click held on by its eddies).
+            let [energy, fx, fy, curl, shear] = self.goo_shown.churn;
+            self.sound.liquid(energy, (fx, fy), curl, shear);
             self.governor_frame(rate >= fps);
         }
         window.request_animation_frame();
@@ -4037,6 +4046,17 @@ impl Launcher {
                     });
                     let tint = self.chip_tint(cx);
                     self.goo.switch(forward, (at.0 - l, at.1 - t), tint);
+                    // The click, on the pill's own note of the tune.
+                    let count = self.deck.items.len();
+                    let index = self
+                        .chip
+                        .as_ref()
+                        .and_then(|id| self.deck.items.iter().position(|item| &item.id == id))
+                        .unwrap_or(0);
+                    let liquid = Store::get(cx).config.goo_physics();
+                    let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+                    let now = self.sound_epoch.elapsed().as_millis() as i64;
+                    self.sound.switch(index, count, 1.0, None, physics, now);
                 }
             }
             (

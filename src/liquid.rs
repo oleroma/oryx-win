@@ -417,6 +417,7 @@ impl EngineGoo {
             quick: o.top * r,
             push,
             maps,
+            churn: [self.slosh.energy, self.slosh.flow_x, self.slosh.flow_y, o.curl, o.shear],
         });
     }
 

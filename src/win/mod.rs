@@ -4,6 +4,7 @@ mod ai;
 mod answer_window;
 mod answers;
 mod assets;
+mod audio;
 mod autostart;
 mod catalog;
 mod command;

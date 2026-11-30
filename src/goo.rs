@@ -798,6 +798,9 @@ pub struct Field {
     /// The shared engine's own maps, as swipely's goo shader reads them (the liquid on the engine
     /// gives them; the old liquid none).
     pub maps: Option<std::sync::Arc<crate::liquid::Maps>>,
+    /// How the liquid moves, for its sound: its surface's energy, its flow (radii a second,
+    /// across and down), and its mean |curl| and strain rate (the liquid on the engine; the old one none).
+    pub churn: [f32; 5],
 }
 
 impl Field {
@@ -2158,6 +2161,7 @@ impl Goo {
             quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
             push: self.push(),
             maps: None,
+            churn: [0.0; 5],
         });
     }
 

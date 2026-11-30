@@ -27,6 +27,7 @@ pub mod search;
 pub mod settings;
 pub mod shape;
 pub mod shellcmd;
+pub mod sound;
 pub mod spring;
 pub mod system;
 pub mod taps;
