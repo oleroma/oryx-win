@@ -541,6 +541,9 @@ pub struct FluidCore {
     pour_dye: [f32; 4],
     base_dye: [f32; 4],
     ink_far: f32,
+    /// A shape's ink time not yet carried, and the grid its picture was drawn on.
+    ink_wait: f32,
+    ink_grid: (usize, usize),
     ink_old: Vec<f32>,
     dep_was: Vec<f32>,
     ink_fwd: Vec<f32>,
@@ -597,6 +600,9 @@ impl FluidCore {
     pub const SLOPE: f32 = 2.0;
     pub const JIGGLE: f32 = 0.0068;
     pub const INK_SWEEPS: usize = 3;
+    /// A shape's ink moves every this many steps, by all their time at once: it drifts slowly, so
+    /// it looks the same, at a fraction of the cost. The dot's moves every step, as swipely's.
+    pub const INK_EVERY: f32 = 2.0;
     pub const DIFFUSION: f32 = 1.0;
     pub const POUR_R: f32 = 0.6;
     pub const POUR_FAST: f32 = 24.0;
@@ -767,6 +773,8 @@ impl FluidCore {
             pour_dye: [0.0; 4],
             base_dye: [0.0; 4],
             ink_far: -1.0,
+            ink_wait: 0.0,
+            ink_grid: (0, 0),
             ink_old: z(),
             dep_was: vec![1.0; mw],
             ink_fwd: z(),
@@ -1512,7 +1520,22 @@ impl FluidCore {
             self.particles(dt, &f, o);
         }
         if f.reads() {
-            self.paint(dt, &f, i.base_color, i.ink_color, fresh, o);
+            let grid = (self.w, self.wy);
+            self.ink_wait += dt;
+            if self.domain.is_none()
+                || fresh
+                || !self.ink_set
+                || grid != self.ink_grid
+                || self.ink_wait >= Self::INK_EVERY * dt - 1e-6
+            {
+                let wait = if self.domain.is_none() { dt } else { self.ink_wait };
+                self.ink_wait = 0.0;
+                self.ink_grid = grid;
+                self.paint(wait, &f, i.base_color, i.ink_color, fresh, o);
+            } else {
+                // The picture drawn last step still stands.
+                o.ink_drawn = f.ink > 0.0;
+            }
         } else {
             o.ink_unrest = 0.0;
         }
@@ -1736,9 +1759,20 @@ impl FluidCore {
         } else {
             // A shape on a finer or coarser grid: its peak speed as the dot's cells would see it
             // (averaged over the dot's cell spacing), so its liquid calms at the same pace.
+            // Only round the fastest cells: an average is never above the fastest of the cells it
+            // reads, and the peak sits where they are.
             let (w, wy) = (self.w, self.wy);
+            let mut raw = 0f32;
+            for c in 0..ww {
+                raw = jm::max(raw, self.u[c].abs() + self.v[c].abs());
+            }
+            let near = 0.5 * raw;
             for j in 1..wy - 1 {
                 for i in 1..w - 1 {
+                    let c = j * w + i;
+                    if self.u[c].abs() + self.v[c].abs() < near {
+                        continue;
+                    }
                     let mut su = 0f32;
                     let mut sv = 0f32;
                     for (dx, dy) in [(0.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (0.0, -0.5), (0.0, 0.5)] {

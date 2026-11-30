@@ -26,8 +26,9 @@
 pub const FLOOR_FPS: i32 = 24;
 /// The frame rates the ladder uses between the top and the floor.
 pub const RATES: [i32; 11] = [240, 165, 144, 120, 90, 72, 60, 45, 40, 30, 24];
-/// The liquid grid's sizes (cells across), as swipely offers them.
-pub const CELLS: [i32; 6] = [24, 32, 40, 56, 64, 80];
+/// The liquid grid's levels (cells across), each twice the area of the next: the levels a liquid
+/// shape runs at (`fluid.rs`). A base between levels steps down to the next one.
+pub const CELLS: [i32; 4] = [28, 40, 56, 80];
 /// The liquid grid the ladder keeps until the liquid's rate, sparkles and rim lobes are down.
 pub const LIQUID_CELLS_KEPT: i32 = 40;
 /// The share of the frame period the work may take.
