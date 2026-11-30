@@ -154,7 +154,9 @@ pub fn top_shade(
             if into >= 1.0 {
                 break;
             }
-            let shown = coverage(field[y * w + x]);
+            // Only the part of the pixel below the line it falls from.
+            let below = from.map_or(1.0, |from| (y as f32 + 1.0 - from).clamp(0.0, 1.0));
+            let shown = coverage(field[y * w + x]) * below;
             let a = color.a * strength * (1.0 - into.max(0.0)).powi(2) * shown;
             if a > 0.0 {
                 picture.put(y * w + x, (color.r * a, color.g * a, color.b * a), a);
