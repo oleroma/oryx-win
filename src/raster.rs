@@ -1182,6 +1182,9 @@ mod look {
         ];
         let mut liquid = crate::goo::Goo::new(11);
         liquid.fit(&polygon, (0.0, 0.0), 24.0);
+        if let Some(count) = std::env::var("SPARKLES").ok().and_then(|n| n.parse::<f32>().ok()) {
+            liquid.set_physics(crate::goo::Physics { sparkle_count: count, ..Default::default() });
+        }
         liquid.switch(true, (265.0, 18.0), Some([0.2, 0.7, 1.0]));
         let started = std::time::Instant::now();
         for _ in 0..120 {

@@ -202,6 +202,8 @@ pub struct Knob {
     pub unit: &'static str,
     /// How its value reads, when not as its number and unit.
     pub show: Option<fn(f32) -> String>,
+    /// Typed in as an exact number, not slid to.
+    pub exact: bool,
     pub get: fn(&Physics) -> f32,
     pub set: fn(&mut Physics, f32),
 }
@@ -217,6 +219,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.body.overshoot * 100.0,
         set: |p, v| p.body.overshoot = v / 100.0,
     },
@@ -229,6 +232,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.body.squash * 100.0,
         set: |p, v| p.body.squash = v / 100.0,
     },
@@ -241,6 +245,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 800.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.body.stiffness * 100.0,
         set: |p, v| p.body.stiffness = v / 100.0,
     },
@@ -253,6 +258,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 400.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.body.damping * 100.0,
         set: |p, v| p.body.damping = v / 100.0,
     },
@@ -266,6 +272,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 300.0,
         unit: "%",
         show: Some(density_text),
+        exact: false,
         get: |p| p.density * 100.0,
         set: |p, v| {
             p.density = v / 100.0;
@@ -283,6 +290,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "",
         show: Some(cp_text),
+        exact: false,
         get: |p| p.viscosity,
         set: |p, v| p.viscosity = v,
     },
@@ -296,6 +304,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "",
         show: Some(flow_text),
+        exact: false,
         get: |p| p.flow * 100.0,
         set: |p, v| p.flow = v / 100.0,
     },
@@ -309,6 +318,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.compress * 100.0,
         set: |p, v| p.compress = v / 100.0,
     },
@@ -321,6 +331,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: " °C",
         show: None,
+        exact: false,
         get: |p| p.temperature,
         set: |p, v| p.temperature = v,
     },
@@ -334,6 +345,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.see_through * 100.0,
         set: |p, v| p.see_through = v / 100.0,
     },
@@ -347,6 +359,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 100.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.slip * 100.0,
         set: |p, v| p.slip = v / 100.0,
     },
@@ -359,6 +372,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.eddies * 100.0,
         set: |p, v| p.eddies = v / 100.0,
     },
@@ -371,6 +385,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.shake * 100.0,
         set: |p, v| p.shake = v / 100.0,
     },
@@ -384,6 +399,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.carry * 100.0,
         set: |p, v| p.carry = v / 100.0,
     },
@@ -397,6 +413,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 300.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.typing * 100.0,
         set: |p, v| p.typing = v / 100.0,
     },
@@ -409,6 +426,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 300.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.sparkles * 100.0,
         set: |p, v| p.sparkles = v / 100.0,
     },
@@ -418,9 +436,10 @@ pub const KNOBS: [Knob; 21] = [
         title: "Sparkle count",
         description: "Exactly how many flakes the liquid carries, whatever the frame's size.",
         min: 0.0,
-        max: 6000.0,
+        max: 100000.0,
         unit: "",
         show: None,
+        exact: true,
         get: |p| p.sparkle_count,
         set: |p, v| p.sparkle_count = v.round(),
     },
@@ -433,6 +452,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 300.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.sparkle_size * 100.0,
         set: |p, v| p.sparkle_size = v / 100.0,
     },
@@ -445,6 +465,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.ink_pour * 100.0,
         set: |p, v| p.ink_pour = v / 100.0,
     },
@@ -458,6 +479,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 300.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.ink_spread * 100.0,
         set: |p, v| p.ink_spread = v / 100.0,
     },
@@ -470,6 +492,7 @@ pub const KNOBS: [Knob; 21] = [
         max: 200.0,
         unit: "%",
         show: None,
+        exact: false,
         get: |p| p.ink_saturation * 100.0,
         set: |p, v| p.ink_saturation = v / 100.0,
     },
@@ -550,7 +573,7 @@ const JUMP: f32 = 1500.0;
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
 const TYPE_SPIN: f32 = 3.0;
-const MOST_FLAKES: usize = 6000;
+const MOST_FLAKES: usize = 100_000;
 
 /// One cell of the liquid, for drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -890,17 +913,31 @@ impl Goo {
         if self.is_open(at) {
             return at;
         }
+        // Ring by ring out from its cell, so a flake by the wall looks at only the few cells
+        // round it; a ring that found one ends the search once no nearer ring can beat it.
+        let (cx, cy) = (at.0 as isize, at.1 as isize);
         let mut best = (f32::MAX, at);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                if !self.open[y * self.width + x] {
-                    continue;
-                }
-                let (x, y) = (x as f32, y as f32);
-                let p = (at.0.clamp(x + IN, x + 1.0 - IN), at.1.clamp(y + IN, y + 1.0 - IN));
-                let d = (p.0 - at.0).powi(2) + (p.1 - at.1).powi(2);
-                if d < best.0 {
-                    best = (d, p);
+        for ring in 0..=self.width.max(self.height) as isize {
+            if best.0 < ((ring - 1).max(0) as f32).powi(2) {
+                break;
+            }
+            for y in cy - ring..=cy + ring {
+                for x in cx - ring..=cx + ring {
+                    if (x - cx).abs() != ring && (y - cy).abs() != ring {
+                        continue;
+                    }
+                    if x < 0 || y < 0 || x >= self.width as isize || y >= self.height as isize {
+                        continue;
+                    }
+                    if !self.open[y as usize * self.width + x as usize] {
+                        continue;
+                    }
+                    let (x, y) = (x as f32, y as f32);
+                    let p = (at.0.clamp(x + IN, x + 1.0 - IN), at.1.clamp(y + IN, y + 1.0 - IN));
+                    let d = (p.0 - at.0).powi(2) + (p.1 - at.1).powi(2);
+                    if d < best.0 {
+                        best = (d, p);
+                    }
                 }
             }
         }

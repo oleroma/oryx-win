@@ -14,7 +14,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::{Radio, RadioGroup};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_component::setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
 use gpui_component::{Disableable, Icon, IconName};
@@ -1907,6 +1907,21 @@ impl SettingsWindow {
         for (n, (group, description)) in groups.into_iter().enumerate() {
             let mut items = Vec::new();
             for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&self.goo_sliders).filter(|(k, _)| k.group == group) {
+                if knob.exact {
+                    let (key, min, max, get) = (knob.key, knob.min, knob.max, knob.get);
+                    let field = SettingField::number_input(
+                        NumberFieldOptions { min: min as f64, max: max as f64, step: 500.0 },
+                        move |cx: &App| get(&Store::get(cx).config.goo_physics()).round() as f64,
+                        move |value: f64, cx: &mut App| {
+                            let value = value.round().clamp(min as f64, max as f64) as i64;
+                            if Store::get(cx).config.signed_of(key) != Some(value) {
+                                save(cx, |config| config.set_signed(key, value));
+                            }
+                        },
+                    );
+                    items.push(SettingItem::new(knob.title, field).description(knob.description));
+                    continue;
+                }
                 let slider = slider.clone();
                 let (unit, show) = (knob.unit, knob.show);
                 let field = SettingField::render(move |_, _, cx| {
