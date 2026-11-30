@@ -678,58 +678,6 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field
     })
 }
 
-/// A shape, in its parent's DIPs, and the layers of the light glowing from behind it.
-pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);
-
-/// Light glowing out from behind each of `spots`, a shape (in the parent's DIPs) with its
-/// light's layers, over the whole of its parent: put it behind the shapes it lights. Only
-/// inside `within`, the parent's own shape in its DIPs, so no light shows past a round corner.
-pub fn halos(spots: Vec<Halo>, within: Vec<Point>) -> gpui::AnyElement {
-    over_parent(move |bounds, window, cx| {
-        for (polygon, layers) in &spots {
-            if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
-                continue;
-            }
-            let reach_dips =
-                layers.iter().map(|l| l.spread.max(0.0) + l.blur.max(0.0)).fold(0.0, f32::max).min(HALO_REACH);
-            let (left, top, right, bottom) = extent(polygon);
-            let room = (left - reach_dips, top - reach_dips, right + reach_dips, bottom + reach_dips);
-            let Some((snapped, origin)) = Snapped::around(window, bounds, room) else { continue };
-            let placed = snapped.place_from(origin, polygon);
-            let scale = snapped.x_scale;
-            let lights: Vec<raster::Light> = layers
-                .iter()
-                .filter(|l| l.color[3] > 0.0)
-                .map(|l| raster::Light {
-                    spread: l.spread * scale,
-                    blur: l.blur * scale,
-                    color: Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
-                })
-                .collect();
-            let reach = reach_dips * scale;
-            let numbers: Vec<f32> = lights
-                .iter()
-                .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
-                .chain([reach])
-                .collect();
-            let within = snapped.place_from(origin, &within);
-            let numbers: Vec<f32> = numbers.into_iter().chain(within.iter().flat_map(|&(x, y)| [x, y])).collect();
-            let slot = key("halo", &snapped, &placed, &[]);
-            let key = key("halo", &snapped, &placed, &numbers);
-            let image = picture_in(window, cx, Some(slot), key, || {
-                let field = raster::signed_field(&placed, snapped.width, snapped.height, reach + 1.0);
-                let mut halo = raster::halo(&field, snapped.width, snapped.height, &lights, reach);
-                raster::keep_inside(&mut halo, &within);
-                halo
-            });
-            paint_image(window, snapped.bounds, image);
-        }
-    })
-}
-
-/// The furthest a halo reaches out from behind its shape, in DIPs.
-const HALO_REACH: f32 = 16.0;
-
 /// The shadow a shape casts outward onto what's around it, over the whole of its parent:
 /// `polygon` in the parent's DIPs, only above `above`, darkest at its edge and falling off as
 /// the square of the way out over `depth` DIPs. Only inside `within`, the parent's own shape

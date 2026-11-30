@@ -3872,15 +3872,12 @@ impl Render for Launcher {
                 let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
                 oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
             };
-            let spots: Vec<super::shape::Halo> = self
-                .pin_spots
-                .borrow()
-                .iter()
-                .map(|&spot| {
-                    (pill(spot), oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style))
-                })
-                .collect();
-            super::shape::halos(spots, shape_polygon.clone())
+            // Inside each pinned pill, as the tab's own glow is: rainbow, as it keeps its page.
+            let spots = self.pin_spots.borrow().clone();
+            div().absolute().inset_0().children(spots.into_iter().map(|spot| {
+                let layers = oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style);
+                super::shape::polygon_glow(pill(spot), None, layers, (0.0, Default::default()))
+            }))
         };
         if self.page.is_some() {
             // No light over the page: only the tab and the input glow.
@@ -4302,7 +4299,6 @@ impl Render for Launcher {
                     .relative()
                     .p(px(1.0))
                     .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
-                    .child(halos)
                     // Under the input, the results in the frame's colour.
                     .child(super::shape::polygon_part(below, theme.background, theme.border))
                     // The chosen item's tab with the input under it: one frame, set in from the
@@ -4318,6 +4314,7 @@ impl Render for Launcher {
                     ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
+                    .child(halos)
                     // The chosen tab's shadow on the pills beside it.
                     .when(self.tab_at.get().is_some(), |this| {
                         let config = &Store::get(cx).config;

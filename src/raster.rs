@@ -869,3 +869,64 @@ mod tests {
         assert_eq!(picture.alpha(8, 8), 0);
     }
 }
+
+#[cfg(test)]
+mod look {
+    use super::*;
+
+    /// Draws the goo over a dark panel into `build/goo-*.ppm`, to look at by eye.
+    #[test]
+    #[ignore]
+    fn draw_goo_frames() {
+        let (w, h) = (900u32, 120u32);
+        let mut liquid = crate::goo::Goo::new(11);
+        liquid.fit(600.0, 80.0);
+        let polygon: Vec<Point> = {
+            let r = 18.0f32;
+            let mut p = Vec::new();
+            for (cx, cy, from) in
+                [(r, r, 180.0f32), (w as f32 - r, r, 270.0), (w as f32 - r, h as f32 - r, 0.0), (r, h as f32 - r, 90.0)]
+            {
+                for k in 0..=12 {
+                    let a = (from + k as f32 * 7.5).to_radians();
+                    p.push((cx + r * a.cos(), cy + r * a.sin()));
+                }
+            }
+            p
+        };
+        let field = signed_field(&polygon, w, h, 40.0);
+        std::fs::create_dir_all("build").unwrap();
+        let mut t = 0.0;
+        for (name, until, switch) in
+            [("rest", 2.0, None), ("kick", 2.3, Some((300.0, 20.0))), ("after", 4.0, None), ("late", 9.0, None)]
+        {
+            if let Some(at) = switch {
+                liquid.switch(true, at, Some([0.2, 0.7, 1.0]));
+            }
+            while t < until {
+                liquid.advance(1.0 / 30.0);
+                t += 1.0 / 30.0;
+            }
+            let cell = (w as f32 / 150.0, h as f32 / 20.0);
+            let pic = goo(
+                &field,
+                w,
+                h,
+                &liquid.field(),
+                (0.0, 0.0),
+                cell,
+                GooLook { dome: 24.0, flake_size: 3.0, ..Default::default() },
+            );
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            for i in 0..(w * h) as usize {
+                let a = pic.bgra[i * 4 + 3] as f32 / 255.0;
+                let bg = 0.12;
+                for c in [2, 1, 0] {
+                    let v = pic.bgra[i * 4 + c] as f32 / 255.0;
+                    out.push(((v * a + bg * (1.0 - a)) * 255.0) as u8);
+                }
+            }
+            std::fs::write(format!("build/goo-{name}.ppm"), out).unwrap();
+        }
+    }
+}
