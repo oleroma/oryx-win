@@ -10,6 +10,7 @@ pub mod deck;
 pub mod drag;
 pub mod duration;
 pub mod glow;
+pub mod goo;
 pub mod hotkey;
 pub mod icons;
 pub mod kiwix;

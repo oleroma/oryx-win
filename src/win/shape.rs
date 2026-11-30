@@ -595,12 +595,12 @@ fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fi
 ///
 /// Only the stretch of it from `band`'s top to its bottom is lit when given: the rest of the
 /// shape is left dark, with no edge along the band's ends. `flicker` is how unevenly it burns
-/// along the rim and the seconds it has drifted for.
+/// along the rim, and `pattern` where the liquid lit by it has swirled to (see `oryx_win::goo`).
 pub fn polygon_glow(
     polygon: Vec<Point>,
     band: Option<(f32, f32)>,
     layers: Vec<oryx_win::glow::Layer>,
-    (flicker, time): (f32, f32),
+    (flicker, pattern): (f32, oryx_win::goo::Pattern),
 ) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
@@ -624,26 +624,41 @@ pub fn polygon_glow(
             })
             .collect();
         let reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
-        // Patches of a few dozen DIPs, placed in the window, so they hold still as the
-        // picture's box changes.
-        let flicker = raster::Flicker {
+        // Bumps of a few dozen DIPs, swirling round the frame's own middle.
+        let (l, t, r, b) = extent(&placed);
+        let relief = raster::Relief {
             amount: flicker,
             size: FLICKER_SIZE * scale,
-            time: if flicker > 0.0 { time } else { 0.0 },
+            centre: ((l + r) / 2.0, (t + b) / 2.0),
+            half: ((r - l) / 2.0, (b - t) / 2.0),
+            pattern: if flicker > 0.0 { pattern } else { Default::default() },
         };
+        let p = relief.pattern;
         let numbers: Vec<f32> = lights
             .iter()
             .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
-            .chain([reach, flicker.amount, flicker.time])
+            .chain([
+                reach,
+                relief.amount,
+                p.offset.0,
+                p.offset.1,
+                p.turn,
+                p.warp,
+                p.w1.0,
+                p.w1.1,
+                p.w2.0,
+                p.w2.1,
+                p.time,
+            ])
             .collect();
         let slot = key("glow", &snapped, &placed, &[]);
         let key = key("glow", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
             // As deep as the flicker stretches the light at most.
-            let deepest = if flicker.amount > 0.0 { raster::DEEPEST } else { 1.0 };
+            let deepest = if relief.amount > 0.0 { raster::DEEPEST } else { 1.0 };
             let made = fields(&snapped, &placed, GLOW_REACH * scale * deepest + rounding as f32 * 2.0 + 1.0, rounding);
-            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, flicker)
+            raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, relief)
         });
         paint_image(window, snapped.bounds, image);
     })

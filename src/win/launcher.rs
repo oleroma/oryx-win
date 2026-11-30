@@ -433,6 +433,10 @@ pub struct Launcher {
     card_dismissed: Option<String>,
     /// When the glow's loops began, so each frame knows how far along they are.
     glow_since: std::time::Instant,
+    /// The liquid lit inside the chosen tab's frame, and how far it has run, in the glow's
+    /// steps since `glow_since`.
+    goo: oryx_win::goo::Goo,
+    goo_secs: f32,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
     glow_now: Glow,
     glow_was: Glow,
@@ -524,7 +528,11 @@ impl Launcher {
         });
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.refresh_results(window, cx),
+                InputEvent::Change => {
+                    // Typing stirs the liquid a little.
+                    this.goo.stir(0.15);
+                    this.refresh_results(window, cx)
+                }
                 InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
                 InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
@@ -639,6 +647,8 @@ impl Launcher {
             card: None,
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
+            goo: Default::default(),
+            goo_secs: 0.0,
             glow_now: Glow::Off,
             glow_was: Glow::Off,
             glow_changed: std::time::Instant::now(),
@@ -1581,7 +1591,17 @@ impl Launcher {
         window.request_animation_frame();
         if !std::mem::replace(&mut self.glow_running, true) {
             self.glow_since = std::time::Instant::now();
+            self.goo_secs = 0.0;
         }
+        // The liquid moves on in the glow's own steps, so the light is drawn no more often.
+        match glow {
+            Glow::Writing => self.goo.keep_stirred(0.35),
+            Glow::Waiting => self.goo.keep_stirred(0.15),
+            _ => {}
+        }
+        let secs = glow_secs(self.glow_since);
+        self.goo.advance(secs - self.goo_secs);
+        self.goo_secs = secs;
     }
 
     /// What the glow in the panel shows now.
@@ -1783,6 +1803,9 @@ impl Launcher {
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if chip != self.chip && chip.is_some() {
             self.pulse_at = Some(std::time::Instant::now());
+            // Switching stirs the liquid in the tab's frame and swirls it: forward one way,
+            // back the other.
+            self.goo.switch(!self.cycled_back, 1.0);
         }
         let changed = chip != self.chip;
         if changed && self.pinned {
@@ -3654,6 +3677,7 @@ impl Render for Launcher {
             was: self.glow_was,
             changed: self.glow_changed,
             since: self.glow_since,
+            pattern: self.goo.pattern(),
             style,
             tint,
             on_light: !cx.theme().mode.is_dark(),
@@ -4563,6 +4587,8 @@ struct GlowFrame {
     was: Glow,
     changed: std::time::Instant,
     since: std::time::Instant,
+    /// Where the liquid in the tab's frame has swirled to.
+    pattern: oryx_win::goo::Pattern,
     style: oryx_win::glow::Style,
     /// The chosen item's icon colour, for the white lights.
     tint: Option<[f32; 3]>,
@@ -4571,10 +4597,10 @@ struct GlowFrame {
 }
 
 impl GlowFrame {
-    /// How unevenly the light burns along the rim now (Settings → Look → Glow): the amount and
-    /// the seconds it has drifted for.
-    fn flicker(self) -> (f32, f32) {
-        (self.style.flicker, glow_secs(self.since))
+    /// How unevenly the light burns along the rim now (Settings → Look → Glow), and where the
+    /// liquid it lights has swirled to.
+    fn flicker(self) -> (f32, oryx_win::goo::Pattern) {
+        (self.style.flicker, self.pattern)
     }
 
     fn layers(self) -> Vec<oryx_win::glow::Layer> {

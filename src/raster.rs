@@ -212,29 +212,78 @@ pub fn smooth_depths(field: &[f32], width: u32, height: u32, radius: u32) -> Vec
     depths.iter().zip(a).map(|(&d, smooth)| d.min(smooth)).collect()
 }
 
-/// Light burning unevenly along an edge: brighter and dimmer patches about `size` pixels
-/// across, drifting with `time` (seconds) like a low fire. `amount` 0 is even.
+/// The relief of the liquid in a glowing frame (see `oryx_win::goo`), as swipely draws its
+/// goo's surface: value noise, swirled round the frame's middle, slid by the liquid's drift
+/// and churned by two warp layers, that the light burns brighter or dimmer and reaches deeper
+/// or shallower by. `amount` 0 is even light.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Flicker {
+pub struct Relief {
     pub amount: f32,
+    /// How big its bumps are, in pixels.
     pub size: f32,
-    pub time: f32,
+    /// The frame's middle and half its width and height, in the picture's pixels: the swirl
+    /// turns round it, along the frame's own shape.
+    pub centre: Point,
+    pub half: Point,
+    /// The liquid's state: see `Goo::pattern`.
+    pub pattern: crate::goo::Pattern,
 }
 
-impl Flicker {
-    /// How bright the light is at `x`, `y` now: around 1, from 1 - amount to 1 + amount.
-    pub fn at(&self, x: f32, y: f32) -> f32 {
+/// Swipely's hash of a lattice point, 0 to 1.
+fn hash21(x: f32, y: f32) -> f32 {
+    let fract = |v: f32| v - v.floor();
+    let (mut a, mut b, mut c) = (fract(x * 0.1031), fract(y * 0.1031), fract(x * 0.1031));
+    let d = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+    a += d;
+    b += d;
+    c += d;
+    fract((a + b) * c)
+}
+
+/// Smooth value noise, 0 to 1, as swipely's `vnoise`.
+fn vnoise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor());
+    let (fx, fy) = (x - ix, y - iy);
+    let (wx, wy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let top = hash21(ix, iy) + (hash21(ix + 1.0, iy) - hash21(ix, iy)) * wx;
+    let bottom = hash21(ix, iy + 1.0) + (hash21(ix + 1.0, iy + 1.0) - hash21(ix, iy + 1.0)) * wx;
+    top + (bottom - top) * wy
+}
+
+impl Relief {
+    /// How bright, around 1, and how many times as deep as it would be, the light is at `x`,
+    /// `y`.
+    pub fn at(&self, x: f32, y: f32) -> (f32, f32) {
         if self.amount <= 0.0 || self.size <= 0.0 {
-            return 1.0;
+            return (1.0, 1.0);
         }
-        let (u, v, t) = (x / self.size, y / self.size, self.time);
-        // Waves of different sizes and speeds, one bending another, so the patches wander
-        // instead of marching.
-        let slow = (u * 1.7 + t * 0.9).sin() * (v * 1.3 - t * 0.7).cos();
-        let quick = (u * 3.1 - v * 2.3 + t * 2.3 + (u * 0.8 - t * 0.5).sin() * 1.5).sin();
-        let breath = (t * 1.9 + u * 0.4).sin();
-        let n = 0.5 * slow + 0.3 * quick + 0.2 * breath;
-        (1.0 + self.amount * n).max(0.0)
+        let p = &self.pattern;
+        // Swirled along the frame's shape: round an ellipse as wide as the frame, so a wide
+        // frame's liquid goes round it rather than across it.
+        let (hx, hy) = (self.half.0.max(1.0), self.half.1.max(1.0));
+        let (rx, ry) = ((x - self.centre.0) / hx, (y - self.centre.1) / hy);
+        let (s, c) = p.turn.sin_cos();
+        let (rx, ry) = (rx * c - ry * s, rx * s + ry * c);
+        let (ux, uy) = (rx * hx / self.size - p.offset.0, ry * hy / self.size - p.offset.1);
+        // Churned by two warp layers, as swipely's `surfW`.
+        let (mut ux, mut uy) = (ux, uy);
+        if p.warp > 0.0 {
+            let (ax, ay) = (ux * 1.7 + p.w1.0, uy * 1.7 + p.w1.1);
+            let (bx, by) = (ux * 3.9 + p.w2.0, uy * 3.9 + p.w2.1);
+            let wv = (vnoise(ax, ay) - 0.5, vnoise(ax + 7.3, ay + 3.1) - 0.5);
+            let wv2 = (vnoise(bx, by) - 0.5, vnoise(bx + 3.1, by + 1.7) - 0.5);
+            ux += (wv.0 * 1.2 + wv2.0 * 0.5) * p.warp;
+            uy += (wv.1 * 1.2 + wv2.1 * 0.5) * p.warp;
+        }
+        // Swipely's frosted surface, its time swinging back and forth with the liquid.
+        let tm = p.time;
+        let h = vnoise(ux + tm * 0.9, uy + tm * 0.4) * 0.6 + vnoise(ux * 1.6 - tm * 0.5, uy * 1.6 + tm * 0.8) * 0.4;
+        // How deep it reaches: a slower, larger layer, partly with the brightness, so a
+        // patch can burn bright but shallow, or dim but lick far in.
+        let far = vnoise(ux * 0.6 + 31.7 + tm * 0.3, uy * 0.6 - 12.3 - tm * 0.2);
+        let bright = (1.0 + self.amount * (h - 0.5) * 2.6).max(0.0);
+        let deep = 1.0 + self.amount * 2.4 * ((far - 0.5) * 1.6 + (h - 0.5) * 0.8);
+        (bright, deep.clamp(0.25, DEEPEST))
     }
 }
 
@@ -242,35 +291,26 @@ impl Flicker {
 /// field has to reach that far.
 pub const DEEPEST: f32 = 3.0;
 
-/// A flicker worked out every few pixels and blended between them: its patches are dozens of
-/// pixels across, so that looks the same and spares the waves' work on every pixel.
-struct FlickerGrid {
+/// The relief worked out every few pixels and blended between them: its bumps are dozens of
+/// pixels across, so that looks the same and spares the noise's work on every pixel.
+struct ReliefGrid {
     /// How bright and how deep the light burns at every few pixels, side by side; empty when
     /// the light is even.
     values: Vec<(f32, f32)>,
     across: usize,
 }
 
-impl FlickerGrid {
+impl ReliefGrid {
     const STEP: usize = 4;
 
-    fn new(flicker: Flicker, width: u32, height: u32) -> Self {
-        if flicker.amount <= 0.0 || flicker.size <= 0.0 {
+    fn new(relief: Relief, width: u32, height: u32) -> Self {
+        if relief.amount <= 0.0 || relief.size <= 0.0 {
             return Self { values: Vec::new(), across: 0 };
         }
-        // How deep it reaches wanders on its own, in longer tongues and a little quicker than
-        // the brightness, so a patch can burn bright but shallow, or dim but lick far in.
-        let tongues = Flicker { amount: flicker.amount, size: flicker.size * 1.7, time: flicker.time * 1.35 + 17.0 };
         let across = width as usize / Self::STEP + 2;
         let down = height as usize / Self::STEP + 2;
         let values = (0..across * down)
-            .map(|i| {
-                let (x, y) = (((i % across) * Self::STEP) as f32, ((i / across) * Self::STEP) as f32);
-                let bright = flicker.at(x, y);
-                // Partly with the brightness, as a flame flaring up reaches further too.
-                let deep = 0.5 * tongues.at(x + 311.0, y - 173.0) + 0.5 * bright;
-                (bright, (1.0 + (deep - 1.0) * 2.4).clamp(0.25, DEEPEST))
-            })
+            .map(|i| relief.at(((i % across) * Self::STEP) as f32, ((i / across) * Self::STEP) as f32))
             .collect();
         Self { values, across }
     }
@@ -299,7 +339,7 @@ impl FlickerGrid {
 
 /// Light shining inward from the edge of the shape `field` was made from (see `signed_field`),
 /// each of `lights` over the ones before it, reaching in at most `reach` pixels: by `depths`
-/// (see `smooth_depths`), cut off at the shape's own edge, burning unevenly by `flicker`.
+/// (see `smooth_depths`), cut off at the shape's own edge, burning unevenly by `relief`.
 pub fn glow(
     field: &[f32],
     depths: &[f32],
@@ -307,10 +347,10 @@ pub fn glow(
     height: u32,
     lights: &[Light],
     reach: f32,
-    flicker: Flicker,
+    relief: Relief,
 ) -> Picture {
     let mut picture = Picture::new(width, height);
-    let patches = FlickerGrid::new(flicker, width, height);
+    let patches = ReliefGrid::new(relief, width, height);
     let furthest = reach * patches.deepest();
     for (i, (&d, &inside)) in field.iter().zip(depths).enumerate().take(width as usize * height as usize) {
         let shown = coverage(d);
@@ -512,17 +552,23 @@ fn to_segment_squared(p: Point, a: Point, b: Point) -> f32 {
 mod tests {
     use super::*;
 
+    fn relief(amount: f32, time: f32) -> Relief {
+        let pattern =
+            crate::goo::Pattern { offset: (0.3, -1.2), turn: 0.4, warp: 0.7, w1: (2.0, 1.0), w2: (-3.0, 0.5), time };
+        Relief { amount, size: 36.0, centre: (48.0, 26.0), half: (48.0, 26.0), pattern }
+    }
+
     #[test]
-    fn a_flicker_blended_between_every_few_pixels_matches_the_flicker() {
-        let flicker = Flicker { amount: 0.6, size: 36.0, time: 3.7 };
-        let grid = FlickerGrid::new(flicker, 97, 53);
+    fn a_relief_blended_between_every_few_pixels_matches_the_relief() {
+        let relief = relief(0.6, 3.7);
+        let grid = ReliefGrid::new(relief, 97, 53);
         for (x, y) in [(0, 0), (1, 2), (50, 31), (96, 52), (95, 3)] {
-            assert!((grid.at(x, y).0 - flicker.at(x as f32, y as f32)).abs() < 0.02, "at {x}, {y}");
+            assert!((grid.at(x, y).0 - relief.at(x as f32, y as f32).0).abs() < 0.05, "at {x}, {y}");
         }
         // How deep it shines varies too, and not just with the brightness.
         let depths: Vec<f32> = (0..90).step_by(9).map(|x| grid.at(x, 20).1).collect();
         assert!(depths.iter().fold(0.0f32, |m, d| m.max(*d)) - depths.iter().fold(9.0f32, |m, d| m.min(*d)) > 0.1);
-        assert_eq!(FlickerGrid::new(Flicker::default(), 97, 53).at(5, 5), (1.0, 1.0));
+        assert_eq!(ReliefGrid::new(Relief::default(), 97, 53).at(5, 5), (1.0, 1.0));
     }
 
     #[test]
@@ -621,7 +667,7 @@ mod tests {
         let field = signed_field(&square, 40, 40, 20.0);
         let light = Light { spread: 2.0, blur: 10.0, color: WHITE };
         let depths = smooth_depths(&field, 40, 40, 3);
-        let picture = glow(&field, &depths, 40, 40, &[light], 20.0, Flicker::default());
+        let picture = glow(&field, &depths, 40, 40, &[light], 20.0, Relief::default());
         assert_eq!(picture.alpha(0, 20), 255);
         assert!(picture.alpha(6, 20) > 0 && picture.alpha(6, 20) < 255);
         assert_eq!(picture.alpha(20, 20), 0);
@@ -650,12 +696,13 @@ mod tests {
     }
 
     #[test]
-    fn flicker_stays_around_even() {
-        let flicker = Flicker { amount: 0.4, size: 20.0, time: 3.0 };
-        let samples: Vec<f32> = (0..200).map(|i| flicker.at(i as f32 * 3.0, i as f32 * 1.7)).collect();
-        assert!(samples.iter().all(|&f| (0.6..=1.4).contains(&f)));
+    fn relief_stays_around_even_and_moves_with_the_liquid() {
+        let (now, later) = (relief(0.4, 3.0), relief(0.4, 3.5));
+        let samples: Vec<f32> = (0..200).map(|i| now.at(i as f32 * 3.0, i as f32 * 1.7).0).collect();
+        assert!(samples.iter().all(|&f| (0.4..=1.6).contains(&f)));
         assert!(samples.iter().any(|&f| f > 1.1) && samples.iter().any(|&f| f < 0.9));
-        assert_eq!(Flicker::default().at(5.0, 5.0), 1.0);
+        assert!((0..50).any(|i| (now.at(i as f32 * 5.0, 20.0).0 - later.at(i as f32 * 5.0, 20.0).0).abs() > 0.05));
+        assert_eq!(Relief::default().at(5.0, 5.0), (1.0, 1.0));
     }
 
     #[test]

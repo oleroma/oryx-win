@@ -245,7 +245,7 @@ const GLOW_KNOBS: [GlowKnob; 5] = [
     GlowKnob {
         key: "glowShimmer",
         title: "Shimmer",
-        description: "How much the light flickers and drifts around the rim, like gas in a neon tube.",
+        description: "How unevenly the light burns in the chosen tab's frame, lit by a liquid that Tab and switching stir and swirl.",
         min: 0.0,
         max: 100.0,
         get: |s| s.shimmer * 100.0,
