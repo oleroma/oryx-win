@@ -1485,7 +1485,7 @@ unsafe fn draw_corner(window: HWND, x: i32, y: i32, picture: &oryx_win::raster::
         };
         // Layered windows take colour already times its alpha.
         let out = std::slice::from_raw_parts_mut(bits as *mut u8, picture.bgra.len());
-        for (to, from) in out.chunks_exact_mut(4).zip(picture.bgra.chunks_exact(4)) {
+        for (to, from) in out.as_chunks_mut::<4>().0.iter_mut().zip(picture.bgra.as_chunks::<4>().0) {
             let a = u16::from(from[3]);
             let times = |v: u8| ((u16::from(v) * a + 127) / 255) as u8;
             to.copy_from_slice(&[times(from[0]), times(from[1]), times(from[2]), from[3]]);
