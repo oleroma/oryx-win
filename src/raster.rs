@@ -341,7 +341,7 @@ pub fn glow(
     // A row at a time, shared out over the machine's threads: it's drawn anew as the liquid moves.
     use rayon::prelude::*;
     picture.bgra.par_chunks_mut(w * 4).enumerate().with_min_len(8).for_each(|(y, bgra)| {
-        for (x, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let i = y * w + x;
             let (shown, inside) = (coverage(field[i]), depths[i]);
             if shown <= 0.0 || inside >= furthest + 0.5 {
@@ -803,7 +803,7 @@ pub fn goo(
     use rayon::prelude::*;
     let row = |(y, bgra): (usize, &mut [u8])| {
         let from = y * w;
-        for (x, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let i = from + x;
             if let Some((rgb, a)) = shader.pixel((field[i], depths[i]), x as f32 + 0.5, y as f32 + 0.5, specks[i]) {
                 put(pixel, (rgb[0], rgb[1], rgb[2]), a);
@@ -866,7 +866,7 @@ pub fn outer_shadow(field: &[f32], width: u32, height: u32, above: f32, strength
 /// drawn around a thing in a panel end at the panel's own shape.
 pub fn keep_inside(picture: &mut Picture, polygon: &[Point]) {
     let field = signed_field(polygon, picture.width, picture.height, 2.0);
-    for (pixel, &d) in picture.bgra.chunks_exact_mut(4).zip(&field) {
+    for (pixel, &d) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().zip(&field) {
         if d < 0.5 {
             pixel[3] = (pixel[3] as f32 * coverage(d)).round() as u8;
         }
