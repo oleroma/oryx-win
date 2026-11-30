@@ -859,6 +859,9 @@ pub struct Goo {
     /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
     cell: f32,
     half_cells: f32,
+    /// The least room the frame has taken (DIPs squared): the grid's cells are their set size
+    /// there, and as many as that at most.
+    least_area: f32,
     physics: Physics,
     /// Where the last switch's tab was, in cells: the next one kicks as hard as its tab moved.
     tab: Option<(f32, f32)>,
@@ -910,6 +913,7 @@ impl Goo {
             rim: Vec::new(),
             cell: CELL,
             half_cells: 1.0,
+            least_area: 0.0,
             physics: Physics::default(),
             pour: None,
             tab: None,
@@ -935,10 +939,14 @@ impl Goo {
     /// sloshes it against the move; a resize stirs it.
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells as big as Cell size says, larger only where the frame would take more
-        // than the grid holds.
+        // Square cells as big as Cell size says while the frame is as small as it's been (a
+        // line of input, the panel at its narrowest); grown past that, they grow with it, so
+        // the grid never holds more cells than then, nor ever more than the most.
         let fine = self.physics.detail.max(0.5);
-        let cell = fine * (width * height / (fine * fine * MOST_CELLS)).sqrt().max(1.0);
+        let area = (width * height).max(1.0);
+        self.least_area = if self.least_area > 0.0 { self.least_area.min(area) } else { area };
+        let cell =
+            fine * (area / self.least_area).sqrt().max(1.0) * (area / (fine * fine * MOST_CELLS)).sqrt().max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
         self.half_cells = (half / cell).max(1.0);
@@ -2509,12 +2517,18 @@ mod tests {
         let mut goo = liquid();
         goo.advance(0.5);
         let (w, h) = (goo.width as f32 * goo.cell, goo.height as f32 * goo.cell);
-        let before: Vec<_> = goo.flakes.iter().map(|f| f.at).collect();
-        // Grown down and right: nothing added, nothing moved.
+        let cell = goo.cell;
+        let before: Vec<_> = goo.flakes.iter().map(|f| (f.at.0 * cell, f.at.1 * cell)).collect();
+        // Grown down and right: nothing added, nothing moved on screen (its cells grow).
         goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h * 2.0), (0.0, h * 2.0)], (0.0, 0.0), 30.0);
+        assert!(goo.cell > cell);
         assert_eq!(goo.flakes.len(), before.len());
+        let c = goo.cell;
         assert!(
-            goo.flakes.iter().zip(&before).all(|(f, b)| (f.at.0 - b.0).abs() < 1e-3 && (f.at.1 - b.1).abs() < 1e-3)
+            goo.flakes
+                .iter()
+                .zip(&before)
+                .all(|(f, b)| (f.at.0 * c - b.0).abs() < 1e-2 && (f.at.1 * c - b.1).abs() < 1e-2)
         );
         // Shrunk to half: every one kept, pushed in with the wall, none flung elsewhere.
         goo.fit(&[(0.0, 0.0), (w / 2.0, 0.0), (w / 2.0, h), (0.0, h)], (0.0, 0.0), 30.0);
@@ -2523,7 +2537,7 @@ mod tests {
         for (f, b) in goo.flakes.iter().zip(&before) {
             assert!(goo.is_open(f.at));
             // Where it was, or at the wall that passed it (the last open column).
-            let to = b.0.min(cols);
+            let to = (b.0 / goo.cell).min(cols);
             assert!(f.at.0 <= to + 0.05 && f.at.0 >= to - 1.1, "{:?} from {:?}", f.at, b);
         }
         // Only the Sparkle count setting changes how many there are.
