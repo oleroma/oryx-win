@@ -650,7 +650,7 @@ pub fn polygon_glow(
 }
 
 /// How big the flicker's brighter and dimmer patches are, in DIPs.
-const FLICKER_SIZE: f32 = 36.0;
+const FLICKER_SIZE: f32 = 80.0;
 
 /// A shape, in its parent's DIPs, and the layers of the light glowing from behind it.
 pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);

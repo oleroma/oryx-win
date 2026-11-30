@@ -240,7 +240,7 @@ impl Flicker {
 
 /// The most times deeper than its own reach a flickering light shines in: a glow's distance
 /// field has to reach that far.
-pub const DEEPEST: f32 = 2.2;
+pub const DEEPEST: f32 = 3.0;
 
 /// A flicker worked out every few pixels and blended between them: its patches are dozens of
 /// pixels across, so that looks the same and spares the waves' work on every pixel.
@@ -269,7 +269,7 @@ impl FlickerGrid {
                 let bright = flicker.at(x, y);
                 // Partly with the brightness, as a flame flaring up reaches further too.
                 let deep = 0.5 * tongues.at(x + 311.0, y - 173.0) + 0.5 * bright;
-                (bright, (1.0 + (deep - 1.0) * 1.6).clamp(0.35, DEEPEST))
+                (bright, (1.0 + (deep - 1.0) * 2.4).clamp(0.25, DEEPEST))
             })
             .collect();
         Self { values, across }
