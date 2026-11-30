@@ -201,25 +201,40 @@ pub fn smooth_depths(field: &[f32], width: u32, height: u32, radius: u32) -> Vec
     if radius == 0 || width == 0 || height == 0 {
         return depths;
     }
+    use rayon::prelude::*;
     let (w, h) = (width as usize, height as usize);
-    // A box blur twice over, across then down, from running sums: close to a soft blur.
-    let blur = |from: &[f32], to: &mut [f32], count: usize, step: usize, lines: usize, line_step: usize| {
-        let r = radius as usize;
-        let span = (2 * r + 1) as f32;
-        for line in 0..lines {
-            let at = |i: usize| line * line_step + i * step;
-            let edge = |i: isize| from[at(i.clamp(0, count as isize - 1) as usize)];
-            let mut sum: f32 = (-(r as isize)..=r as isize).map(edge).sum();
-            for i in 0..count {
-                to[at(i)] = sum / span;
-                sum += edge(i as isize + r as isize + 1) - edge(i as isize - r as isize);
+    let r = radius as isize;
+    let span = (2 * r + 1) as f32;
+    // A box blur twice over, across then down, from running sums: close to a soft blur. Rows
+    // all at once; down, each row sums the rows round it.
+    let across = |from: &[f32], to: &mut [f32]| {
+        to.par_chunks_mut(w).zip(from.par_chunks(w)).for_each(|(to, from)| {
+            let edge = |i: isize| from[i.clamp(0, w as isize - 1) as usize];
+            let mut sum: f32 = (-r..=r).map(edge).sum();
+            for (i, out) in to.iter_mut().enumerate() {
+                *out = sum / span;
+                sum += edge(i as isize + r + 1) - edge(i as isize - r);
             }
-        }
+        });
+    };
+    let down = |from: &[f32], to: &mut [f32]| {
+        to.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+            out.fill(0.0);
+            for k in -r..=r {
+                let line = (y as isize + k).clamp(0, h as isize - 1) as usize;
+                for (o, v) in out.iter_mut().zip(&from[line * w..(line + 1) * w]) {
+                    *o += v;
+                }
+            }
+            for o in out.iter_mut() {
+                *o /= span;
+            }
+        });
     };
     let (mut a, mut b) = (depths.clone(), vec![0.0; depths.len()]);
     for _ in 0..2 {
-        blur(&a, &mut b, w, 1, h, w);
-        blur(&b, &mut a, h, w, w, 1);
+        across(&a, &mut b);
+        down(&b, &mut a);
     }
     // The blur only ever rounds a crease down; near the edge, where it would lift, the true
     // depth stays.
@@ -861,19 +876,18 @@ pub fn signed_field(polygon: &[Point], width: u32, height: u32, reach: f32) -> V
         return vec![-reach; width as usize * height as usize];
     }
     let segments: Vec<(Point, Point)> = (0..n).map(|i| (polygon[i], polygon[(i + 1) % n])).collect();
+    use rayon::prelude::*;
     let mut field = distances(&segments, width, height, reach);
-    // Inside or out, row by row: where the row's centre line crosses the edges.
-    let mut crossings = Vec::new();
-    for y in 0..height {
+    // Inside or out, row by row (all rows at once): where the row's centre line crosses the
+    // edges.
+    field.par_chunks_mut(width as usize).enumerate().for_each(|(y, row)| {
         let centre = y as f32 + 0.5;
-        crossings.clear();
-        for &(a, b) in &segments {
-            if (a.1 <= centre) != (b.1 <= centre) {
-                crossings.push(a.0 + (b.0 - a.0) * (centre - a.1) / (b.1 - a.1));
-            }
-        }
+        let mut crossings: Vec<f32> = segments
+            .iter()
+            .filter(|(a, b)| (a.1 <= centre) != (b.1 <= centre))
+            .map(|&(a, b)| a.0 + (b.0 - a.0) * (centre - a.1) / (b.1 - a.1))
+            .collect();
         crossings.sort_by(f32::total_cmp);
-        let row = &mut field[(y * width) as usize..((y + 1) * width) as usize];
         let mut next = 0;
         for (x, d) in row.iter_mut().enumerate() {
             let centre = x as f32 + 0.5;
@@ -884,7 +898,7 @@ pub fn signed_field(polygon: &[Point], width: u32, height: u32, reach: f32) -> V
                 *d = -*d;
             }
         }
-    }
+    });
     field
 }
 
@@ -912,7 +926,9 @@ fn distances(segments: &[(Point, Point)], width: u32, height: u32, reach: f32) -
             }
         }
     }
-    for row in 0..rows {
+    // Each band of cells' rows at once.
+    use rayon::prelude::*;
+    out.par_chunks_mut((width * CELL) as usize).enumerate().for_each(|(row, band)| {
         for column in 0..columns {
             let near = &cells[row * columns + column];
             if near.is_empty() {
@@ -926,11 +942,11 @@ fn distances(segments: &[(Point, Point)], width: u32, height: u32, reach: f32) -
                         let (a, b) = segments[i as usize];
                         d.min(to_segment_squared(p, a, b))
                     });
-                    out[(y * width + x) as usize] = d.sqrt().min(reach);
+                    band[((y - top) * width + x) as usize] = d.sqrt().min(reach);
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -1176,9 +1192,13 @@ mod look {
         let (w, h) = ((dw * scale) as u32, (dh * scale) as u32);
         let placed: Vec<Point> = polygon.iter().map(|&(x, y)| (x * scale, y * scale)).collect();
         let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let field = signed_field(&placed, w, h, 24.0 * scale + 2.0);
+            std::hint::black_box(smooth_depths(&field, w, h, 9));
+        }
+        println!("signed field: {:.2} ms", started.elapsed().as_secs_f32() * 100.0);
         let field = signed_field(&placed, w, h, 24.0 * scale + 2.0);
         let deep = smooth_depths(&field, w, h, 9);
-        println!("signed field: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0);
         let here = liquid.field();
         let cell = (here.cell * scale, here.cell * scale);
         let started = std::time::Instant::now();
@@ -1197,6 +1217,25 @@ mod look {
             std::hint::black_box(glow(&wide, &depths, w, h, &lights, 30.0, relief));
         }
         println!("glow over it: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0 / 20.0);
+        let started = std::time::Instant::now();
+        let wide = signed_field(&placed, w, h, 60.0 * scale * DEEPEST + 19.0);
+        std::hint::black_box(smooth_depths(&wide, w, h, 9));
+        println!("glow's field: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0);
+        // A line more: the frame grows, a few DIPs a frame.
+        let started = std::time::Instant::now();
+        for k in 1..=10 {
+            let grown: Vec<Point> =
+                polygon.iter().map(|&(x, y)| (x, if y > 40.0 { y + 2.0 * k as f32 } else { y })).collect();
+            liquid.fit(&grown, (0.0, 0.0), 24.0);
+        }
+        println!("fit a growing frame: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0 / 10.0);
+        let started = std::time::Instant::now();
+        for k in 1..=10 {
+            let moved: Vec<Point> =
+                polygon.iter().map(|&(x, y)| (if y < 36.0 { x + k as f32 } else { x }, y + 20.0)).collect();
+            liquid.fit(&moved, (0.0, 0.0), 24.0);
+        }
+        println!("fit a moving tab: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0 / 10.0);
     }
 
     /// Draws the goo over a dark panel into `build/goo-*.ppm`, to look at by eye.

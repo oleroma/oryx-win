@@ -44,6 +44,8 @@ pub struct Physics {
     /// How hard a switch shakes the whole goo, and moving the frame sloshes it, 1 as made.
     pub shake: f32,
     pub carry: f32,
+    /// How hard each typed character pushes the liquid out and swirls it, 1 as made.
+    pub typing: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -69,6 +71,7 @@ impl Default for Physics {
             see_through: 1.0,
             shake: 1.0,
             carry: 1.0,
+            typing: 1.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -204,7 +207,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 20] = [
+pub const KNOBS: [Knob; 21] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -383,6 +386,19 @@ pub const KNOBS: [Knob; 20] = [
         show: None,
         get: |p| p.carry * 100.0,
         set: |p, v| p.carry = v / 100.0,
+    },
+    Knob {
+        key: "gooTyping",
+        group: "Motion",
+        title: "Typing force",
+        description: "How hard each character you type or delete pushes the liquid out at the caret and swirls it \
+                      (0 typing leaves it alone).",
+        min: 0.0,
+        max: 300.0,
+        unit: "%",
+        show: None,
+        get: |p| p.typing * 100.0,
+        set: |p, v| p.typing = v / 100.0,
     },
     Knob {
         key: "gooSparkles",
@@ -912,7 +928,11 @@ impl Goo {
         let (w, h) = (self.width as f32, self.height as f32);
         let at = ((at.0 / self.cell).clamp(0.0, w), (at.1 / self.cell).clamp(0.0, h));
         let half = self.half();
-        let push = TYPE_PUSH * half * self.physics.slip.max(0.2);
+        let force = self.physics.typing.max(0.0);
+        if force == 0.0 {
+            return;
+        }
+        let push = TYPE_PUSH * force * half * self.physics.slip.max(0.2);
         let size = half * 0.35;
         // Out from the caret, all round: it thins there and the liquid piles round it.
         self.each_near(at, size, |goo, i, (dx, dy), near| {
@@ -924,11 +944,11 @@ impl Goo {
         let way = if added { 1.0 } else { -1.0 };
         let wobble = (self.uniform() - 0.5) * push;
         self.splat(at, size * 1.3, (way * push * 1.5, wobble));
-        let spin = TYPE_SPIN * half * (0.7 + 0.6 * self.uniform()) * self.physics.turbulence() / 3.0;
+        let spin = TYPE_SPIN * force * half * (0.7 + 0.6 * self.uniform()) * self.physics.turbulence() / 3.0;
         let off = size * (1.2 + 0.6 * self.uniform());
         self.vortex((at.0, at.1 - off), size, way * spin);
         self.vortex((at.0, at.1 + off), size, -way * spin);
-        self.stir(0.2);
+        self.stir(0.2 * force.min(2.0));
     }
 
     /// Sets how it behaves and looks.

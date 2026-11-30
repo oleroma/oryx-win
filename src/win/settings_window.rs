@@ -1898,7 +1898,10 @@ impl SettingsWindow {
         let groups = [
             ("Body", "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."),
             ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
-            ("Motion", "What else moves it: each switch shakes it, and moving the launcher sloshes it."),
+            (
+                "Motion",
+                "What else moves it: each switch shakes it, moving the launcher sloshes it, and typing pushes it.",
+            ),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
         ];
         for (n, (group, description)) in groups.into_iter().enumerate() {
