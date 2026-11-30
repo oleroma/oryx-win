@@ -1619,7 +1619,10 @@ impl Launcher {
             self.goo_since = std::time::Instant::now();
             self.goo_secs = 0.0;
         }
-        let secs = glow_secs(self.goo_since);
+        // Drawn anew as often as the liquid moves: twice as often while it runs fast, so a
+        // shake or a swirl is smooth, and no more than the glow while it only drifts.
+        let rate = if self.goo.field().quick > GOO_QUICK { GOO_RATE } else { GLOW_RATE };
+        let secs = (self.goo_since.elapsed().as_secs_f32() * rate).floor() / rate;
         if secs > self.goo_secs {
             self.goo.advance(secs - self.goo_secs);
             self.goo_secs = secs;
@@ -3864,14 +3867,14 @@ impl Render for Launcher {
                 // sloshes the liquid, and growing it gives the liquid room without stretching
                 // it. Its thickness is the frame's at one line.
                 let origin = window.bounds().origin;
-                let at = (f32::from(origin.x) + shift.0 + l, f32::from(origin.y) + shift.1 + t);
+                let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
                 if !self.goo_typed.is_empty() {
                     // Where the caret is, in the frame: the input's caret is in the window's DIPs.
                     let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
                         let middle = caret.center();
-                        (f32::from(middle.x) - shift.0 - l, f32::from(middle.y) - shift.1 - t)
+                        (f32::from(middle.x) - outline.left - l, f32::from(middle.y) - outline.top - t)
                     });
                     let at = caret.unwrap_or(((r - l) / 2.0, (b - t) * 0.7));
                     for added in std::mem::take(&mut self.goo_typed) {
@@ -4681,6 +4684,11 @@ pub fn glow_layers(
 /// How many times a second the glow's light changes: it's drawn anew each time, so no more
 /// often than the eye needs for its slow shimmer, however fast the display is.
 const GLOW_RATE: f32 = 30.0;
+
+/// How many times a second the goo is drawn while its liquid runs faster than `GOO_QUICK`
+/// DIPs a second anywhere: slower than that, a step at the glow's rate moves nothing a DIP.
+const GOO_RATE: f32 = 60.0;
+const GOO_QUICK: f32 = 24.0;
 
 /// The seconds since `since`, in the glow's steps.
 fn glow_secs(since: std::time::Instant) -> f32 {

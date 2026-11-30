@@ -314,6 +314,12 @@ const SQUEEZE: f32 = 0.1;
 const WAVE: f32 = 0.35;
 const SHALLOWEST: f32 = 0.15;
 const DEEPEST: f32 = 3.0;
+/// The liquid's surface as the skin's light reads it (swipely's height map): how steep a slope
+/// of one height a half width reads as, the steepest it holds, and the skin membrane's screening
+/// length at swipely's skin tightness of 50 %, in half widths.
+const SLOPE: f32 = 0.35;
+const MOST_SLOPE: f32 = 2.0;
+const SKIN_REACH: f32 = 0.25;
 /// A switch's shake: how long it lasts (seconds), how often it shakes (a second), and how hard
 /// (half widths a second).
 const SHAKE_TIME: f32 = 0.45;
@@ -338,6 +344,10 @@ pub struct Cell {
     /// How deep the liquid is here, 1 even: it thins where the flow spreads and piles where it
     /// meets (swipely's compressible depth).
     pub depth: f32,
+    /// How the liquid's own surface slopes here, as the skin over it takes it up (swipely's
+    /// surface from liquid, under a membrane): raised where the liquid is deep, hollowed in its
+    /// eddies and fast streams. The skin's light dims where it tilts.
+    pub tilt: (f32, f32),
     /// How stirred the liquid is here: its shear and speed, 0 calm, around 1 churning.
     pub stir: f32,
 }
@@ -358,6 +368,8 @@ pub struct Field {
     /// How big a cell is (DIPs, square), and the goo's thickness: half of it, in cells.
     pub cell: f32,
     pub half: f32,
+    /// The fastest the liquid moves anywhere, in DIPs a second: how often it's worth drawing.
+    pub quick: f32,
 }
 
 impl Field {
@@ -379,6 +391,7 @@ impl Field {
                 colour: std::array::from_fn(|i| (a.colour[i] * wa + b.colour[i] * wb) / sum),
                 amount: a.amount + (b.amount - a.amount) * t,
                 depth: a.depth + (b.depth - a.depth) * t,
+                tilt: (a.tilt.0 + (b.tilt.0 - a.tilt.0) * t, a.tilt.1 + (b.tilt.1 - a.tilt.1) * t),
                 stir: a.stir + (b.stir - a.stir) * t,
             }
         };
@@ -421,6 +434,9 @@ pub struct Goo {
     flow: (Vec<f32>, Vec<f32>),
     /// Which cells are inside the goo's own shape: the rest are its walls.
     open: Vec<bool>,
+    /// Each cell's neighbours (left, right, up, down), itself where that is a wall or past the
+    /// grid; worked out when the walls move.
+    near: Vec<[usize; 4]>,
     /// The shape that was, to tell when it changes.
     shape: Vec<(f32, f32)>,
     pressure: Vec<f32>,
@@ -428,6 +444,8 @@ pub struct Goo {
     /// of squeeze, which carries the flakes.
     depth: Vec<f32>,
     still: (Vec<f32>, Vec<f32>),
+    /// The liquid's own surface: how high it stands, cell by cell, 0 even (see `Cell::tilt`).
+    surface: Vec<f32>,
     dye: Vec<[f32; 4]>,
     flakes: Vec<Flake>,
     /// A switch's shake: how long it has left (seconds), how hard it is, and how far along.
@@ -474,10 +492,12 @@ impl Goo {
             height: 0,
             flow: (Vec::new(), Vec::new()),
             open: Vec::new(),
+            near: Vec::new(),
             shape: Vec::new(),
             pressure: Vec::new(),
             depth: Vec::new(),
             still: (Vec::new(), Vec::new()),
+            surface: Vec::new(),
             dye: Vec::new(),
             flakes: Vec::new(),
             shake: (0.0, 0.0, 0.0),
@@ -567,6 +587,7 @@ impl Goo {
             }
             (self.width, self.height, self.cell) = (w, h, cell);
             self.still = (vec![0.0; n], vec![0.0; n]);
+            self.surface = vec![0.0; n];
             self.spare = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             self.spare_dye = vec![[0.0; 4]; n];
             self.open = vec![true; n];
@@ -601,6 +622,8 @@ impl Goo {
             if self.open.iter().all(|&o| !o) {
                 self.open.fill(true);
             }
+            const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+            self.near = (0..n).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d).unwrap_or(i))).collect();
             self.place_flakes();
         }
         if fresh {
@@ -750,11 +773,14 @@ impl Goo {
 
     /// Moves it on by `dt` seconds, in fixed steps.
     pub fn advance(&mut self, dt: f32) {
+        // A frame's time is a step's give or take the clock's rounding: that still counts as
+        // one step, never none now and two the next frame.
+        const SLACK: f32 = 1e-4;
         let mut left = self.left + dt.clamp(0.0, MOST);
-        let moved = left >= STEP;
-        while left >= STEP {
+        let moved = left >= STEP - SLACK;
+        while left >= STEP - SLACK {
             self.step(STEP);
-            left -= STEP;
+            left = (left - STEP).max(0.0);
         }
         self.left = left;
         if moved {
@@ -813,6 +839,7 @@ impl Goo {
         }
         self.confine(dt);
         self.flow_step(dt);
+        self.surface_step(dt);
         self.dye_step(dt);
         self.flake_step(dt);
         self.steps += 1;
@@ -936,10 +963,6 @@ impl Goo {
         // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
         let slow = (-dt * (1.0 + 8.0 * self.physics.curve * self.energy).max(0.15) / self.physics.settle).exp();
         let grip = (-dt * GRIP).exp();
-        const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-        // Which open cells touch a wall: there the liquid grips it.
-        let by_wall: Vec<bool> =
-            (0..w * h).map(|i| self.open[i] && SIDES.iter().any(|&d| self.beside(i % w, i / w, d).is_none())).collect();
         {
             let (u, v) = (&self.flow.0, &self.flow.1);
             let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
@@ -950,7 +973,8 @@ impl Goo {
                 }
                 let (x, y) = (i % w, i / w);
                 let (bx, by) = (x as f32 - u[i] * dt, y as f32 - v[i] * dt);
-                let keep = slow * if by_wall[i] { grip } else { 1.0 };
+                // A cell that touches a wall grips it.
+                let keep = slow * if self.near[i].contains(&i) { grip } else { 1.0 };
                 nu[i] = (sample(u, w, h, bx, by) * keep).clamp(-FASTEST, FASTEST);
                 nv[i] = (sample(v, w, h, bx, by) * keep).clamp(-FASTEST, FASTEST);
             }
@@ -958,7 +982,7 @@ impl Goo {
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);
         std::mem::swap(&mut self.flow.1, &mut self.spare.1);
         self.walls();
-        let near: Vec<[Option<usize>; 4]> = (0..w * h).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d))).collect();
+        let near = &self.near;
         // Its weight: deeper liquid pushes out toward shallower (swipely's `weigh`), stiffer
         // the further from even it is, so it never thins through or piles past its walls.
         // A stiff liquid (compressibility 0) pushes back three times as hard, as swipely's.
@@ -969,13 +993,13 @@ impl Goo {
             }
             let n = near[i];
             let d = &self.depth;
-            let at = |j: Option<usize>| d[j.unwrap_or(i)];
             let off = d[i] - 1.0;
             let stiff = (speed * speed * (1.0 + 3.0 * off * off) * dt).min(0.25 / dt);
-            self.flow.0[i] -= 0.5 * (at(n[1]) - at(n[0])) * stiff;
-            self.flow.1[i] -= 0.5 * (at(n[3]) - at(n[2])) * stiff;
+            self.flow.0[i] -= 0.5 * (d[n[1]] - d[n[0]]) * stiff;
+            self.flow.1[i] -= 0.5 * (d[n[3]] - d[n[2]]) * stiff;
         }
         self.walls();
+        let near = &self.near;
         // Pressure: the flow made free of divergence, from where it was last step. A wall has no
         // flow, and the pressure against it is the liquid's own beside it.
         let (u, v) = (&self.flow.0, &self.flow.1);
@@ -986,7 +1010,7 @@ impl Goo {
                 continue;
             }
             let n = near[i];
-            let flow = |j: Option<usize>, of: &Vec<f32>| j.map_or(0.0, |j| of[j]);
+            let flow = |j: usize, of: &Vec<f32>| if j == i { 0.0 } else { of[j] };
             div[i] = -0.5 * (flow(n[1], u) - flow(n[0], u) + flow(n[3], v) - flow(n[2], v));
         }
         let p = &mut self.pressure;
@@ -995,7 +1019,8 @@ impl Goo {
                 if !self.open[i] {
                     continue;
                 }
-                let around: f32 = near[i].iter().map(|j| p[j.unwrap_or(i)]).sum();
+                let n = near[i];
+                let around = p[n[0]] + p[n[1]] + p[n[2]] + p[n[3]];
                 // Over-relaxed, as swipely's solve.
                 let next = (div[i] + around) / 4.0;
                 p[i] += 1.6 * (next - p[i]);
@@ -1006,26 +1031,24 @@ impl Goo {
         // it meets. The flakes ride the flow with all of it taken out.
         let soft = self.physics.compress;
         let take = if soft <= 0.0 { 1.0 } else { 1.0 - (-0.5 * dt / (SQUEEZE * soft)).exp() };
-        for i in 0..w * h {
+        for (i, n) in near.iter().enumerate() {
             if !self.open[i] {
                 (self.still.0[i], self.still.1[i]) = (0.0, 0.0);
                 continue;
             }
-            let n = near[i];
-            let at = |j: Option<usize>| p[j.unwrap_or(i)];
-            let (gx, gy) = (0.5 * (at(n[1]) - at(n[0])), 0.5 * (at(n[3]) - at(n[2])));
+            let (gx, gy) = (0.5 * (p[n[1]] - p[n[0]]), 0.5 * (p[n[3]] - p[n[2]]));
             self.still.0[i] = self.flow.0[i] - gx;
             self.still.1[i] = self.flow.1[i] - gy;
             self.flow.0[i] -= take * gx;
             self.flow.1[i] -= take * gy;
         }
         self.walls();
-        self.pile(dt, &near);
+        self.pile(dt);
     }
 
     /// The depth rides the flow, thinning where it spreads and piling where it meets
     /// (swipely's `pile`), kept between its shallowest and deepest and as much liquid as ever.
-    fn pile(&mut self, dt: f32, near: &[[Option<usize>; 4]]) {
+    fn pile(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
         let (u, v) = (&self.flow.0, &self.flow.1);
         let out = &mut self.spare.0;
@@ -1036,8 +1059,8 @@ impl Goo {
                 out[i] = 1.0;
                 continue;
             }
-            let n = near[i];
-            let flow = |j: Option<usize>, of: &Vec<f32>| j.map_or(0.0, |j| of[j]);
+            let n = self.near[i];
+            let flow = |j: usize, of: &Vec<f32>| if j == i { 0.0 } else { of[j] };
             let div = 0.5 * (flow(n[1], u) - flow(n[0], u) + flow(n[3], v) - flow(n[2], v));
             let (x, y) = ((i % w) as f32 - u[i] * dt, (i / w) as f32 - v[i] * dt);
             let there = sample(&self.depth, w, h, x, y);
@@ -1052,25 +1075,63 @@ impl Goo {
         }
     }
 
-    /// No flow into the goo's walls.
-    fn walls(&mut self) {
+    /// The liquid's own surface (swipely's `height`): raised where the water is deeper, dipped
+    /// in its eddies (a whirlpool's hollow) and where it streams fast (its pressure drops),
+    /// smoothed over its neighbours and eased over a few frames.
+    fn surface_step(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
+        let half = self.half();
+        let (u, v) = (&self.flow.0, &self.flow.1);
+        let target = &mut self.spare.0;
         for i in 0..w * h {
             if !self.open[i] {
+                target[i] = 0.0;
                 continue;
             }
             let (x, y) = (i % w, i / w);
-            if self.beside(x, y, (-1, 0)).is_none() {
-                self.flow.0[i] = self.flow.0[i].max(0.0);
+            let at = |x: usize, y: usize| y * w + x;
+            let (l, r) = (at(x.saturating_sub(1), y), at((x + 1).min(w - 1), y));
+            let (t, b) = (at(x, y.saturating_sub(1)), at(x, (y + 1).min(h - 1)));
+            let curl = 0.5 * ((v[r] - v[l]) - (u[b] - u[t]));
+            let swirl = -(curl.abs() / 12.0).min(1.0) * 0.5;
+            let fast = -((u[i] * u[i] + v[i] * v[i]) / (half * half) / 4.0).min(1.0) * 0.2;
+            target[i] = (self.depth[i] - 1.0) * 0.6 + swirl + fast;
+        }
+        let ease = (dt * 10.0).min(1.0);
+        for i in 0..w * h {
+            if !self.open[i] {
+                self.surface[i] -= self.surface[i] * ease;
+                continue;
             }
-            if self.beside(x, y, (1, 0)).is_none() {
-                self.flow.0[i] = self.flow.0[i].min(0.0);
+            let (mut sum, mut weight) = (self.spare.0[i] * 2.0, 2.0);
+            for j in self.near[i] {
+                if j != i {
+                    sum += self.spare.0[j];
+                    weight += 1.0;
+                }
             }
-            if self.beside(x, y, (0, -1)).is_none() {
-                self.flow.1[i] = self.flow.1[i].max(0.0);
+            self.surface[i] += (sum / weight - self.surface[i]) * ease;
+        }
+    }
+
+    /// No flow into the goo's walls.
+    fn walls(&mut self) {
+        let (u, v) = (&mut self.flow.0, &mut self.flow.1);
+        for (i, n) in self.near.iter().enumerate() {
+            if !self.open[i] {
+                continue;
             }
-            if self.beside(x, y, (0, 1)).is_none() {
-                self.flow.1[i] = self.flow.1[i].min(0.0);
+            if n[0] == i {
+                u[i] = u[i].max(0.0);
+            }
+            if n[1] == i {
+                u[i] = u[i].min(0.0);
+            }
+            if n[2] == i {
+                v[i] = v[i].max(0.0);
+            }
+            if n[3] == i {
+                v[i] = v[i].min(0.0);
             }
         }
     }
@@ -1107,9 +1168,7 @@ impl Goo {
             let i = y * w + x;
             (x as f32 - u[i] * dt * by, y as f32 - v[i] * dt * by)
         };
-        let near: Vec<[usize; 4]> = (0..w * h)
-            .map(|i| [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|d| self.beside(i % w, i / w, d).unwrap_or(i)))
-            .collect();
+        let near = &self.near;
         let out = &mut self.spare_dye;
         for y in 0..h {
             for x in 0..w {
@@ -1214,9 +1273,38 @@ impl Goo {
                 let (uy, vy) = ((u[b] - u[t]) * 0.5, (v[b] - v[t]) * 0.5);
                 let shear = (ux * ux + vx * vx + uy * uy + vy * vy).sqrt();
                 let speed = (u[i] * u[i] + v[i] * v[i]).sqrt() / half;
-                Cell { colour, amount, depth: self.depth[i], stir: 0.75 * shear / SHEAR + 0.25 * speed / FAST }
+                // The surface's slope, a half width across (a wall's side as flat as the liquid by
+                // it), at swipely's strength and kept within its range.
+                let high = |d: (isize, isize)| self.beside(x, y, d).map_or(self.surface[i], |j| self.surface[j]);
+                let slope = |a: f32, b: f32| ((b - a) * 0.5 * half * SLOPE).clamp(-MOST_SLOPE, MOST_SLOPE);
+                let tilt = if self.open[i] {
+                    (slope(high((-1, 0)), high((1, 0))), slope(high((0, -1)), high((0, 1))))
+                } else {
+                    (0.0, 0.0)
+                };
+                Cell { colour, amount, depth: self.depth[i], tilt, stir: 0.75 * shear / SHEAR + 0.25 * speed / FAST }
             })
             .collect::<Vec<Cell>>();
+        // The skin is a membrane over that surface (swipely's skin tightness, 50 %): it takes up
+        // the slope averaged over its screening length, a quarter of a half width each way, and
+        // of that the share its widest swell keeps.
+        let reach = SKIN_REACH * half;
+        let keep = 0.2 / (1.0 + (SKIN_REACH * std::f32::consts::PI).powi(2));
+        let tilts: Vec<(f32, f32)> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                let grid = |x: f32, y: f32| {
+                    let (gx, gy) = (x.clamp(0.0, w as f32 - 0.01) as usize, y.clamp(0.0, h as f32 - 0.01) as usize);
+                    cells[gy * w + gx].tilt
+                };
+                let taps = [(0.0, 0.0), (reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach)];
+                let sum = taps.iter().fold((0.0, 0.0), |sum: (f32, f32), &(dx, dy)| {
+                    let t = grid(x + dx, y + dy);
+                    (sum.0 + t.0, sum.1 + t.1)
+                });
+                (sum.0 * keep, sum.1 * keep)
+            })
+            .collect();
         // The stir softened over the cells round each (swipely samples it in six taps a cell
         // out), so no single cell stands out as a block.
         let cells = (0..w * h)
@@ -1241,7 +1329,7 @@ impl Goo {
                         weight += k;
                     }
                 }
-                Cell { stir: sum / weight, ..cells[i] }
+                Cell { stir: sum / weight, tilt: tilts[i], ..cells[i] }
             })
             .collect();
         let flakes = self
@@ -1264,6 +1352,7 @@ impl Goo {
             physics: self.physics,
             cell: self.cell,
             half: self.half(),
+            quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
         });
     }
 
@@ -1476,6 +1565,20 @@ mod tests {
         let (lo, hi) = field.cells.iter().fold((9.0f32, 0.0f32), |(l, h), c| (l.min(c.depth), h.max(c.depth)));
         assert!(lo < 0.95 && hi > 1.05, "depth {lo}..{hi}");
         assert!(field.cells.iter().all(|c| c.stir.is_finite() && c.depth.is_finite()));
+    }
+
+    #[test]
+    fn a_stirred_liquid_tilts_the_skin_over_it_and_a_calm_one_leaves_it_flat() {
+        let mut goo = liquid();
+        goo.advance(0.5);
+        let steepest = |goo: &Goo| goo.field().cells.iter().map(|c| c.tilt.0.hypot(c.tilt.1)).fold(0.0f32, f32::max);
+        assert!(steepest(&goo) < 0.05, "calm: {}", steepest(&goo));
+        goo.switch(true, (200.0, 20.0), None);
+        goo.advance(0.4);
+        let stirred = steepest(&goo);
+        // Within what swipely's height map holds, under its membrane.
+        assert!(stirred > 0.1 && stirred <= MOST_SLOPE * 2.0, "stirred: {stirred}");
+        assert!(goo.field().quick > 24.0);
     }
 
     #[test]

@@ -626,11 +626,12 @@ pub fn polygon_glow(
             .collect();
         let reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
         // The liquid fills the frame's box.
-        let (l, t, r, b) = extent(&placed);
+        let (l, t, _, _) = extent(&placed);
         let cells = (field.width.max(1) as f32, field.height.max(1) as f32);
         let step = field.step as f32;
-        let relief =
-            raster::Relief { amount: flicker, field, origin: (l, t), cell: ((r - l) / cells.0, (b - t) / cells.1) };
+        // Its cells are square, as the goo under this light draws them.
+        let cell = (field.cell * scale, field.cell * snapped.y_scale);
+        let relief = raster::Relief { amount: flicker, field, origin: (l, t), cell };
         let numbers: Vec<f32> = lights
             .iter()
             .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
@@ -670,8 +671,10 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
-            let made = fields(&snapped, &placed, look.half + 2.0, 0);
-            raster::goo(&made.0, snapped.width, snapped.height, &liquid, (l, t), cell, look)
+            // Its dome's creases rounded, as the glow's light over it is.
+            let rounding = (GLOW_ROUNDING * scale).round() as u32;
+            let made = fields(&snapped, &placed, look.half + rounding as f32 * 2.0 + 2.0, rounding);
+            raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
         });
         paint_image(window, snapped.bounds, image);
     })
