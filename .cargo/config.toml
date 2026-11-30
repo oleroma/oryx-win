@@ -1,0 +1,4 @@
+# The engine comes from a private repo (oleroma/modules): git itself fetches it, with the
+# credentials it already has.
+[net]
+git-fetch-with-cli = true
