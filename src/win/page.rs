@@ -362,6 +362,15 @@ pub fn preconnect(urls: Vec<String>) {
 }
 
 /// Closes the page, giving the keyboard back to the launcher.
+/// Whether a page is still loading for the popup: the one shown, or the next one behind it.
+pub fn loading() -> bool {
+    let front = CURRENT.with(|c| {
+        let c = c.borrow();
+        c.send.is_some() && !c.loaded
+    });
+    front || BACK.with(|b| b.borrow().as_ref().is_some_and(|back| back.loading.is_some() && !back.finished))
+}
+
 pub fn close() {
     ask(Ask::Close);
 }

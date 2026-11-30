@@ -1658,6 +1658,7 @@ impl Launcher {
             Some(card) if card.busy => Glow::Waiting,
             Some(card) if card.done_at.is_none() && !card.text.is_empty() => Glow::Writing,
             Some(card) if !card.text.is_empty() || !card.passages.is_empty() => ending(card.done_at),
+            _ if self.page.is_some() && super::page::loading() => Glow::Waiting,
             _ => Glow::Off,
         }
     }
@@ -4540,6 +4541,9 @@ const PIN_HALO: f32 = 0.5;
 /// How bright a pinned item's own glow in the frame is, while it's chosen.
 const PIN_GLOW: f32 = 0.7;
 
+/// How bright the rainbow glow is while something is being worked on, before an answer writes.
+const WORKING_GLOW: f32 = 0.8;
+
 /// How bright the chosen item's white glow in the frame is.
 const CHOSEN_GLOW: f32 = 0.6;
 
@@ -4629,7 +4633,9 @@ pub fn glow_layers(
     let light = |light, strength| layers(light, secs, strength, style);
     match glow {
         Glow::Off => Vec::new(),
-        Glow::Waiting => light(Light::Waiting(tint), 1.0),
+        // Something being worked on (a model loading, an answer on its way, a page loading)
+        // glows rainbow; white is only for which item is chosen.
+        Glow::Waiting => light(Light::Writing, WORKING_GLOW),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Pinned => light(Light::Writing, PIN_GLOW),
         Glow::Chosen => light(Light::Waiting(None), CHOSEN_GLOW),
