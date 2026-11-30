@@ -14,7 +14,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::{Radio, RadioGroup};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_component::setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
 use gpui_component::{Disableable, Icon, IconName};
@@ -98,6 +98,8 @@ pub struct SettingsWindow {
     /// The glow's sliders on the Look page, in `GLOW_KNOBS` order, and when its preview began.
     glow_sliders: Vec<gpui::Entity<SliderState>>,
     corner_sliders: Vec<gpui::Entity<SliderState>>,
+    /// The liquid's sliders on the Animation page, in `goo::KNOBS` order.
+    goo_sliders: Vec<gpui::Entity<SliderState>>,
     glow_since: std::time::Instant,
 }
 
@@ -130,8 +132,8 @@ const CORNER_KNOBS: [CornerKnob; 10] = [
     CornerKnob {
         key: "panelRadius",
         title: "Panel corners",
-        description: "How round the launcher's and the popup's corners are. You can also drag a corner: toward the \
-                      middle rounds it more. Double-click a corner to set it back.",
+        description: "With corners rounded by hand: how round the launcher's and the popup's corners are. You can \
+                      also drag a corner: toward the middle rounds it more. Double-click a corner to set it back.",
         min: oryx_win::config::PANEL_RADIUS_MIN as f32,
         max: 120.0,
         unit: " px",
@@ -245,7 +247,7 @@ const GLOW_KNOBS: [GlowKnob; 5] = [
     GlowKnob {
         key: "glowShimmer",
         title: "Shimmer",
-        description: "How much the light flickers and drifts around the rim, like gas in a neon tube.",
+        description: "How unevenly the light burns in the chosen tab's frame, lit by a liquid that Tab and switching stir and swirl.",
         min: 0.0,
         max: 100.0,
         get: |s| s.shimmer * 100.0,
@@ -319,7 +321,7 @@ impl SettingsWindow {
             .iter()
             .map(|knob| {
                 let slider = cx.new(|_| {
-                    SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value((knob.get)(&style).round())
+                    SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value((knob.get)(&style).round())
                 });
                 // The preview follows the slider as it moves; the setting is saved once it's let go.
                 let key = knob.key;
@@ -338,7 +340,7 @@ impl SettingsWindow {
             .iter()
             .map(|knob| {
                 let now = (knob.get)(&Store::get(cx).config).round();
-                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
                 // Saved as it moves, so the launcher, if it shows, follows.
                 let (key, get) = (knob.key, knob.get);
                 cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
@@ -353,9 +355,30 @@ impl SettingsWindow {
                 slider
             })
             .collect();
+        let physics = Store::get(cx).config.goo_physics();
+        let goo_sliders = oryx_win::goo::KNOBS
+            .iter()
+            .map(|knob| {
+                let now = (knob.get)(&physics).round();
+                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
+                // Saved as it moves, so the launcher's liquid, if it shows, follows.
+                let key = knob.key;
+                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let value = value.start().round() as i64;
+                    if Store::get(cx).config.signed_of(key) != Some(value) {
+                        save(cx, |config| config.set_signed(key, value));
+                    }
+                    cx.notify();
+                })
+                .detach();
+                slider
+            })
+            .collect();
         SettingsWindow {
             glow_sliders,
             corner_sliders,
+            goo_sliders,
             glow_since: std::time::Instant::now(),
             model_draft: String::new(),
             show_downloads: false,
@@ -1783,7 +1806,15 @@ impl SettingsWindow {
 
     /// The corners' settings, as sliders.
     fn corners_group(&self, plates: SettingItem) -> SettingGroup {
-        let mut items = self.knob_items(0, 4);
+        let mut items = vec![switch(
+            "Corners rounded by hand",
+            "Off: the panel's corners are as round as fits the chosen tab, which nests in them with the same room \
+             all the way round. On: the panel's corners are as round as the slider below says, and each corner has \
+             a handle to drag.",
+            Config::bevel_corners,
+            "bevelCorners",
+        )];
+        items.extend(self.knob_items(0, 4));
         items.extend(self.knob_items(8, 10));
         items.push(plates);
         let joined = [("0", "Joined"), ("2", "2 px"), ("4", "4 px"), ("6", "6 px"), ("10", "10 px"), ("16", "16 px")];
@@ -1858,6 +1889,73 @@ impl SettingsWindow {
                 "The light that shines in from the popup's rim while an answer comes, and flashes when you switch deck items.",
             )
             .items(items)
+    }
+
+    /// How the liquid in the chosen tab's frame moves, as swipely's Animation tab: the liquid
+    /// itself, what moves it, and what floats in it.
+    fn animation_page(&self) -> SettingPage {
+        let mut page = SettingPage::new("Animation");
+        let groups = [
+            ("Body", "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."),
+            ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
+            (
+                "Motion",
+                "What else moves it: each switch shakes it, moving the launcher sloshes it, and typing pushes it.",
+            ),
+            ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
+            ("Performance", "What the liquid may spend: how fine it is, how often it steps, and how often it's drawn."),
+        ];
+        for (n, (group, description)) in groups.into_iter().enumerate() {
+            let mut items = Vec::new();
+            for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&self.goo_sliders).filter(|(k, _)| k.group == group) {
+                if knob.exact {
+                    let (key, min, max, get) = (knob.key, knob.min, knob.max, knob.get);
+                    let field = SettingField::number_input(
+                        NumberFieldOptions { min: min as f64, max: max as f64, step: 500.0 },
+                        move |cx: &App| get(&Store::get(cx).config.goo_physics()).round() as f64,
+                        move |value: f64, cx: &mut App| {
+                            let value = value.round().clamp(min as f64, max as f64) as i64;
+                            if Store::get(cx).config.signed_of(key) != Some(value) {
+                                save(cx, |config| config.set_signed(key, value));
+                            }
+                        },
+                    );
+                    items.push(SettingItem::new(knob.title, field).description(knob.description));
+                    continue;
+                }
+                let slider = slider.clone();
+                let (unit, show) = (knob.unit, knob.show);
+                let field = SettingField::render(move |_, _, cx| {
+                    let value = slider.read(cx).value().start().round();
+                    let text = show.map_or_else(|| format!("{value:.0}{unit}"), |show| show(value));
+                    h_flex()
+                        .w(px(340.0))
+                        .gap_3()
+                        .child(div().flex_1().child(Slider::new(&slider)))
+                        .child(div().w(px(132.0)).text_sm().text_right().child(text))
+                });
+                items.push(SettingItem::new(knob.title, field).description(knob.description));
+            }
+            if n == groups.len() - 1 {
+                let sliders = self.goo_sliders.clone();
+                items.push(SettingItem::render(move |_, _, _| {
+                    let sliders = sliders.clone();
+                    h_flex().child(Button::new("goo-reset").label("Back to the default liquid").small().on_click(
+                        move |_, window, cx| {
+                            save(cx, |config| config.reset_goo());
+                            let physics = Store::get(cx).config.goo_physics();
+                            for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&sliders) {
+                                slider.update(cx, |slider, cx| {
+                                    slider.set_value((knob.get)(&physics).round(), window, cx)
+                                });
+                            }
+                        },
+                    ))
+                }));
+            }
+            page = page.group(SettingGroup::new().title(group).description(description).items(items));
+        }
+        page
     }
 
     fn files_page(&self) -> SettingPage {
@@ -3035,6 +3133,7 @@ impl Render for SettingsWindow {
             self.ai_page(&view, cx),
             self.sources_page(&view, cx),
             self.look_page(),
+            self.animation_page(),
             self.files_page(),
         ];
         div()

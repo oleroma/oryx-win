@@ -155,6 +155,12 @@ impl Config {
         self.root.get("cornerSmoothing").and_then(Value::as_u64).map_or(0, |percent| percent.min(100)) as f32 / 100.0
     }
 
+    /// Whether the panel's corners are rounded by hand ("panelRadius", and dragging a corner):
+    /// "bevelCorners", off unless set. Off, they're as round as nests the chosen tab in them.
+    pub fn bevel_corners(&self) -> bool {
+        self.root.get("bevelCorners").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// How round the launcher's and the popup's corners are, in DIPs: "panelRadius", 12 unless
     /// set. Never so small a corner is hard to grab, nor more than half the screen.
     pub fn panel_radius(&self) -> f32 {
@@ -343,6 +349,25 @@ impl Config {
             flicker: percent("glowFlicker", default.flicker),
         }
         .clamped()
+    }
+
+    /// How the goo's liquid behaves and looks (Settings → Animation): each of `goo::KNOBS`, a
+    /// whole number in its units; the defaults are swipely's as Olex set it.
+    pub fn goo_physics(&self) -> crate::goo::Physics {
+        let mut physics = crate::goo::Physics::default();
+        for knob in &crate::goo::KNOBS {
+            if let Some(n) = self.signed_of(knob.key) {
+                (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
+            }
+        }
+        physics
+    }
+
+    /// Puts the liquid back to its defaults.
+    pub fn reset_goo(&mut self) {
+        for knob in &crate::goo::KNOBS {
+            self.root.remove(knob.key);
+        }
     }
 
     /// Puts the glow back to its defaults.
@@ -612,6 +637,15 @@ impl Config {
     /// A whole number setting as it's stored, if it is.
     pub fn number_of(&self, key: &str) -> Option<u64> {
         self.root.get(key).and_then(Value::as_u64)
+    }
+
+    /// A whole number that may be below 0, as the liquid's viscosity step.
+    pub fn signed_of(&self, key: &str) -> Option<i64> {
+        self.root.get(key).and_then(Value::as_i64)
+    }
+
+    pub fn set_signed(&mut self, key: &str, value: i64) {
+        self.root.insert(key.into(), Value::from(value));
     }
 
     pub fn set_number(&mut self, key: &str, value: u64) {

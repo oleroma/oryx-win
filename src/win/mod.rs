@@ -8,6 +8,7 @@ mod autostart;
 mod catalog;
 mod command;
 mod file_icon;
+mod gpu_goo;
 mod gpu_load;
 mod handoff;
 mod hold;

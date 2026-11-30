@@ -1,10 +1,13 @@
-//! The icons the settings window draws: GPUI Component's own set, plus a few of Oryx's.
+//! The icons Oryx's windows draw: GPUI Component's own set, plus a few of Oryx's.
 
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
 /// Oryx's extra icons, from Lucide (ISC license), as `icons/<name>.svg`.
-const EXTRA: &[(&str, &[u8])] = &[("icons/trash.svg", include_bytes!("../../assets/icons/trash.svg"))];
+const EXTRA: &[(&str, &[u8])] = &[
+    ("icons/trash.svg", include_bytes!("../../assets/icons/trash.svg")),
+    ("icons/log-out.svg", include_bytes!("../../assets/icons/log-out.svg")),
+];
 
 pub struct Assets;
 

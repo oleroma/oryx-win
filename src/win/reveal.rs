@@ -617,6 +617,32 @@ pub struct Clipped {
 thread_local! {
     /// The clip last given to the window, in its own pixels, so the same one isn't set again.
     static CLIP: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A copy of the cut the shapes last asked for, and since when the window's own cut is
+    /// looser than it: that cut and the one before it together, while the shapes change.
+    static TIGHT: std::cell::Cell<Option<windows::Win32::Graphics::Gdi::HRGN>> = const { std::cell::Cell::new(None) };
+    static LOOSE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long the window's cut stays loose after the shapes last changed.
+pub const CLIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Cuts the window to just the shapes it was last given, once they've held still for
+/// `CLIP_SETTLE`: see `clip`.
+pub fn tighten(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, RGN_COPY, SetWindowRgn};
+    if LOOSE.get().is_none_or(|since| since.elapsed() < CLIP_SETTLE) {
+        return;
+    }
+    LOOSE.set(None);
+    let tight = TIGHT.get();
+    if let Some(tight) = tight {
+        // SAFETY: plain region calls; the copy belongs to the window once it's set.
+        unsafe {
+            let copy = CreateRectRgn(0, 0, 0, 0);
+            CombineRgn(Some(copy), Some(tight), None, RGN_COPY);
+            SetWindowRgn(hwnd, Some(copy), true);
+        }
+    }
 }
 
 /// Moves the window's cut by `dx`, `dy` pixels before the window itself moves the other way,
@@ -638,6 +664,9 @@ fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
         OffsetRgn(region, dx, dy);
         // The window owns the region from here on.
         SetWindowRgn(hwnd, Some(region), false);
+        if let Some(tight) = TIGHT.get() {
+            OffsetRgn(tight, dx, dy);
+        }
     }
     // The next clip sets the cut again even if it's the same as before, now in the moved window.
     CLIP.with(|c| c.borrow_mut().clear());
@@ -654,24 +683,29 @@ const EDGE_ROOM: f32 = 1.0;
 
 /// Only the launcher's own box, `span` (its top and bottom in DIPs in the window), is kept: the
 /// window around it lets the mouse through to what's under it.
-pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32, f32)) {
+///
+/// The cut and the frame drawn for it don't reach the screen in the same instant, so a cut
+/// that changes is first set together with the one before it, which chops neither frame, and
+/// only tightened to the new one by `tighten` once it has held still. Says whether the cut is
+/// loose now, for the caller to tighten it later.
+pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32, f32)) -> bool {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::Graphics::Gdi::{
-        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
+        CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_COPY, RGN_DIFF, RGN_OR, SetWindowRgn, WINDING,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     unsafe {
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_err() {
-            return;
+            return false;
         }
         // A window's region is placed from the window's corner, not its client area's: where
         // the client area starts inside the window shifts everything, or the cut sits up and
         // left of what's drawn and eats the right and bottom edges.
         let (mut corner, mut origin) = (RECT::default(), POINT::default());
         if GetWindowRect(hwnd, &mut corner).is_err() || !ClientToScreen(hwnd, &mut origin).as_bool() {
-            return;
+            return false;
         }
         let (dx, dy) = (origin.x - corner.left, origin.y - corner.top);
         let px = |v: f32| (v * scale).round() as i32;
@@ -715,7 +749,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32,
             key.extend(shape.iter().flat_map(|p| [p.x, p.y]));
         }
         if CLIP.with(|c| *c.borrow() == key) {
-            return;
+            return LOOSE.get().is_some();
         }
         CLIP.with(|c| *c.borrow_mut() = key);
         let all = CreateRectRgn(
@@ -737,7 +771,15 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32,
             CombineRgn(Some(all), Some(all), Some(back), RGN_OR);
             _ = DeleteObject(back.into());
         }
+        let tight = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(Some(tight), Some(all), None, RGN_COPY);
+        if let Some(before) = TIGHT.replace(Some(tight)) {
+            CombineRgn(Some(all), Some(all), Some(before), RGN_OR);
+            _ = DeleteObject(before.into());
+            LOOSE.set(Some(std::time::Instant::now()));
+        }
         // The window owns the region from here on.
         SetWindowRgn(hwnd, Some(all), true);
+        LOOSE.get().is_some()
     }
 }
