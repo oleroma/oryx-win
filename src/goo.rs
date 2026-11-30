@@ -616,8 +616,6 @@ const CONFINE: f32 = 0.3;
 const GRIP: f32 = 1.8;
 /// The fastest the liquid goes, in cells a second.
 const FASTEST: f32 = 60.0;
-/// How many rounds the pressure is worked out in, each step.
-const ROUNDS: usize = 20;
 /// How many spots drift through it.
 const DRIFTERS: usize = 3;
 /// The pour (swipely's `POUR_FAST`, `POUR_R`): how quickly ink exchanges the water at its
@@ -1522,11 +1520,21 @@ impl Goo {
                 let (x, y) = ((i % w) as f32 - sign * u[i] * dt, (i / w) as f32 - sign * v[i] * dt);
                 sample(of, w, h, x, y)
             };
-            let there =
-                |of: &[f32]| -> Vec<f32> { (0..w * h).map(|i| if open[i] { back(of, i, 1.0) } else { 0.0 }).collect() };
+            use rayon::prelude::*;
+            let there = |of: &[f32]| -> Vec<f32> {
+                (0..w * h)
+                    .into_par_iter()
+                    .with_min_len(512)
+                    .map(|i| if open[i] { back(of, i, 1.0) } else { 0.0 })
+                    .collect()
+            };
             let (u1, v1) = (there(u), there(v));
             let again = |of: &[f32]| -> Vec<f32> {
-                (0..w * h).map(|i| if open[i] { back(of, i, -1.0) } else { 0.0 }).collect()
+                (0..w * h)
+                    .into_par_iter()
+                    .with_min_len(512)
+                    .map(|i| if open[i] { back(of, i, -1.0) } else { 0.0 })
+                    .collect()
             };
             let (u2, v2) = (again(&u1), again(&v1));
             let bounds = |of: &[f32], i: usize| {
@@ -1538,21 +1546,24 @@ impl Goo {
                 four.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &c| (lo.min(c), hi.max(c)))
             };
             let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
-            let mut before = 0.0;
-            let mut after = 0.0;
-            for i in 0..w * h {
-                if !open[i] {
-                    (nu[i], nv[i]) = (0.0, 0.0);
-                    continue;
-                }
-                let (lu, hu) = bounds(u, i);
-                let (lv, hv) = bounds(v, i);
-                let cu = (u1[i] + 0.5 * (u[i] - u2[i])).clamp(lu, hu);
-                let cv = (v1[i] + 0.5 * (v[i] - v2[i])).clamp(lv, hv);
-                before += u1[i] * u1[i] + v1[i] * v1[i];
-                after += cu * cu + cv * cv;
-                (nu[i], nv[i]) = (cu, cv);
-            }
+            let (before, after) = nu
+                .par_iter_mut()
+                .zip(nv.par_iter_mut())
+                .enumerate()
+                .with_min_len(512)
+                .map(|(i, (nu, nv))| {
+                    if !open[i] {
+                        (*nu, *nv) = (0.0, 0.0);
+                        return (0.0, 0.0);
+                    }
+                    let (lu, hu) = bounds(u, i);
+                    let (lv, hv) = bounds(v, i);
+                    let cu = (u1[i] + 0.5 * (u[i] - u2[i])).clamp(lu, hu);
+                    let cv = (v1[i] + 0.5 * (v[i] - v2[i])).clamp(lv, hv);
+                    (*nu, *nv) = (cu, cv);
+                    (u1[i] * u1[i] + v1[i] * v1[i], cu * cu + cv * cv)
+                })
+                .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
             let scale = if after > before && after > 0.0 { (before / after).sqrt() } else { 1.0 };
             for i in 0..w * h {
                 if !open[i] {
@@ -1597,7 +1608,7 @@ impl Goo {
         // Pressure: the flow made free of divergence, from where it was last step. A wall has no
         // flow, and the pressure against it is the liquid's own beside it.
         let (u, v) = (&self.flow.0, &self.flow.1);
-        let fine = self.fine();
+        let across = (2.0 * self.half()).max(4.0);
         let div = &mut self.spare.2;
         for i in 0..w * h {
             if !self.open[i] {
@@ -1608,21 +1619,39 @@ impl Goo {
             let flow = |j: usize, of: &Vec<f32>| if j == i { 0.0 } else { of[j] };
             div[i] = -0.5 * (flow(n[1], u) - flow(n[0], u) + flow(n[3], v) - flow(n[2], v));
         }
-        // A finer grid needs more rounds to push as far.
-        let rounds = ((ROUNDS as f32 * fine.max(1.0)).round() as usize).min(80);
-        let p = &mut self.pressure;
+        // As many rounds as the pressure needs to cross the liquid, and the over-relaxation that
+        // settles it fastest at that size, as swipely's (its grid is three of its dots across).
+        // Red then black, as a chessboard: each cell's neighbours are all the other colour, so a
+        // colour's rows all go at once, on every core.
+        let rounds = ((14.0 * 3.0 * across / 40.0).round() as usize).clamp(8, 80);
+        let omega = 2.0 / (1.0 + (std::f32::consts::PI / (0.6 * across)).sin());
+        let p = SharedSlice(self.pressure.as_mut_ptr(), self.pressure.len());
+        let (open, div) = (&self.open, &*div);
+        use rayon::prelude::*;
         for _ in 0..rounds {
-            for i in 0..w * h {
-                if !self.open[i] {
-                    continue;
-                }
-                let n = near[i];
-                let around = p[n[0]] + p[n[1]] + p[n[2]] + p[n[3]];
-                // Over-relaxed, as swipely's solve.
-                let next = (div[i] + around) / 4.0;
-                p[i] += 1.6 * (next - p[i]);
+            for colour in 0..2 {
+                (0..h).into_par_iter().with_min_len(4).for_each(|y| {
+                    let p = &p;
+                    for x in ((y + colour) % 2..w).step_by(2) {
+                        let i = y * w + x;
+                        if !open[i] {
+                            continue;
+                        }
+                        let n = near[i];
+                        // SAFETY: this colour's cells are written only here, each by one row's
+                        // task, and read only their neighbours, all the other colour, which no
+                        // task writes now (a wall's neighbour is the cell itself).
+                        unsafe {
+                            let around = p.get(n[0]) + p.get(n[1]) + p.get(n[2]) + p.get(n[3]);
+                            let next = (div[i] + around) / 4.0;
+                            let here = p.get(i);
+                            p.set(i, here + omega * (next - here));
+                        }
+                    }
+                });
             }
         }
+        let p = &mut self.pressure;
         // The liquid gives a little (swipely's compress at 1): a step takes only part of the
         // squeeze out of the flow, and what's left thins it where it spreads and piles it where
         // it meets. The flakes ride the flow with all of it taken out.
@@ -1774,11 +1803,13 @@ impl Goo {
         };
         let near = &self.near;
         let out = &mut self.spare_dye;
-        for y in 0..h {
-            for x in 0..w {
+        let dye = &self.dye;
+        use rayon::prelude::*;
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, cell) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 let (bx, by) = back(x, y, 1.0);
-                let there: [f32; 4] = std::array::from_fn(|c| sample_dye(&self.dye, c, w, h, bx, by));
+                let there: [f32; 4] = std::array::from_fn(|c| sample_dye(dye, c, w, h, bx, by));
                 // And forward again from there: what it comes back as is the error.
                 let (fx, fy) = (bx + sample(u, w, h, bx, by) * dt, by + sample(v, w, h, bx, by) * dt);
                 let (gx, gy) =
@@ -1792,30 +1823,46 @@ impl Goo {
                     ((lx + 1).min(w - 1), (ly + 1).min(h - 1)),
                 ];
                 let _ = (gx, gy);
-                out[i] = std::array::from_fn(|c| {
-                    let again = sample_dye(&self.dye, c, w, h, fx, fy);
-                    let fixed = there[c] + 0.5 * (self.dye[i][c] - again);
+                *cell = std::array::from_fn(|c| {
+                    let again = sample_dye(dye, c, w, h, fx, fy);
+                    let fixed = there[c] + 0.5 * (dye[i][c] - again);
                     let (lo, hi) = corners
                         .iter()
-                        .map(|&(x, y)| self.dye[y * w + x][c])
+                        .map(|&(x, y)| dye[y * w + x][c])
                         .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
                     fixed.clamp(lo, hi)
                 });
             }
-        }
+        });
         // Spreads, solved implicitly (steady at any step), keeping how much there is.
         let blur = DIFFUSION * self.physics.ink_spread * half * half * dt;
-        let at = |x: usize, y: usize| y * w + x;
+        // Red then black, as the pressure is, on every core.
+        let dye = SharedSlice(self.dye.as_mut_ptr(), self.dye.len());
+        let out = &*out;
         for _ in 0..3 {
-            for y in 0..h {
-                for x in 0..w {
-                    let i = at(x, y);
-                    let around = near[i];
-                    self.dye[i] = std::array::from_fn(|c| {
-                        let sum: f32 = around.iter().map(|&j| self.dye[j][c]).sum();
-                        ((out[i][c] + blur * sum) / (1.0 + 4.0 * blur)).max(0.0)
-                    });
-                }
+            for colour in 0..2 {
+                (0..h).into_par_iter().with_min_len(4).for_each(|y| {
+                    let dye = &dye;
+                    for x in ((y + colour) % 2..w).step_by(2) {
+                        let i = y * w + x;
+                        let around = near[i];
+                        // SAFETY: as the pressure's rounds: this colour's cells are written
+                        // only here, one row's task each, and read only the other colour's.
+                        unsafe {
+                            let sum = around.iter().fold([0.0f32; 4], |mut sum, &j| {
+                                let d = dye.get(j);
+                                for c in 0..4 {
+                                    sum[c] += d[c];
+                                }
+                                sum
+                            });
+                            dye.set(
+                                i,
+                                std::array::from_fn(|c| ((out[i][c] + blur * sum[c]) / (1.0 + 4.0 * blur)).max(0.0)),
+                            );
+                        }
+                    }
+                });
             }
         }
     }
@@ -1917,7 +1964,10 @@ impl Goo {
         let half = self.half();
         let at = |x: usize, y: usize| y * w + x;
         let (u, v) = (&self.flow.0, &self.flow.1);
+        use rayon::prelude::*;
         let cells = (0..w * h)
+            .into_par_iter()
+            .with_min_len(256)
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 let d = self.dye[i];
@@ -1955,6 +2005,8 @@ impl Goo {
         let reach = SKIN_REACH * half;
         let keep = 0.2 / (1.0 + (SKIN_REACH * std::f32::consts::PI).powi(2));
         let tilts: Vec<(f32, f32)> = (0..w * h)
+            .into_par_iter()
+            .with_min_len(256)
             .map(|i| {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let grid = |x: f32, y: f32| {
@@ -1972,6 +2024,8 @@ impl Goo {
         // The stir softened over the cells round each (swipely samples it in six taps a cell
         // out), so no single cell stands out as a block.
         let cells = (0..w * h)
+            .into_par_iter()
+            .with_min_len(256)
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 let mut sum = 0.0;
@@ -2053,6 +2107,29 @@ impl Goo {
 }
 
 /// Whether `p` is inside `polygon` (even-odd).
+/// A slice chessboard rounds write from many threads at once, each cell by one.
+struct SharedSlice<T>(*mut T, usize);
+
+// SAFETY: only used where each element is written by one thread and read by none meanwhile
+// (see the pressure rounds).
+unsafe impl<T> Sync for SharedSlice<T> {}
+
+impl<T: Copy> SharedSlice<T> {
+    /// # Safety
+    /// `i` is in the slice, and no thread writes it now.
+    unsafe fn get(&self, i: usize) -> T {
+        debug_assert!(i < self.1);
+        unsafe { *self.0.add(i) }
+    }
+
+    /// # Safety
+    /// `i` is in the slice, and only this thread reads or writes it now.
+    unsafe fn set(&self, i: usize, v: T) {
+        debug_assert!(i < self.1);
+        unsafe { *self.0.add(i) = v }
+    }
+}
+
 fn inside(polygon: &[(f32, f32)], p: (f32, f32)) -> bool {
     let mut inside = false;
     let mut j = polygon.len().wrapping_sub(1);
