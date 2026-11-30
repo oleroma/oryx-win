@@ -573,6 +573,10 @@ float3 liquidLight(float4 c, float pa, float hgt, float2 dep, float cl) {
 static const float FLOW_FAST = 3.0;
 static const float FLOW_SHEAR = 20.0;
 static const float FLOW_TAP = 1.0;
+// The taps are FLOW_TAP of the dot's own cells apart (its 40 across 2·2.6 radii) whatever the
+// shape's grid is, so the flow's glow and clearness look alike on a finer or coarser grid.
+static const float CELL_REF = 0.13;
+float flowTap() { return FLOW_TAP * CELL_REF / cellR(); }
 static const int FLOW_TAPS = 6;
 float flowStirAt(float2 g) {
     float2 g0 = 0.5;
@@ -583,12 +587,12 @@ float flowStirAt(float2 g) {
     for (int i = 0; i < FLOW_TAPS; i++) {
         float an = 0.2618 + 6.2832 * float(i) / float(FLOW_TAPS);
         float2 d = float2(cos(an), sin(an));
-        float2 v = (evalMap(liqMap, clamp(g + d * FLOW_TAP, g0, g1)).rg * 255.0 - 128.0) / 127.0 * 6.0;
+        float2 v = (evalMap(liqMap, clamp(g + d * flowTap(), g0, g1)).rg * 255.0 - 128.0) / 127.0 * 6.0;
         spd += length(v);
         dx += v * d.x;
         dy += v * d.y;
     }
-    float r = FLOW_TAP * cellR();
+    float r = FLOW_TAP * CELL_REF;
     float sc = 2.0 / (float(FLOW_TAPS) * r);
     dx *= sc;
     dy *= sc;

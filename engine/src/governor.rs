@@ -28,6 +28,8 @@ pub const FLOOR_FPS: i32 = 24;
 pub const RATES: [i32; 11] = [240, 165, 144, 120, 90, 72, 60, 45, 40, 30, 24];
 /// The liquid grid's sizes (cells across), as swipely offers them.
 pub const CELLS: [i32; 6] = [24, 32, 40, 56, 64, 80];
+/// The liquid grid the ladder keeps until the liquid's rate, sparkles and rim lobes are down.
+pub const LIQUID_CELLS_KEPT: i32 = 40;
 /// The share of the frame period the work may take.
 pub const HEADROOM: f32 = 0.85;
 /// Frames over budget in a row that step down.
@@ -166,9 +168,14 @@ pub fn ladder(mode: Mode, screen_hz: i32, base: Base) -> Vec<Plan> {
         p.fps = r;
         out.push(p);
     }
-    // 2. Fidelity at the kept rate, liquid grid first.
+    // 2. Fidelity at the kept rate: the liquid grid down to LIQUID_CELLS_KEPT (a coarser grid loses
+    // the small eddies), then the liquid's rate, sparkles and rim lobes, then the grid below it.
     let cells = p.liquid_cells;
-    for &c in CELLS.iter().rev().filter(|&&c| c < cells) {
+    for &c in CELLS
+        .iter()
+        .rev()
+        .filter(|&&c| c < cells && c >= LIQUID_CELLS_KEPT)
+    {
         p.liquid_cells = c;
         out.push(p);
     }
@@ -186,6 +193,11 @@ pub fn ladder(mode: Mode, screen_hz: i32, base: Base) -> Vec<Plan> {
     }
     while p.rim_lobes > MIN_RIM_LOBES {
         p.rim_lobes -= 1;
+        out.push(p);
+    }
+    let cells = p.liquid_cells;
+    for &c in CELLS.iter().rev().filter(|&&c| c < cells) {
+        p.liquid_cells = c;
         out.push(p);
     }
     // 3. The frame rate below the kept one, to the floor.

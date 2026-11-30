@@ -178,6 +178,8 @@ const HGT_CLEAR: f32 = 0.35;
 const FLOW_FAST: f32 = 3.0;
 const FLOW_SHEAR: f32 = 20.0;
 const FLOW_TAP: f32 = 1.0;
+/// The taps are `FLOW_TAP` of the dot's own cells apart (radii) whatever the shape's grid is.
+const CELL_REF: f32 = 0.13;
 const FLOW_TAPS: i32 = 6;
 const FLOW_CLEAR_MIN: f32 = 0.04;
 const FLOW_CLEAR_FULL: f32 = 0.8;
@@ -804,13 +806,13 @@ impl Shader<'_> {
         for i in 0..FLOW_TAPS {
             let an = 0.2618 + 6.2832 * i as f32 / FLOW_TAPS as f32;
             let d = V2(an.cos(), an.sin());
-            let m = self.liq_map.eval(self.clamp_grid(g + d * FLOW_TAP));
+            let m = self.liq_map.eval(self.clamp_grid(g + d * (FLOW_TAP * CELL_REF / self.cell_r())));
             let v = (V2(m.0, m.1) * 255.0 - 128.0) / 127.0 * 6.0;
             spd += v.length();
             dx = dx + v * d.0;
             dy = dy + v * d.1;
         }
-        let r = FLOW_TAP * self.cell_r();
+        let r = FLOW_TAP * CELL_REF;
         let sc = 2.0 / (FLOW_TAPS as f32 * r);
         dx = dx * sc;
         dy = dy * sc;
