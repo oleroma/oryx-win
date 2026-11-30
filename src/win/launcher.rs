@@ -459,6 +459,9 @@ pub struct Launcher {
     /// The shared engine's frame-time governor, what it follows (Windows' power mode, the
     /// screen's rate), how long the last render took, ms, and the clock its frames are timed on.
     frame_gov: oryx_win::frame_gov::FrameGov,
+    /// The liquid grid picked for this PC, and the settings it was picked for (Liquid detail and
+    /// rate, power mode, screen Hz).
+    goo_cells: Option<((i32, i32, oryx_win::frame_gov::Power, i32), i32)>,
     power_watch: super::power::Watch,
     render_ms: f32,
     gov_clock: std::time::Instant,
@@ -696,6 +699,7 @@ impl Launcher {
                 60,
                 engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
             ),
+            goo_cells: None,
             power_watch: Default::default(),
             render_ms: 0.0,
             gov_clock: std::time::Instant::now(),
@@ -1682,13 +1686,33 @@ impl Launcher {
     /// The Animation settings `physics` as the frame-time governor lets them run now: its frame
     /// rate, liquid cells, liquid rate, sparkles and rim lobes (see `oryx_win::frame_gov`).
     fn governed(&mut self, mut physics: oryx_win::goo::Physics) -> oryx_win::goo::Physics {
+        let (power, screen_hz) = self.power_watch.now(self.hwnd());
+        // The grid this PC runs at, picked from the liquid's measured steps (once they are): the
+        // finest level at or under Liquid detail that fits the frame. The governor only ever
+        // brakes it one level lower.
+        // Picked again only when those settings change, not as the frame grows or shrinks.
+        let detail = physics.detail.round() as i32;
+        let rate = physics.rate.round() as i32;
+        let key = (detail, rate, power, screen_hz);
+        let cells = match self.goo_cells {
+            Some((k, cells)) if k == key => cells,
+            _ if self.goo.step_ms(engine::governor::CELLS[0]).is_some() => {
+                let goo = &self.goo;
+                let cells = engine::governor::pick_cells(power.mode(), screen_hz, detail, rate, |c| {
+                    goo.step_ms(c).unwrap_or(f32::MAX)
+                });
+                log::info!("Goo grid: {cells} cells (Liquid detail {detail}, {power:?}, {screen_hz} Hz)");
+                self.goo_cells = Some((key, cells));
+                cells
+            }
+            _ => detail,
+        };
         let base = engine::governor::Base {
-            liquid_cells: physics.detail.round() as i32,
+            liquid_cells: cells,
             liquid_hz: physics.rate.round() as i32,
             sparkles: 1.0,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        let (power, screen_hz) = self.power_watch.now(self.hwnd());
         self.frame_gov.set(power, screen_hz, base);
         let plan = self.frame_gov.plan();
         physics.fps = plan.fps as f32;

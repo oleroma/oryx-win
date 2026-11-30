@@ -182,6 +182,68 @@ impl EngineGoo {
         }
     }
 
+    /// The shape's area, DIPs².
+    pub fn area(&self) -> f32 {
+        polygon_area(&self.shape)
+    }
+
+    /// What a step (with its picture) takes at each of the grid's levels on this shape, ms: a few
+    /// steps of a fresh, stirred liquid at each, timed here. For `engine::governor::pick_cells`,
+    /// which picks the grid once at launch. Empty before the first fit.
+    pub fn step_costs(&self) -> Vec<(i32, f32)> {
+        self.costing().map(|c| c.measure()).unwrap_or_default()
+    }
+
+    /// What [`EngineGoo::step_costs`] needs, to measure on another thread. None before the first fit.
+    pub fn costing(&self) -> Option<Costing> {
+        let at = self.at?;
+        (self.shape.len() >= 3).then(|| Costing {
+            shape: self.shape.clone(),
+            at,
+            half: self.half,
+            size: self.size,
+            physics: self.physics,
+            gel: self.gel,
+        })
+    }
+}
+
+/// A shape and settings to time the liquid's steps on ([`EngineGoo::costing`]).
+pub struct Costing {
+    shape: Vec<(f32, f32)>,
+    at: (f32, f32),
+    half: f32,
+    size: (f32, f32),
+    physics: Physics,
+    gel: Gel,
+}
+
+impl Costing {
+    /// See [`EngineGoo::step_costs`].
+    pub fn measure(&self) -> Vec<(i32, f32)> {
+        const WARM: usize = 3;
+        const TIMED: usize = 6;
+        let mut out = Vec::new();
+        let step = 1.0 / self.physics.rate.clamp(15.0, 480.0);
+        for &cells in engine::governor::CELLS.iter() {
+            let mut g = EngineGoo { gel: self.gel, ..EngineGoo::default() };
+            g.set_physics(Physics { detail: cells as f32, ..self.physics });
+            g.fit(&self.shape, self.at, self.half);
+            g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
+            for _ in 0..WARM {
+                g.advance(step);
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..TIMED {
+                g.advance(step);
+            }
+            out.push((cells, t.elapsed().as_secs_f32() * 1000.0 / TIMED as f32));
+        }
+        out
+    }
+}
+
+impl EngineGoo {
     /// The liquid's physics as swipely's settings have them.
     fn liquid(&self) -> LiquidPhysics {
         let p = &self.physics;
@@ -695,6 +757,17 @@ mod tests {
         g.advance(1.0 / 60.0);
         assert_eq!((g.input.shift_x, g.input.shift_y), (0.0, 0.0));
         assert!(g.field().quick > 0.0);
+    }
+
+    #[test]
+    fn it_times_its_steps_at_each_grid_level() {
+        assert!(EngineGoo::default().step_costs().is_empty());
+        let costs = goo().step_costs();
+        let levels: Vec<i32> = costs.iter().map(|c| c.0).collect();
+        assert_eq!(levels, engine::governor::CELLS);
+        assert!(costs.iter().all(|c| c.1 > 0.0 && c.1.is_finite()), "{costs:?}");
+        // The finest grid costs more than the coarsest.
+        assert!(costs[3].1 > costs[0].1, "{costs:?}");
     }
 
     #[test]

@@ -1528,7 +1528,11 @@ impl FluidCore {
                 || grid != self.ink_grid
                 || self.ink_wait >= Self::INK_EVERY * dt - 1e-6
             {
-                let wait = if self.domain.is_none() { dt } else { self.ink_wait };
+                let wait = if self.domain.is_none() {
+                    dt
+                } else {
+                    self.ink_wait
+                };
                 self.ink_wait = 0.0;
                 self.ink_grid = grid;
                 self.paint(wait, &f, i.base_color, i.ink_color, fresh, o);

@@ -1,14 +1,16 @@
-//! The frame-time governor: keeps the frame rate up by scaling the engine's fidelity to what the
-//! device manages right now (engine/spec/governor). New in the engine, not a port: swipely's
-//! `AnimQuality` gives the fixed settings it starts from (the base), and the governor only ever
-//! lowers them, one rung of a ladder at a time.
+//! The frame-time governor: keeps the frame rate up on what the device manages right now
+//! (engine/spec/governor). New in the engine, not a port: swipely's `AnimQuality` gives the fixed
+//! settings it starts from (the base). It changes the frame rate only, so the liquid looks and moves
+//! the same at any frame rate; the one exception is an emergency brake, below.
 //!
 //! - A mode sets the frame rate to aim for: battery 30 fps, normal 60 up to the screen's rate,
 //!   performance 120 (or the screen's, when lower). Custom aims at its own frame cap.
-//! - The ladder runs from the base (rung 0) down: first the frame rate above what the mode keeps
-//!   (normal drops 120 → 90 → 60 before anything looks worse), then fidelity at the kept rate,
-//!   liquid grid first (cells, then the liquid's rate, sparkles, rim lobes), and last the frame rate
-//!   below the kept one, never under [FLOOR_FPS].
+//! - The ladder runs from the base (rung 0) down: the frame rate, through what the mode keeps
+//!   (normal drops 120 → 90 → 60 first), down to [FLOOR_FPS]; and last the brake, the liquid grid
+//!   one level coarser at the floor, when even 24 fps can't be held.
+//! - The brake sticks: once it's on, the liquid stays one level coarser for as long as the governor
+//!   lives (the frame rate still comes back up), so the look changes at most once a session. The
+//!   grid a device runs at is picked before, at launch ([pick_cells]), not by the governor.
 //! - Every frame the app hands in how long its work took and the time since the last frame. A frame
 //!   is over budget when its work takes more than [HEADROOM] of the frame period, or the frame came
 //!   late (a missed vsync, so the GPU or the system was the slow part).
@@ -29,8 +31,8 @@ pub const RATES: [i32; 11] = [240, 165, 144, 120, 90, 72, 60, 45, 40, 30, 24];
 /// The liquid grid's levels (cells across), each twice the area of the next: the levels a liquid
 /// shape runs at (`fluid.rs`). A base between levels steps down to the next one.
 pub const CELLS: [i32; 4] = [28, 40, 56, 80];
-/// The liquid grid the ladder keeps until the liquid's rate, sparkles and rim lobes are down.
-pub const LIQUID_CELLS_KEPT: i32 = 40;
+/// The share of the kept frame period the liquid may take at launch ([pick_cells]).
+pub const LIQUID_SHARE: f32 = 0.35;
 /// The share of the frame period the work may take.
 pub const HEADROOM: f32 = 0.85;
 /// Frames over budget in a row that step down.
@@ -62,10 +64,47 @@ pub const LATE: f32 = 1.6;
 /// The fast and slow averages' weights for the newest frame.
 pub const FAST_W: f32 = 0.25;
 pub const SLOW_W: f32 = 1.0 / 32.0;
-/// The lowest liquid rate, sparkle share and rim lobes the ladder goes to.
+/// The lowest liquid rate, sparkle share and rim lobes 0.3.0's ladder went to. The ladder no longer
+/// changes them.
+#[deprecated(
+    note = "the governor changes only the frame rate now (and the grid, once, as a brake)"
+)]
 pub const MIN_LIQUID_HZ: i32 = 30;
+#[deprecated(
+    note = "the governor changes only the frame rate now (and the grid, once, as a brake)"
+)]
 pub const MIN_SPARKLES: f32 = 0.5;
+#[deprecated(
+    note = "the governor changes only the frame rate now (and the grid, once, as a brake)"
+)]
 pub const MIN_RIM_LOBES: i32 = 2;
+
+/// The level below `cells` in [CELLS], if any.
+pub fn coarser(cells: i32) -> Option<i32> {
+    CELLS.iter().rev().copied().find(|&c| c < cells)
+}
+
+/// The grid to run at, picked once at launch: the finest level at or under `base_cells` whose
+/// liquid work a frame fits [LIQUID_SHARE] of the frame period `mode` keeps. `step_ms(cells)` is what
+/// one liquid step takes at that grid (the app times a few, on its own liquid); `liquid_hz` is the
+/// liquid's steps a second. Tried from the finest down; the coarsest level if none fits.
+pub fn pick_cells(
+    mode: Mode,
+    screen_hz: i32,
+    base_cells: i32,
+    liquid_hz: i32,
+    mut step_ms: impl FnMut(i32) -> f32,
+) -> i32 {
+    let (_, keep) = mode.targets(screen_hz);
+    let budget = 1000.0 / keep as f32 * LIQUID_SHARE;
+    let steps = liquid_hz.max(1) as f32 / keep as f32;
+    for &c in CELLS.iter().rev().filter(|&&c| c <= base_cells) {
+        if step_ms(c) * steps <= budget {
+            return c;
+        }
+    }
+    CELLS[0]
+}
 
 /// What the user picked. Battery 30 fps, normal 60 to the screen's rate, performance 120, custom
 /// its own frame cap (fps).
@@ -111,11 +150,11 @@ pub struct Plan {
     pub fps: i32,
     /// The liquid grid's cells across.
     pub liquid_cells: i32,
-    /// The liquid's steps a second (at or above `fps`: one every frame).
+    /// The liquid's steps a second (at or above `fps`: one every frame). Always the base's.
     pub liquid_hz: i32,
-    /// The share of sparkles the liquid carries, 0..1.
+    /// The share of sparkles the liquid carries, 0..1. Always the base's.
     pub sparkles: f32,
-    /// The most lobes the rim rings in.
+    /// The most lobes the rim rings in. Always the base's.
     pub rim_lobes: i32,
 }
 
@@ -152,58 +191,29 @@ impl Base {
 }
 
 /// The rungs for `mode` on a screen of `screen_hz` from `base`, best first. Each differs from the
-/// one before in one thing.
+/// one before in one thing: the frame rate, or once, the brake (the grid one level coarser).
 pub fn ladder(mode: Mode, screen_hz: i32, base: Base) -> Vec<Plan> {
-    let (top, keep) = mode.targets(screen_hz);
+    ladder_of(mode, screen_hz, base, true)
+}
+
+fn ladder_of(mode: Mode, screen_hz: i32, base: Base, brake: bool) -> Vec<Plan> {
+    let (top, _) = mode.targets(screen_hz);
     let mut p = Plan {
         fps: top,
         liquid_cells: base.liquid_cells,
-        // A liquid rate at or above the frame rate steps every frame: keep it as the frame rate.
         liquid_hz: base.liquid_hz,
         sparkles: base.sparkles,
         rim_lobes: base.rim_lobes,
     };
     let mut out = vec![p];
-    // 1. The frame rate down to the kept one.
-    for &r in RATES.iter().filter(|&&r| r < top && r >= keep) {
+    // 1. The frame rate down to the floor, through the kept one.
+    for &r in RATES.iter().filter(|&&r| r < top && r >= FLOOR_FPS) {
         p.fps = r;
         out.push(p);
     }
-    // 2. Fidelity at the kept rate: the liquid grid down to LIQUID_CELLS_KEPT (a coarser grid loses
-    // the small eddies), then the liquid's rate, sparkles and rim lobes, then the grid below it.
-    let cells = p.liquid_cells;
-    for &c in CELLS
-        .iter()
-        .rev()
-        .filter(|&&c| c < cells && c >= LIQUID_CELLS_KEPT)
-    {
+    // 2. The brake, last: the grid one level coarser, at the floor.
+    if let (true, Some(c)) = (brake, coarser(p.liquid_cells)) {
         p.liquid_cells = c;
-        out.push(p);
-    }
-    let mut hz = p.liquid_hz.min(p.fps);
-    while hz > MIN_LIQUID_HZ {
-        hz = (hz * 3 / 4).max(MIN_LIQUID_HZ);
-        p.liquid_hz = hz;
-        out.push(p);
-    }
-    let mut s = p.sparkles;
-    while s > MIN_SPARKLES + 1e-4 {
-        s = (s - 0.25).max(MIN_SPARKLES);
-        p.sparkles = s;
-        out.push(p);
-    }
-    while p.rim_lobes > MIN_RIM_LOBES {
-        p.rim_lobes -= 1;
-        out.push(p);
-    }
-    let cells = p.liquid_cells;
-    for &c in CELLS.iter().rev().filter(|&&c| c < cells) {
-        p.liquid_cells = c;
-        out.push(p);
-    }
-    // 3. The frame rate below the kept one, to the floor.
-    for &r in RATES.iter().filter(|&&r| r < keep && r >= FLOOR_FPS) {
-        p.fps = r;
         out.push(p);
     }
     out
@@ -237,6 +247,11 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub struct Governor {
     rungs: Vec<Plan>,
+    mode: Mode,
+    screen_hz: i32,
+    base: Base,
+    /// The brake is on: the grid is one level coarser for good.
+    pub braked: bool,
     rung: usize,
     /// Stays at rung 0 (bit-exact runs, or the debug switch).
     pub fixed: bool,
@@ -262,6 +277,10 @@ impl Governor {
     pub fn new(mode: Mode, screen_hz: i32, base: Base) -> Governor {
         let rungs = ladder(mode, screen_hz, base);
         Governor {
+            mode,
+            screen_hz,
+            base,
+            braked: false,
             ratio: guesses(&rungs),
             learn: None,
             rungs,
@@ -285,7 +304,10 @@ impl Governor {
     /// same frame rate or lower, so a settings change doesn't throw away what it learned.
     pub fn set(&mut self, mode: Mode, screen_hz: i32, base: Base) {
         let old = self.plan();
-        let rungs = ladder(mode, screen_hz, base);
+        self.mode = mode;
+        self.screen_hz = screen_hz;
+        self.base = base;
+        let rungs = self.made();
         let at = if self.rung == 0 {
             0
         } else {
@@ -300,6 +322,26 @@ impl Governor {
         self.rung = at;
         self.over_run = 0;
         self.calm_ms = 0.0;
+    }
+
+    /// The ladder for the settings as they stand: once braked, from the grid one level coarser,
+    /// with no brake left.
+    fn made(&self) -> Vec<Plan> {
+        let mut base = self.base;
+        if self.braked {
+            base.liquid_cells = coarser(base.liquid_cells).unwrap_or(base.liquid_cells);
+        }
+        ladder_of(self.mode, self.screen_hz, base, !self.braked)
+    }
+
+    /// The brake went on: the ladder is made again without it, at the same frame rate.
+    fn brake(&mut self) {
+        let fps = self.rungs[self.rung].fps;
+        self.braked = true;
+        self.rungs = self.made();
+        self.ratio = guesses(&self.rungs);
+        self.rung = self.rungs.iter().position(|p| p.fps <= fps).unwrap_or(0);
+        self.learn = None;
     }
 
     /// The plan for the next frame.
@@ -407,6 +449,9 @@ impl Governor {
             let n = if self.fast > budget * FAR_OVER { 2 } else { 1 };
             let from = self.rung;
             self.rung = (self.rung + n).min(self.rungs.len() - 1);
+            let braked_now = !self.braked
+                && (from + 1..=self.rung)
+                    .any(|r| self.rungs[r].liquid_cells < self.rungs[r - 1].liquid_cells);
             if self.since_up_ms < BOUNCE_MS {
                 self.hold_ms = (self.hold_ms * 2.0).min(UP_HOLD_MAX_MS);
             }
@@ -418,6 +463,9 @@ impl Governor {
             self.settle = SETTLE_FRAMES;
             self.since_down_ms = 0.0;
             self.downs += 1;
+            if braked_now {
+                self.brake();
+            }
             return Step::Down;
         }
 
