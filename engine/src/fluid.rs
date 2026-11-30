@@ -251,6 +251,11 @@ pub struct FluidInput {
     /// middle; the dot's middle in swipely).
     pub pour_x: f32,
     pub pour_y: f32,
+    /// When the shape changes: where the new shape's middle is in the old one's (radii). A shape
+    /// that grows or shrinks on one side keeps its liquid where it was, and its walls that moved
+    /// push the liquid by them in or draw it out after them.
+    pub shift_x: f32,
+    pub shift_y: f32,
     /// The most cells a [`Domain`]'s grid has: up to this many its cells are as fine as `cells`
     /// makes the dot's, a bigger shape gets coarser ones (oryx-win's Most cells).
     pub most_cells: i32,
@@ -294,6 +299,8 @@ impl Default for FluidInput {
             domain: None,
             pour_x: 0.0,
             pour_y: 0.0,
+            shift_x: 0.0,
+            shift_y: 0.0,
             most_cells: 40_000,
         }
     }
@@ -573,6 +580,9 @@ impl FluidCore {
     pub const MAX_W: usize = Self::MAX_N + 2;
     pub const PARTS: usize = 8;
     pub const WALL: f32 = 1.0;
+    /// How hard a shape's wall moving in (or out) pushes the liquid by it: radii a second for
+    /// each radius it moved (oryx-win's own liquid's `WALL_PUSH`).
+    pub const WALL_PUSH: f32 = 12.0;
     pub const MIN_R: f32 = 2.6;
     const MAX_R: f32 = 7.0;
     const MAX_DT: f32 = 0.07;
@@ -841,8 +851,9 @@ impl FluidCore {
     /// Fits the grid to `d`: cells as big as the dot's at rest (fewer when that would be more than
     /// the grid holds), reaching a little past the shape. The fields are carried over unless the
     /// grid was just made afresh.
-    fn fit(&mut self, d: &std::sync::Arc<Domain>, most_cells: i32) {
+    fn fit(&mut self, d: &std::sync::Arc<Domain>, most_cells: i32, shift: (f32, f32)) {
         let old = (self.rx, self.ry, self.h, self.w, self.wy);
+        let was = self.domain.as_ref().map(|o| (o.half_x, o.half_y));
         let carry = !self.resized && self.domain.is_some();
         self.domain = Some(d.clone());
         self.most = most_cells;
@@ -875,7 +886,47 @@ impl FluidCore {
         self.near_known = false;
         self.grow((nx + 2) * (ny + 2));
         if carry {
-            self.rescale(old, true);
+            self.rescale_at(old, true, shift);
+            for k in 0..self.gn {
+                if self.gx[k] <= 100.0 {
+                    self.gx[k] -= shift.0;
+                    self.gy[k] -= shift.1;
+                }
+            }
+            if let Some(was) = was {
+                self.walls_moved(was, (d.half_x, d.half_y), shift);
+            }
+        }
+    }
+
+    /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
+    /// moved by `shift`: each wall that moved in pushes the liquid by it as it goes, one that moved
+    /// out draws it after it (the cells within a radius of it, fading inward), as oryx-win's own
+    /// liquid did.
+    fn walls_moved(&mut self, was: (f32, f32), now: (f32, f32), shift: (f32, f32)) {
+        let moved_in = [
+            (shift.0 - now.0) + was.0,
+            was.0 - (shift.0 + now.0),
+            (shift.1 - now.1) + was.1,
+            was.1 - (shift.1 + now.1),
+        ];
+        if moved_in.iter().all(|m| m.abs() < 1e-4) {
+            return;
+        }
+        let (w, wy) = (self.w, self.wy);
+        for j in 1..wy - 1 {
+            for i in 1..w - 1 {
+                let k = j * w + i;
+                let (x, y) = (self.at(i), self.at_y(j));
+                if self.domain.as_ref().is_some_and(|d| d.at(x, y) > 0.0) {
+                    continue;
+                }
+                let fade = |d: f32| jm::exp(-jm::max(d, 0.0) / Self::WALL);
+                self.u[k] += Self::WALL_PUSH
+                    * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
+                self.v[k] += Self::WALL_PUSH
+                    * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
+            }
         }
     }
 
@@ -1256,7 +1307,7 @@ impl FluidCore {
                 .is_some_and(|had| std::sync::Arc::ptr_eq(had, d))
                 || self.most != i.most_cells
             {
-                self.fit(d, i.most_cells);
+                self.fit(d, i.most_cells, (i.shift_x, i.shift_y));
             }
             let len = self.w * self.wy;
             for map in [&mut o.height, &mut o.liquid, &mut o.ink] {
@@ -1546,17 +1597,44 @@ impl FluidCore {
             let jig = Self::JIGGLE / Self::SLOSH_DRIFT / jm::sqrt(jm::max(dt / Self::FLOW_S, 1.0));
             self.u0.fill(0.0);
             self.v0.fill(0.0);
-            let (sx, sy) = match &self.domain {
-                Some(dm) => (jm::max(dm.half_x, 1.0), jm::max(dm.half_y, 1.0)),
-                None => (1.0, 1.0),
-            };
-            self.splat(
-                jm::cos(a) * d * sx,
-                jm::sin(a) * d * sy,
-                0.4 * Self::WALL,
-                -i.drift_y * jig,
-                i.drift_x * jig,
-            );
+            match self.domain.clone() {
+                // A shape wider than the dot: the dot's drift in each dot-sized tile of it, so
+                // the whole of it wanders as the dot's liquid does, never still.
+                Some(dm) => {
+                    let tile = 2.0 * Self::WALL;
+                    let nx = (jm::ceil(2.0 * dm.half_x / tile) as i32).clamp(1, 64);
+                    let ny = (jm::ceil(2.0 * dm.half_y / tile) as i32).clamp(1, 64);
+                    let (tx, ty) = (2.0 * dm.half_x / nx as f32, 2.0 * dm.half_y / ny as f32);
+                    for n in 0..nx * ny {
+                        let cx = -dm.half_x + ((n % nx) as f32 + 0.5) * tx;
+                        let cy = -dm.half_y + ((n / nx) as f32 + 0.5) * ty;
+                        // Each tile wanders its own way (golden-angle apart).
+                        let b = a + n as f32 * 2.3999631;
+                        let (x, y) = (
+                            cx + jm::cos(b) * d * 0.5 * tx,
+                            cy + jm::sin(b) * d * 0.5 * ty,
+                        );
+                        if dm.at(x, y) > 0.0 {
+                            continue;
+                        }
+                        let turn = if n % 2 == 0 { 1.0 } else { -1.0 };
+                        self.splat(
+                            x,
+                            y,
+                            0.4 * Self::WALL,
+                            -i.drift_y * jig * turn,
+                            i.drift_x * jig * turn,
+                        );
+                    }
+                }
+                None => self.splat(
+                    jm::cos(a) * d,
+                    jm::sin(a) * d,
+                    0.4 * Self::WALL,
+                    -i.drift_y * jig,
+                    i.drift_x * jig,
+                ),
+            }
             for k in 0..ww {
                 self.u[k] += self.u0[k] * dt;
                 self.v[k] += self.v0[k] * dt;
@@ -2671,14 +2749,19 @@ impl FluidCore {
     /// The fields carried onto the grid as it is now from one that reached `old.0` and `old.1`
     /// radii, `old.2` a cell, `old.3` by `old.4` rows and columns with their walls.
     fn rescale(&mut self, old: (f32, f32, f32, usize, usize), ink: bool) {
+        self.rescale_at(old, ink, (0.0, 0.0));
+    }
+
+    /// [`rescale`](Self::rescale), this grid's middle at `shift` (radii) in the old one's.
+    fn rescale_at(&mut self, old: (f32, f32, f32, usize, usize), ink: bool, shift: (f32, f32)) {
         let (old_rx, old_ry, old_h, old_w, old_wy) = old;
         let (w, wy) = (self.w, self.wy);
         let mut tmp = std::mem::take(&mut self.tmp);
         let mut one = |core: &Self, f: &mut Vec<f32>| {
             for j in 0..wy {
                 for i in 0..w {
-                    let x = core.at(i);
-                    let y = core.at_y(j);
+                    let x = core.at(i) + shift.0;
+                    let y = core.at_y(j) + shift.1;
                     tmp[j * w + i] = sample(
                         f,
                         old_w,

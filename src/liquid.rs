@@ -17,7 +17,7 @@ const BODY_ALPHA: f32 = 0.46;
 const KICK: f32 = 600.0;
 const LAND: f32 = 0.6;
 /// A typed character pushes the liquid at the caret this fast, radii a second.
-const TYPE_PUSH: f32 = 3.0;
+const TYPE_PUSH: f32 = 24.0;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
 const STIR_DRIFT: f32 = 2.0;
 /// The liquid feels the box's motion where it's shown, critically damped at this rate (radians a
@@ -113,6 +113,14 @@ impl EngineGoo {
         // A resize that moves the box's corner moves the liquid with it, so it isn't felt; nor
         // is a jump to another screen.
         let resized = shape != self.shape || half != self.half;
+        if let (Some(was), true) = (self.at, resized && self.domain.is_some()) {
+            // Where the new box's middle is in the old one's, in radii: the liquid stays where it
+            // is on screen, and the walls that moved push it or draw it after them (the engine).
+            let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+            let r = self.radius();
+            self.input.shift_x += (at.0 + size.0 / 2.0 - was.0 - self.size.0 / 2.0) / r;
+            self.input.shift_y += (at.1 + size.1 / 2.0 - was.1 - self.size.1 / 2.0) / r;
+        }
         if let Some(was) = self.at {
             let d = (at.0 - was.0, at.1 - was.1);
             if !resized && d.0.hypot(d.1) < JUMP {
@@ -311,6 +319,9 @@ impl EngineGoo {
             ..engine::fluid::FluidLook::default()
         };
         self.core.step(&self.input, &mut self.out);
+        // The engine took the new shape, and where it moved, with this step.
+        self.input.shift_x = 0.0;
+        self.input.shift_y = 0.0;
         self.input.fresh = false;
         self.input.forget = false;
         let o = &self.out;
@@ -669,6 +680,35 @@ mod tests {
         // Greener at the new tab than at the far end.
         assert!(at(80.0).colour[1] > at(500.0).colour[1] + 0.1, "{:?} {:?}", at(80.0), at(500.0));
         assert!(f.push.0.is_finite() && f.push.1.is_finite());
+    }
+
+    #[test]
+    fn a_frame_grown_to_the_right_keeps_its_liquid_on_screen() {
+        let mut g = goo();
+        g.advance(0.2);
+        // The left edge stays, the right goes out 100 DIPs: the box's middle moves 50 right.
+        g.fit(&frame(660.0, 40.0), (100.0, 100.0), 20.0);
+        let r = g.radius();
+        assert!((g.input.shift_x - 50.0 / r).abs() < 1e-4 && g.input.shift_y.abs() < 1e-4);
+        // It isn't felt as the window moving.
+        assert_eq!(g.moved, (0.0, 0.0));
+        g.advance(1.0 / 60.0);
+        assert_eq!((g.input.shift_x, g.input.shift_y), (0.0, 0.0));
+        assert!(g.field().quick > 0.0);
+    }
+
+    #[test]
+    fn idle_it_keeps_moving() {
+        let mut g = goo();
+        for _ in 0..600 {
+            g.advance(1.0 / 60.0);
+        }
+        let mut least = f32::MAX;
+        for _ in 0..600 {
+            g.advance(1.0 / 60.0);
+            least = least.min(g.field().quick);
+        }
+        assert!(least > 1.0, "{least}");
     }
 
     #[test]
