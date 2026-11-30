@@ -3845,7 +3845,11 @@ impl Render for Launcher {
                 (l.min(x), t.min(y), r.max(x), b.max(y))
             });
             if r > l && b > t {
-                self.goo.fit(r - l, b - t);
+                let shape: Vec<(f32, f32)> = well.iter().map(|&(x, y)| (x - l, y - t)).collect();
+                self.goo.fit(&shape);
+                // Moving the frame, by dragging the panel or the window, sloshes the liquid.
+                let origin = window.bounds().origin;
+                self.goo.carry((f32::from(origin.x) + shift.0 + l, f32::from(origin.y) + shift.1 + t));
                 if let Some(forward) = self.goo_switch.take() {
                     let pill = self.deck_look.cell_height() - PILL_GAP;
                     let at = self.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {

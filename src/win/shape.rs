@@ -660,18 +660,15 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field
         let Some((snapped, origin)) = Snapped::around(window, bounds, (left, top, right, bottom)) else { return };
         let placed = snapped.place_from(origin, &polygon);
         let scale = snapped.x_scale;
-        let look = raster::GooLook {
-            flake_size: raster::GooLook::default().flake_size * scale,
-            dome: raster::GooLook::default().dome * scale,
-            ..Default::default()
-        };
         let (l, t, r, b) = extent(&placed);
+        // Its dome rises over half the frame's height, as a dot's over its radius.
+        let look = raster::GooLook { half: (b - t) / 2.0, ..Default::default() };
         let cell = ((r - l) / liquid.width as f32, (b - t) / liquid.height as f32);
         let numbers = [liquid.step as f32, liquid.width as f32, liquid.height as f32, scale];
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
-            let made = fields(&snapped, &placed, look.dome + 2.0, 0);
+            let made = fields(&snapped, &placed, look.half + 2.0, 0);
             raster::goo(&made.0, snapped.width, snapped.height, &liquid, (l, t), cell, look)
         });
         paint_image(window, snapped.bounds, image);

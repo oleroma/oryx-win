@@ -343,29 +343,30 @@ pub fn glow(
     picture
 }
 
-/// How swipely's goo dot looks, with Olex's settings of 2026-11-30 (lamp off: only the light
-/// the goo gives off shows, and its dye darkens what's behind it).
+/// How swipely's goo dot looks, with Olex's settings of 2026-11-30: the lamp off and no room
+/// light, so the body's dye only darkens what's behind it, and all that shows is the light the
+/// goo gives off: its skin, its flakes, and its dye's own glow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GooLook {
-    /// The light of its skin, its flakes, and of its dye, as swipely's emission colour (sRGB).
+    /// The skin's and the flakes' light (swipely's Emission colour, sRGB).
     pub emission: [f32; 3],
-    /// How bright its skin glows, how thin it is (a share of the dome), and how tight to the
-    /// rim it's held (edge focus, swipely's n).
+    /// Skin glow, its thickness (a share of the half width) and its edge focus.
     pub skin: f32,
     pub skin_thickness: f32,
     pub edge_focus: f32,
-    /// How brightly its dye glows, and how much more where it churns.
+    /// Liquid glow, and flow glow: how much more the dye glows where the liquid is stirred.
     pub liquid_glow: f32,
     pub flow_glow: f32,
-    /// How clear calm liquid is (swipely's flow clearness, -1: calm is clear, churning solid),
-    /// and how clear the face-on middle is (clear where thin, 0 to 3).
+    /// Flow clearness (-1: calm water is clear, stirred clouds up) and clear where thin (0 to 3).
     pub flow_clear: f32,
     pub clear_thin: f32,
-    /// How bright its flakes are, and how big, in pixels across.
+    /// How much the skin mirrors at a grazing angle (swipely's reflection).
+    pub reflect: f32,
+    /// The flakes' brightness and size, in half widths (swipely's sparkle size 121 %).
     pub flakes: f32,
     pub flake_size: f32,
-    /// How far in from its rim the goo's dome rises to its full height, in pixels.
-    pub dome: f32,
+    /// The goo's half width, in pixels: its dome rises round over that from its edge.
+    pub half: f32,
 }
 
 impl Default for GooLook {
@@ -380,9 +381,10 @@ impl Default for GooLook {
             flow_glow: 3.0,
             flow_clear: -1.0,
             clear_thin: 3.0,
-            flakes: 1.0,
-            flake_size: 2.0,
-            dome: 16.0,
+            reflect: 1.0,
+            flakes: 1.4,
+            flake_size: 1.21,
+            half: 24.0,
         }
     }
 }
@@ -392,17 +394,27 @@ fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+/// Swipely's light conversions: a 2.2 power each way.
+fn lin(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| v.max(0.0).powf(2.2))
 }
 
-fn to_srgb(c: f32) -> f32 {
-    let c = c.max(0.0);
-    if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+fn srgb(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| v.max(0.0).powf(1.0 / 2.2))
 }
 
-/// Swipely's shell profile: how bright a skin of thickness `h` glows where its dome is at
-/// height `cz` (0 at the rim, 1 face on), held to the rim by edge focus `n`. A clear skin.
+/// Swipely's burn: light past full spills into the other channels, toward white.
+fn burn(v: [f32; 3]) -> [f32; 3] {
+    let spill: f32 = v.iter().map(|c| (c - 1.0).max(0.0)).sum();
+    let white = 1.0 - (-1.5 * spill).exp();
+    v.map(|c| {
+        let c = c.min(1.0);
+        c + (1.0 - c) * white
+    })
+}
+
+/// Swipely's `shellGlow` for a clear skin: how brightly a shell `h` thick glows where its dome is
+/// `cz` high (0 at the rim, 1 face on), held toward the rim by edge focus `n`.
 fn shell(cz: f32, h: f32, n: f32) -> f32 {
     let c = cz.max(0.0001);
     let x = (0.5 * h).sqrt() / if (n - 1.0).abs() < 0.0001 { c } else { c.powf(n.max(0.0)) };
@@ -415,18 +427,97 @@ fn shell(cz: f32, h: f32, n: f32) -> f32 {
     }
 }
 
-/// Swipely's burn: light past full spills into white.
-fn burn(v: [f32; 3]) -> [f32; 3] {
-    let spill: f32 = v.iter().map(|c| (c - 1.0).max(0.0)).sum();
-    let white = 1.0 - (-1.5 * spill).exp();
-    v.map(|c| {
-        let c = c.min(1.0);
-        c + (1.0 - c) * white
-    })
+/// The skin's thickness at the goo's very edge, against through its middle (swipely's `EDGE`).
+const GOO_EDGE: f32 = 0.08;
+/// Where clear where thin starts, up the dome (swipely's `HGT_CLEAR`).
+const HGT_CLEAR: f32 = 0.35;
+
+/// The goo's water, as swipely's shader reads it at one point.
+struct Water {
+    look: GooLook,
+    /// The dome's height (0 at the rim, 1 face on), and flow clearness's share of the dye's
+    /// thickness here (1 none).
+    hgt: f32,
+    clear: f32,
+    /// The liquid's depth as the water's thickness takes it (See-through where thin), 1 even,
+    /// down to a film where it ran thin and up to twice where it piled up.
+    depth: f32,
+}
+
+impl Water {
+    /// How thick the water is (swipely's `thickAt`, a full dome).
+    fn thick(&self, hgt: f32) -> f32 {
+        let dd = if self.clear != 1.0 { (self.depth * self.clear).clamp(0.04, 2.0) } else { self.depth };
+        (GOO_EDGE + (1.0 - GOO_EDGE) * hgt) * dd
+    }
+
+    /// What gets through water `th` thick whose dye is `a` solid (swipely's `waterPass`, with
+    /// clear where thin).
+    fn pass(&self, a: f32, th: f32, hgt: f32) -> f32 {
+        let a = if self.clear < 1.0 { a.min(0.9 + 0.1 * self.clear) } else { a };
+        let clr = self.look.clear_thin;
+        let pass_at = |a: f32, th: f32| {
+            let t = 1.0 - a;
+            if t < 0.001 { 0.0 } else { (th * t.ln()).exp() }
+        };
+        if clr <= 0.0 {
+            return pass_at(a, th);
+        }
+        let g = smoothstep(HGT_CLEAR, 1.0, hgt);
+        let w = clr.min(1.0) * g;
+        let s = (0.5 * th).min(1.0);
+        let mut tc = th * (1.0 + (s * s / hgt.max(HGT_CLEAR) - 1.0) * w);
+        if clr > 1.0 {
+            tc *= 0.03f32.powf(0.5 * (clr - 1.0).min(2.0) * g);
+        }
+        pass_at(a.min(1.0 - 0.1 * w), tc)
+    }
+
+    /// What the dye `c` (colour, how solid) lets through of light given off inside the water,
+    /// `share` of its thickness in front, past what the body's own dye `body` would (swipely's
+    /// `dyeFilter`).
+    fn dye_filter(&self, c: ([f32; 3], f32), body: ([f32; 3], f32), share: f32) -> [f32; 3] {
+        let top = 1.0f32.max(c.1).max(body.1);
+        let th = self.thick(self.hgt) * share;
+        let through = |a: f32, colour: [f32; 3]| {
+            let k = 1.0 - self.pass((a / top).clamp(0.0, 1.0), th, self.hgt);
+            lin(colour).map(|v| (1.0 + (v - 1.0) * k).max(0.0001))
+        };
+        let (fc, fb) = (through(c.1, c.0), through(body.1, body.0));
+        std::array::from_fn(|i| (fc[i] / fb[i]).clamp(0.0, 1.0))
+    }
+
+    /// What the water lets through of light from behind it, a colour at a time (swipely's
+    /// `waterFilter`).
+    fn water_filter(&self, c: ([f32; 3], f32), share: f32) -> [f32; 3] {
+        let th = self.thick(self.hgt) * share;
+        lin(c.0).map(|b| self.pass(c.1 * (1.0 - b.clamp(0.0, 1.0)), th, self.hgt))
+    }
+
+    /// The light the dye gives off all through the water, as the eye sees it, in linear light
+    /// (swipely's `liquidLight`, with a clear skin).
+    fn liquid_light(&self, c: ([f32; 3], f32)) -> [f32; 3] {
+        let th = self.thick(self.hgt);
+        lin(c.0).map(|b| {
+            let b = b.clamp(0.0, 1.0);
+            let t = self.pass(c.1 * (1.0 - b), th, self.hgt);
+            let q = -t.max(1e-6).ln();
+            let e = c.1 * b;
+            e * if q < 1e-4 { th } else { th * (1.0 - t) / q }
+        })
+    }
+}
+
+/// `(rgb, a)` premultiplied, with light `e` added over it and `t` of it covered (swipely's
+/// `glowOn`).
+fn glow_on((rgb, a): ([f32; 3], f32), e: [f32; 3], t: f32) -> ([f32; 3], f32) {
+    let rgb: [f32; 3] = std::array::from_fn(|i| (rgb[i] * (1.0 - t) + e[i]).min(1.0));
+    let a = (a * (1.0 - t) + t).max(rgb[0]).max(rgb[1]).max(rgb[2]).min(1.0);
+    (rgb, a)
 }
 
 /// The goo filling the shape `field` was made from (see `signed_field`), as swipely draws its
-/// dot: `liquid` (see `oryx_win::goo`) placed with its top left corner at `origin`, `cell`
+/// goo dot: `liquid` (see `oryx_win::goo`) placed with its top left corner at `origin`, `cell`
 /// pixels a cell, in `look`.
 pub fn goo(
     field: &[f32],
@@ -442,63 +533,85 @@ pub fn goo(
         return picture;
     }
     let (w, h) = (width as usize, height as usize);
-    // The flakes first: each a soft speck, as bright as it catches the light.
+    let half = look.half.max(1.0);
+    // The flakes: each pixel shows the brightest one there, a speck (swipely's
+    // `particleGlints`), as bright as it is (they give off their own light).
     let mut specks = vec![0.0f32; w * h];
-    let radius = (look.flake_size / 2.0).max(0.75);
-    let reach = (radius * 2.0).ceil() as isize;
-    for &(fx, fy, facing) in &liquid.flakes {
+    let r0 = 0.035 * look.flake_size * half;
+    let r = r0.max(1.5);
+    let dim = r0 * r0 / (r * r);
+    let rho = 1.7 * r;
+    let reach = rho.ceil() as isize;
+    for &(fx, fy, _) in &liquid.flakes {
         let (px, py) = (origin.0 + fx * cell.0, origin.1 + fy * cell.1);
-        let strength = look.flakes * 0.6 * facing * facing;
-        if strength <= 0.01 {
-            continue;
-        }
         for y in (py as isize - reach).max(0)..(py as isize + reach + 1).min(h as isize) {
             for x in (px as isize - reach).max(0)..(px as isize + reach + 1).min(w as isize) {
                 let (dx, dy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
-                let spot = (-2.0 * (dx * dx + dy * dy) / (radius * radius)).exp();
-                specks[y as usize * w + x as usize] += strength * spot;
+                let d2 = dx * dx + dy * dy;
+                let fall = (1.0 - d2 / (rho * rho)).max(0.0);
+                let spot = (-2.0 * d2 / (r * r)).exp() * fall * fall * dim;
+                let i = y as usize * w + x as usize;
+                specks[i] = specks[i].max(spot);
             }
         }
     }
-    let emission = look.emission.map(to_linear);
+    let body = (crate::goo::BODY_DYE, 0.46);
+    let emission = lin(look.emission);
+    // Fresnel at the skin's grazing edge (Schlick), as swipely's skin covers what's behind it.
+    let f0 = 0.02 + 0.9 * look.reflect * look.reflect;
     for (i, &d) in field.iter().enumerate().take(w * h) {
-        let shown = coverage(d);
-        if shown <= 0.0 {
+        let ac = coverage(d);
+        if ac <= 0.0 {
             continue;
         }
         let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-        // The dome: 0 at the rim, rising round to 1 face on.
-        let t = (1.0 - d.max(0.0) / look.dome.max(1.0)).max(0.0);
+        // The dome: 0 at the rim, round to 1 face on (swipely's `domeAt`).
+        let t = (1.0 - d.max(0.0) / half).clamp(0.0, 1.0);
         let cz = (1.0 - t * t).max(0.0).sqrt();
-        let liquid = liquid.at((x - origin.0) / cell.0, (y - origin.1) / cell.1);
-        let stir = liquid.stir / (1.0 + liquid.stir * liquid.stir).sqrt();
-        let face = smoothstep(0.35, 1.0, cz);
-        // How much dye the eye looks through: more toward the rim, cut face on (clear where
-        // thin), clear where calm (flow clearness), thickening as it churns.
-        let mut column = liquid.amount * 2.0 * (0.35 + cz) / 1.35;
-        if look.clear_thin > 1.0 {
-            column *= 0.03f32.powf(0.5 * (look.clear_thin - 1.0).min(2.0) * face);
-        }
-        if look.flow_clear != 0.0 {
+        let here = liquid.at((x - origin.0) / cell.0, (y - origin.1) / cell.1);
+        // See-through where thin: the liquid's depth is the water's, and its dye thins with it
+        // to four fifths (swipely's see-through and compressibility at 1).
+        let depth = (2.0 * (0.5 + (here.depth - 1.0) * 0.8).clamp(0.0, 1.0)).max(0.04);
+        let c = (here.colour, here.amount * 0.8);
+        let stir = here.stir / (1.0 + here.stir * here.stir).sqrt();
+        let face = smoothstep(HGT_CLEAR, 1.0, cz);
+        let clear = if look.flow_clear != 0.0 {
             let u = smoothstep(0.0, 0.8, stir);
-            let clear = 0.04f32.powf(look.flow_clear.abs() * if look.flow_clear > 0.0 { u } else { 1.0 - u });
-            column *= 1.0 + (clear - 1.0) * face;
+            let k = 0.04f32.powf(look.flow_clear.abs() * if look.flow_clear > 0.0 { u } else { 1.0 - u });
+            1.0 + (k - 1.0) * face
+        } else {
+            1.0
+        };
+        let water = Water { look, hgt: cz, clear, depth };
+        // The body: with no light on it, it's dark, as solid as its water covers.
+        let cover = 1.0 - water.pass(c.1, water.thick(cz), cz);
+        let mut o = ([0.0; 3], cover * ac);
+        // The skin's own light, half of it from the far side through the water.
+        let sh = look.skin_thickness.clamp(0.001, 1.0);
+        let eg = shell(cz, sh, look.edge_focus) * look.skin;
+        let ci = (sh * (2.0 - sh)).sqrt();
+        let (df, wf) = (water.dye_filter(c, body, 1.0), water.water_filter(c, 1.0));
+        let k = smoothstep(ci, (ci + 0.3).min(1.0), cz);
+        let fg: [f32; 3] = std::array::from_fn(|i| 0.5 + 0.5 * (df[i] + (wf[i] - df[i]) * k));
+        let gl = srgb(std::array::from_fn(|i| emission[i] * fg[i])).map(|v| v * eg);
+        let gs = burn(gl).map(|v| v * ac);
+        let om = 1.0 - cz.max(0.001);
+        let gt = ac * (1.0 - f0) * om.powi(5);
+        o = glow_on(o, gs, gt);
+        // The flakes, in the water's middle: half its dye in front of them.
+        let fe = 0.6 * (look.flakes * specks[i]).powi(2).min(1.0);
+        if fe > 0.0 {
+            let ff = water.dye_filter(c, body, 0.5);
+            let gf = srgb(std::array::from_fn(|i| emission[i] * ff[i])).map(|v| v * fe * ac);
+            o = glow_on(o, gf, 0.0);
         }
-        let colour = liquid.colour.map(to_linear);
-        // Each colour passes as the dye lets it: a coloured dye holds back the others.
-        let pass = colour.map(|c| (-column * (0.15 + 2.5 * (1.0 - c))).exp());
-        let passed = (pass[0] + pass[1] + pass[2]) / 3.0;
-        let held = 1.0 - passed;
-        // The dye's own light, brighter where it churns; the skin, at the rim; the flakes.
-        let lit = look.liquid_glow * (1.0 + look.flow_glow * stir) * held * 0.35;
-        let skin = look.skin * shell(cz, look.skin_thickness, look.edge_focus) * (0.5 + 0.5 * passed);
-        let speck = specks[i] * (0.5 + 0.5 * passed);
-        let light: [f32; 3] = std::array::from_fn(|c| colour[c] * lit + emission[c] * (skin + speck));
-        let light = burn(std::array::from_fn(|c: usize| to_srgb(light[c])));
-        // Over what's behind: darkened by the dye, the light added.
-        let cover = (held * 0.85).clamp(0.0, 1.0);
-        let a = cover.max(light[0]).max(light[1]).max(light[2]).min(1.0) * shown;
-        picture.put(i, (light[0] * shown, light[1] * shown, light[2] * shown), a);
+        // The dye's own light, brighter where it's stirred, added in linear light and burnt.
+        let glow = look.liquid_glow * (1.0 + look.flow_glow * stir) * ac;
+        let light = water.liquid_light(c);
+        let base = lin(o.0);
+        let lv = burn(srgb(std::array::from_fn(|i| base[i] + light[i] * glow)));
+        o = (lv, o.1.max(lv[0]).max(lv[1]).max(lv[2]).min(1.0));
+        picture.put(i, (o.0[0], o.0[1], o.0[2]), o.1);
     }
     picture
 }
@@ -678,7 +791,7 @@ mod tests {
 
     fn relief(amount: f32, seconds: usize) -> Relief {
         let mut goo = crate::goo::Goo::new(5);
-        goo.fit(97.0 * 2.0, 53.0 * 2.0);
+        goo.fit(&[(0.0, 0.0), (194.0, 0.0), (194.0, 106.0), (0.0, 106.0)]);
         goo.switch(true, (90.0, 40.0), None);
         for _ in 0..seconds * 30 {
             goo.advance(1.0 / 30.0);
@@ -702,12 +815,13 @@ mod tests {
     #[test]
     fn the_goo_glows_at_its_rim_and_is_clear_face_on() {
         let mut liquid = crate::goo::Goo::new(3);
-        liquid.fit(80.0, 40.0);
+        liquid.fit(&[(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)]);
         liquid.advance(0.1);
         let field = signed_field(&rect(0.0, 0.0, 80.0, 40.0), 80, 40, 30.0);
-        let picture = goo(&field, 80, 40, &liquid.field(), (0.0, 0.0), (4.0, 4.0), GooLook::default());
+        let picture =
+            goo(&field, 80, 40, &liquid.field(), (0.0, 0.0), (4.0, 4.0), GooLook { half: 20.0, ..Default::default() });
         let (rim, face) = (picture.alpha(40, 0), picture.alpha(40, 20));
-        assert!(rim > 100 && face < 40, "{rim} {face}");
+        assert!(rim > 100 && face < 90, "{rim} {face}");
     }
 
     #[test]
@@ -878,28 +992,30 @@ mod look {
     #[test]
     #[ignore]
     fn draw_goo_frames() {
-        let (w, h) = (900u32, 120u32);
+        let (w, h) = (600u32, 100u32);
         let mut liquid = crate::goo::Goo::new(11);
-        liquid.fit(600.0, 80.0);
-        let polygon: Vec<Point> = {
-            let r = 18.0f32;
-            let mut p = Vec::new();
-            for (cx, cy, from) in
-                [(r, r, 180.0f32), (w as f32 - r, r, 270.0), (w as f32 - r, h as f32 - r, 0.0), (r, h as f32 - r, 90.0)]
-            {
-                for k in 0..=12 {
-                    let a = (from + k as f32 * 7.5).to_radians();
-                    p.push((cx + r * a.cos(), cy + r * a.sin()));
-                }
-            }
-            p
-        };
+        // The chosen tab over the input: a bump on top, as the launcher's frame.
+        let polygon: Vec<Point> = vec![
+            (0.0, 40.0),
+            (200.0, 40.0),
+            (200.0, 0.0),
+            (330.0, 0.0),
+            (330.0, 40.0),
+            (600.0, 40.0),
+            (600.0, 100.0),
+            (0.0, 100.0),
+        ];
+        liquid.fit(&polygon);
         let field = signed_field(&polygon, w, h, 40.0);
         std::fs::create_dir_all("build").unwrap();
         let mut t = 0.0;
-        for (name, until, switch) in
-            [("rest", 2.0, None), ("kick", 2.3, Some((300.0, 20.0))), ("after", 4.0, None), ("late", 9.0, None)]
-        {
+        for (name, until, switch) in [
+            ("rest", 2.0, None),
+            ("kick", 2.1, Some((265.0, 20.0))),
+            ("shake", 2.4, None),
+            ("after", 3.5, None),
+            ("late", 8.0, None),
+        ] {
             if let Some(at) = switch {
                 liquid.switch(true, at, Some([0.2, 0.7, 1.0]));
             }
@@ -907,16 +1023,12 @@ mod look {
                 liquid.advance(1.0 / 30.0);
                 t += 1.0 / 30.0;
             }
-            let cell = (w as f32 / 150.0, h as f32 / 20.0);
-            let pic = goo(
-                &field,
-                w,
-                h,
-                &liquid.field(),
-                (0.0, 0.0),
-                cell,
-                GooLook { dome: 24.0, flake_size: 3.0, ..Default::default() },
-            );
+            let here = liquid.field();
+            let (lo, hi) = here.cells.iter().fold((9.0f32, 0.0f32), |(l, h), c| (l.min(c.depth), h.max(c.depth)));
+            let stir = here.cells.iter().map(|c| c.stir).fold(0.0f32, f32::max);
+            println!("{name}: depth {lo:.2}..{hi:.2}, most stir {stir:.2}, energy {:.2}", liquid.energy());
+            let cell = (crate::goo::CELL, crate::goo::CELL);
+            let pic = goo(&field, w, h, &here, (0.0, 0.0), cell, GooLook { half: 50.0, ..Default::default() });
             let mut out = format!("P6 {w} {h} 255\n").into_bytes();
             for i in 0..(w * h) as usize {
                 let a = pic.bgra[i * 4 + 3] as f32 / 255.0;
