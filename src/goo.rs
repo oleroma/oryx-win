@@ -624,10 +624,11 @@ impl Goo {
                     }
                     (self.flow, self.pressure, self.depth, self.dye) = (flow, pressure, depth, dye);
                     let back = |p: (f32, f32)| ((p.0 * old + was.0 - at.0) / cell, (p.1 * old + was.1 - at.1) / cell);
-                    self.flakes.retain_mut(|f| {
+                    // Every flake stays where it was on screen: one the frame shrank past is
+                    // pushed in with the wall (`place_flakes`), none is added or taken away.
+                    for f in &mut self.flakes {
                         f.at = back(f.at);
-                        f.at.0 >= 0.0 && f.at.1 >= 0.0 && f.at.0 < w as f32 && f.at.1 < h as f32
-                    });
+                    }
                     self.tab = self.tab.map(back);
                     if let Some((p, _)) = &mut self.pour {
                         *p = back(*p);
@@ -682,16 +683,27 @@ impl Goo {
             }
             const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
             self.near = (0..n).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d).unwrap_or(i))).collect();
-            self.place_flakes();
+            self.place_flakes(false);
         }
         if fresh {
             self.make_field();
         }
     }
 
-    /// Puts the flakes in the liquid: as many as its size holds, any outside its walls moved in.
-    fn place_flakes(&mut self) {
+    /// Puts the flakes in the liquid. They are the liquid's own: a frame that grows or shrinks,
+    /// or a tab that moves, keeps every one, and one its walls passed is pushed in with them
+    /// to the nearest spot still in the liquid. Only a first fill, or the Sparkle count
+    /// setting (`count`), adds or takes any away.
+    fn place_flakes(&mut self, count: bool) {
         let (w, h) = (self.width, self.height);
+        for k in 0..self.flakes.len() {
+            if !self.is_open(self.flakes[k].at) {
+                self.flakes[k].at = self.nearest_open(self.flakes[k].at);
+            }
+        }
+        if !count && !self.flakes.is_empty() {
+            return;
+        }
         let open = self.open.iter().filter(|&&o| o).count();
         let half = self.half();
         let count = ((open as f32 / (half * half) * FLAKES_PER_AREA * self.physics.sparkle_count) as usize)
@@ -702,11 +714,6 @@ impl Goo {
                 return at;
             }
         };
-        for k in 0..self.flakes.len() {
-            if !self.is_open(self.flakes[k].at) {
-                self.flakes[k].at = spot(self);
-            }
-        }
         while self.flakes.len() < count {
             let at = spot(self);
             let turn = self.uniform() * std::f32::consts::TAU;
@@ -716,6 +723,32 @@ impl Goo {
             self.flakes.push(Flake { at, phase, rate, facing: (turn, tilt) });
         }
         self.flakes.truncate(count);
+    }
+
+    /// The spot in the liquid nearest `at` (in cells): `at` itself when it's in, else just
+    /// inside the nearest open cell.
+    fn nearest_open(&self, at: (f32, f32)) -> (f32, f32) {
+        const IN: f32 = 0.02;
+        let (w, h) = (self.width as f32, self.height as f32);
+        let at = (at.0.clamp(IN, w - IN), at.1.clamp(IN, h - IN));
+        if self.is_open(at) {
+            return at;
+        }
+        let mut best = (f32::MAX, at);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if !self.open[y * self.width + x] {
+                    continue;
+                }
+                let (x, y) = (x as f32, y as f32);
+                let p = (at.0.clamp(x + IN, x + 1.0 - IN), at.1.clamp(y + IN, y + 1.0 - IN));
+                let d = (p.0 - at.0).powi(2) + (p.1 - at.1).powi(2);
+                if d < best.0 {
+                    best = (d, p);
+                }
+            }
+        }
+        best.1
     }
 
     /// Whether `at` (in cells) is in the liquid, not in its walls.
@@ -766,7 +799,7 @@ impl Goo {
         let recount = physics.sparkle_count != self.physics.sparkle_count;
         self.physics = physics;
         if recount && self.width > 0 {
-            self.place_flakes();
+            self.place_flakes(true);
         }
         self.make_field();
     }
@@ -1607,6 +1640,31 @@ mod tests {
         assert!(field.flakes.iter().all(|f| f.0 >= 0.0 && f.0 <= field.width as f32));
         // The poured ink is still there, stretched, not washed out.
         assert!(field.cells.iter().any(|c| c.colour[2] > c.colour[0] + 0.2));
+    }
+
+    #[test]
+    fn resizing_and_moving_the_tab_keep_every_sparkle_in_place() {
+        let mut goo = liquid();
+        goo.advance(0.5);
+        let (w, h) = (goo.width as f32 * CELL, goo.height as f32 * CELL);
+        let before: Vec<_> = goo.flakes.iter().map(|f| f.at).collect();
+        // Grown down and right: nothing added, nothing moved.
+        goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h * 2.0), (0.0, h * 2.0)], (0.0, 0.0), h / 2.0);
+        assert_eq!(goo.flakes.len(), before.len());
+        assert!(
+            goo.flakes.iter().zip(&before).all(|(f, b)| (f.at.0 - b.0).abs() < 1e-3 && (f.at.1 - b.1).abs() < 1e-3)
+        );
+        // Shrunk to half: every one kept, pushed in with the wall, none flung elsewhere.
+        goo.fit(&[(0.0, 0.0), (w / 2.0, 0.0), (w / 2.0, h), (0.0, h)], (0.0, 0.0), h / 2.0);
+        assert_eq!(goo.flakes.len(), before.len());
+        let cols = goo.width as f32;
+        for (f, b) in goo.flakes.iter().zip(&before) {
+            assert!(goo.is_open(f.at));
+            assert!((f.at.0 - b.0.min(cols)).abs() < 0.05, "{:?} from {:?}", f.at, b);
+        }
+        // Only the Sparkle count setting changes how many there are.
+        goo.set_physics(Physics { sparkle_count: 0.25, ..goo.physics });
+        assert!(goo.flakes.len() < before.len());
     }
 
     #[test]
