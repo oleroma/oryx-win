@@ -795,6 +795,9 @@ pub struct Field {
     /// (half of it) a second: how fast it flows along the row on the whole, and how it moves
     /// out and in at the walls, drawn out along the row against flattened.
     pub push: (f32, f32),
+    /// The shared engine's own maps, as swipely's goo shader reads them (the liquid on the engine
+    /// gives them; the old liquid none).
+    pub maps: Option<std::sync::Arc<crate::liquid::Maps>>,
 }
 
 impl Field {
@@ -2154,6 +2157,7 @@ impl Goo {
             half: self.half_cells.max(1.0),
             quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
             push: self.push(),
+            maps: None,
         });
     }
 

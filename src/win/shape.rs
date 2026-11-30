@@ -689,7 +689,6 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
         // frame has grown; its cells are square.
         let cell = (liquid.cell * scale, liquid.cell * snapped.y_scale);
         let look = raster::GooLook { half: liquid.half * cell.1, ..Default::default() };
-        let _ = (r, b);
         let numbers = [liquid.step as f32, liquid.width as f32, liquid.height as f32, scale];
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);
@@ -703,11 +702,11 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let made =
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             // On the graphics card where there is one, else on the processor: the same picture.
+            let place = super::gpu_goo::Place { bounds: (l, t, r, b), scale, half: look.half };
             let picture =
-                super::gpu_goo::draw((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
-                    .unwrap_or_else(|| {
-                        raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
-                    });
+                super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place).unwrap_or_else(|| {
+                    raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                });
             GOO_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             picture
         });

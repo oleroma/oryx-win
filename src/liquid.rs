@@ -37,6 +37,8 @@ pub struct EngineGoo {
     slosh: Slosh,
     grid: Grid,
     pub physics: Physics,
+    /// How it's lit and what its skin and water do to the light.
+    pub gel: Gel,
     /// The outline (DIPs from its box's top left), its box's size, where the box is on screen,
     /// the goo's half thickness (DIPs), and the outline in radii as the engine has it.
     shape: Vec<(f32, f32)>,
@@ -67,6 +69,7 @@ impl Default for EngineGoo {
             slosh: Slosh::new(11),
             grid: Grid::default(),
             physics: Physics::default(),
+            gel: Gel::default(),
             shape: Vec::new(),
             size: (0.0, 0.0),
             at: None,
@@ -270,6 +273,13 @@ impl EngineGoo {
             compress: p.compress.clamp(0.0, 1.0),
             see_through: p.see_through.clamp(0.0, 1.0),
             surface_from_liquid: 1.0,
+            half_x: self.gel.lamp.half_x(),
+            half_y: self.gel.lamp.half_y(),
+            half_z: self.gel.lamp.half_z(),
+            depth_glow: self.gel.liquid_glow > 0.0,
+            flow_glow: self.gel.flow_glow > 0.0,
+            flow_clear: self.gel.flow_clear != 0.0,
+            cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
         self.core.step(&self.input, &mut self.out);
@@ -366,6 +376,7 @@ impl EngineGoo {
             flakes.push((x, y, (0.15 + 0.85 * turn.powi(4)) * self.physics.glint.max(0.3)));
         }
         let push = (o.core_x, o.push[5]);
+        let maps = Some(Arc::new(self.maps()));
         self.field = Arc::new(Field {
             width,
             height,
@@ -377,7 +388,161 @@ impl EngineGoo {
             half: self.half / cell,
             quick: o.top * r,
             push,
+            maps,
         });
+    }
+
+    /// The engine's maps as swipely's goo shader reads them.
+    fn maps(&self) -> Maps {
+        let o = &self.out;
+        let (cx, cy) = (o.cells_x.max(1) as u32, o.cells_y.max(1) as u32);
+        let (cols, rows) = (cx + 2, cy + 2);
+        let n = (cols * rows) as usize;
+        let take = |m: &[i32]| m[..n.min(m.len())].iter().map(|&c| c as u32).collect::<Vec<u32>>();
+        let (gc, gr) = (o.glint_cols.max(0) as u32, o.glint_rows.max(0) as u32);
+        let s = &self.slosh;
+        Maps {
+            cols,
+            rows,
+            liquid: if o.liquid_drawn { take(&o.liquid) } else { Vec::new() },
+            ink: if o.ink_drawn {
+                o.ink[..n.min(o.ink.len())].iter().map(|&c| premultiplied(c as u32)).collect()
+            } else {
+                Vec::new()
+            },
+            height: if o.height_drawn { take(&o.height) } else { Vec::new() },
+            glint_cols: gc,
+            glint_rows: gr,
+            glint_cell: o.glint_cell,
+            glints: if o.glints_drawn {
+                o.glints[..((gc * gr) as usize).min(o.glints.len())].iter().map(|&c| c as u32).collect()
+            } else {
+                Vec::new()
+            },
+            reach: (o.reach_x, o.reach_y),
+            cells: (cx as f32, cy as f32),
+            radius: self.radius(),
+            middle: (self.size.0 / 2.0, self.size.1 / 2.0),
+            look: self.input.look,
+            surface: SurfaceState {
+                time: s.time,
+                offset: (s.offset_x, s.offset_y),
+                warp: s.warp,
+                zoom: s.zoom,
+                clock: s.clock,
+                turn: [s.m00, s.m01, s.m10, s.m11],
+                waves: [s.w1x, s.w1y, s.w2x, s.w2y],
+            },
+            base: (BODY_DYE, BODY_ALPHA),
+            gel: self.gel,
+        }
+    }
+}
+
+/// An argb colour premultiplied by its alpha, as Android's bitmaps hold it (Skia's rounding),
+/// so the dye map is read as swipely's shader reads it.
+fn premultiplied(c: u32) -> u32 {
+    let a = c >> 24;
+    let mul = |v: u32| {
+        let x = v * a + 128;
+        (x + (x >> 8)) >> 8
+    };
+    (a << 24) | (mul((c >> 16) & 0xFF) << 16) | (mul((c >> 8) & 0xFF) << 8) | mul(c & 0xFF)
+}
+
+/// The surface liquid's state as swipely's shader takes it (its surfM, surfK, surfD, surfW).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceState {
+    pub time: f32,
+    pub offset: (f32, f32),
+    pub warp: f32,
+    pub zoom: f32,
+    pub clock: f32,
+    pub turn: [f32; 4],
+    pub waves: [f32; 4],
+}
+
+/// The engine's maps, as swipely's goo shader reads them: the flow, the dye (premultiplied) and
+/// the surface, `cols` by `rows` (the grid's cells and a wall each side), each argb; the
+/// sparkles' glints, `glint_cols` by `glint_rows`; an empty map isn't drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Maps {
+    pub cols: u32,
+    pub rows: u32,
+    pub liquid: Vec<u32>,
+    pub ink: Vec<u32>,
+    pub height: Vec<u32>,
+    pub glint_cols: u32,
+    pub glint_rows: u32,
+    pub glint_cell: f32,
+    pub glints: Vec<u32>,
+    /// How far the grid reaches each way, radii, and its cells across and down.
+    pub reach: (f32, f32),
+    pub cells: (f32, f32),
+    /// One radius, DIPs, and the liquid's middle, DIPs from its box's top left.
+    pub radius: f32,
+    pub middle: (f32, f32),
+    /// Its sparkles' and ink's look, as the engine had it.
+    pub look: engine::fluid::FluidLook,
+    pub surface: SurfaceState,
+    /// The water's own dye (sRGB) and how solid it is.
+    pub base: ([f32; 3], f32),
+    pub gel: Gel,
+}
+
+/// How the goo is lit and what its skin and water do to the light: swipely's Goo and Lamp
+/// settings, as its `GooPass.gel` and `innerGlow` take them. The defaults are Olex's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gel {
+    pub fullness: f32,
+    pub gloss: f32,
+    pub reflect: f32,
+    pub cloud: f32,
+    pub clear_thin: f32,
+    pub clear_thick: bool,
+    pub skin_tight: f32,
+    pub liquid_glow: f32,
+    pub flow_glow: f32,
+    pub flow_clear: f32,
+    /// The surface pattern (0 none, 1 ripples … 7 bubbles), its strength and size.
+    pub surface: i32,
+    pub surface_strength: f32,
+    pub surface_size: f32,
+    pub lamp: engine::frame::lamp::Lamp,
+    /// The Emission colour (sRGB): the skin's glow and the sparkles' own light.
+    pub emission: [f32; 3],
+    /// Skin glow on, and its shell.
+    pub inner: bool,
+    pub glow: engine::frame::glow::InnerFx,
+    /// How soft the goo's edge is, DIPs (0 crisp).
+    pub soft: f32,
+}
+
+impl Default for Gel {
+    fn default() -> Self {
+        use engine::frame::{glow::InnerFx, lamp};
+        let grey = 0x9d as f32 / 255.0;
+        Gel {
+            fullness: 1.0,
+            gloss: 0.35,
+            reflect: 1.0,
+            cloud: 0.0,
+            clear_thin: 3.0,
+            clear_thick: false,
+            skin_tight: 0.0,
+            liquid_glow: 1.29,
+            flow_glow: 3.0,
+            flow_clear: -1.0,
+            surface: 0,
+            surface_strength: 0.0,
+            surface_size: 1.0,
+            // The lamp off and the room dark: the goo shows only its own light.
+            lamp: lamp::Lamp { strength: 0.0, ambient: 0.0, ..lamp::DEFAULT },
+            emission: [grey; 3],
+            inner: true,
+            glow: InnerFx { thickness: 0.005, strength: 0.88, clarity: 1.0, edge_focus: 3.37, ..InnerFx::default() },
+            soft: 0.0,
+        }
     }
 }
 
