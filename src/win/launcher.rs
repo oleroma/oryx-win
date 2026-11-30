@@ -382,6 +382,9 @@ pub struct Launcher {
     tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
     /// The last Tab went back (Shift+Tab): a long row then shows the chosen pill at its right.
     cycled_back: bool,
+    /// Where a long deck row is seen from, round its loop: its length along from its first
+    /// item's start to the panel's left end, in DIPs.
+    deck_view: std::cell::Cell<f32>,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     /// The shape the last frame was planned with, and how many times a frame came out
@@ -433,10 +436,14 @@ pub struct Launcher {
     card_dismissed: Option<String>,
     /// When the glow's loops began, so each frame knows how far along they are.
     glow_since: std::time::Instant,
-    /// The liquid lit inside the chosen tab's frame, and how far it has run, in the glow's
-    /// steps since `glow_since`.
+    /// The liquid filling the chosen tab's frame, and how far it has run, in the glow's steps
+    /// since `goo_since`.
     goo: oryx_win::goo::Goo,
     goo_secs: f32,
+    goo_since: std::time::Instant,
+    /// A switch the liquid is still to feel, forward or back: once the new tab is laid out,
+    /// so it sloshes and pours where that tab is.
+    goo_switch: Option<bool>,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
     glow_now: Glow,
     glow_was: Glow,
@@ -621,6 +628,7 @@ impl Launcher {
             clip_span_task: None,
             tab_at: Default::default(),
             cycled_back: false,
+            deck_view: Default::default(),
             pin_spots: Default::default(),
             planned: Outline::default(),
             missed: 0,
@@ -649,6 +657,8 @@ impl Launcher {
             glow_since: std::time::Instant::now(),
             goo: Default::default(),
             goo_secs: 0.0,
+            goo_since: std::time::Instant::now(),
+            goo_switch: None,
             glow_now: Glow::Off,
             glow_was: Glow::Off,
             glow_changed: std::time::Instant::now(),
@@ -1584,24 +1594,31 @@ impl Launcher {
             self.glow_changed = std::time::Instant::now();
         }
         self.glow_now = glow;
-        if glow == Glow::Off {
-            self.glow_running = false;
-            return;
-        }
-        window.request_animation_frame();
-        if !std::mem::replace(&mut self.glow_running, true) {
-            self.glow_since = std::time::Instant::now();
-            self.goo_secs = 0.0;
-        }
-        // The liquid moves on in the glow's own steps, so the light is drawn no more often.
+        // The goo in the tab's frame is never quite still: it moves on all the while the
+        // launcher shows, in the glow's own steps, so it's drawn no more often than that.
         match glow {
             Glow::Writing => self.goo.keep_stirred(0.35),
             Glow::Waiting => self.goo.keep_stirred(0.15),
             _ => {}
         }
-        let secs = glow_secs(self.glow_since);
-        self.goo.advance(secs - self.goo_secs);
-        self.goo_secs = secs;
+        if self.goo_secs > 3600.0 {
+            // Kept small, so its steps stay exact however long Oryx runs.
+            self.goo_since = std::time::Instant::now();
+            self.goo_secs = 0.0;
+        }
+        let secs = glow_secs(self.goo_since);
+        if secs > self.goo_secs {
+            self.goo.advance(secs - self.goo_secs);
+            self.goo_secs = secs;
+        }
+        window.request_animation_frame();
+        if glow == Glow::Off {
+            self.glow_running = false;
+            return;
+        }
+        if !std::mem::replace(&mut self.glow_running, true) {
+            self.glow_since = std::time::Instant::now();
+        }
     }
 
     /// What the glow in the panel shows now.
@@ -1805,7 +1822,7 @@ impl Launcher {
             self.pulse_at = Some(std::time::Instant::now());
             // Switching stirs the liquid in the tab's frame and swirls it: forward one way,
             // back the other.
-            self.goo.switch(!self.cycled_back, 1.0);
+            self.goo_switch = Some(!self.cycled_back);
         }
         let changed = chip != self.chip;
         if changed && self.pinned {
@@ -3418,41 +3435,64 @@ impl Launcher {
             .flatten()
             .find(|&&i| self.chip.as_ref() == Some(&self.deck.items[i].id))
             .map(|&i| width(i));
-        // Where the chosen pill's middle goes, from the panel's left, and how far its row
-        // slides for that: a row longer than the panel brings the chosen pill to its left end
-        // as Tab goes forward, to its right end as Shift+Tab goes back, so the items still to
-        // come show; a row that fits stays where it is.
+        // A row longer than the panel is a loop, seen through the panel: Tab lights the next
+        // pill where it is, and only once it would go past the panel's end does the row scroll,
+        // just enough to show it whole, on round past the last item to the first, as tabs do in
+        // a browser. Shift+Tab the same the other way. A row that fits stays where it is.
         let room = outline.width - 2.0 - pad * 2.0;
         let back = self.cycled_back;
-        // A row longer than the panel wraps round: it starts at the chosen pill going forward,
-        // ends at it going back, and the rest follow on in a loop, so the row never runs out
-        // beside the tab.
-        let rows: Vec<Vec<usize>> = rows
+        // Room kept clear at each end, so the chosen pill doesn't sit under the row's end fade.
+        let margin = (look.cell_height() / 2.0).min(room / 4.0);
+        let mut view = self.deck_view.get();
+        // Each long row from the pill at the panel's left end on, and how far that pill is cut
+        // off at the left.
+        let rows: Vec<(Vec<usize>, f32)> = rows
             .into_iter()
             .map(|mut row| {
                 let length: f32 = row.iter().map(|&i| width(i)).sum();
-                let at = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id));
-                if let Some(at) = at.filter(|_| length > room + 0.5) {
-                    let count = row.len();
-                    row.rotate_left(if back { (at + 1) % count } else { at });
+                let Some(at) = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id)) else {
+                    return (row, 0.0);
+                };
+                if length <= room + 0.5 {
+                    return (row, 0.0);
                 }
-                row
+                let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
+                let cell = width(row[at]);
+                // Where the chosen pill is in the panel now, round the loop.
+                let x = (before - view).rem_euclid(length);
+                let (lo, hi) = (margin, room - margin);
+                if x < lo || x + cell > hi {
+                    // Past the end: scroll on just enough, forward to the right, back to the left.
+                    view = if back || (x < lo && x + length - cell > hi) { before - lo } else { before + cell - hi };
+                }
+                let view_at = view.rem_euclid(length);
+                // The pill under the panel's left end, and how much of it is cut off.
+                let mut start = 0.0;
+                let mut first = 0;
+                for (i, &index) in row.iter().enumerate() {
+                    if start + width(index) > view_at {
+                        first = i;
+                        break;
+                    }
+                    start += width(index);
+                }
+                row.rotate_left(first);
+                (row, view_at - start)
             })
             .collect();
-        let place = |row: &[usize], at: usize| -> (Option<f32>, f32) {
+        self.deck_view.set(view);
+        let place = |(row, cut): &(Vec<usize>, f32), at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
             let half = width(row[at]) / 2.0;
             if length <= room + 0.5 {
                 return (None, 1.0 + pad + ((room - length) / 2.0).max(0.0) + before + half);
             }
-            let first = 1.0 + pad + half;
-            let centre = if back { (outline.width - first).max(first) } else { first };
-            (Some(centre - (1.0 + pad) - (before + half)), centre)
+            (Some(-cut), 1.0 + pad + before + half - cut)
         };
-        let tab_x = rows.iter().find_map(|row| {
-            let at = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id))?;
-            Some(place(row, at).1)
+        let tab_x = rows.iter().find_map(|line| {
+            let at = line.0.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id))?;
+            Some(place(line, at).1)
         });
         self.tab_at.set(None);
         self.pin_spots.borrow_mut().clear();
@@ -3462,13 +3502,14 @@ impl Launcher {
             let top = 1.0 + pad + PILL_GAP / 2.0;
             self.inside_shape(top, top + rows.len() as f32 * look.cell_height() - PILL_GAP, cx)
         };
-        let rows = rows.into_iter().enumerate().map(|(row_index, row)| {
+        let rows = rows.into_iter().enumerate().map(|(row_index, laid)| {
             let mut line = div().id(("deck-row", row_index)).w_full().flex().flex_row().px(px(pad));
             let scrolled = self.deck_scrolls.get(row_index).map_or(0.0, |scroll| f32::from(scroll.offset().x));
             // Where the row's cells start in the panel, and its middle's height there: a row
             // shorter than the deck sits in its middle. The chosen item's row slides as
             // `place` says.
             // Where each pill starts along the row, and the row's whole length.
+            let row = laid.0.clone();
             let mut lefts = Vec::with_capacity(row.len());
             let mut length = 0.0;
             for &index in &row {
@@ -3476,7 +3517,7 @@ impl Launcher {
                 length += width(index);
             }
             let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
-            let shift = chosen_at.and_then(|at| place(&row, at).0);
+            let shift = chosen_at.and_then(|at| place(&laid, at).0);
             // The chosen item's row is slid by hand, exactly to where the tab is; a scroll
             // there would clamp it at the row's ends and part the pills from the tab.
             line = match (shift, self.deck_scrolls.get(row_index)) {
@@ -3677,7 +3718,6 @@ impl Render for Launcher {
             was: self.glow_was,
             changed: self.glow_changed,
             since: self.glow_since,
-            pattern: self.goo.pattern(),
             style,
             tint,
             on_light: !cx.theme().mode.is_dark(),
@@ -3791,10 +3831,28 @@ impl Render for Launcher {
         let below = self.below_input(shape_radii, smoothing, input_bottom);
         // The chosen tab and the input under it are one frame, lit from within along its whole
         // edge; the popup and the tab's outside get none.
-        let frame_glow = {
+        // The frame is filled with goo, as swipely's goo dot: see `oryx_win::goo`.
+        let (frame_goo, frame_glow) = {
             let shift = (outline.left, outline.top - self.root_y());
-            let placed = well.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
-            super::shape::polygon_glow(placed, None, glow.light_layers(), glow.flicker())
+            let placed: Vec<_> = well.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
+            let (l, t, r, b) = well.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+                (l.min(x), t.min(y), r.max(x), b.max(y))
+            });
+            if r > l && b > t {
+                self.goo.fit(r - l, b - t);
+                if let Some(forward) = self.goo_switch.take() {
+                    let pill = self.deck_look.cell_height() - PILL_GAP;
+                    let at = self.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {
+                        ((left + right) / 2.0, top + pill / 2.0)
+                    });
+                    let tint = self.chip_tint(cx);
+                    self.goo.switch(forward, (at.0 - l, at.1 - t), tint);
+                }
+            }
+            (
+                super::shape::polygon_goo(placed.clone(), self.goo.field()),
+                super::shape::polygon_glow(placed, None, glow.light_layers(), (glow.style.flicker, self.goo.field())),
+            )
         };
         // Neon light from behind pinned pills, where
         // something is kept going. It moves with the glow while that's on, else stands still.
@@ -4437,6 +4495,7 @@ impl Render for Launcher {
                     measure(self.laid_out.clone(), 4),
                 ))
             })
+            .child(frame_goo)
             .child(frame_glow)
             .children(open_button)
             .children(esc_button)
@@ -4462,6 +4521,7 @@ pub enum Glow {
     Ending(std::time::Instant),
     /// The chosen item is pinned: its neon burns on, softer than while an answer is written.
     Pinned,
+
     /// A short white pulse when a deck item is chosen, by Tab or a click, so the switch shows.
     Pulse(std::time::Instant),
 }
@@ -4587,8 +4647,6 @@ struct GlowFrame {
     was: Glow,
     changed: std::time::Instant,
     since: std::time::Instant,
-    /// Where the liquid in the tab's frame has swirled to.
-    pattern: oryx_win::goo::Pattern,
     style: oryx_win::glow::Style,
     /// The chosen item's icon colour, for the white lights.
     tint: Option<[f32; 3]>,
@@ -4597,12 +4655,6 @@ struct GlowFrame {
 }
 
 impl GlowFrame {
-    /// How unevenly the light burns along the rim now (Settings → Look → Glow), and where the
-    /// liquid it lights has swirled to.
-    fn flicker(self) -> (f32, oryx_win::goo::Pattern) {
-        (self.style.flicker, self.pattern)
-    }
-
     fn layers(self) -> Vec<oryx_win::glow::Layer> {
         let secs = glow_secs(self.since);
         let mix = glow_secs(self.changed) / GLOW_SHIFT.as_secs_f32();

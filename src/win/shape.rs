@@ -595,12 +595,12 @@ fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fi
 ///
 /// Only the stretch of it from `band`'s top to its bottom is lit when given: the rest of the
 /// shape is left dark, with no edge along the band's ends. `flicker` is how unevenly it burns
-/// along the rim, and `pattern` where the liquid lit by it has swirled to (see `oryx_win::goo`).
+/// along the rim, and `field` the liquid that lights it (see `oryx_win::goo`).
 pub fn polygon_glow(
     polygon: Vec<Point>,
     band: Option<(f32, f32)>,
     layers: Vec<oryx_win::glow::Layer>,
-    (flicker, pattern): (f32, oryx_win::goo::Pattern),
+    (flicker, field): (f32, std::rc::Rc<oryx_win::goo::Field>),
 ) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
@@ -624,32 +624,16 @@ pub fn polygon_glow(
             })
             .collect();
         let reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
-        // Bumps of a few dozen DIPs, swirling round the frame's own middle.
+        // The liquid fills the frame's box.
         let (l, t, r, b) = extent(&placed);
-        let relief = raster::Relief {
-            amount: flicker,
-            size: FLICKER_SIZE * scale,
-            centre: ((l + r) / 2.0, (t + b) / 2.0),
-            half: ((r - l) / 2.0, (b - t) / 2.0),
-            pattern: if flicker > 0.0 { pattern } else { Default::default() },
-        };
-        let p = relief.pattern;
+        let cells = (field.width.max(1) as f32, field.height.max(1) as f32);
+        let step = field.step as f32;
+        let relief =
+            raster::Relief { amount: flicker, field, origin: (l, t), cell: ((r - l) / cells.0, (b - t) / cells.1) };
         let numbers: Vec<f32> = lights
             .iter()
             .flat_map(|l| [l.spread, l.blur, l.color.r, l.color.g, l.color.b, l.color.a])
-            .chain([
-                reach,
-                relief.amount,
-                p.offset.0,
-                p.offset.1,
-                p.turn,
-                p.warp,
-                p.w1.0,
-                p.w1.1,
-                p.w2.0,
-                p.w2.1,
-                p.time,
-            ])
+            .chain([reach, relief.amount, step, cells.0, cells.1])
             .collect();
         let slot = key("glow", &snapped, &placed, &[]);
         let key = key("glow", &snapped, &placed, &numbers);
@@ -664,8 +648,34 @@ pub fn polygon_glow(
     })
 }
 
-/// How big the flicker's brighter and dimmer patches are, in DIPs.
-const FLICKER_SIZE: f32 = 80.0;
+/// The goo filling `polygon` (in the parent's DIPs), over the whole of its parent, as
+/// swipely draws its goo dot: `liquid` fills the polygon's box (see `oryx_win::goo`).
+pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field>) -> gpui::AnyElement {
+    over_parent(move |bounds, window, cx| {
+        if polygon.len() < 3 || liquid.cells.is_empty() {
+            return;
+        }
+        let (left, top, right, bottom) = extent(&polygon);
+        let Some((snapped, origin)) = Snapped::around(window, bounds, (left, top, right, bottom)) else { return };
+        let placed = snapped.place_from(origin, &polygon);
+        let scale = snapped.x_scale;
+        let look = raster::GooLook {
+            flake_size: raster::GooLook::default().flake_size * scale,
+            dome: raster::GooLook::default().dome * scale,
+            ..Default::default()
+        };
+        let (l, t, r, b) = extent(&placed);
+        let cell = ((r - l) / liquid.width as f32, (b - t) / liquid.height as f32);
+        let numbers = [liquid.step as f32, liquid.width as f32, liquid.height as f32, scale];
+        let slot = key("goo", &snapped, &placed, &[]);
+        let key = key("goo", &snapped, &placed, &numbers);
+        let image = picture_in(window, cx, Some(slot), key, || {
+            let made = fields(&snapped, &placed, look.dome + 2.0, 0);
+            raster::goo(&made.0, snapped.width, snapped.height, &liquid, (l, t), cell, look)
+        });
+        paint_image(window, snapped.bounds, image);
+    })
+}
 
 /// A shape, in its parent's DIPs, and the layers of the light glowing from behind it.
 pub type Halo = (Vec<Point>, Vec<oryx_win::glow::Layer>);
