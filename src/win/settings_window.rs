@@ -1955,7 +1955,15 @@ impl SettingsWindow {
             }
             page = page.group(SettingGroup::new().title(group).description(description).items(items));
         }
-        page
+        let engine_debug = switch(
+            "Engine debug line",
+            "Under the input, the frame-time governor as it runs (power mode, frame rate, step, liquid cells, the \
+             frame's work against its budget) and how far the frame record has got. The record itself is always \
+             kept, in %LOCALAPPDATA%\\Oryx\\engine-frames.csv.",
+            Config::engine_debug,
+            "engineDebug",
+        );
+        page.group(SettingGroup::new().title("Debug").item(engine_debug))
     }
 
     fn files_page(&self) -> SettingPage {

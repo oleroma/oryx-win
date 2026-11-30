@@ -12,8 +12,9 @@ use engine::trail::GooTrail;
 /// The longest a pill counts for when the tab is thrown past it, in its heights: a long pill
 /// throws it no further than a few heights.
 const ITEM: f32 = 3.0;
-/// How many lobes the rim may ring in: swipely's animation quality, Custom as Olex has it.
-const RIM_LOBES: i32 = 4;
+/// How many lobes the rim may ring in at most: swipely's animation quality, Custom as Olex has
+/// it. The frame-time governor may lower it ([`TabSpring::set_rim_lobes`]).
+pub const RIM_LOBES: i32 = 4;
 /// Switches further apart than this, ms, are thrown as plain snaps (no finger speed).
 const THROW_GAP_MS: f32 = 1000.0;
 
@@ -102,6 +103,7 @@ pub struct TabSpring {
     /// whether it still moves.
     speed: f32,
     moving: bool,
+    rim_lobes: i32,
 }
 
 impl Default for TabSpring {
@@ -114,6 +116,7 @@ impl Default for TabSpring {
             switched: None,
             speed: f32::NAN,
             moving: false,
+            rim_lobes: RIM_LOBES,
         }
     }
 }
@@ -121,6 +124,11 @@ impl Default for TabSpring {
 impl TabSpring {
     /// How many items' pills it keeps.
     const KEPT: usize = 6;
+
+    /// The most lobes its rim rings in (the governor's plan).
+    pub fn set_rim_lobes(&mut self, lobes: i32) {
+        self.rim_lobes = lobes.clamp(0, RIM_LOBES);
+    }
 
     /// The pill it goes to.
     fn pill(&self) -> Option<(f32, f32)> {
@@ -145,7 +153,7 @@ impl TabSpring {
             if !self.pills.is_empty() {
                 // Placed there now, so the next switch snaps from it.
                 let now = self.now();
-                self.trail.step(self.item, now, None, f32::NAN, RIM_LOBES);
+                self.trail.step(self.item, now, None, f32::NAN, self.rim_lobes);
             }
             return;
         };
@@ -196,7 +204,7 @@ impl TabSpring {
         }
         let physics = body.physics(viscosity, compress);
         let now = self.now();
-        self.moving = self.trail.step(self.item, now, physics.as_ref(), self.speed, RIM_LOBES);
+        self.moving = self.trail.step(self.item, now, physics.as_ref(), self.speed, self.rim_lobes);
     }
 
     /// The liquid inside pushes the body back over `dt` seconds, as swipely's: `along` is how
@@ -215,7 +223,7 @@ impl TabSpring {
         let per_item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
         // Only its flattening is drawn on a pill: the rim's lobes get no push.
         let push = [0.0, 0.0, 0.0, 0.0, 0.0, flat];
-        self.trail.liquid_push(&physics, along, per_item, Some(&push), 0.0, dt, RIM_LOBES);
+        self.trail.liquid_push(&physics, along, per_item, Some(&push), 0.0, dt, self.rim_lobes);
     }
 
     /// Whether it still moves or rings.
@@ -235,11 +243,8 @@ impl TabSpring {
             return edge(&first);
         }
         if f > last.0 as f32 || f < first.0 as f32 {
-            let (a, b, end) = if f > last.0 as f32 {
-                (known[known.len() - 2], last, last)
-            } else {
-                (first, known[1], first)
-            };
+            let (a, b, end) =
+                if f > last.0 as f32 { (known[known.len() - 2], last, last) } else { (first, known[1], first) };
             let step = (edge(&b) - edge(&a)) / (b.0 - a.0) as f32;
             return edge(&end) + (f - end.0 as f32) * step.abs().min(cap) * step.signum();
         }

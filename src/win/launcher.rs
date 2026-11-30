@@ -452,6 +452,13 @@ pub struct Launcher {
     /// The chosen tab's way from pill to pill, when it last moved on, and the row it's on.
     tab_spring: oryx_win::spring::TabSpring,
     tab_spring_at: std::time::Instant,
+    /// The shared engine's frame-time governor, what it follows (Windows' power mode, the
+    /// screen's rate), how long the last render took, ms, and the clock its frames are timed on.
+    frame_gov: oryx_win::frame_gov::FrameGov,
+    power_watch: super::power::Watch,
+    render_ms: f32,
+    gov_clock: std::time::Instant,
+    gov_written: std::time::Instant,
     tab_top: Option<f32>,
     typed_len: usize,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
@@ -678,6 +685,15 @@ impl Launcher {
             goo_typed: Vec::new(),
             tab_spring: Default::default(),
             tab_spring_at: std::time::Instant::now(),
+            frame_gov: oryx_win::frame_gov::FrameGov::new(
+                oryx_win::frame_gov::Power::Balanced,
+                60,
+                engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
+            ),
+            power_watch: Default::default(),
+            render_ms: 0.0,
+            gov_clock: std::time::Instant::now(),
+            gov_written: std::time::Instant::now(),
             tab_top: None,
             typed_len: 0,
             glow_now: Glow::Off,
@@ -1642,6 +1658,7 @@ impl Launcher {
         if secs > self.goo_secs || regrid {
             self.goo_shown = newest;
             self.goo_secs = secs;
+            self.governor_frame(rate >= fps);
         }
         window.request_animation_frame();
         if glow == Glow::Off {
@@ -1651,6 +1668,71 @@ impl Launcher {
         if !std::mem::replace(&mut self.glow_running, true) {
             self.glow_since = std::time::Instant::now();
         }
+    }
+
+    /// The Animation settings `physics` as the frame-time governor lets them run now: its frame
+    /// rate, liquid cells, liquid rate, sparkles and rim lobes (see `oryx_win::frame_gov`).
+    fn governed(&mut self, mut physics: oryx_win::goo::Physics) -> oryx_win::goo::Physics {
+        let base = engine::governor::Base {
+            liquid_cells: physics.detail.round() as i32,
+            liquid_hz: physics.rate.round() as i32,
+            sparkles: 1.0,
+            rim_lobes: oryx_win::spring::RIM_LOBES,
+        };
+        let (power, screen_hz) = self.power_watch.now(self.hwnd());
+        self.frame_gov.set(power, screen_hz, base);
+        let plan = self.frame_gov.plan();
+        physics.fps = plan.fps as f32;
+        physics.rate = plan.liquid_hz as f32;
+        physics.detail = plan.liquid_cells as f32;
+        physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
+        self.tab_spring.set_rim_lobes(plan.rim_lobes);
+        physics
+    }
+
+    /// The goo drew a new frame: at the governor's rate when `animated` (it moves fast), else at
+    /// the glow's slow drift, which the governor doesn't judge. Its record is written at most
+    /// once a second.
+    fn governor_frame(&mut self, animated: bool) {
+        let work = self.render_ms + super::shape::take_goo_ms();
+        let liquid = self.goo.take_work_ms();
+        if !animated {
+            self.frame_gov.pause();
+            return;
+        }
+        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        self.frame_gov.frame(now, work, liquid);
+        if self.gov_written.elapsed() >= std::time::Duration::from_secs(1)
+            && let Some(csv) = self.frame_gov.recorder.take_csv()
+        {
+            self.gov_written = std::time::Instant::now();
+            std::thread::spawn(move || {
+                let path = super::paths::engine_frames();
+                if let Some(dir) = path.parent() {
+                    _ = std::fs::create_dir_all(dir);
+                }
+                _ = std::fs::write(path, csv);
+            });
+        }
+    }
+
+    /// The engine's debug line (Settings → Animation → Debug), over the input's top left.
+    fn engine_debug_line(&self, cx: &App) -> Option<gpui::AnyElement> {
+        if !Store::get(cx).config.engine_debug() {
+            return None;
+        }
+        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        let text = format!("{}   {}", self.frame_gov.line(), self.frame_gov.recorder.countdown(now));
+        Some(
+            div()
+                .absolute()
+                .left(px(self.outline.left + 14.0))
+                .top(px(self.outline.top - self.root_y() + 2.0))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element(),
+        )
     }
 
     /// What the glow in the panel shows now.
@@ -3746,6 +3828,16 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Timed for the frame-time governor: the next animated frame hands it in.
+        let started = std::time::Instant::now();
+        let element = self.render_launcher(window, cx);
+        self.render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        element
+    }
+}
+
+impl Launcher {
+    fn render_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
@@ -3757,7 +3849,8 @@ impl Render for Launcher {
         let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
-        self.goo.set_physics(Store::get(cx).config.goo_physics());
+        let physics = self.governed(Store::get(cx).config.goo_physics());
+        self.goo.set_physics(physics);
         self.tick_glow(glow, window);
         let style = Store::get(cx).config.glow_style();
         let tint = self.chip_tint(cx);
@@ -4597,12 +4690,14 @@ impl Render for Launcher {
             })
             .child(frame_goo)
             .child(frame_glow)
+            .children(self.engine_debug_line(cx))
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
             .children(sides)
             .children(split)
             .children(corners)
+            .into_any_element()
     }
 }
 

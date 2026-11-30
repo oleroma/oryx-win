@@ -22,6 +22,7 @@ mod meaning;
 mod open_app;
 mod page;
 mod paths;
+mod power;
 mod rates;
 mod remapper;
 mod reveal;

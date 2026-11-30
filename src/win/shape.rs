@@ -664,6 +664,15 @@ pub fn polygon_glow(
     })
 }
 
+/// The time drawing the goo's pictures took since [`take_goo_ms`] was last asked, ns.
+static GOO_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long drawing the goo's pictures took since this was last asked, ms (for the frame-time
+/// governor).
+pub fn take_goo_ms() -> f32 {
+    GOO_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6
+}
+
 /// The goo filling `polygon` (in the parent's DIPs), over the whole of its parent, as
 /// swipely draws its goo dot: `liquid` fills the polygon's box (see `oryx_win::goo`).
 pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Field>) -> gpui::AnyElement {
@@ -685,6 +694,7 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
+            let started = std::time::Instant::now();
             // Its dome's creases rounded, as the glow's light over it is.
             // The same field the frame's light over it reads (`polygon_glow`, reaching as deep
             // as the flicker lets it): worked out once a frame for both, not twice. The goo only
@@ -693,10 +703,13 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let made =
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             // On the graphics card where there is one, else on the processor: the same picture.
-            super::gpu_goo::draw((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
-                .unwrap_or_else(|| {
-                    raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
-                })
+            let picture =
+                super::gpu_goo::draw((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                    .unwrap_or_else(|| {
+                        raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                    });
+            GOO_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            picture
         });
         paint_image(window, snapped.bounds, image);
     })

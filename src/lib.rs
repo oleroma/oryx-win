@@ -9,6 +9,7 @@ pub mod config;
 pub mod deck;
 pub mod drag;
 pub mod duration;
+pub mod frame_gov;
 pub mod glow;
 pub mod goo;
 pub mod hotkey;

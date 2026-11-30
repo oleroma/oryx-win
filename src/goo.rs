@@ -2281,6 +2281,8 @@ struct Shared {
     inbox: std::sync::Mutex<Inbox>,
     wake: std::sync::Condvar,
     field: std::sync::Mutex<Arc<Field>>,
+    /// The time its steps took since the launcher last asked, ns (for the frame-time governor).
+    work_ns: std::sync::atomic::AtomicU64,
 }
 
 /// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
@@ -2299,6 +2301,7 @@ impl Default for Runner {
             inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
             wake: std::sync::Condvar::new(),
             field: std::sync::Mutex::new(goo.field()),
+            work_ns: std::sync::atomic::AtomicU64::new(0),
         });
         let physics = goo.physics;
         let work = shared.clone();
@@ -2366,6 +2369,11 @@ impl Runner {
         &self.physics
     }
 
+    /// How long its steps took since this was last asked, ms.
+    pub fn take_work_ms(&self) -> f32 {
+        self.shared.work_ns.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6
+    }
+
     /// The newest liquid it has stepped to.
     pub fn field(&self) -> Arc<Field> {
         self.shared.field.lock().map(|f| f.clone()).unwrap_or_default()
@@ -2411,10 +2419,12 @@ fn run(mut goo: Goo, shared: &Shared) {
             if asked && goo.steps == before {
                 goo.make_field();
             }
+            let made = goo.field();
             if let Ok(mut field) = shared.field.lock() {
-                *field = goo.field();
+                *field = made;
             }
         }
+        shared.work_ns.fetch_add(now.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Until the next step is due.
         let step = 1.0 / goo.physics.rate.clamp(15.0, 480.0);
         let wait = (step - goo.left).max(0.001);
