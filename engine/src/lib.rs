@@ -2,3 +2,12 @@
 //! that must reproduce swipely's traces (`engine/spec`). No platform code.
 
 pub mod body;
+pub mod feedback;
+pub mod fluid;
+pub mod frame;
+pub mod jm;
+pub mod physics;
+pub mod slosh;
+pub mod sound;
+pub mod taps;
+pub mod trail;
