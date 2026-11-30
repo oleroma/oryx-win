@@ -21,15 +21,246 @@
 
 use std::rc::Rc;
 
-/// How long the stir energy, and the flow, take to calm on their own, in seconds.
-const SETTLE: f32 = 24.78;
-/// How much faster hard stirring calms: the liquid thickens as it's stirred.
-const CURVE: f32 = 1.5;
-/// How far the liquid wanders on its own, and how wild its eddies are.
-const DRIFT: f32 = 4.0;
-const TURBULENCE: f32 = 3.0;
-/// How much a switch slips the liquid against its frame: what kicks energy in.
-const SLOSH: f32 = 1.0;
+/// How the liquid behaves and looks, as Settings → Animation sets it; the defaults are Olex's
+/// swipely settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Physics {
+    /// How long the stir energy, and the flow, take to calm on their own, in seconds.
+    pub settle: f32,
+    /// How much faster hard stirring calms: the liquid thickens as it's stirred.
+    pub curve: f32,
+    /// How far the liquid wanders on its own (its temperature), and how wild its eddies are.
+    pub drift: f32,
+    pub eddies: f32,
+    /// How much a switch slips the liquid against its frame: what kicks energy in.
+    pub slip: f32,
+    /// How soft the liquid is to squeeze, 0 to 1 (swipely's compressibility), and how much of
+    /// the water's thickness is its own depth, 0 to 1 (see-through where thin).
+    pub compress: f32,
+    pub see_through: f32,
+    /// How hard a switch shakes the whole goo, and moving the frame sloshes it, 1 as made.
+    pub shake: f32,
+    pub carry: f32,
+    /// The sparkles: how bright, how many (1 as made) and how big.
+    pub sparkles: f32,
+    pub sparkle_count: f32,
+    pub sparkle_size: f32,
+    /// The ink: how fast it pours in and spreads (1 as made), and how saturated it is.
+    pub ink_pour: f32,
+    pub ink_spread: f32,
+    pub ink_saturation: f32,
+}
+
+impl Default for Physics {
+    fn default() -> Self {
+        Physics {
+            settle: 24.78,
+            curve: 1.5,
+            drift: 4.0,
+            eddies: 3.0,
+            slip: 1.0,
+            compress: 1.0,
+            see_through: 1.0,
+            shake: 1.0,
+            carry: 1.0,
+            sparkles: 1.4,
+            sparkle_count: 1.0,
+            sparkle_size: 1.21,
+            ink_pour: 1.0,
+            ink_spread: 1.0,
+            ink_saturation: 0.93,
+        }
+    }
+}
+
+/// One setting of the liquid's: its key in the settings file, its name and what it does, its
+/// range in the units shown, and how it sets the liquid's [`Physics`] (the setting is stored
+/// as a whole number in those units).
+pub struct Knob {
+    pub key: &'static str,
+    pub group: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub unit: &'static str,
+    pub get: fn(&Physics) -> f32,
+    pub set: fn(&mut Physics, f32),
+}
+
+/// The liquid's settings, in the groups Settings → Animation shows them in.
+pub const KNOBS: [Knob; 15] = [
+    Knob {
+        key: "gooSettle",
+        group: "Liquid",
+        title: "Settle time",
+        description: "How long the liquid takes to calm down on its own after it's stirred.",
+        min: 1.0,
+        max: 60.0,
+        unit: " s",
+        get: |p| p.settle,
+        set: |p, v| p.settle = v,
+    },
+    Knob {
+        key: "gooCurve",
+        group: "Liquid",
+        title: "Flow behaviour",
+        description: "How much faster hard stirring calms: higher, it thickens while stirred hard (cornstarch), so a \
+                      kick dies fast and then lingers; 0, a plain liquid.",
+        min: 0.0,
+        max: 300.0,
+        unit: "%",
+        get: |p| p.curve * 100.0,
+        set: |p, v| p.curve = v / 100.0,
+    },
+    Knob {
+        key: "gooDrift",
+        group: "Liquid",
+        title: "Temperature",
+        description: "Its never-ending drift: how far the liquid wanders on its own (0 still).",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.drift * 25.0,
+        set: |p, v| p.drift = v / 25.0,
+    },
+    Knob {
+        key: "gooEddies",
+        group: "Liquid",
+        title: "Eddies",
+        description: "How wild its eddies are, and how tightly they keep turning.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.eddies / 3.0 * 100.0,
+        set: |p, v| p.eddies = v / 100.0 * 3.0,
+    },
+    Knob {
+        key: "gooCompress",
+        group: "Liquid",
+        title: "Compressibility",
+        description: "How soft the liquid is to squeeze: above 0 a kick bunches it up for a moment and it runs thin \
+                      elsewhere, then springs back; 0 keeps its depth even everywhere.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |p| p.compress * 100.0,
+        set: |p, v| p.compress = v / 100.0,
+    },
+    Knob {
+        key: "gooSeeThrough",
+        group: "Liquid",
+        title: "See-through where thin",
+        description: "How much the liquid's own depth decides how thick the water looks: it clears where it runs \
+                      thin and turns solid where it piles up (needs Compressibility).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |p| p.see_through * 100.0,
+        set: |p, v| p.see_through = v / 100.0,
+    },
+    Knob {
+        key: "gooSlip",
+        group: "Motion",
+        title: "Wall slip",
+        description: "How freely the liquid slips inside its frame, so each switch sloshes it (0 moves with the \
+                      frame as one).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |p| p.slip * 100.0,
+        set: |p, v| p.slip = v / 100.0,
+    },
+    Knob {
+        key: "gooShake",
+        group: "Motion",
+        title: "Switch shake",
+        description: "How hard a switch shakes the whole goo into swirling before it settles.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.shake * 100.0,
+        set: |p, v| p.shake = v / 100.0,
+    },
+    Knob {
+        key: "gooCarry",
+        group: "Motion",
+        title: "Slosh when moved",
+        description: "How hard moving the launcher, or its window, sloshes the liquid against the move.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.carry * 100.0,
+        set: |p, v| p.carry = v / 100.0,
+    },
+    Knob {
+        key: "gooSparkles",
+        group: "Sparkles and ink",
+        title: "Sparkles",
+        description: "How brightly the flakes the liquid carries shine (0 off).",
+        min: 0.0,
+        max: 300.0,
+        unit: "%",
+        get: |p| p.sparkles * 100.0,
+        set: |p, v| p.sparkles = v / 100.0,
+    },
+    Knob {
+        key: "gooSparkleCount",
+        group: "Sparkles and ink",
+        title: "Sparkle count",
+        description: "How many flakes there are.",
+        min: 25.0,
+        max: 400.0,
+        unit: "%",
+        get: |p| p.sparkle_count * 100.0,
+        set: |p, v| p.sparkle_count = v / 100.0,
+    },
+    Knob {
+        key: "gooSparkleSize",
+        group: "Sparkles and ink",
+        title: "Sparkle size",
+        description: "How big each flake is.",
+        min: 25.0,
+        max: 300.0,
+        unit: "%",
+        get: |p| p.sparkle_size * 100.0,
+        set: |p, v| p.sparkle_size = v / 100.0,
+    },
+    Knob {
+        key: "gooInkPour",
+        group: "Sparkles and ink",
+        title: "Ink pour",
+        description: "How fast the chosen item's ink, its icon's colour, pours in at its tab (0 none does).",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.ink_pour * 100.0,
+        set: |p, v| p.ink_pour = v / 100.0,
+    },
+    Knob {
+        key: "gooInkSpread",
+        group: "Sparkles and ink",
+        title: "Ink diffusion",
+        description: "How fast ink spreads through still water; at 0 only the flow carries it, and still liquid \
+                      keeps its marbling.",
+        min: 0.0,
+        max: 300.0,
+        unit: "%",
+        get: |p| p.ink_spread * 100.0,
+        set: |p, v| p.ink_spread = v / 100.0,
+    },
+    Knob {
+        key: "gooInkSaturation",
+        group: "Sparkles and ink",
+        title: "Ink saturation",
+        description: "How vivid the ink taken from each icon is: 100% as it is, 0 grey, 200% extra vivid.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        get: |p| p.ink_saturation * 100.0,
+        set: |p, v| p.ink_saturation = v / 100.0,
+    },
+];
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
 /// The steps the liquid moves in, in seconds.
@@ -91,6 +322,10 @@ const SHAKE_PUSH: f32 = 9.0;
 /// How hard moving the frame sloshes the liquid: the flow a cell's move gives it (cells a
 /// second), and the most one frame's move gives.
 const CARRY: f32 = 9.0;
+/// How hard a typed character pushes the liquid out from the caret (half widths a second),
+/// and how hard the eddies beside it spin.
+const TYPE_PUSH: f32 = 2.2;
+const TYPE_SPIN: f32 = 3.0;
 const MOST_CARRY: f32 = 45.0;
 const MOST_FLAKES: usize = 1600;
 
@@ -118,6 +353,8 @@ pub struct Field {
     pub flakes: Vec<(f32, f32, f32)>,
     /// Counts up with every step, so a frame drawn from it is drawn anew only when it changed.
     pub step: u64,
+    /// How the liquid looks, as set.
+    pub physics: Physics,
     /// How big a cell is (DIPs, square), and the goo's thickness: half of it, in cells.
     pub cell: f32,
     pub half: f32,
@@ -201,6 +438,7 @@ pub struct Goo {
     /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
     cell: f32,
     half_cells: f32,
+    physics: Physics,
     /// Where the last switch's tab was, in cells: the next one kicks as hard as its tab moved.
     tab: Option<(f32, f32)>,
     /// Ink pouring in: where (in cells), and the dye it is (see `dye_of`).
@@ -247,6 +485,7 @@ impl Goo {
             carried: (0.0, 0.0),
             cell: CELL,
             half_cells: 1.0,
+            physics: Physics::default(),
             pour: None,
             tab: None,
             spare: (Vec::new(), Vec::new(), Vec::new()),
@@ -337,8 +576,8 @@ impl Goo {
             if moved != (0.0, 0.0) {
                 let most = MOST_CARRY;
                 self.carried = (
-                    (self.carried.0 - moved.0 * CARRY).clamp(-most, most),
-                    (self.carried.1 - moved.1 * CARRY).clamp(-most, most),
+                    (self.carried.0 - moved.0 * CARRY * self.physics.carry).clamp(-most, most),
+                    (self.carried.1 - moved.1 * CARRY * self.physics.carry).clamp(-most, most),
                 );
                 let far = moved.0.hypot(moved.1) / self.half();
                 self.stir((far * 0.5).min(1.0));
@@ -374,7 +613,8 @@ impl Goo {
         let (w, h) = (self.width, self.height);
         let open = self.open.iter().filter(|&&o| o).count();
         let half = self.half();
-        let count = ((open as f32 / (half * half) * FLAKES_PER_AREA) as usize).clamp(20, MOST_FLAKES);
+        let count = ((open as f32 / (half * half) * FLAKES_PER_AREA * self.physics.sparkle_count) as usize)
+            .clamp(20, MOST_FLAKES);
         let spot = |goo: &mut Self| loop {
             let at = (goo.uniform() * w as f32, goo.uniform() * h as f32);
             if goo.is_open(at) {
@@ -407,9 +647,52 @@ impl Goo {
             && self.open[y as usize * self.width + x as usize]
     }
 
+    /// A character typed (`added`) or taken away at the caret, `at` in DIPs from the frame's
+    /// top left: it pushes the liquid out from there, along the way the text goes, and spins
+    /// a pair of eddies up beside it, one each way, as a jet does.
+    pub fn typed(&mut self, at: (f32, f32), added: bool) {
+        if self.width == 0 {
+            self.stir(0.15);
+            return;
+        }
+        let (w, h) = (self.width as f32, self.height as f32);
+        let at = ((at.0 / self.cell).clamp(0.0, w), (at.1 / self.cell).clamp(0.0, h));
+        let half = self.half();
+        let push = TYPE_PUSH * half * self.physics.slip.max(0.2);
+        let size = half * 0.35;
+        // Out from the caret, all round: it thins there and the liquid piles round it.
+        self.each_near(at, size, |goo, i, (dx, dy), near| {
+            let r = (dx * dx + dy * dy).sqrt().max(0.5);
+            goo.flow.0[i] += dx / r * push * near;
+            goo.flow.1[i] += dy / r * push * near;
+        });
+        // A jet along the text, forward as it grows and back as it shrinks.
+        let way = if added { 1.0 } else { -1.0 };
+        let wobble = (self.uniform() - 0.5) * push;
+        self.splat(at, size * 1.3, (way * push * 1.5, wobble));
+        let spin = TYPE_SPIN * half * (0.7 + 0.6 * self.uniform()) * self.physics.eddies / 3.0;
+        let off = size * (1.2 + 0.6 * self.uniform());
+        self.vortex((at.0, at.1 - off), size, way * spin);
+        self.vortex((at.0, at.1 + off), size, -way * spin);
+        self.stir(0.2);
+    }
+
+    /// Sets how it behaves and looks.
+    pub fn set_physics(&mut self, physics: Physics) {
+        if physics == self.physics {
+            return;
+        }
+        let recount = physics.sparkle_count != self.physics.sparkle_count;
+        self.physics = physics;
+        if recount && self.width > 0 {
+            self.place_flakes();
+        }
+        self.make_field();
+    }
+
     /// Stirs it by `amount` (0 to 1), as a push slipping the liquid against its frame.
     pub fn stir(&mut self, amount: f32) {
-        self.slip = self.slip.max(SLOSH * amount.max(0.0) * 6.0);
+        self.slip = self.slip.max(self.physics.slip * amount.max(0.0) * 6.0);
     }
 
     /// A switch to the item whose tab is at `at` (in DIPs from the frame's top left), with its
@@ -433,23 +716,24 @@ impl Goo {
         let way = if forward { 1.0 } else { -1.0 };
         let size = across * 0.45;
         // The slosh: the liquid lags behind the tab's move.
-        self.splat(at, size * 1.6, (-way * SNAP_PUSH * SLOSH * kick, 0.0));
+        self.splat(at, size * 1.6, (-way * SNAP_PUSH * self.physics.slip * kick, 0.0));
         // Two to six eddies round the tab, mostly turning as the slosh does: the liquid drags
         // behind the tab, so it rolls back on itself against the move.
         let count = 2 + (self.uniform() * 4.99) as usize;
         for _ in 0..count {
             let spot = (at.0 + (self.uniform() - 0.5) * size * 5.0, at.1 + (self.uniform() - 0.5) * size * 1.5);
             let turn = if self.uniform() < 0.75 { -way } else { way };
-            let strength = SNAP_SPIN * kick * (0.5 + self.uniform()) * TURBULENCE / 3.0;
+            let strength = SNAP_SPIN * kick * (0.5 + self.uniform()) * self.physics.eddies / 3.0;
             let wide = size * (0.5 + 0.5 * self.uniform());
             self.vortex(spot, wide, turn * strength);
         }
         // The item's ink, a touch less saturated (swipely's ink saturation, 93 %), as solid as
         // it is; none: the body's own colour comes back.
+        let saturation = self.physics.ink_saturation;
         let dye = match colour {
             Some(c) => {
                 let grey = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-                dye_of(c.map(|v| (grey + (v - grey) * 0.93).clamp(0.0, 1.0)), 1.0)
+                dye_of(c.map(|v| (grey + (v - grey) * saturation).clamp(0.0, 1.0)), 1.0)
             }
             None => dye_of(BODY_DYE, BODY_ALPHA),
         };
@@ -483,14 +767,15 @@ impl Goo {
         let sl = self.slip;
         self.slip *= (-dt / SLIP).exp();
         let q = sl * sl / (sl * sl + 9.0);
-        let a = 1.0 / SETTLE;
-        let b = (8.0 * CURVE / SETTLE).max(-0.85 * a);
+        let p = self.physics;
+        let a = 1.0 / p.settle;
+        let b = (8.0 * p.curve / p.settle).max(-0.85 * a);
         let fade = (-a * dt).exp();
         let e = self.energy;
         let decayed = a * e * fade / (a + b * e * (1.0 - fade));
         self.energy = if q > decayed { ease(decayed, q, 0.05, dt) } else { decayed };
         // The drifters wander, wilder while stirred, and bounce off the frame's walls.
-        let spread = 0.12 * DRIFT * (1.0 + 6.0 * TURBULENCE * self.energy);
+        let spread = 0.12 * p.drift * (1.0 + 6.0 * p.eddies * self.energy);
         let keep = (-dt / 1.2).exp();
         let kick = spread * (1.0 - keep * keep).sqrt();
         for i in 0..DRIFTERS {
@@ -543,7 +828,7 @@ impl Goo {
         let fade = (left / SHAKE_TIME).powi(2);
         let half = self.half();
         let (w, h) = (self.width as f32, self.height as f32);
-        let strength = SHAKE_PUSH * half * hard * fade;
+        let strength = SHAKE_PUSH * self.physics.shake * half * hard * fade;
         // The jolt: side to side, a little up and down, as a shaken glass.
         let jolt = (std::f32::consts::TAU * SHAKE_RATE * along).sin();
         let bob = (std::f32::consts::TAU * SHAKE_RATE * 1.7 * along).cos();
@@ -562,7 +847,7 @@ impl Goo {
             let spin = turn * strength * (0.6 + 0.8 * self.uniform()) * dt * 14.0;
             self.vortex(spot, size, spin);
         }
-        self.slip = self.slip.max(SLOSH * 6.0 * hard * fade);
+        self.slip = self.slip.max(self.physics.slip * 6.0 * hard * fade);
         self.shake = (left - dt, hard, along + dt);
     }
 
@@ -619,7 +904,7 @@ impl Goo {
                 curl[at(x, y)] = 0.5 * (dv - du);
             }
         }
-        let eps = CONFINE * (1.0 + 2.5 * TURBULENCE) / 3.0;
+        let eps = CONFINE * (1.0 + 2.5 * self.physics.eddies) / 3.0;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let gx = curl[at(x + 1, y)].abs() - curl[at(x - 1, y)].abs();
@@ -649,7 +934,7 @@ impl Goo {
     fn flow_step(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
         // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
-        let slow = (-dt * (1.0 + 8.0 * CURVE * self.energy).max(0.15) / SETTLE).exp();
+        let slow = (-dt * (1.0 + 8.0 * self.physics.curve * self.energy).max(0.15) / self.physics.settle).exp();
         let grip = (-dt * GRIP).exp();
         const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
         // Which open cells touch a wall: there the liquid grips it.
@@ -676,7 +961,8 @@ impl Goo {
         let near: Vec<[Option<usize>; 4]> = (0..w * h).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d))).collect();
         // Its weight: deeper liquid pushes out toward shallower (swipely's `weigh`), stiffer
         // the further from even it is, so it never thins through or piles past its walls.
-        let speed = self.half() / WAVE;
+        // A stiff liquid (compressibility 0) pushes back three times as hard, as swipely's.
+        let speed = self.half() / WAVE * (3.0 - 2.0 * self.physics.compress).sqrt();
         for i in 0..w * h {
             if !self.open[i] {
                 continue;
@@ -718,7 +1004,8 @@ impl Goo {
         // The liquid gives a little (swipely's compress at 1): a step takes only part of the
         // squeeze out of the flow, and what's left thins it where it spreads and piles it where
         // it meets. The flakes ride the flow with all of it taken out.
-        let take = 1.0 - (-0.5 * dt / SQUEEZE).exp();
+        let soft = self.physics.compress;
+        let take = if soft <= 0.0 { 1.0 } else { 1.0 - (-0.5 * dt / (SQUEEZE * soft)).exp() };
         for i in 0..w * h {
             if !self.open[i] {
                 (self.still.0[i], self.still.1[i]) = (0.0, 0.0);
@@ -801,7 +1088,7 @@ impl Goo {
         let (w, h) = (self.width, self.height);
         let half = self.half();
         if let Some((at, dye)) = self.pour {
-            let rate = dt * POUR;
+            let rate = dt * POUR * self.physics.ink_pour;
             let reach = POUR_REACH * half;
             self.each_near(at, reach, |goo, i, (dx, dy), _| {
                 let s = 1.0 - (dx * dx + dy * dy) / (reach * reach);
@@ -854,7 +1141,7 @@ impl Goo {
             }
         }
         // Spreads, solved implicitly (steady at any step), keeping how much there is.
-        let blur = DIFFUSION * half * half * dt;
+        let blur = DIFFUSION * self.physics.ink_spread * half * half * dt;
         let at = |x: usize, y: usize| y * w + x;
         for _ in 0..3 {
             for y in 0..h {
@@ -968,8 +1255,16 @@ impl Goo {
                 (f.at.0, f.at.1, 1.0 - facing.acos() / std::f32::consts::PI)
             })
             .collect();
-        self.field =
-            Rc::new(Field { width: w, height: h, cells, flakes, step: self.steps, cell: self.cell, half: self.half() });
+        self.field = Rc::new(Field {
+            width: w,
+            height: h,
+            cells,
+            flakes,
+            step: self.steps,
+            physics: self.physics,
+            cell: self.cell,
+            half: self.half(),
+        });
     }
 
     /// A random number from 0 to 1, from a xorshift.
@@ -1165,6 +1460,34 @@ mod tests {
         assert!(field.flakes.iter().all(|f| f.0 >= 0.0 && f.0 <= field.width as f32));
         // The poured ink is still there, stretched, not washed out.
         assert!(field.cells.iter().any(|c| c.colour[2] > c.colour[0] + 0.2));
+    }
+
+    #[test]
+    fn typing_pushes_the_liquid_out_and_swirls_it() {
+        let mut goo = liquid();
+        goo.advance(1.0);
+        let calm = goo.energy();
+        for k in 0..8 {
+            goo.typed((40.0 + k as f32 * 8.0, 40.0), true);
+            goo.advance(0.1);
+        }
+        assert!(goo.energy() > calm);
+        let field = goo.field();
+        let (lo, hi) = field.cells.iter().fold((9.0f32, 0.0f32), |(l, h), c| (l.min(c.depth), h.max(c.depth)));
+        assert!(lo < 0.95 && hi > 1.05, "depth {lo}..{hi}");
+        assert!(field.cells.iter().all(|c| c.stir.is_finite() && c.depth.is_finite()));
+    }
+
+    #[test]
+    fn every_setting_starts_in_its_range_and_reads_back() {
+        let made = Physics::default();
+        for knob in &KNOBS {
+            let v = (knob.get)(&made);
+            assert!(v >= knob.min && v <= knob.max, "{} = {v}", knob.key);
+            let mut p = made;
+            (knob.set)(&mut p, v);
+            assert!(((knob.get)(&p) - v).abs() < 1e-3, "{}", knob.key);
+        }
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub struct SettingsWindow {
     /// The glow's sliders on the Look page, in `GLOW_KNOBS` order, and when its preview began.
     glow_sliders: Vec<gpui::Entity<SliderState>>,
     corner_sliders: Vec<gpui::Entity<SliderState>>,
+    /// The liquid's sliders on the Animation page, in `goo::KNOBS` order.
+    goo_sliders: Vec<gpui::Entity<SliderState>>,
     glow_since: std::time::Instant,
 }
 
@@ -353,9 +355,30 @@ impl SettingsWindow {
                 slider
             })
             .collect();
+        let physics = Store::get(cx).config.goo_physics();
+        let goo_sliders = oryx_win::goo::KNOBS
+            .iter()
+            .map(|knob| {
+                let now = (knob.get)(&physics).round();
+                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                // Saved as it moves, so the launcher's liquid, if it shows, follows.
+                let key = knob.key;
+                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let value = value.start().round().max(0.0) as u64;
+                    if Store::get(cx).config.number_of(key) != Some(value) {
+                        save(cx, |config| config.set_number(key, value));
+                    }
+                    cx.notify();
+                })
+                .detach();
+                slider
+            })
+            .collect();
         SettingsWindow {
             glow_sliders,
             corner_sliders,
+            goo_sliders,
             glow_since: std::time::Instant::now(),
             model_draft: String::new(),
             show_downloads: false,
@@ -1868,6 +1891,52 @@ impl SettingsWindow {
             .items(items)
     }
 
+    /// How the liquid in the chosen tab's frame moves, as swipely's Animation tab: the liquid
+    /// itself, what moves it, and what floats in it.
+    fn animation_page(&self) -> SettingPage {
+        let mut page = SettingPage::new("Animation");
+        let groups = [
+            ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
+            ("Motion", "What moves it: each switch kicks and shakes it, and moving the launcher sloshes it."),
+            ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
+        ];
+        for (n, (group, description)) in groups.into_iter().enumerate() {
+            let mut items = Vec::new();
+            for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&self.goo_sliders).filter(|(k, _)| k.group == group) {
+                let slider = slider.clone();
+                let unit = knob.unit;
+                let field = SettingField::render(move |_, _, cx| {
+                    let value = slider.read(cx).value().start().round();
+                    h_flex()
+                        .w(px(260.0))
+                        .gap_3()
+                        .child(div().flex_1().child(Slider::new(&slider)))
+                        .child(div().w(px(44.0)).text_sm().text_right().child(format!("{value:.0}{unit}")))
+                });
+                items.push(SettingItem::new(knob.title, field).description(knob.description));
+            }
+            if n == groups.len() - 1 {
+                let sliders = self.goo_sliders.clone();
+                items.push(SettingItem::render(move |_, _, _| {
+                    let sliders = sliders.clone();
+                    h_flex().child(Button::new("goo-reset").label("Back to the default liquid").small().on_click(
+                        move |_, window, cx| {
+                            save(cx, |config| config.reset_goo());
+                            let physics = Store::get(cx).config.goo_physics();
+                            for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&sliders) {
+                                slider.update(cx, |slider, cx| {
+                                    slider.set_value((knob.get)(&physics).round(), window, cx)
+                                });
+                            }
+                        },
+                    ))
+                }));
+            }
+            page = page.group(SettingGroup::new().title(group).description(description).items(items));
+        }
+        page
+    }
+
     fn files_page(&self) -> SettingPage {
         let buttons = SettingItem::render(|_, _, _| {
             h_flex()
@@ -3043,6 +3112,7 @@ impl Render for SettingsWindow {
             self.ai_page(&view, cx),
             self.sources_page(&view, cx),
             self.look_page(),
+            self.animation_page(),
             self.files_page(),
         ];
         div()

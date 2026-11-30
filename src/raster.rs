@@ -537,6 +537,9 @@ pub fn goo(
     // The flakes: each pixel shows the brightest one there, a speck (swipely's
     // `particleGlints`), as bright as it is (they give off their own light).
     let mut specks = vec![0.0f32; w * h];
+    // The sparkles and see-through as Settings → Animation sets them.
+    let look = GooLook { flakes: liquid.physics.sparkles, flake_size: liquid.physics.sparkle_size, ..look };
+    let see = liquid.physics.see_through.clamp(0.0, 1.0);
     let r0 = 0.035 * look.flake_size * half;
     let r = r0.max(1.5);
     let dim = r0 * r0 / (r * r);
@@ -571,8 +574,8 @@ pub fn goo(
         let here = liquid.at((x - origin.0) / cell.0, (y - origin.1) / cell.1);
         // See-through where thin: the liquid's depth is the water's, and its dye thins with it
         // to four fifths (swipely's see-through and compressibility at 1).
-        let depth = (2.0 * (0.5 + (here.depth - 1.0) * 0.8).clamp(0.0, 1.0)).max(0.04);
-        let c = (here.colour, here.amount * 0.8);
+        let depth = 1.0 + ((2.0 * (0.5 + (here.depth - 1.0) * 0.8).clamp(0.0, 1.0)).max(0.04) - 1.0) * see;
+        let c = (here.colour, here.amount * (1.0 - 0.2 * see));
         let stir = here.stir / (1.0 + here.stir * here.stir).sqrt();
         let face = smoothstep(HGT_CLEAR, 1.0, cz);
         let clear = if look.flow_clear != 0.0 {

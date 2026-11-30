@@ -444,6 +444,10 @@ pub struct Launcher {
     /// A switch the liquid is still to feel, forward or back: once the new tab is laid out,
     /// so it sloshes and pours where that tab is.
     goo_switch: Option<bool>,
+    /// Characters typed (or taken away) that the liquid is still to feel, and how long the
+    /// text was, to tell which.
+    goo_typed: Vec<bool>,
+    typed_len: usize,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
     glow_now: Glow,
     glow_was: Glow,
@@ -536,8 +540,13 @@ impl Launcher {
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    // Typing stirs the liquid a little.
-                    this.goo.stir(0.15);
+                    // Each character typed or taken away pushes the liquid at the caret, once
+                    // it's laid out (see `frame_goo`); a few at a time, as a paste is one push.
+                    let len = this.input.read(cx).value().chars().count();
+                    let added = len >= this.typed_len;
+                    let count = len.abs_diff(this.typed_len).clamp(1, 3);
+                    this.typed_len = len;
+                    this.goo_typed.extend(std::iter::repeat_n(added, count));
                     this.refresh_results(window, cx)
                 }
                 InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
@@ -659,6 +668,8 @@ impl Launcher {
             goo_secs: 0.0,
             goo_since: std::time::Instant::now(),
             goo_switch: None,
+            goo_typed: Vec::new(),
+            typed_len: 0,
             glow_now: Glow::Off,
             glow_was: Glow::Off,
             glow_changed: std::time::Instant::now(),
@@ -3718,6 +3729,7 @@ impl Render for Launcher {
         let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
+        self.goo.set_physics(Store::get(cx).config.goo_physics());
         self.tick_glow(glow, window);
         let style = Store::get(cx).config.glow_style();
         let tint = self.chip_tint(cx);
@@ -3855,6 +3867,17 @@ impl Render for Launcher {
                 let at = (f32::from(origin.x) + shift.0 + l, f32::from(origin.y) + shift.1 + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
+                if !self.goo_typed.is_empty() {
+                    // Where the caret is, in the frame: the input's caret is in the window's DIPs.
+                    let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
+                        let middle = caret.center();
+                        (f32::from(middle.x) - shift.0 - l, f32::from(middle.y) - shift.1 - t)
+                    });
+                    let at = caret.unwrap_or(((r - l) / 2.0, (b - t) * 0.7));
+                    for added in std::mem::take(&mut self.goo_typed) {
+                        self.goo.typed(at, added);
+                    }
+                }
                 if let Some(forward) = self.goo_switch.take() {
                     let pill = self.deck_look.cell_height() - PILL_GAP;
                     let at = self.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {

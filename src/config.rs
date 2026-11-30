@@ -351,6 +351,25 @@ impl Config {
         .clamped()
     }
 
+    /// How the goo's liquid behaves and looks (Settings → Animation): each of `goo::KNOBS`, a
+    /// whole number in its units; the defaults are swipely's as Olex set it.
+    pub fn goo_physics(&self) -> crate::goo::Physics {
+        let mut physics = crate::goo::Physics::default();
+        for knob in &crate::goo::KNOBS {
+            if let Some(n) = self.number_of(knob.key) {
+                (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
+            }
+        }
+        physics
+    }
+
+    /// Puts the liquid back to its defaults.
+    pub fn reset_goo(&mut self) {
+        for knob in &crate::goo::KNOBS {
+            self.root.remove(knob.key);
+        }
+    }
+
     /// Puts the glow back to its defaults.
     pub fn reset_glow(&mut self) {
         for key in ["glowBrightness", "glowDepth", "glowShimmer", "glowBurn", "glowFlicker"] {
