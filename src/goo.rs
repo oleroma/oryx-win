@@ -44,7 +44,7 @@ pub struct Physics {
     /// How hard a switch shakes the whole goo, and moving the frame sloshes it, 1 as made.
     pub shake: f32,
     pub carry: f32,
-    /// The sparkles: how bright, how many (1 as made) and how big.
+    /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
     pub sparkle_size: f32,
@@ -70,7 +70,7 @@ impl Default for Physics {
             shake: 1.0,
             carry: 1.0,
             sparkles: 1.4,
-            sparkle_count: 1.0,
+            sparkle_count: 2500.0,
             sparkle_size: 1.21,
             ink_pour: 1.0,
             ink_spread: 1.0,
@@ -397,16 +397,16 @@ pub const KNOBS: [Knob; 20] = [
         set: |p, v| p.sparkles = v / 100.0,
     },
     Knob {
-        key: "gooSparkleCount",
+        key: "gooSparkleNumber",
         group: "Sparkles and ink",
         title: "Sparkle count",
-        description: "How many flakes there are.",
-        min: 25.0,
-        max: 400.0,
-        unit: "%",
+        description: "Exactly how many flakes the liquid carries, whatever the frame's size.",
+        min: 0.0,
+        max: 6000.0,
+        unit: "",
         show: None,
-        get: |p| p.sparkle_count * 100.0,
-        set: |p, v| p.sparkle_count = v / 100.0,
+        get: |p| p.sparkle_count,
+        set: |p, v| p.sparkle_count = v.round(),
     },
     Knob {
         key: "gooSparkleSize",
@@ -502,7 +502,6 @@ const DARKEST: f32 = 0.0005;
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
 /// How many flakes a square half width holds, and the most there are.
-const FLAKES_PER_AREA: f32 = 13.0;
 /// Liquid thinning, as swipely's compressible depth with its compress at 1: how much of the
 /// squeeze a step leaves in the flow (its squeeze time, seconds), how quickly the depth pushes
 /// back (waves cross half the goo in about this share of a second) and how thin or deep it may
@@ -535,7 +534,7 @@ const JUMP: f32 = 1500.0;
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
 const TYPE_SPIN: f32 = 3.0;
-const MOST_FLAKES: usize = 1600;
+const MOST_FLAKES: usize = 6000;
 
 /// One cell of the liquid, for drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -848,10 +847,7 @@ impl Goo {
         if !count && !self.flakes.is_empty() {
             return;
         }
-        let open = self.open.iter().filter(|&&o| o).count();
-        let half = self.half();
-        let count = ((open as f32 / (half * half) * FLAKES_PER_AREA * self.physics.sparkle_count) as usize)
-            .clamp(20, MOST_FLAKES);
+        let count = (self.physics.sparkle_count.max(0.0) as usize).min(MOST_FLAKES);
         let spot = |goo: &mut Self| loop {
             let at = (goo.uniform() * w as f32, goo.uniform() * h as f32);
             if goo.is_open(at) {
@@ -1833,8 +1829,8 @@ mod tests {
             assert!((f.at.0 - b.0.min(cols)).abs() < 0.05, "{:?} from {:?}", f.at, b);
         }
         // Only the Sparkle count setting changes how many there are.
-        goo.set_physics(Physics { sparkle_count: 0.25, ..goo.physics });
-        assert!(goo.flakes.len() < before.len());
+        goo.set_physics(Physics { sparkle_count: 300.0, ..goo.physics });
+        assert_eq!(goo.flakes.len(), 300);
     }
 
     #[test]
