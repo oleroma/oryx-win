@@ -321,7 +321,7 @@ impl SettingsWindow {
             .iter()
             .map(|knob| {
                 let slider = cx.new(|_| {
-                    SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value((knob.get)(&style).round())
+                    SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value((knob.get)(&style).round())
                 });
                 // The preview follows the slider as it moves; the setting is saved once it's let go.
                 let key = knob.key;
@@ -340,7 +340,7 @@ impl SettingsWindow {
             .iter()
             .map(|knob| {
                 let now = (knob.get)(&Store::get(cx).config).round();
-                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
                 // Saved as it moves, so the launcher, if it shows, follows.
                 let (key, get) = (knob.key, knob.get);
                 cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
@@ -360,7 +360,7 @@ impl SettingsWindow {
             .iter()
             .map(|knob| {
                 let now = (knob.get)(&physics).round();
-                let slider = cx.new(|_| SliderState::new().min(knob.min).max(knob.max).step(1.0).default_value(now));
+                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
                 // Saved as it moves, so the launcher's liquid, if it shows, follows.
                 let key = knob.key;
                 cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
