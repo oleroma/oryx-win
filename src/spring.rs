@@ -26,6 +26,15 @@ const LONGEST: f32 = 0.05;
 /// Below these the tab is at rest: DIPs from its pill, and swings.
 const NEAR: f32 = 0.05;
 const STILL: f32 = 0.002;
+/// How fast the liquid's flow along the row tugs the body, and its motion at the walls drives
+/// its flattening, as swipely's (a second); the most a push drives a swing to, in swings; the
+/// most it changes its speed by at once, in swings a second; and the least push that wakes a
+/// body at rest, in swings.
+const TUG_RATE: f32 = 6.0;
+const RIM_RATE: f32 = 10.0;
+const PUSH_TOP: f32 = 1.0;
+const MOST_PUSH: f32 = 60.0;
+const REST: f32 = 0.004;
 
 /// The gel body's settings (Settings → Animation), as swipely's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +47,13 @@ pub struct Body {
     pub density: f32,
     /// How soon its wobble settles: `0.16 / damping` seconds to 1/e.
     pub damping: f32,
+    /// How much the liquid inside pushes it back (swipely's Liquid pushes rim), 0 to 1.
+    pub liquid: f32,
 }
 
 impl Default for Body {
     fn default() -> Self {
-        Body { overshoot: 0.38, squash: 0.32, stiffness: 4.0, density: 1.37, damping: 1.51 }
+        Body { overshoot: 0.38, squash: 0.32, stiffness: 4.0, density: 1.37, damping: 1.51, liquid: 0.4 }
     }
 }
 
@@ -122,6 +133,43 @@ impl TabSpring {
         if !self.moving() {
             self.edges = to;
             (self.swing, self.flat) = ((0.0, 0.0), (0.0, 0.0));
+        }
+    }
+
+    /// The liquid inside pushes the body back over `dt` seconds, as swipely's: `along` is how
+    /// fast it flows along the row and `flat` how it moves at the walls (see
+    /// `goo::Field::push`), both in the frame's half thickness a second, for pills `pill`
+    /// high, whose half height is that thickness. A push only ever drives the body up to a
+    /// swing: past that it can still slow it, never drive it, so the two can't feed each other.
+    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32) {
+        let Some(to) = self.target else { return };
+        let l = body.liquid;
+        if l <= 0.0 || dt.is_nan() || dt <= 0.0 || pill <= 0.0 {
+            return;
+        }
+        let dt = dt.min(LONGEST);
+        let wd = std::f32::consts::TAU * 5.0 * (body.stiffness.max(0.01) / body.density.max(0.01)).sqrt();
+        let awake = self.moving();
+        let nudge = |s: &mut (f32, f32), dv: f32| {
+            // Kept as speeds over `wd`, as `step` keeps them.
+            let dv = dv / wd;
+            if !dv.is_finite() || (!awake && dv.abs() < REST) {
+                return;
+            }
+            let next = s.1 + dv.clamp(-MOST_PUSH / wd, MOST_PUSH / wd);
+            if s.0 * s.0 + next * next > PUSH_TOP * PUSH_TOP && next.abs() > s.1.abs() {
+                return;
+            }
+            s.1 = next;
+        };
+        // A pill, in the half heights the liquid's flow is measured in.
+        let item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
+        if body.overshoot > 0.0 && item > 0.05 {
+            nudge(&mut self.swing, l * TUG_RATE * dt * along / (OVERSHOOT * body.overshoot * item));
+        }
+        if body.squash > 0.02 {
+            // Drawn out along the row is flat the other way.
+            nudge(&mut self.flat, -l * (RIM_RATE * dt).min(1.0) * flat / (FLATTEN * body.squash));
         }
     }
 
@@ -220,5 +268,33 @@ mod tests {
         spring.aim(Some((100.0, 200.0)), true, true);
         spring.aim(Some((880.0, 995.0)), true, true);
         assert!(run(&mut spring, 1.0, &lively).iter().all(|(l, r)| *l >= 0.0 && *r <= 1000.01));
+    }
+
+    #[test]
+    fn the_liquid_swings_a_moving_tab_but_never_wakes_one_at_rest_with_its_drift() {
+        let body = Body::default();
+        let mut spring = TabSpring::default();
+        spring.aim(Some((100.0, 200.0)), false, true);
+        // At rest, the liquid's restless drift leaves it be.
+        for _ in 0..120 {
+            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0);
+            spring.step(1.0 / 60.0, &body);
+        }
+        assert!(!spring.moving());
+        // Sloshing hard along the row, it throws the tab that way, never past a swing.
+        spring.aim(Some((300.0, 400.0)), true, true);
+        let mut most: f32 = 0.0;
+        for _ in 0..30 {
+            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0);
+            spring.step(1.0 / 60.0, &body);
+            most = most.max(spring.swing.0.abs());
+        }
+        assert!(spring.swing.0 > 0.0 || spring.swing.1 > 0.0);
+        assert!(most <= 1.0 + PUSH_TOP);
+        // None pushes nothing.
+        let mut still = TabSpring::default();
+        still.aim(Some((100.0, 200.0)), false, true);
+        still.liquid(40.0, 40.0, 1.0 / 60.0, &Body { liquid: 0.0, ..body }, 30.0);
+        assert!(!still.moving());
     }
 }

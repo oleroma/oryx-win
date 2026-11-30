@@ -224,7 +224,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 26] = [
+pub const KNOBS: [Knob; 27] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -276,6 +276,19 @@ pub const KNOBS: [Knob; 26] = [
         exact: false,
         get: |p| p.body.damping * 100.0,
         set: |p, v| p.body.damping = v / 100.0,
+    },
+    Knob {
+        key: "gooLiquidPush",
+        group: "Body",
+        title: "Liquid pushes the tab",
+        description: "How much the liquid sloshing inside swings and squeezes the tab back (0 none).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.body.liquid * 100.0,
+        set: |p, v| p.body.liquid = v / 100.0,
     },
     Knob {
         key: "gooDensity",
@@ -629,6 +642,8 @@ const SHEAR: f32 = 20.0;
 /// back (waves cross half the goo in about this share of a second) and how thin or deep it may
 /// get.
 const SQUEEZE: f32 = 0.1;
+/// How much of the sharpest squeeze bulk viscosity takes a step, at full compressibility.
+const SQUEEZE_DAMP: f32 = 0.25;
 const WAVE: f32 = 0.35;
 const SHALLOWEST: f32 = 0.15;
 const DEEPEST: f32 = 3.0;
@@ -705,6 +720,10 @@ pub struct Field {
     pub half: f32,
     /// The fastest the liquid moves anywhere, in DIPs a second: how often it's worth drawing.
     pub quick: f32,
+    /// How the liquid pushes its body back, as swipely's (`measurePush`), in its thickness
+    /// (half of it) a second: how fast it flows along the row on the whole, and how it moves
+    /// out and in at the walls, drawn out along the row against flattened.
+    pub push: (f32, f32),
 }
 
 impl Field {
@@ -1553,6 +1572,10 @@ impl Goo {
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);
         std::mem::swap(&mut self.flow.1, &mut self.spare.1);
         self.walls();
+        if self.physics.compress > 0.0 {
+            self.damp(SQUEEZE_DAMP * self.physics.compress.clamp(0.0, 1.0));
+            self.walls();
+        }
         let near = &self.near;
         // Its weight: deeper liquid pushes out toward shallower (swipely's `weigh`), stiffer
         // the further from even it is, so it never thins through or piles past its walls.
@@ -1830,6 +1853,65 @@ impl Goo {
         }
     }
 
+    /// How the liquid pushes its body back: see `Field::push`.
+    fn push(&self) -> (f32, f32) {
+        let (u, v) = (&self.flow.0, &self.flow.1);
+        let half = self.half().max(1.0);
+        let (mut sum, mut count) = (0.0, 0);
+        for (i, &open) in self.open.iter().enumerate() {
+            if open {
+                sum += u[i];
+                count += 1;
+            }
+        }
+        let along = if count > 0 { sum / count as f32 / half } else { 0.0 };
+        // Out through the wall, by which way the wall faces: its ends count one way, its top
+        // and bottom the other (swipely's two lobes along the path).
+        let mut flat = 0.0;
+        for &(i, n) in &self.rim {
+            let out = -(u[i] * n.0 + v[i] * n.1);
+            flat += out * (n.0 * n.0 - n.1 * n.1);
+        }
+        let flat = if self.rim.is_empty() { 0.0 } else { 2.0 * flat / self.rim.len() as f32 / half };
+        (along, flat)
+    }
+
+    /// A liquid soft to squeezing rubs its squeeze away where it's sharpest (swipely's `damp`,
+    /// its bulk viscosity): how the flow gathers and parts between one cell and the next, which
+    /// carrying it steepens into fronts a cell wide that the pressure can't see, is smoothed
+    /// out, `k` of it a step. It only ever takes speed away, and none of its swirl.
+    fn damp(&mut self, k: f32) {
+        let (w, h) = (self.width, self.height);
+        if w < 2 || h < 2 {
+            return;
+        }
+        let open = &self.open;
+        let (u, v) = (&mut self.flow.0, &mut self.flow.1);
+        // How the flow gathers at each corner between four cells of liquid.
+        let div = &mut self.spare.2;
+        div.iter_mut().for_each(|d| *d = 0.0);
+        for y in 0..h - 1 {
+            for x in 0..w - 1 {
+                let c = y * w + x;
+                if open[c] && open[c + 1] && open[c + w] && open[c + w + 1] {
+                    div[c] =
+                        (u[c + 1] + u[c + w + 1]) - (u[c] + u[c + w]) + (v[c + w] + v[c + w + 1]) - (v[c] + v[c + 1]);
+                }
+            }
+        }
+        let q = 0.25 * k;
+        for y in 1..h {
+            for x in 1..w {
+                let c = y * w + x;
+                if !open[c] {
+                    continue;
+                }
+                u[c] += q * ((div[c - w] + div[c]) - (div[c - w - 1] + div[c - 1]));
+                v[c] += q * ((div[c - 1] + div[c]) - (div[c - w - 1] + div[c - w]));
+            }
+        }
+    }
+
     fn make_field(&mut self) {
         let (w, h) = (self.width, self.height);
         let half = self.half();
@@ -1941,6 +2023,7 @@ impl Goo {
             cell: self.cell,
             half: self.half(),
             quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
+            push: self.push(),
         });
     }
 
@@ -2382,6 +2465,67 @@ mod tests {
         still.fit(&shape, (5000.0, 0.0), 30.0);
         still.advance(1.0 / 60.0);
         assert!(still.energy() <= before + 1e-3);
+    }
+
+    #[test]
+    fn a_frame_stopping_sends_the_liquid_on_and_its_push_says_so() {
+        let shape = [(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)];
+        let mut goo = liquid();
+        goo.advance(1.0);
+        let calm = goo.field().push;
+        assert!(calm.0.abs() < 0.5 && calm.1.abs() < 1.0, "{calm:?}");
+        let mut x = 0.0;
+        let mut back = 0.0f32;
+        for _ in 0..30 {
+            x -= 12.0;
+            goo.fit(&shape, (x, 0.0), 30.0);
+            goo.advance(1.0 / 60.0);
+            back = back.max(goo.field().push.0);
+        }
+        // Dragged left, it lags behind: it flows right through the frame; stopped, on left.
+        let mut on = 0.0f32;
+        for _ in 0..20 {
+            goo.fit(&shape, (x, 0.0), 30.0);
+            goo.advance(1.0 / 60.0);
+            on = on.min(goo.field().push.0);
+            assert!(goo.field().push.0.is_finite() && goo.field().push.1.is_finite());
+        }
+        assert!(back > calm.0.abs() * 2.0, "{back} {calm:?}");
+        assert!(on < -calm.0.abs() * 2.0, "{on} {calm:?}");
+    }
+
+    #[test]
+    fn bulk_viscosity_smooths_squeezes_and_leaves_swirl() {
+        let mut goo = liquid();
+        let (w, h) = (goo.width, goo.height);
+        // A front a cell wide: every other column flowing in and out.
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if goo.open[i] {
+                    goo.flow.0[i] = if x % 2 == 0 { 10.0 } else { -10.0 };
+                    goo.flow.1[i] = 0.0;
+                }
+            }
+        }
+        let energy = |goo: &Goo| goo.flow.0.iter().zip(&goo.flow.1).map(|(u, v)| u * u + v * v).sum::<f32>();
+        let before = energy(&goo);
+        goo.damp(0.25);
+        assert!(energy(&goo) < before * 0.9, "{} of {before}", energy(&goo));
+        // A plain turn has no squeeze: left as it was.
+        let mut turn = liquid();
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if turn.open[i] {
+                    (turn.flow.0[i], turn.flow.1[i]) = (-(y as f32 - cy), x as f32 - cx);
+                }
+            }
+        }
+        let before = energy(&turn);
+        turn.damp(0.25);
+        assert!((energy(&turn) - before).abs() < before * 0.02);
     }
 
     #[test]

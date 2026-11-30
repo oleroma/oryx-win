@@ -3878,7 +3878,12 @@ impl Render for Launcher {
             );
             self.tab_top = top;
             let now = std::time::Instant::now();
-            self.tab_spring.step((now - std::mem::replace(&mut self.tab_spring_at, now)).as_secs_f32(), &body);
+            let dt = (now - std::mem::replace(&mut self.tab_spring_at, now)).as_secs_f32();
+            // The liquid inside pushes the tab back as it sloshes.
+            let pill_height = self.deck_look.cell_height() - PILL_GAP;
+            let (along, flat) = self.goo_shown.push;
+            self.tab_spring.liquid(along, flat, dt, &body, pill_height);
+            self.tab_spring.step(dt, &body);
             let tab = pill.and_then(|(left, right, top)| {
                 // A tab clear of the frame's corner stays clear of it, so its curve into the
                 // frame never flips to a flush side and back as it lands.
