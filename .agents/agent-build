@@ -180,6 +180,7 @@ build_pc() {
   commit="$(git rev-parse --short=7 HEAD)"
   guard_workflow_change
   guard_other_build "$SHA"
+  warn_own_checks
 
   # An Android repo: say at once whether the phone is on adb, so Olex can connect it while this
   # builds. The install runs after the build, so a phone connected by then still gets it.
@@ -367,6 +368,7 @@ prepare_away() {
   guard_workflow_change
   guard_other_build "$(git rev-parse HEAD)"
   warn_unbuilt "$(git rev-parse HEAD)"
+  warn_own_checks
 }
 
 build_ci() {
@@ -406,6 +408,10 @@ for arg in "$@"; do
     *) [ -z "$BRANCH" ] || die "$USAGE"; BRANCH="$arg" ;;
   esac
 done
+
+# A library repo (no build hook, such as modules) makes no build: its tests are its full checks.
+[ -f "$WORKTREE/.agents/hooks/build" ] ||
+  finish no-build "This repo has no build (no .agents/hooks/build): its tests are the full checks. Run agent-check (step 5)."
 
 if [ "$MODE" = auto ]; then
   [ -n "$BRANCH" ] || die "$USAGE"
