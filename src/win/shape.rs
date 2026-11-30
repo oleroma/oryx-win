@@ -661,9 +661,11 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field
         let placed = snapped.place_from(origin, &polygon);
         let scale = snapped.x_scale;
         let (l, t, r, b) = extent(&placed);
-        // Its dome rises over half the frame's height, as a dot's over its radius.
-        let look = raster::GooLook { half: (b - t) / 2.0, ..Default::default() };
-        let cell = ((r - l) / liquid.width as f32, (b - t) / liquid.height as f32);
+        // Its dome rises over the goo's thickness, as a dot's over its radius, however tall the
+        // frame has grown; its cells are square.
+        let cell = (liquid.cell * scale, liquid.cell * snapped.y_scale);
+        let look = raster::GooLook { half: liquid.half * cell.1, ..Default::default() };
+        let _ = (r, b);
         let numbers = [liquid.step as f32, liquid.width as f32, liquid.height as f32, scale];
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);

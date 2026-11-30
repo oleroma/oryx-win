@@ -118,6 +118,9 @@ pub struct Field {
     pub flakes: Vec<(f32, f32, f32)>,
     /// Counts up with every step, so a frame drawn from it is drawn anew only when it changed.
     pub step: u64,
+    /// How big a cell is (DIPs, square), and the goo's thickness: half of it, in cells.
+    pub cell: f32,
+    pub half: f32,
 }
 
 impl Field {
@@ -195,6 +198,9 @@ pub struct Goo {
     /// Where the frame was on screen (DIPs), and the slosh its moves since the last step give.
     place: Option<(f32, f32)>,
     carried: (f32, f32),
+    /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
+    cell: f32,
+    half_cells: f32,
     /// Where the last switch's tab was, in cells: the next one kicks as hard as its tab moved.
     tab: Option<(f32, f32)>,
     /// Ink pouring in: where (in cells), and the dye it is (see `dye_of`).
@@ -239,6 +245,8 @@ impl Goo {
             shake: (0.0, 0.0, 0.0),
             place: None,
             carried: (0.0, 0.0),
+            cell: CELL,
+            half_cells: 1.0,
             pour: None,
             tab: None,
             spare: (Vec::new(), Vec::new(), Vec::new()),
@@ -254,61 +262,95 @@ impl Goo {
         goo
     }
 
-    /// Fits the liquid to the goo's `shape` (its outline, in DIPs from its box's top left):
-    /// the liquid fills that box, and the shape's edge is its wall, so it swirls inside it. A new
-    /// size starts it afresh; a new shape (the tab moving) only moves its walls.
-    pub fn fit(&mut self, shape: &[(f32, f32)]) {
+    /// Fits the liquid to the goo's `shape` (its outline, in DIPs from its box's top left),
+    /// that box's top left `at` on screen (DIPs), and its thickness `half` (DIPs, half of what
+    /// it is across at one line, as a dot's radius): the liquid fills that box, and the shape's
+    /// edge is its wall, so it swirls inside it. Cells stay square, so a taller or wider frame
+    /// never stretches the liquid: it holds more of it, the liquid already there staying where
+    /// it is on screen and running out into the new room, thin at first, flakes and all. A move
+    /// sloshes it against the move; a resize stirs it.
+    pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        let cells = |dips: f32, most: usize| ((dips / CELL).round() as usize).clamp(3, most);
-        let (w, h) = (cells(width, MOST_CELLS.0), cells(height, MOST_CELLS.1));
+        // Square cells, larger only where the frame would take more than the grid holds.
+        let most = (MOST_CELLS.0 * MOST_CELLS.1) as f32;
+        let cell = CELL * (width * height / (CELL * CELL * most)).sqrt().max(1.0);
+        let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
-        let fresh = (w, h) != (self.width, self.height);
+        self.half_cells = (half / cell).max(1.0);
+        let fresh = (w, h) != (self.width, self.height) || cell != self.cell;
         if fresh {
             let (ow, oh) = (self.width, self.height);
-            if ow == 0 || oh == 0 {
-                self.flow = (vec![0.0; n], vec![0.0; n]);
-                self.pressure = vec![0.0; n];
-                self.depth = vec![1.0; n];
-                self.dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
-                self.flakes.clear();
-            } else {
-                // Resized: the liquid stretches with its frame, flakes and all, and the
-                // stretch stirs it.
-                let (sx, sy) = (w as f32 / ow as f32, h as f32 / oh as f32);
-                let grow =
-                    |values: &[f32], by: f32| resample(values, (ow, oh), (w, h)).into_iter().map(|v| v * by).collect();
-                self.flow = (grow(&self.flow.0, sx), grow(&self.flow.1, sy));
-                self.pressure = grow(&self.pressure, 1.0);
-                self.depth = grow(&self.depth, 1.0);
-                let dye: Vec<Vec<f32>> = (0..4)
-                    .map(|c| resample(&self.dye.iter().map(|d| d[c]).collect::<Vec<_>>(), (ow, oh), (w, h)))
-                    .collect();
-                self.dye = (0..n).map(|i| [dye[0][i], dye[1][i], dye[2][i], dye[3][i]]).collect();
-                for flake in &mut self.flakes {
-                    flake.at = (flake.at.0 * sx, flake.at.1 * sy);
+            match self.place {
+                Some(was) if ow > 0 && oh > 0 => {
+                    // Where each new cell was on the old grid: the same spot on screen.
+                    let old = self.cell;
+                    let map = |x: f32, y: f32| ((x * cell + at.0 - was.0) / old, (y * cell + at.1 - was.1) / old);
+                    let within = |p: (f32, f32)| p.0 >= 0.0 && p.1 >= 0.0 && p.0 < ow as f32 && p.1 < oh as f32;
+                    let scale = old / cell;
+                    let mut flow = (vec![0.0; n], vec![0.0; n]);
+                    let mut depth = vec![1.0; n];
+                    let mut dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
+                    let mut pressure = vec![0.0; n];
+                    for i in 0..n {
+                        let p = map((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                        if within(p) {
+                            let (sx, sy) = (p.0 - 0.5, p.1 - 0.5);
+                            flow.0[i] = sample(&self.flow.0, ow, oh, sx, sy) / scale;
+                            flow.1[i] = sample(&self.flow.1, ow, oh, sx, sy) / scale;
+                            pressure[i] = sample(&self.pressure, ow, oh, sx, sy);
+                            depth[i] = sample(&self.depth, ow, oh, sx, sy);
+                            dye[i] = std::array::from_fn(|c| sample_dye(&self.dye, c, ow, oh, sx, sy));
+                        } else {
+                            // New room: the liquid runs out into it, so it starts thin.
+                            depth[i] = SHALLOWEST * 2.0;
+                        }
+                    }
+                    (self.flow, self.pressure, self.depth, self.dye) = (flow, pressure, depth, dye);
+                    let back = |p: (f32, f32)| ((p.0 * old + was.0 - at.0) / cell, (p.1 * old + was.1 - at.1) / cell);
+                    self.flakes.retain_mut(|f| {
+                        f.at = back(f.at);
+                        f.at.0 >= 0.0 && f.at.1 >= 0.0 && f.at.0 < w as f32 && f.at.1 < h as f32
+                    });
+                    self.tab = self.tab.map(back);
+                    if let Some((p, _)) = &mut self.pour {
+                        *p = back(*p);
+                    }
+                    let change = ((w * h) as f32 / (ow * oh) as f32 * scale * scale).ln().abs() * 3.0;
+                    self.stir(change.clamp(0.2, 1.0));
                 }
-                if let Some(tab) = &mut self.tab {
-                    *tab = (tab.0 * sx, tab.1 * sy);
+                _ => {
+                    self.flow = (vec![0.0; n], vec![0.0; n]);
+                    self.pressure = vec![0.0; n];
+                    self.depth = vec![1.0; n];
+                    self.dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
+                    self.flakes.clear();
                 }
-                if let Some((at, _)) = &mut self.pour {
-                    *at = (at.0 * sx, at.1 * sy);
-                }
-                let change = (sx.ln().abs() + sy.ln().abs()) * 4.0;
-                self.stir(change.min(1.0));
             }
-            (self.width, self.height) = (w, h);
+            (self.width, self.height, self.cell) = (w, h, cell);
             self.still = (vec![0.0; n], vec![0.0; n]);
             self.spare = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             self.spare_dye = vec![[0.0; 4]; n];
             self.open = vec![true; n];
+        } else if let Some(was) = self.place {
+            // Moved: the liquid lags behind, sloshing against the move.
+            let moved = ((at.0 - was.0) / cell, (at.1 - was.1) / cell);
+            if moved != (0.0, 0.0) {
+                let most = MOST_CARRY;
+                self.carried = (
+                    (self.carried.0 - moved.0 * CARRY).clamp(-most, most),
+                    (self.carried.1 - moved.1 * CARRY).clamp(-most, most),
+                );
+                let far = moved.0.hypot(moved.1) / self.half();
+                self.stir((far * 0.5).min(1.0));
+            }
         }
+        self.place = Some(at);
         if fresh || shape != self.shape.as_slice() {
             self.shape = shape.to_vec();
-            let (cw, ch) = (width / w as f32, height / h as f32);
             for y in 0..h {
                 for x in 0..w {
                     let i = y * w + x;
-                    let open = inside(shape, ((x as f32 + 0.5) * cw, (y as f32 + 0.5) * ch));
+                    let open = inside(shape, ((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell));
                     if !open {
                         self.flow.0[i] = 0.0;
                         self.flow.1[i] = 0.0;
@@ -365,24 +407,6 @@ impl Goo {
             && self.open[y as usize * self.width + x as usize]
     }
 
-    /// The frame's place on screen now (DIPs): when it moved, the liquid lags behind, sloshing
-    /// against the move and stirred by it.
-    pub fn carry(&mut self, at: (f32, f32)) {
-        if let Some(was) = self.place {
-            let moved = ((at.0 - was.0) / CELL, (at.1 - was.1) / CELL);
-            if moved != (0.0, 0.0) {
-                let most = MOST_CARRY;
-                self.carried = (
-                    (self.carried.0 - moved.0 * CARRY).clamp(-most, most),
-                    (self.carried.1 - moved.1 * CARRY).clamp(-most, most),
-                );
-                let far = moved.0.hypot(moved.1) / self.half().max(1.0);
-                self.stir((far * 0.5).min(1.0));
-            }
-        }
-        self.place = Some(at);
-    }
-
     /// Stirs it by `amount` (0 to 1), as a push slipping the liquid against its frame.
     pub fn stir(&mut self, amount: f32) {
         self.slip = self.slip.max(SLOSH * amount.max(0.0) * 6.0);
@@ -398,15 +422,16 @@ impl Goo {
             return;
         }
         let (w, h) = (self.width as f32, self.height as f32);
-        let at = ((at.0 / CELL).clamp(0.0, w), (at.1 / CELL).clamp(0.0, h));
-        let moved = self.tab.map_or(h * 2.0, |was: (f32, f32)| (at.0 - was.0).hypot(at.1 - was.1));
+        let at = ((at.0 / self.cell).clamp(0.0, w), (at.1 / self.cell).clamp(0.0, h));
+        let across = self.half() * 2.0;
+        let moved = self.tab.map_or(across * 2.0, |was: (f32, f32)| (at.0 - was.0).hypot(at.1 - was.1));
         self.tab = Some(at);
         // A pill's width or so is an ordinary kick; a long jump kicks harder, a tab staying in
         // place (the row scrolled instead) softer.
-        let kick = (moved / (h * 2.0)).clamp(0.35, 1.6);
+        let kick = (moved / (across * 2.0)).clamp(0.35, 1.6);
         self.stir(kick.min(1.0));
         let way = if forward { 1.0 } else { -1.0 };
-        let size = h * 0.45;
+        let size = across * 0.45;
         // The slosh: the liquid lags behind the tab's move.
         self.splat(at, size * 1.6, (-way * SNAP_PUSH * SLOSH * kick, 0.0));
         // Two to six eddies round the tab, mostly turning as the slosh does: the liquid drags
@@ -765,7 +790,7 @@ impl Goo {
 
     /// The goo's half width, in cells: what swipely measures in (its radius).
     fn half(&self) -> f32 {
-        (self.height as f32 / 2.0).max(1.0)
+        self.half_cells.max(1.0)
     }
 
     /// The dye, as swipely's: ink pouring in at the tab, exchanging the water there until it's
@@ -848,6 +873,7 @@ impl Goo {
     /// The flakes ride the flow, midpoint by midpoint, and tumble faster where it's quick.
     fn flake_step(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
+        let half = self.half();
         let (u, v) = (&self.still.0, &self.still.1);
         let open = &self.open;
         let at = |p: (f32, f32)| (sample(u, w, h, p.0 - 0.5, p.1 - 0.5), sample(v, w, h, p.0 - 0.5, p.1 - 0.5));
@@ -870,7 +896,7 @@ impl Goo {
             } else {
                 flake.at
             };
-            let speed = (u1 * u1 + v1 * v1).sqrt() / (FAST * (h as f32 / 2.0).max(1.0));
+            let speed = (u1 * u1 + v1 * v1).sqrt() / (FAST * half);
             flake.phase = (flake.phase
                 + flake.rate * dt * 1.5 * (speed / (speed + 0.003) * 0.3 + (speed / 2.0).min(1.0)))
             .rem_euclid(std::f32::consts::TAU);
@@ -942,7 +968,8 @@ impl Goo {
                 (f.at.0, f.at.1, 1.0 - facing.acos() / std::f32::consts::PI)
             })
             .collect();
-        self.field = Rc::new(Field { width: w, height: h, cells, flakes, step: self.steps });
+        self.field =
+            Rc::new(Field { width: w, height: h, cells, flakes, step: self.steps, cell: self.cell, half: self.half() });
     }
 
     /// A random number from 0 to 1, from a xorshift.
@@ -968,17 +995,6 @@ impl Goo {
     pub fn field(&self) -> Rc<Field> {
         self.field.clone()
     }
-}
-
-/// `values` on a grid `from` cells across stretched over one `to` cells across, blended.
-fn resample(values: &[f32], from: (usize, usize), to: (usize, usize)) -> Vec<f32> {
-    let (sx, sy) = (from.0 as f32 / to.0 as f32, from.1 as f32 / to.1 as f32);
-    (0..to.0 * to.1)
-        .map(|i| {
-            let (x, y) = ((i % to.0) as f32 + 0.5, (i / to.0) as f32 + 0.5);
-            sample(values, from.0, from.1, x * sx - 0.5, y * sy - 0.5)
-        })
-        .collect()
 }
 
 /// Whether `p` is inside `polygon` (even-odd).
@@ -1040,7 +1056,7 @@ mod tests {
 
     fn liquid() -> Goo {
         let mut goo = Goo::new(7);
-        goo.fit(&[(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)]);
+        goo.fit(&[(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)], (0.0, 0.0), 30.0);
         goo
     }
 
@@ -1137,7 +1153,11 @@ mod tests {
         let calm = goo.energy();
         let flakes = goo.field().flakes.len();
         let (w, h) = (goo.width as f32, goo.height as f32);
-        goo.fit(&[(0.0, 0.0), (w * CELL * 1.5, 0.0), (w * CELL * 1.5, h * CELL), (0.0, h * CELL)]);
+        goo.fit(
+            &[(0.0, 0.0), (w * CELL * 1.5, 0.0), (w * CELL * 1.5, h * CELL), (0.0, h * CELL)],
+            (0.0, 0.0),
+            h * CELL / 2.0,
+        );
         goo.advance(0.1);
         let field = goo.field();
         assert!(goo.energy() > calm);

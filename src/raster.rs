@@ -791,7 +791,7 @@ mod tests {
 
     fn relief(amount: f32, seconds: usize) -> Relief {
         let mut goo = crate::goo::Goo::new(5);
-        goo.fit(&[(0.0, 0.0), (194.0, 0.0), (194.0, 106.0), (0.0, 106.0)]);
+        goo.fit(&[(0.0, 0.0), (194.0, 0.0), (194.0, 106.0), (0.0, 106.0)], (0.0, 0.0), 53.0);
         goo.switch(true, (90.0, 40.0), None);
         for _ in 0..seconds * 30 {
             goo.advance(1.0 / 30.0);
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn the_goo_glows_at_its_rim_and_is_clear_face_on() {
         let mut liquid = crate::goo::Goo::new(3);
-        liquid.fit(&[(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)]);
+        liquid.fit(&[(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)], (0.0, 0.0), 20.0);
         liquid.advance(0.1);
         let field = signed_field(&rect(0.0, 0.0, 80.0, 40.0), 80, 40, 30.0);
         let picture =
@@ -993,9 +993,10 @@ mod look {
     #[ignore]
     fn draw_goo_frames() {
         let (w, h) = (600u32, 100u32);
+        let h2 = h + 60;
         let mut liquid = crate::goo::Goo::new(11);
         // The chosen tab over the input: a bump on top, as the launcher's frame.
-        let polygon: Vec<Point> = vec![
+        let mut polygon: Vec<Point> = vec![
             (0.0, 40.0),
             (200.0, 40.0),
             (200.0, 0.0),
@@ -1005,8 +1006,8 @@ mod look {
             (600.0, 100.0),
             (0.0, 100.0),
         ];
-        liquid.fit(&polygon);
-        let field = signed_field(&polygon, w, h, 40.0);
+        liquid.fit(&polygon, (0.0, 0.0), 50.0);
+        let mut field = signed_field(&polygon, w, h, 40.0);
         std::fs::create_dir_all("build").unwrap();
         let mut t = 0.0;
         for (name, until, switch) in [
@@ -1015,9 +1016,16 @@ mod look {
             ("shake", 2.4, None),
             ("after", 3.5, None),
             ("late", 8.0, None),
+            ("grown", 8.6, None),
         ] {
             if let Some(at) = switch {
                 liquid.switch(true, at, Some([0.2, 0.7, 1.0]));
+            }
+            if name == "grown" {
+                // The prompt grew two lines: the frame is taller, its top higher on screen.
+                polygon = polygon.iter().map(|&(x, y)| (x, if y > 50.0 { y + 60.0 } else { y })).collect();
+                liquid.fit(&polygon, (0.0, -60.0), 50.0);
+                field = signed_field(&polygon, w, h2, 40.0);
             }
             while t < until {
                 liquid.advance(1.0 / 30.0);
@@ -1028,6 +1036,7 @@ mod look {
             let stir = here.cells.iter().map(|c| c.stir).fold(0.0f32, f32::max);
             println!("{name}: depth {lo:.2}..{hi:.2}, most stir {stir:.2}, energy {:.2}", liquid.energy());
             let cell = (crate::goo::CELL, crate::goo::CELL);
+            let h = if name == "grown" { h2 } else { h };
             let pic = goo(&field, w, h, &here, (0.0, 0.0), cell, GooLook { half: 50.0, ..Default::default() });
             let mut out = format!("P6 {w} {h} 255\n").into_bytes();
             for i in 0..(w * h) as usize {
