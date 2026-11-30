@@ -1,0 +1,9 @@
+[package]
+name = "engine"
+version = "0.1.0"
+edition = "2021"
+description = "Shared simulation engine: physics, materials, lighting, animation and sound (reference: swipely)"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
