@@ -3315,6 +3315,15 @@ impl Launcher {
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
+        // Round the page's corners, it fades to the panel's border, drawn over the fill.
+        let border = gpui::Rgba::from(cx.theme().border);
+        let over = |b: f32, f: f32| b * border.a + f * (1.0 - border.a);
+        super::page::set_edge_colour((
+            to(over(border.r, rgba.r)),
+            to(over(border.g, rgba.g)),
+            to(over(border.b, rgba.b)),
+            255,
+        ));
         let send = self.listen_to_page(window, cx);
         super::page::show(self.hwnd, &url, local, unplaced, background, send);
         self.fit(window);

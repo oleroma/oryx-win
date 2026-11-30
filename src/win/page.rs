@@ -24,12 +24,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::rc::Rc;
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreatePolygonRgn, DeleteObject, RGN_DIFF, SetWindowRgn, WINDING};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CombineRgn, CreateCompatibleDC,
+    CreateDIBSection, CreatePolygonRgn, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, HGDIOBJ, RGN_DIFF,
+    RGN_OR, SelectObject, SetWindowRgn, WINDING,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE,
-    WM_APP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetParent, HTTRANSPARENT, HWND_MESSAGE, HWND_TOP, KillTimer,
+    PostMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_APP, WM_NCHITTEST, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
 use windows::core::w;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -734,6 +741,7 @@ fn work() {
             }),
         }
     }
+    smooth_edge();
 }
 
 /// Draws the latest glow over the page shown.
@@ -1242,31 +1250,20 @@ fn mute(view: &WebView, muted: bool) {
 }
 
 /// Clips the page's window to round corners, like the panel around it. The launcher draws over
-/// its child windows, so the panel can't cover the page's square corners itself.
+/// its child windows, so the panel can't cover the page's square corners itself. A window is
+/// cut along whole pixels, so it keeps every pixel its shape touches, and `smooth_edge` lays the
+/// panel's border over the part of each that's outside the curve.
 fn round(view: &WebView, bounds: Bounds) {
     let hwnd = view.hwnd();
+    let edge = edge_of(bounds);
     // SAFETY: plain calls on the page's own window; the region then belongs to the window.
     unsafe {
-        // The same outline the panel is drawn with, as a polygon: a window's region has only
-        // straight edges.
-        let (w, h) = (bounds.width.round(), bounds.height.round());
-        // Cut from a taller shape, it's the band of that shape where the page is.
-        let tall = bounds.shape_height > h + 0.5;
-        let (shape_h, top) = if tall { (bounds.shape_height.round(), bounds.shape_top.round()) } else { (h, 0.0) };
-        let (start, segments) = oryx_win::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
-        let polygon: Vec<(f32, f32)> =
-            oryx_win::shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x, y - top)).collect();
-        let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
-        // A polygon's region leaves out its right and bottom edges' pixels: those sides go one
-        // further.
-        let points: Vec<POINT> = polygon
-            .into_iter()
-            .map(|(x, y)| POINT {
-                x: x.round() as i32 + i32::from(x > w / 2.0),
-                y: y.round() as i32 + i32::from(y > h / 2.0),
-            })
-            .collect();
-        let region = CreatePolygonRgn(&points, WINDING);
+        let region = CreateRectRgn(0, 0, 0, 0);
+        for &[left, top, right, bottom] in &edge.rects {
+            let rect = CreateRectRgn(left as i32, top as i32, right as i32, bottom as i32);
+            CombineRgn(Some(region), Some(region), Some(rect), RGN_OR);
+            _ = DeleteObject(rect.into());
+        }
         // Only the bars themselves: a box round them would show the panel behind the page.
         for [x0, y0, x1, y1, x2, y2, half] in bounds.holes {
             if half > 0.0 {
@@ -1280,6 +1277,244 @@ fn round(view: &WebView, bounds: Bounds) {
             }
         }
         SetWindowRgn(hwnd, Some(region), true);
+    }
+}
+
+/// The page's outline at `bounds`, in its own pixels: the same outline the panel is drawn with,
+/// and where it's cut from a taller shape, the band of that shape where the page is.
+fn outline(bounds: Bounds) -> (u32, u32, Vec<(f32, f32)>) {
+    let (w, h) = (bounds.width.round().max(1.0), bounds.height.round().max(1.0));
+    let tall = bounds.shape_height > h + 0.5;
+    let (shape_h, top) = if tall { (bounds.shape_height.round(), bounds.shape_top.round()) } else { (h, 0.0) };
+    let (start, segments) = oryx_win::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
+    let polygon: Vec<(f32, f32)> =
+        oryx_win::shape::points(start, &segments, 24).into_iter().map(|(x, y)| (x, y - top)).collect();
+    let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
+    (w as u32, h as u32, polygon)
+}
+
+thread_local! {
+    /// The last page edge worked out, by where it was, for the views and the corners over them.
+    static EDGE: RefCell<Option<EdgeFor>> = const { RefCell::new(None) };
+    /// The colour round the page: the panel's border over its fill.
+    static EDGE_COLOUR: Cell<(u8, u8, u8, u8)> = const { Cell::new((0, 0, 0, 0)) };
+    /// The four windows over the page's corners, their launcher window, and what they show.
+    static CORNERS: RefCell<Corners> = RefCell::new(Corners::default());
+}
+
+/// A page edge and the place and colour it was worked out for.
+type EdgeFor = (Bounds, (u8, u8, u8, u8), Rc<oryx_win::raster::Edge>);
+
+#[derive(Default)]
+struct Corners {
+    parent: isize,
+    windows: Vec<isize>,
+    drawn: Option<(Bounds, (u8, u8, u8, u8))>,
+}
+
+/// The colour round the page, which its corners' smooth edge fades to: the panel's border
+/// where the page meets it.
+pub fn set_edge_colour(colour: (u8, u8, u8, u8)) {
+    if EDGE_COLOUR.with(|c| c.replace(colour)) != colour {
+        ask(Ask::Glow);
+    }
+}
+
+fn edge_of(bounds: Bounds) -> Rc<oryx_win::raster::Edge> {
+    let colour = EDGE_COLOUR.with(Cell::get);
+    if let Some(edge) =
+        EDGE.with(|e| e.borrow().as_ref().filter(|(b, c, _)| *b == bounds && *c == colour).map(|(_, _, e)| e.clone()))
+    {
+        return edge;
+    }
+    let (w, h, polygon) = outline(bounds);
+    let (r, g, b, a) = colour;
+    let to = |v: u8| f32::from(v) / 255.0;
+    let edge = Rc::new(oryx_win::raster::edge(
+        &polygon,
+        w,
+        h,
+        oryx_win::raster::Rgba { r: to(r), g: to(g), b: to(b), a: to(a) },
+    ));
+    EDGE.with(|e| *e.borrow_mut() = Some((bounds, colour, edge.clone())));
+    edge
+}
+
+/// Lays the page's smooth corners over the page shown, in small see-through windows above it:
+/// the page's own window can only be cut along whole pixels, so its curve would show steps.
+fn smooth_edge() {
+    let shown = SHOWN.with(|s| s.borrow().as_ref().filter(|s| s.visible).map(|s| (s.view.hwnd(), s.bounds)));
+    let colour = EDGE_COLOUR.with(Cell::get);
+    CORNERS.with(|corners| {
+        let mut corners = corners.borrow_mut();
+        let Some((view, bounds)) = shown.filter(|_| colour.3 > 0) else {
+            if corners.drawn.take().is_some() {
+                for &window in &corners.windows {
+                    // SAFETY: hiding Oryx's own window.
+                    unsafe {
+                        _ = ShowWindow(HWND(window as _), SW_HIDE);
+                    }
+                }
+            }
+            return;
+        };
+        // SAFETY: plain calls on the page's own window and Oryx's corner windows over it.
+        unsafe {
+            let parent = GetParent(view).map(|p| p.0 as isize).unwrap_or_default();
+            if parent == 0 {
+                return;
+            }
+            if corners.parent != parent {
+                for window in corners.windows.drain(..) {
+                    _ = DestroyWindow(HWND(window as _));
+                }
+                corners.parent = parent;
+                corners.drawn = None;
+                for _ in 0..4 {
+                    match corner_window(parent) {
+                        Some(window) => corners.windows.push(window),
+                        None => return,
+                    }
+                }
+            }
+            if corners.drawn != Some((bounds, colour)) {
+                corners.drawn = Some((bounds, colour));
+                let edge = edge_of(bounds);
+                let (x, y) = (bounds.x.round() as i32, bounds.y.round() as i32);
+                for (i, &window) in corners.windows.iter().enumerate() {
+                    let window = HWND(window as _);
+                    match edge.corners.get(i) {
+                        Some((left, top, picture)) => draw_corner(window, x + *left as i32, y + *top as i32, picture),
+                        None => _ = ShowWindow(window, SW_HIDE),
+                    }
+                }
+            }
+            // Above the page, which may be a view made or swapped in since.
+            let count = edge_of(bounds).corners.len();
+            for (i, &window) in corners.windows.iter().enumerate() {
+                if i < count {
+                    _ = SetWindowPos(
+                        HWND(window as _),
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A see-through window in the launcher window `parent`, which clicks go through.
+fn corner_window(parent: isize) -> Option<isize> {
+    thread_local! {
+        static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    }
+    // SAFETY: registering and making a window of Oryx's own.
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        if !REGISTERED.with(|r| r.replace(true)) {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(corner_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("OryxPageCorner"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+        }
+        match CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            w!("OryxPageCorner"),
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1,
+            1,
+            Some(HWND(parent as _)),
+            None,
+            Some(instance.into()),
+            None,
+        ) {
+            Ok(hwnd) => Some(hwnd.0 as isize),
+            Err(err) => {
+                log::warn!("page: no corner window: {err}");
+                None
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn corner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    // SAFETY: the default handling of every other message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Puts `picture` in the corner window at `x`, `y` in its launcher window, and shows it.
+///
+/// # Safety
+/// `window` is one of Oryx's corner windows.
+unsafe fn draw_corner(window: HWND, x: i32, y: i32, picture: &oryx_win::raster::Picture) {
+    let (w, h) = (picture.width as i32, picture.height as i32);
+    // SAFETY: a bitmap of Oryx's own, filled within its size, given to its own window.
+    unsafe {
+        _ = SetWindowPos(window, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            _ = DeleteDC(dc);
+            return;
+        };
+        // Layered windows take colour already times its alpha.
+        let out = std::slice::from_raw_parts_mut(bits as *mut u8, picture.bgra.len());
+        for (to, from) in out.chunks_exact_mut(4).zip(picture.bgra.chunks_exact(4)) {
+            let a = u16::from(from[3]);
+            let times = |v: u8| ((u16::from(v) * a + 127) / 255) as u8;
+            to.copy_from_slice(&[times(from[0]), times(from[1]), times(from[2]), from[3]]);
+        }
+        let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let size = SIZE { cx: w, cy: h };
+        let from = POINT { x: 0, y: 0 };
+        if let Err(err) = UpdateLayeredWindow(
+            window,
+            None,
+            None,
+            Some(&size),
+            Some(dc),
+            Some(&from),
+            Default::default(),
+            Some(&blend),
+            ULW_ALPHA,
+        ) {
+            log::warn!("page: couldn't draw a corner: {err}");
+        }
+        SelectObject(dc, old);
+        _ = DeleteObject(bitmap.into());
+        _ = DeleteDC(dc);
     }
 }
 

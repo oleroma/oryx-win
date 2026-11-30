@@ -964,6 +964,88 @@ fn distances(segments: &[(Point, Point)], width: u32, height: u32, reach: f32) -
     out
 }
 
+/// What cuts a window, such as a web page's, to `polygon` with a smooth edge, when the window
+/// can only be cut along whole pixels: `rects` (left, top, right, bottom) are the pixels it
+/// keeps, every one the shape touches, and `corners` are pictures to lay over it, each at its
+/// left and top, of `edge` (what's around the shape) as thick as the pixel lies outside the
+/// shape. Straight sides on pixel edges need none, so they're only where the edge curves.
+pub struct Edge {
+    pub rects: Vec<[u32; 4]>,
+    pub corners: Vec<(u32, u32, Picture)>,
+}
+
+pub fn edge(polygon: &[Point], width: u32, height: u32, edge: Rgba) -> Edge {
+    let field = signed_field(polygon, width, height, 1.0);
+    let (w, h) = (width as usize, height as usize);
+    let kept = |d: f32| coverage(d) > 0.0;
+    // Rows the same as the one above join it in one rect.
+    let mut rects: Vec<[u32; 4]> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut last: Vec<(u32, u32)> = Vec::new();
+    for y in 0..h {
+        let row = &field[y * w..(y + 1) * w];
+        let mut runs = Vec::new();
+        let mut x = 0;
+        while x < w {
+            if kept(row[x]) {
+                let start = x;
+                while x < w && kept(row[x]) {
+                    x += 1;
+                }
+                runs.push((start as u32, x as u32));
+            } else {
+                x += 1;
+            }
+        }
+        if runs == last {
+            for &i in &open {
+                rects[i][3] = y as u32 + 1;
+            }
+        } else {
+            open.clear();
+            for &(left, right) in &runs {
+                open.push(rects.len());
+                rects.push([left, y as u32, right, y as u32 + 1]);
+            }
+            last = runs;
+        }
+    }
+    // The soft pixels, a box round them in each quarter.
+    let mut boxes = [[u32::MAX, u32::MAX, 0, 0]; 4];
+    for y in 0..h {
+        for x in 0..w {
+            let c = coverage(field[y * w + x]);
+            if c > 0.0 && c < 1.0 {
+                let quarter = usize::from(x * 2 >= w) + 2 * usize::from(y * 2 >= h);
+                let b = &mut boxes[quarter];
+                b[0] = b[0].min(x as u32);
+                b[1] = b[1].min(y as u32);
+                b[2] = b[2].max(x as u32 + 1);
+                b[3] = b[3].max(y as u32 + 1);
+            }
+        }
+    }
+    let corners = boxes
+        .into_iter()
+        .filter(|b| b[0] < b[2])
+        .map(|[left, top, right, bottom]| {
+            let mut picture = Picture::new(right - left, bottom - top);
+            for y in top..bottom {
+                for x in left..right {
+                    let c = coverage(field[y as usize * w + x as usize]);
+                    if c > 0.0 && c < 1.0 {
+                        let a = edge.a * (1.0 - c);
+                        let i = ((y - top) * (right - left) + (x - left)) as usize;
+                        picture.put(i, (edge.r * a, edge.g * a, edge.b * a), a);
+                    }
+                }
+            }
+            (left, top, picture)
+        })
+        .collect();
+    Edge { rects, corners }
+}
+
 /// The square of the distance from `p` to the segment from `a` to `b`.
 fn to_segment_squared(p: Point, a: Point, b: Point) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -1171,6 +1253,35 @@ mod tests {
         assert_eq!(picture.alpha(2, 8), 255);
         assert_eq!(picture.alpha(8, 2), 255);
         assert_eq!(picture.alpha(8, 8), 0);
+    }
+    #[test]
+    fn an_edge_keeps_every_pixel_the_shape_touches_and_softens_only_its_curves() {
+        let (start, segments) = crate::shape::outline_corners(100.0, 80.0, [20.0; 4], 0.6);
+        let polygon = crate::shape::points(start, &segments, 16);
+        let edge = edge(&polygon, 100, 80, Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let field = signed_field(&polygon, 100, 80, 1.0);
+        let kept = |x: u32, y: u32| edge.rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
+        for y in 0..80 {
+            for x in 0..100 {
+                assert_eq!(kept(x, y), coverage(field[(y * 100 + x) as usize]) > 0.0, "at {x}, {y}");
+            }
+        }
+        // The straight middle is one rect, so the window's cut stays small.
+        assert!(edge.rects.len() < 80, "{} rects", edge.rects.len());
+        // One picture a corner, small, soft only where the curve is.
+        assert_eq!(edge.corners.len(), 4);
+        for (left, top, picture) in &edge.corners {
+            assert!(picture.width <= 34 && picture.height <= 34, "{}x{}", picture.width, picture.height);
+            assert!(!picture.is_clear());
+            for y in 0..picture.height {
+                for x in 0..picture.width {
+                    let a = picture.alpha(x, y);
+                    if a > 0 {
+                        assert!(a < 255 && kept(left + x, top + y));
+                    }
+                }
+            }
+        }
     }
 }
 
