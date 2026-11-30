@@ -50,8 +50,8 @@ pub struct Physics {
     pub sparkles: f32,
     pub sparkle_count: f32,
     pub sparkle_size: f32,
-    /// How fine the liquid is: its cells across a line's thickness; and how many times a second
-    /// it steps (swipely's Liquid detail and Liquid rate).
+    /// How fine the liquid is: how big a cell is on screen, in DIPs; and how many times a
+    /// second it steps (swipely's Liquid detail and Liquid rate).
     pub detail: f32,
     pub rate: f32,
     /// How many times a second it's drawn while it moves fast (swipely's frame cap).
@@ -64,6 +64,10 @@ pub struct Physics {
     pub ink_pour: f32,
     pub ink_spread: f32,
     pub ink_saturation: f32,
+    /// How big the liquid's ripples and eddies are: the radius of the swipely dot they'd be
+    /// the size of, in DIPs (so the same on any screen, as swipely's dp), at most the frame's
+    /// own half thickness.
+    pub ripple: f32,
     /// The gel body the tab moves with from pill to pill.
     pub body: crate::spring::Body,
 }
@@ -85,7 +89,7 @@ impl Default for Physics {
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
-            detail: 16.0,
+            detail: 3.5,
             rate: 120.0,
             fps: 60.0,
             twinkle: 1.0,
@@ -93,6 +97,7 @@ impl Default for Physics {
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
+            ripple: 14.0,
             body: crate::spring::Body::default(),
         }
     }
@@ -224,7 +229,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 27] = [
+pub const KNOBS: [Knob; 28] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -376,6 +381,20 @@ pub const KNOBS: [Knob; 27] = [
         exact: false,
         get: |p| p.see_through * 100.0,
         set: |p, v| p.see_through = v / 100.0,
+    },
+    Knob {
+        key: "gooRipple",
+        group: "Liquid",
+        title: "Ripple size",
+        description: "How big the liquid's ripples and eddies are: the radius of the swipely dot they'd fit, the \
+                      same on any screen.",
+        min: 4.0,
+        max: 40.0,
+        unit: " DIP",
+        show: None,
+        exact: false,
+        get: |p| p.ripple,
+        set: |p, v| p.ripple = v,
     },
     Knob {
         key: "gooSlip",
@@ -553,18 +572,18 @@ pub const KNOBS: [Knob; 27] = [
         set: |p, v| p.ink_saturation = v / 100.0,
     },
     Knob {
-        key: "gooDetail",
+        key: "gooCellSize",
         group: "Performance",
-        title: "Liquid detail",
-        description: "How fine the liquid is: its cells across a line's thickness. Finer shows smaller eddies and \
-                      threads; a step costs about as the square of it. Swipely's finest is about 30.",
-        min: 6.0,
-        max: 40.0,
-        unit: " cells",
-        show: None,
+        title: "Cell size",
+        description: "How big each of the liquid's cells is on screen, the same on any screen. Smaller shows finer \
+                      eddies and threads; a step costs about as one over its square. Swipely's is about 1 DIP.",
+        min: 5.0,
+        max: 80.0,
+        unit: " DIP",
+        show: Some(|v| format!("{:.1} DIP", v / 10.0)),
         exact: false,
-        get: |p| p.detail,
-        set: |p, v| p.detail = v.round(),
+        get: |p| p.detail * 10.0,
+        set: |p, v| p.detail = v.round() / 10.0,
     },
     Knob {
         key: "gooRate",
@@ -642,7 +661,8 @@ const SHEAR: f32 = 20.0;
 const SQUEEZE: f32 = 0.1;
 /// How much of the sharpest squeeze bulk viscosity takes a step, at full compressibility.
 const SQUEEZE_DAMP: f32 = 0.25;
-const WAVE: f32 = 0.35;
+/// (Its weight as swipely's: waves run at √(10·(1.5 − compressibility)) half widths a second.)
+const WAVE: f32 = 0.447;
 const SHALLOWEST: f32 = 0.15;
 const DEEPEST: f32 = 3.0;
 /// The liquid's surface as the skin's light reads it (swipely's height map): how steep a slope
@@ -889,10 +909,9 @@ impl Goo {
     /// sloshes it against the move; a resize stirs it.
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells, larger only where the frame would take more than the grid holds.
-        // As many cells across a line's thickness as Liquid detail says, larger only where the
-        // frame would take more than the grid holds.
-        let fine = (2.0 * half / self.physics.detail.max(2.0)).max(0.5);
+        // Square cells as big as Cell size says, larger only where the frame would take more
+        // than the grid holds.
+        let fine = self.physics.detail.max(0.5);
         let cell = fine * (width * height / (fine * fine * MOST_CELLS)).sqrt().max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
@@ -1764,7 +1783,7 @@ impl Goo {
 
     /// The goo's half width, in cells: what swipely measures in (its radius).
     fn half(&self) -> f32 {
-        self.half_cells.max(1.0)
+        (self.physics.ripple / self.cell).min(self.half_cells).max(1.0)
     }
 
     /// How many of its cells one of the cells its forces were tuned on (`CELL` DIPs) makes:
@@ -2075,7 +2094,7 @@ impl Goo {
             step: self.steps,
             physics: self.physics,
             cell: self.cell,
-            half: self.half(),
+            half: self.half_cells.max(1.0),
             quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
             push: self.push(),
         });
@@ -2672,8 +2691,9 @@ mod tests {
         let (w, h) = (goo.width as f32 * goo.cell, goo.height as f32 * goo.cell);
         let volume = |goo: &Goo| goo.depth.iter().sum::<f32>() * goo.cell * goo.cell;
         let before = volume(&goo);
-        // The right wall moves in by a quarter.
-        goo.fit(&[(0.0, 0.0), (w * 0.75, 0.0), (w * 0.75, h), (0.0, h)], (0.0, 0.0), 30.0);
+        // The right wall moves in by a quarter, to a whole cell.
+        let to = (w * 0.75 / goo.cell).round() * goo.cell;
+        goo.fit(&[(0.0, 0.0), (to, 0.0), (to, h), (0.0, h)], (0.0, 0.0), 30.0);
         let after = volume(&goo);
         assert!(after > 0.9 * before, "{before} {after}");
         // Piled at the wall that moved, and pushed in.

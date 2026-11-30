@@ -1311,7 +1311,7 @@ mod look {
         if let Some(count) = std::env::var("SPARKLES").ok().and_then(|n| n.parse::<f32>().ok()) {
             physics.sparkle_count = count;
         }
-        if let Some(detail) = std::env::var("DETAIL").ok().and_then(|n| n.parse::<f32>().ok()) {
+        if let Some(detail) = std::env::var("CELL").ok().and_then(|n| n.parse::<f32>().ok()) {
             physics.detail = detail;
         }
         liquid.set_physics(physics);
