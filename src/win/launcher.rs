@@ -1437,10 +1437,12 @@ impl Launcher {
         polygon.iter().map(|&(x, y)| (x + left, y + top)).collect()
     }
 
-    /// The input row runs a DIP past the panel's bottom (the panel's top border is counted
-    /// above it), so a button as tall as the row ends on the panel's bottom only from a DIP up.
+    /// A side button ends where the input's frame does (see `well_bottom` in `render`), not at
+    /// the split under it: the input row runs a DIP past the panel's bottom (the panel's top
+    /// border is counted above it), and the frame's bottom is set in from there.
     fn side_button_top(&self) -> f32 {
-        self.outline.top + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag
+        let inset = if self.split > 0.0 { SPLIT_ROOM - 1.0 } else { INPUT_WELL_INSET };
+        self.outline.top + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag - inset
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
