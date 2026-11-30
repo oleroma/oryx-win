@@ -1357,6 +1357,13 @@ impl FluidCore {
                     let k = jm::min(al, 600.0) * m.slosh * 0.06 * share;
                     let dx = -acc_x / al;
                     let dy = -acc_y / al;
+                    if let Some(d) = self.domain.clone() {
+                        // A shape wider than the dot: the push is felt all through it, a dot's
+                        // worth of liquid at a time (the dot's own push and eddies, tile by tile),
+                        // not only round its middle.
+                        self.carry_tiles(&d, dx, dy, k, al, churn);
+                        continue;
+                    }
                     self.splat(
                         dx * 0.45 * Self::WALL,
                         dy * 0.45 * Self::WALL,
@@ -2723,6 +2730,46 @@ impl FluidCore {
             }
         }
         self.tmp = tmp;
+    }
+
+    /// A move's push in a shape ([`Domain`]): the round dot's push (`k` the other way from the
+    /// move, `dx`/`dy`, toward the side it lags to) and its eddies, in each dot-sized tile of
+    /// the shape that liquid fills, so a wide frame feels the move everywhere at the strength
+    /// a dot does.
+    fn carry_tiles(&mut self, d: &Domain, dx: f32, dy: f32, k: f32, al: f32, churn: f32) {
+        let tile = 2.0 * Self::WALL;
+        let nx = (jm::ceil(2.0 * d.half_x / tile) as i32).clamp(1, 64);
+        let ny = (jm::ceil(2.0 * d.half_y / tile) as i32).clamp(1, 64);
+        let (sx, sy) = (2.0 * d.half_x / nx as f32, 2.0 * d.half_y / ny as f32);
+        let eddies = 1 + (jm::min(al, 600.0) / 300.0) as i32;
+        for ty in 0..ny {
+            for tx in 0..nx {
+                let cx = -d.half_x + (tx as f32 + 0.5) * sx;
+                let cy = -d.half_y + (ty as f32 + 0.5) * sy;
+                if d.at(cx, cy) > 0.0 {
+                    continue;
+                }
+                self.splat(
+                    cx + dx * 0.45 * Self::WALL,
+                    cy + dy * 0.45 * Self::WALL,
+                    0.5 * Self::WALL,
+                    dx * k,
+                    dy * k,
+                );
+                for _ in 0..eddies {
+                    let ex = cx + (self.random.next_float() - 0.5) * sx;
+                    let ey = cy + (self.random.next_float() - 0.5) * sy;
+                    let turn = if self.random.next_boolean() {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let es = (0.2 + self.random.next_float() * 0.2) * Self::WALL;
+                    let ek = k * 0.8 * churn * turn * (0.5 + self.random.next_float());
+                    self.vortex(ex, ey, es, ek);
+                }
+            }
+        }
     }
 
     fn splat(&mut self, x: f32, y: f32, s: f32, fx: f32, fy: f32) {

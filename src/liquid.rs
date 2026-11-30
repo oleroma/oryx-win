@@ -20,6 +20,12 @@ const LAND: f32 = 0.6;
 const TYPE_PUSH: f32 = 3.0;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
 const STIR_DRIFT: f32 = 2.0;
+/// The liquid feels the box's motion where it's shown, critically damped at this rate (radians a
+/// second, as the old liquid's `FEEL`): a window moves in steps, and the liquid feels the smooth
+/// motion through them, lagging as a drag starts and running on as it stops. A move farther than
+/// `JUMP` DIPs at once (another screen) isn't felt.
+const FEEL: f32 = 30.0;
+const JUMP: f32 = 1500.0;
 /// The outline's distance is sampled every this many radii.
 const SHAPE_STEP: f32 = 0.05;
 /// The most steps it catches up at once (a longer gap jumps).
@@ -46,7 +52,8 @@ pub struct EngineGoo {
     at: Option<(f32, f32)>,
     half: f32,
     domain: Option<Arc<Domain>>,
-    /// How the box moved on screen: its velocity, DIPs a second, and how far since the last step.
+    /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
+    /// velocity (DIPs a second).
     moved: (f32, f32),
     vel: (f32, f32),
     /// Accelerations still to give the liquid (radii a second squared), one a step.
@@ -103,9 +110,15 @@ impl EngineGoo {
     /// See `goo::Goo::fit`: the outline `shape` (DIPs from its box's top left), the box's top
     /// left `at` on screen, and the goo's half thickness `half` (DIPs).
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
+        // A resize that moves the box's corner moves the liquid with it, so it isn't felt; nor
+        // is a jump to another screen.
+        let resized = shape != self.shape || half != self.half;
         if let Some(was) = self.at {
-            self.moved.0 += at.0 - was.0;
-            self.moved.1 += at.1 - was.1;
+            let d = (at.0 - was.0, at.1 - was.1);
+            if !resized && d.0.hypot(d.1) < JUMP {
+                self.moved.0 += d.0;
+                self.moved.1 += d.1;
+            }
         }
         self.at = Some(at);
         if shape == self.shape && half == self.half {
@@ -200,11 +213,22 @@ impl EngineGoo {
         let mut motion = lp.motion(0.4, p.body.squash);
         motion.drift += STIR_DRIFT * self.stirred;
         self.stirred = 0.0;
-        // The box's own motion: its velocity and the acceleration that changed it.
-        let vel = (self.moved.0 / dt * p.carry, self.moved.1 / dt * p.carry);
-        self.moved = (0.0, 0.0);
-        let acc = ((vel.0 - self.vel.0) / dt, (vel.1 - self.vel.1) / dt);
-        self.vel = vel;
+        // The box's own motion as felt: its felt place follows where it's shown, critically
+        // damped, and the liquid feels that place's velocity and acceleration.
+        // In short enough sub-steps to stay stable at a slow Liquid rate; the liquid feels
+        // their mean acceleration.
+        let n = (dt * FEEL / 0.25).ceil().max(1.0) as usize;
+        let h = dt / n as f32;
+        let v0 = self.vel;
+        for _ in 0..n {
+            let pull = self.moved;
+            let accel =
+                (FEEL * FEEL * pull.0 - 2.0 * FEEL * self.vel.0, FEEL * FEEL * pull.1 - 2.0 * FEEL * self.vel.1);
+            self.vel = (self.vel.0 + accel.0 * h, self.vel.1 + accel.1 * h);
+            self.moved = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
+        }
+        let vel = (self.vel.0 * p.carry, self.vel.1 * p.carry);
+        let acc = ((self.vel.0 - v0.0) / dt * p.carry, (self.vel.1 - v0.1) / dt * p.carry);
         let i = &mut self.input;
         i.tick_n = 0;
         let mut tick = |ax: f32, ay: f32| {
@@ -644,6 +668,32 @@ mod tests {
         // Greener at the new tab than at the far end.
         assert!(at(80.0).colour[1] > at(500.0).colour[1] + 0.1, "{:?} {:?}", at(80.0), at(500.0));
         assert!(f.push.0.is_finite() && f.push.1.is_finite());
+    }
+
+    #[test]
+    fn a_window_moving_in_steps_is_felt_smoothly_and_a_jump_isnt() {
+        let mut g = goo();
+        g.advance(0.2);
+        // Dragged right 300 DIPs a second, in 20 DIP steps every 4 liquid steps.
+        let mut x = 100.0;
+        let mut speeds = vec![];
+        for s in 0..60 {
+            if s % 4 == 0 {
+                x += 20.0;
+                g.fit(&frame(560.0, 40.0), (x, 100.0), 20.0);
+            }
+            g.advance(1.0 / 60.0);
+            speeds.push(g.vel.0);
+        }
+        // It never feels the liquid going back the other way, and it settles on the drag's speed.
+        assert!(speeds.iter().all(|&v| v > -1.0), "{speeds:?}");
+        let late = &speeds[40..];
+        assert!(late.iter().all(|&v| (v - 300.0).abs() < 150.0), "{late:?}");
+        // Onto another screen: not felt.
+        let before = g.vel;
+        g.fit(&frame(560.0, 40.0), (x + 3000.0, 100.0), 20.0);
+        assert!(g.moved.0.abs() < 40.0);
+        assert!(before.0.is_finite());
     }
 
     #[test]
