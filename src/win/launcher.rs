@@ -3868,7 +3868,8 @@ impl Render for Launcher {
             // from it all the way: one centre with that pill's end.
             let fillet = round + PILL_GAP;
             // The tab goes from pill to pill as swipely's goo dot does: see `oryx_win::spring`.
-            let body = Store::get(cx).config.goo_physics().body;
+            let liquid = Store::get(cx).config.goo_physics();
+            let body = liquid.body;
             let pill = self.tab_at.get();
             let top = pill.map(|(_, _, top)| top);
             self.tab_spring.aim(
@@ -3882,8 +3883,8 @@ impl Render for Launcher {
             // The liquid inside pushes the tab back as it sloshes.
             let pill_height = self.deck_look.cell_height() - PILL_GAP;
             let (along, flat) = self.goo_shown.push;
-            self.tab_spring.liquid(along, flat, dt, &body, pill_height);
-            self.tab_spring.step(dt, &body);
+            self.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
+            self.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
             let tab = pill.and_then(|(left, right, top)| {
                 // A tab clear of the frame's corner stays clear of it, so its curve into the
                 // frame never flips to a flush side and back as it lands.

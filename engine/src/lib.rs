@@ -1,0 +1,14 @@
+//! The shared simulation engine. swipely's Kotlin engine is the reference: each part here is a port
+//! that must reproduce swipely's traces (`engine/spec`). No platform code.
+
+pub mod body;
+pub mod feedback;
+pub mod fluid;
+pub mod frame;
+pub mod governor;
+pub mod jm;
+pub mod physics;
+pub mod slosh;
+pub mod sound;
+pub mod taps;
+pub mod trail;

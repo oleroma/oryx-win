@@ -1,40 +1,21 @@
 //! How the chosen tab moves from one pill to the next, as swipely's goo dot moves between
-//! items: its leading edge runs to the new pill and its trailing edge follows more slowly, so
-//! it stretches across and snaps together there; each switch kicks its gel body, which
-//! carries it past the pill and back and flattens it as it lands. Plain numbers, no drawing.
+//! items. The motion is the shared engine's (`engine::trail::GooTrail`, a line-by-line port of
+//! swipely's `GooTrail` with its gel body, proven against swipely's own traces): its head runs to
+//! the new pill and its tail follows more slowly, so it stretches across and snaps together there;
+//! each switch kicks its gel body, which carries it past the pill and back and flattens it as it
+//! lands. This module only maps pills to the engine's items and back. Plain numbers, no drawing.
 
-/// How fast the tab's leading and trailing edges close on the pill, seconds to 1/e (swipely's
-/// head and tail).
-const HEAD: f32 = 0.016;
-const TAIL: f32 = 0.042;
-/// How far one swing throws the tab, in pills, and flattens it, in pill heights, at full
-/// settings; and the longest a pill counts for, in its heights.
-const OVERSHOOT: f32 = 0.35;
-const FLATTEN: f32 = 0.35;
+use engine::body::GelBody;
+use engine::physics::{GooPhysics, Settings};
+use engine::trail::GooTrail;
+
+/// The longest a pill counts for when the tab is thrown past it, in its heights: a long pill
+/// throws it no further than a few heights.
 const ITEM: f32 = 3.0;
-/// Past these the throw and the flattening bend over to their most (in pill heights and
-/// swings), so the tab never reads as the next pill.
-const OFFSET_KNEE: f32 = 0.4;
-const OFFSET_TOP: f32 = 0.6;
-const FLAT_KNEE: f32 = 1.0;
-const FLAT_TOP: f32 = 1.5;
-/// The hardest the body swings, however many kicks build up.
-const MOST_SWING: f32 = 4.0;
-/// The longest step taken at once, and the longest pause counted as motion, in seconds.
-const STEP: f32 = 0.002;
-const LONGEST: f32 = 0.05;
-/// Below these the tab is at rest: DIPs from its pill, and swings.
-const NEAR: f32 = 0.05;
-const STILL: f32 = 0.002;
-/// How fast the liquid's flow along the row tugs the body, and its motion at the walls drives
-/// its flattening, as swipely's (a second); the most a push drives a swing to, in swings; the
-/// most it changes its speed by at once, in swings a second; and the least push that wakes a
-/// body at rest, in swings.
-const TUG_RATE: f32 = 6.0;
-const RIM_RATE: f32 = 10.0;
-const PUSH_TOP: f32 = 1.0;
-const MOST_PUSH: f32 = 60.0;
-const REST: f32 = 0.004;
+/// How many lobes the rim may ring in: swipely's animation quality, Custom as Olex has it.
+const RIM_LOBES: i32 = 4;
+/// Switches further apart than this, ms, are thrown as plain snaps (no finger speed).
+const THROW_GAP_MS: f32 = 1000.0;
 
 /// The gel body's settings (Settings → Animation), as swipely's.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,43 +34,36 @@ pub struct Body {
     /// squash rings faster), and a tight skin lets less of the liquid's push through.
     pub tension: f32,
     pub skin: f32,
+    /// Not on the Animation page yet (swipely's settings come in a later task): Throw from finger
+    /// speed, Momentum, Max build-up (in swings) and Rim wobble, as Olex has them in swipely.
+    pub throw: f32,
+    pub carry: f32,
+    pub build: f32,
+    pub rim: f32,
 }
 
-/// At full surface tension (water) the squash rings this many times as fast as the gel alone,
-/// and at full skin tightness this many times; the least of the liquid's push the tightest
-/// skin lets through (swipely's).
-const TENSION_TOP: f32 = 1.6;
-const SKIN_TOP: f32 = 2.0;
-const SKIN_YIELD_LEAST: f32 = 0.2;
-
 impl Body {
-    /// How fast the gel rings, radians a second.
-    fn ring(&self) -> f32 {
-        std::f32::consts::TAU * 5.0 * (self.stiffness.max(0.01) / self.density.max(0.01)).sqrt()
-    }
-
-    /// Surface tension's and the skin's part of the squash's frequency, radians a second
-    /// squared, for n = 1 (swipely's `tensionOf`, `skinTensionOf`).
-    fn pulls(&self) -> (f32, f32) {
-        let w = std::f32::consts::TAU * 5.0;
-        let of = |top: f32, t: f32| (top * top - 1.0) / 6.0 * w * w * t.clamp(0.0, 1.0) / self.density.max(0.3);
-        (of(TENSION_TOP, self.tension), of(SKIN_TOP, self.skin))
-    }
-
-    /// How fast the squash rings: the gel's, with surface tension and the skin (n = 2).
-    fn squash_ring(&self) -> f32 {
-        let (tension, skin) = self.pulls();
-        (self.ring().powi(2) + 6.0 * (tension + skin)).sqrt()
-    }
-
-    /// How much of the liquid's push a skin this tight lets through (swipely's `skinYield`).
-    fn skin_yield(&self) -> f32 {
-        let (tension, skin) = self.pulls();
-        if skin <= 0.0 {
-            return 1.0;
-        }
-        let free = self.ring().powi(2) + 6.0 * tension;
-        (free / (free + 6.0 * skin)).sqrt().clamp(SKIN_YIELD_LEAST, 1.0)
+    /// The engine's physics for these settings, as swipely's `GooPhysics.of` makes them from its
+    /// percentages, with the liquid's `viscosity` (a log step) and `compress` (0 to 1). `None` when
+    /// it neither swings nor squashes.
+    pub fn physics(&self, viscosity: f32, compress: f32) -> Option<GooPhysics> {
+        let pct = |x: f32| Some((x * 100.0).round() as i32);
+        GooPhysics::of(&Settings {
+            elasticity: pct(self.overshoot),
+            softness: pct(self.squash),
+            stiffness: pct(self.stiffness),
+            damping: pct(self.damping),
+            density: pct(self.density),
+            throw_pct: pct(self.throw),
+            carry_pct: pct(self.carry),
+            build_pct: pct(self.build),
+            tension_pct: pct(self.tension),
+            viscosity_step: Some(viscosity.round() as i32),
+            rim_pct: pct(self.rim),
+            compress_pct: pct(compress),
+            liquid_rim_pct: pct(self.liquid),
+            skin_pct: pct(self.skin),
+        })
     }
 }
 
@@ -104,146 +78,194 @@ impl Default for Body {
             liquid: 0.4,
             tension: 0.72,
             skin: 0.5,
+            throw: 1.0,
+            carry: 1.0,
+            build: 4.0,
+            rim: 1.0,
         }
     }
 }
 
-/// `x` bent over softly past `knee`, never beyond `top`.
-fn limit(x: f32, knee: f32, top: f32) -> f32 {
-    let size = x.abs();
-    if size <= knee {
-        return x;
-    }
-    let room = (top - knee).max(1e-6);
-    (knee + room * (1.0 - (-(size - knee) / room).exp())).copysign(x)
+/// The tab's spring: see the module. Pills become the engine's items in the order the tab
+/// visits them: each switch is a snap of one item the way it went, and the pills of the last few
+/// items are kept, so a head between two items is drawn between their pills.
+#[derive(Clone, Debug)]
+pub struct TabSpring {
+    trail: GooTrail,
+    /// The item it goes to, and the pills of the items it last visited (item, left, right).
+    item: i32,
+    pills: Vec<(i32, f32, f32)>,
+    /// The engine's clock, ms, moved on by each step's time; the last switch's time on it.
+    clock: f64,
+    switched: Option<i64>,
+    /// How fast the last switch came after the one before, items a second (NaN: plain), and
+    /// whether it still moves.
+    speed: f32,
+    moving: bool,
 }
 
-/// The tab's spring: see the module.
-#[derive(Clone, Debug, Default)]
-pub struct TabSpring {
-    /// Where the tab's two edges are on their way, and the pill they go to (left, right).
-    edges: (f32, f32),
-    target: Option<(f32, f32)>,
-    /// Which way the last switch went, -1 or 1.
-    way: f32,
-    /// The body's swing along the row and its speed, and its flattening and its speed.
-    swing: (f32, f32),
-    flat: (f32, f32),
+impl Default for TabSpring {
+    fn default() -> Self {
+        TabSpring {
+            trail: GooTrail::new(),
+            item: 0,
+            pills: Vec::new(),
+            clock: 1.0,
+            switched: None,
+            speed: f32::NAN,
+            moving: false,
+        }
+    }
 }
 
 impl TabSpring {
+    /// How many items' pills it keeps.
+    const KEPT: usize = 6;
+
+    /// The pill it goes to.
+    fn pill(&self) -> Option<(f32, f32)> {
+        self.pills.iter().find(|p| p.0 == self.item).map(|&(_, l, r)| (l, r))
+    }
+
+    /// The engine's clock, ms. Never 0: the trail reads 0 as never stepped.
+    fn now(&self) -> i64 {
+        self.clock as i64
+    }
+
     /// The tab goes to the pill from `left` to `right`. A `switch` to another pill on the same
     /// row slides there and kicks the body; anything else (the first pill, another row, the
     /// row sliding, the panel resized) puts it straight there.
     pub fn aim(&mut self, pill: Option<(f32, f32)>, switch: bool, slide: bool) {
-        let (Some(to), Some(from)) = (pill, self.target) else {
-            self.target = pill;
-            self.edges = pill.unwrap_or_default();
+        let (Some(to), Some(from)) = (pill, self.pill()) else {
+            self.pills.clear();
+            if let Some((l, r)) = pill {
+                self.pills.push((self.item, l, r));
+            }
+            self.trail.reset();
+            if !self.pills.is_empty() {
+                // Placed there now, so the next switch snaps from it.
+                let now = self.now();
+                self.trail.step(self.item, now, None, f32::NAN, RIM_LOBES);
+            }
             return;
         };
-        let moved = (to.0 + to.1 - from.0 - from.1) / 2.0;
-        self.target = pill;
-        if !switch {
-            // Carried with its pill: wherever it is on its way, it's moved as the pill was.
-            self.edges = (self.edges.0 + to.0 - from.0, self.edges.1 + to.1 - from.1);
+        if to == from {
             return;
         }
-        if !slide || moved.abs() < 0.5 {
-            self.edges = to;
+        let moved = (to.0 + to.1 - from.0 - from.1) / 2.0;
+        if !switch || moved.abs() < 0.5 {
+            // Carried with its pill: wherever it is on its way, it's moved as the pill was.
+            let (dl, dr) = (to.0 - from.0, to.1 - from.1);
+            for p in &mut self.pills {
+                (p.1, p.2) = (p.1 + dl, p.2 + dr);
+            }
+            return;
         }
-        if moved.abs() >= 0.5 {
-            self.way = moved.signum();
+        let now = self.now();
+        // Switches in quick succession throw it as a fast swipe does: one item per gap.
+        self.speed = match self.switched {
+            Some(at) if ((now - at) as f32) < THROW_GAP_MS => 1000.0 / (now - at).max(1) as f32,
+            _ => f32::NAN,
+        };
+        self.switched = Some(now);
+        self.moving = true;
+        let way = if moved > 0.0 { 1 } else { -1 };
+        self.item += way;
+        if !slide {
+            // Another row: straight there (the item it comes from is the same pill), but it
+            // still rings.
+            self.pills.clear();
+            self.pills.push((self.item - way, to.0, to.1));
         }
-        // A kick of one swing each: the body keeps what it still had from the last one.
-        self.swing.1 += self.way;
-        self.flat.1 += 1.0;
+        self.pills.retain(|p| p.0 != self.item);
+        self.pills.push((self.item, to.0, to.1));
+        if self.pills.len() > Self::KEPT {
+            self.pills.remove(0);
+        }
     }
 
-    /// Moves on by `dt` seconds.
-    pub fn step(&mut self, dt: f32, body: &Body) {
-        let Some(to) = self.target else { return };
-        let mut left = dt.clamp(0.0, LONGEST);
-        // One swing is `sin(wd·t)·exp(−σ·t)`: speeds are kept in swings per `1/wd`, each its
-        // own: the squash rings faster with surface tension and a tight skin.
-        let sigma = body.damping.max(0.01) / 0.16;
-        let rings = [body.ring(), body.squash_ring()];
-        while left > 0.0 {
-            let h = left.min(STEP);
-            left -= h;
-            for ((x, v), wd) in [&mut self.swing, &mut self.flat].map(|s| (&mut s.0, &mut s.1)).into_iter().zip(rings) {
-                // `v` is the speed over `wd`, so a kick of 1 is one swing.
-                let natural = wd * wd + sigma * sigma;
-                *v += (-natural * *x / wd - 2.0 * sigma * *v) * h;
-                *x = (*x + *v * wd * h).clamp(-MOST_SWING, MOST_SWING);
-            }
-            // The edge in front runs ahead, the one behind follows.
-            let (front, back) = (1.0 - (-h / HEAD).exp(), 1.0 - (-h / TAIL).exp());
-            let (l, r) = if self.way >= 0.0 { (back, front) } else { (front, back) };
-            self.edges.0 += (to.0 - self.edges.0) * l;
-            self.edges.1 += (to.1 - self.edges.1) * r;
+    /// Moves on by `dt` seconds, ringing as `body` with the liquid's `viscosity` (a log step)
+    /// and `compress` (0 to 1) has it.
+    pub fn step(&mut self, dt: f32, body: &Body, viscosity: f32, compress: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.clock += dt as f64 * 1000.0;
         }
-        if !self.moving() {
-            self.edges = to;
-            (self.swing, self.flat) = ((0.0, 0.0), (0.0, 0.0));
+        if self.pills.is_empty() {
+            self.moving = false;
+            return;
         }
+        let physics = body.physics(viscosity, compress);
+        let now = self.now();
+        self.moving = self.trail.step(self.item, now, physics.as_ref(), self.speed, RIM_LOBES);
     }
 
     /// The liquid inside pushes the body back over `dt` seconds, as swipely's: `along` is how
-    /// fast it flows along the row and `flat` how it moves at the walls (see
-    /// `goo::Field::push`), both in the frame's half thickness a second, for pills `pill`
-    /// high, whose half height is that thickness. A push only ever drives the body up to a
-    /// swing: past that it can still slow it, never drive it, so the two can't feed each other.
-    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32) {
-        let Some(to) = self.target else { return };
-        let l = body.liquid;
-        if l <= 0.0 || dt.is_nan() || dt <= 0.0 || pill <= 0.0 {
+    /// fast it flows along the row and `flat` how it moves at the walls (see `goo::Field::push`),
+    /// both in the frame's half thickness a second, for pills `pill` high, whose half height is
+    /// that thickness (one of the engine's radii).
+    #[allow(clippy::too_many_arguments)]
+    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32, viscosity: f32, compress: f32) {
+        let (Some(to), Some(physics)) = (self.pill(), body.physics(viscosity, compress)) else {
+            return;
+        };
+        if pill <= 0.0 {
             return;
         }
-        let dt = dt.min(LONGEST);
-        let awake = self.moving();
-        let nudge = |s: &mut (f32, f32), dv: f32, wd: f32| {
-            // Kept as speeds over `wd`, as `step` keeps them.
-            let dv = dv / wd;
-            if !dv.is_finite() || (!awake && dv.abs() < REST) {
-                return;
-            }
-            let next = s.1 + dv.clamp(-MOST_PUSH / wd, MOST_PUSH / wd);
-            if s.0 * s.0 + next * next > PUSH_TOP * PUSH_TOP && next.abs() > s.1.abs() {
-                return;
-            }
-            s.1 = next;
-        };
-        // A pill, in the half heights the liquid's flow is measured in.
-        let item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
-        if body.overshoot > 0.0 && item > 0.05 {
-            nudge(&mut self.swing, l * TUG_RATE * dt * along / (OVERSHOOT * body.overshoot * item), body.ring());
-        }
-        if body.squash > 0.02 {
-            // Drawn out along the row is flat the other way.
-            // A taut skin lets less of it through.
-            let k = l * body.skin_yield() * (RIM_RATE * dt).min(1.0);
-            nudge(&mut self.flat, -k * flat / (FLATTEN * body.squash), body.squash_ring());
-        }
+        // An item, in radii: the pill it goes to, never more than a few heights.
+        let per_item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
+        // Only its flattening is drawn on a pill: the rim's lobes get no push.
+        let push = [0.0, 0.0, 0.0, 0.0, 0.0, flat];
+        self.trail.liquid_push(&physics, along, per_item, Some(&push), 0.0, dt, RIM_LOBES);
     }
 
     /// Whether it still moves or rings.
     pub fn moving(&self) -> bool {
-        let Some(to) = self.target else { return false };
-        (self.edges.0 - to.0).abs() > NEAR
-            || (self.edges.1 - to.1).abs() > NEAR
-            || [self.swing, self.flat].iter().any(|s| s.0.abs() > STILL || s.1.abs() > STILL)
+        self.moving
+    }
+
+    /// Where an edge of the pills (`left` or not) is at fractional item `f`: straight between the
+    /// pills of the items either side, carried on past the ends, where a fraction of an item is
+    /// a fraction of the last step, never more than `cap` an item.
+    fn edge_at(&self, f: f32, left: bool, cap: f32) -> f32 {
+        let edge = |p: &(i32, f32, f32)| if left { p.1 } else { p.2 };
+        let mut known: Vec<(i32, f32, f32)> = self.pills.clone();
+        known.sort_by_key(|p| p.0);
+        let (first, last) = (known[0], known[known.len() - 1]);
+        if known.len() == 1 {
+            return edge(&first);
+        }
+        if f > last.0 as f32 || f < first.0 as f32 {
+            let (a, b, end) = if f > last.0 as f32 {
+                (known[known.len() - 2], last, last)
+            } else {
+                (first, known[1], first)
+            };
+            let step = (edge(&b) - edge(&a)) / (b.0 - a.0) as f32;
+            return edge(&end) + (f - end.0 as f32) * step.abs().min(cap) * step.signum();
+        }
+        let k = known.windows(2).position(|w| f <= w[1].0 as f32).unwrap_or(known.len() - 2);
+        let (a, b) = (known[k], known[k + 1]);
+        let t = (f - a.0 as f32) / (b.0 - a.0) as f32;
+        edge(&a) + (edge(&b) - edge(&a)) * t
     }
 
     /// Where the tab is drawn now (left, right): `pill` high pills, never narrower than
     /// `least`, never outside `bounds`.
     pub fn drawn(&self, body: &Body, pill: f32, least: f32, bounds: (f32, f32)) -> Option<(f32, f32)> {
-        let to = self.target?;
-        // Thrown in pills, as swipely's dot is in items: a long pill counts as a few heights.
-        let item = (to.1 - to.0).min(pill * ITEM);
-        let offset = limit(body.overshoot * OVERSHOOT * self.swing.0, OFFSET_KNEE, OFFSET_TOP) * item;
-        // Flattened along its path as it lands: narrower by this much at each side.
-        let pinch = body.squash * FLATTEN * limit(self.flat.0, FLAT_KNEE, FLAT_TOP) * pill / 2.0;
-        let (mut left, mut right) = (self.edges.0 + offset + pinch, self.edges.1 + offset - pinch);
+        let to = self.pill()?;
+        let cap = pill * ITEM;
+        let (head, tail) = (self.trail.head(), self.trail.tail());
+        // The edge in front is the head's, the one behind the tail's.
+        let (mut left, mut right) = if self.trail.direction() >= 0.0 {
+            (self.edge_at(tail, true, cap), self.edge_at(head, false, cap))
+        } else {
+            (self.edge_at(head, true, cap), self.edge_at(tail, false, cap))
+        };
+        // Flattened along its path as it lands: narrower by this much at each side (one of the
+        // engine's radii is half a pill's height).
+        let flat = GelBody::limit(self.trail.body.flat(), GooTrail::FLAT_KNEE, GooTrail::FLAT_TOP);
+        let pinch = body.squash * GooTrail::FLATTEN * flat * pill / 2.0;
+        (left, right) = (left + pinch, right - pinch);
         let least = least.min(to.1 - to.0);
         if right - left < least {
             let middle = (left + right) / 2.0;
@@ -259,11 +281,15 @@ impl TabSpring {
 mod tests {
     use super::*;
 
+    /// The liquid as Olex has it: viscosity step and compressibility.
+    const VISC: f32 = -35.0;
+    const COMPRESS: f32 = 1.0;
+
     fn run(spring: &mut TabSpring, secs: f32, body: &Body) -> Vec<(f32, f32)> {
         let frames = (secs * 120.0) as usize;
         (0..frames)
             .map(|_| {
-                spring.step(1.0 / 120.0, body);
+                spring.step(1.0 / 120.0, body, VISC, COMPRESS);
                 spring.drawn(body, 36.0, 20.0, (0.0, 1000.0)).unwrap()
             })
             .collect()
@@ -286,10 +312,11 @@ mod tests {
         assert!(least < 418.0 && most > 420.5 && most < 420.0 + 0.6 * 108.0, "{least} {most}");
         assert_eq!(frames.last(), Some(&(300.0, 420.0)));
         assert!(!spring.moving());
-        // Every frame finite, in order, and close to the one before.
+        // Every frame finite, in order, and no further from the one before than the head runs in
+        // a frame (swipely's head is nearly there in three).
         for pair in frames.windows(2) {
             assert!(pair[1].0.is_finite() && pair[1].1 > pair[1].0);
-            assert!((pair[1].1 - pair[0].1).abs() < 60.0);
+            assert!((pair[1].1 - pair[0].1).abs() < 0.45 * 220.0, "{pair:?}");
         }
     }
 
@@ -330,24 +357,24 @@ mod tests {
         spring.aim(Some((100.0, 200.0)), false, true);
         // At rest, the liquid's restless drift leaves it be.
         for _ in 0..120 {
-            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0);
-            spring.step(1.0 / 60.0, &body);
+            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
+            spring.step(1.0 / 60.0, &body, VISC, COMPRESS);
         }
         assert!(!spring.moving());
         // Sloshing hard along the row, it throws the tab that way, never past a swing.
         spring.aim(Some((300.0, 400.0)), true, true);
         let mut most: f32 = 0.0;
         for _ in 0..30 {
-            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0);
-            spring.step(1.0 / 60.0, &body);
-            most = most.max(spring.swing.0.abs());
+            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
+            spring.step(1.0 / 60.0, &body, VISC, COMPRESS);
+            most = most.max(spring.trail.body.swing().abs());
         }
-        assert!(spring.swing.0 > 0.0 || spring.swing.1 > 0.0);
-        assert!(most <= 1.0 + PUSH_TOP);
+        assert!(spring.trail.body.swing() > 0.0 || spring.trail.body.swing_vel() > 0.0);
+        assert!(most <= 1.0 + GelBody::PUSH_TOP);
         // None pushes nothing.
         let mut still = TabSpring::default();
         still.aim(Some((100.0, 200.0)), false, true);
-        still.liquid(40.0, 40.0, 1.0 / 60.0, &Body { liquid: 0.0, ..body }, 30.0);
+        still.liquid(40.0, 40.0, 1.0 / 60.0, &Body { liquid: 0.0, ..body }, 30.0, VISC, COMPRESS);
         assert!(!still.moving());
     }
 }
