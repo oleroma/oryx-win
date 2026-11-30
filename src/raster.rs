@@ -1407,6 +1407,10 @@ mod look {
             (600.0, 100.0),
             (0.0, 100.0),
         ];
+        if let Some(detail) = std::env::var("CELL").ok().and_then(|n| n.parse::<f32>().ok()) {
+            let slip = std::env::var("SLIP").ok().and_then(|n| n.parse::<f32>().ok()).unwrap_or(1.0);
+            liquid.set_physics(crate::goo::Physics { detail, slip, ..Default::default() });
+        }
         liquid.fit(&polygon, (0.0, 0.0), 50.0);
         let mut field = signed_field(&polygon, w, h, 40.0);
         std::fs::create_dir_all("build").unwrap();

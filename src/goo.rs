@@ -1899,7 +1899,10 @@ impl Goo {
         });
         // Spreads, solved implicitly (steady at any step), keeping how much there is.
         let blur = DIFFUSION * self.physics.ink_spread * half * half * dt;
-        // Red then black, as the pressure is, on every core.
+        // Red then black, as the pressure is, on every core; from the dye as carried (swipely's
+        // sweeps start there too): started from where it was before, the few sweeps would
+        // leave the two colours apart, a chequered edge on everything that moves.
+        self.dye.copy_from_slice(out);
         let dye = SharedSlice(self.dye.as_mut_ptr(), self.dye.len());
         let out = &*out;
         for _ in 0..3 {
