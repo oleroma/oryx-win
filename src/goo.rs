@@ -1492,19 +1492,62 @@ impl Goo {
         let grip = (-dt * GRIP).exp();
         let fastest = FASTEST * self.fine();
         {
+            // Carried along itself, as swipely's `advect` (MacCormack): each cell takes what
+            // flowed to it from where it came, which alone blurs every eddy a little each step;
+            // so that is carried back again and half of what the round trip lost is put back,
+            // kept between the least and most of the four cells it came from, and never with
+            // more energy than it had.
             let (u, v) = (&self.flow.0, &self.flow.1);
+            let open = &self.open;
+            let back = |of: &[f32], i: usize, sign: f32| {
+                let (x, y) = ((i % w) as f32 - sign * u[i] * dt, (i / w) as f32 - sign * v[i] * dt);
+                sample(of, w, h, x, y)
+            };
+            let there =
+                |of: &[f32]| -> Vec<f32> { (0..w * h).map(|i| if open[i] { back(of, i, 1.0) } else { 0.0 }).collect() };
+            let (u1, v1) = (there(u), there(v));
+            let again = |of: &[f32]| -> Vec<f32> {
+                (0..w * h).map(|i| if open[i] { back(of, i, -1.0) } else { 0.0 }).collect()
+            };
+            let (u2, v2) = (again(&u1), again(&v1));
+            let bounds = |of: &[f32], i: usize| {
+                let (x, y) = ((i % w) as f32 - u[i] * dt, (i / w) as f32 - v[i] * dt);
+                let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+                let (gx, gy) = (x as usize, y as usize);
+                let (nx, ny) = ((gx + 1).min(w - 1), (gy + 1).min(h - 1));
+                let four = [of[gy * w + gx], of[gy * w + nx], of[ny * w + gx], of[ny * w + nx]];
+                four.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &c| (lo.min(c), hi.max(c)))
+            };
             let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
+            let mut before = 0.0;
+            let mut after = 0.0;
             for i in 0..w * h {
-                if !self.open[i] {
+                if !open[i] {
                     (nu[i], nv[i]) = (0.0, 0.0);
                     continue;
                 }
-                let (x, y) = (i % w, i / w);
-                let (bx, by) = (x as f32 - u[i] * dt, y as f32 - v[i] * dt);
-                // A cell that touches a wall grips it.
-                let keep = slow * if self.near[i].contains(&i) { grip } else { 1.0 };
-                let flow = (sample(u, w, h, bx, by) * keep, sample(v, w, h, bx, by) * keep);
+                let (lu, hu) = bounds(u, i);
+                let (lv, hv) = bounds(v, i);
+                let cu = (u1[i] + 0.5 * (u[i] - u2[i])).clamp(lu, hu);
+                let cv = (v1[i] + 0.5 * (v[i] - v2[i])).clamp(lv, hv);
+                before += u1[i] * u1[i] + v1[i] * v1[i];
+                after += cu * cu + cv * cv;
+                (nu[i], nv[i]) = (cu, cv);
+            }
+            let scale = if after > before && after > 0.0 { (before / after).sqrt() } else { 1.0 };
+            for i in 0..w * h {
+                if !open[i] {
+                    continue;
+                }
+                let flow = (nu[i] * scale * slow, nv[i] * scale * slow);
                 (nu[i], nv[i]) = limit(flow, fastest);
+            }
+            // The wall's hold (swipely's `grip`): next to it the flow along it dies off; the
+            // flow toward and from it is left to the pressure.
+            for &(i, n) in &self.rim {
+                let across = nu[i] * n.0 + nv[i] * n.1;
+                let along = (nu[i] - across * n.0, nv[i] - across * n.1);
+                (nu[i], nv[i]) = (across * n.0 + along.0 * grip, across * n.1 + along.1 * grip);
             }
         }
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);

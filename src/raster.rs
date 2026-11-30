@@ -1315,7 +1315,7 @@ mod look {
             let (lo, hi) = here.cells.iter().fold((9.0f32, 0.0f32), |(l, h), c| (l.min(c.depth), h.max(c.depth)));
             let stir = here.cells.iter().map(|c| c.stir).fold(0.0f32, f32::max);
             println!("{name}: depth {lo:.2}..{hi:.2}, most stir {stir:.2}, energy {:.2}", liquid.energy());
-            let cell = (crate::goo::CELL, crate::goo::CELL);
+            let cell = (liquid.field().cell, liquid.field().cell);
             let h = if name == "grown" { h2 } else { h };
             let deep = smooth_depths(&field, w, h, 6);
             let pic = goo((&field, &deep), w, h, &here, (0.0, 0.0), cell, GooLook { half: 50.0, ..Default::default() });
