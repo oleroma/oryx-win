@@ -34,7 +34,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+use wry::{
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+};
 
 /// What the page asks of the launcher.
 pub enum PageEvent {
@@ -965,6 +968,15 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
     CONTEXT.with(|context| {
         let mut context = context.borrow_mut();
         WebViewBuilder::new_with_web_context(&mut context)
+            // wry's own arguments, which these replace, and then: a page out of sight, kept for
+            // a pin, plays on as if it showed. Chromium otherwise pauses or slows a hidden page's
+            // video, timers and work, and a pinned item's music or video stops in the
+            // background. Unpinned pages are emptied when hidden, so nothing else runs there.
+            .with_additional_browser_args(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+                 --disable-background-media-suspend --disable-background-timer-throttling \
+                 --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            )
             .with_url(url)
             .with_bounds(bounds.rect())
             .with_visible(false)
