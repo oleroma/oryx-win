@@ -1,0 +1,486 @@
+//! The liquid in the chosen tab's frame on the shared engine (`engine::fluid`, swipely's goo dot's
+//! liquid, bit for bit with swipely's Kotlin; `engine::slosh`, its surface liquid;
+//! `engine::material`, its physics), filling the frame's own outline (`engine::fluid::Domain`).
+//! This module only turns oryx-win's events and settings into the engine's inputs, and the
+//! engine's maps into the [`Field`] the frame draws. One radius of swipely's dot is Ripple size.
+
+use crate::goo::{BODY_DYE, Cell, Field, Physics};
+use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput};
+use engine::material::LiquidPhysics;
+use engine::slosh::{Grid, Slosh};
+use std::sync::Arc;
+
+/// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`).
+const BODY_ALPHA: f32 = 0.46;
+/// A switch throws the liquid as swipely's dot throws its liquid on a snap: an acceleration of
+/// this many radii a second squared along the row, then a smaller one back as the tab lands.
+const KICK: f32 = 600.0;
+const LAND: f32 = 0.6;
+/// A typed character pushes the liquid at the caret this fast, radii a second.
+const TYPE_PUSH: f32 = 3.0;
+/// How fast and how much the stir an answer being written keeps up adds to the drift.
+const STIR_DRIFT: f32 = 2.0;
+/// The outline's distance is sampled every this many radii.
+const SHAPE_STEP: f32 = 0.05;
+/// The most steps it catches up at once (a longer gap jumps).
+const MOST_STEPS: usize = 4;
+/// How fast the liquid moves at the walls and in the middle at most, for drawing (as the old
+/// liquid's `FAST` and `SHEAR`).
+const FAST: f32 = 3.0;
+const SHEAR: f32 = 20.0;
+
+/// The liquid's state: the engine's, and what it was last told.
+pub struct EngineGoo {
+    core: FluidCore,
+    input: FluidInput,
+    out: FluidOutput,
+    slosh: Slosh,
+    grid: Grid,
+    pub physics: Physics,
+    /// The outline (DIPs from its box's top left), its box's size, where the box is on screen,
+    /// the goo's half thickness (DIPs), and the outline in radii as the engine has it.
+    shape: Vec<(f32, f32)>,
+    size: (f32, f32),
+    at: Option<(f32, f32)>,
+    half: f32,
+    domain: Option<Arc<Domain>>,
+    /// How the box moved on screen: its velocity, DIPs a second, and how far since the last step.
+    moved: (f32, f32),
+    vel: (f32, f32),
+    /// Accelerations still to give the liquid (radii a second squared), one a step.
+    kicks: Vec<(f32, f32)>,
+    /// A typed character's push still to give: where (DIPs in the box) and which way.
+    pushes: Vec<((f32, f32), bool)>,
+    switches: i64,
+    stirred: f32,
+    pub steps: u64,
+    pub left: f32,
+    field: Arc<Field>,
+}
+
+impl Default for EngineGoo {
+    fn default() -> Self {
+        EngineGoo {
+            core: FluidCore::new(),
+            input: FluidInput { fresh: true, ..FluidInput::default() },
+            out: FluidOutput::default(),
+            slosh: Slosh::new(11),
+            grid: Grid::default(),
+            physics: Physics::default(),
+            shape: Vec::new(),
+            size: (0.0, 0.0),
+            at: None,
+            half: 1.0,
+            domain: None,
+            moved: (0.0, 0.0),
+            vel: (0.0, 0.0),
+            kicks: Vec::new(),
+            pushes: Vec::new(),
+            switches: 0,
+            stirred: 0.0,
+            steps: 0,
+            left: 0.0,
+            field: Arc::new(Field::default()),
+        }
+    }
+}
+
+/// An sRGB colour as the engine's argb, `alpha` 0..1.
+fn argb(colour: [f32; 3], alpha: f32) -> i32 {
+    let c = |x: f32| ((x.clamp(0.0, 1.0) * 255.0).round() as u32) & 0xFF;
+    ((c(alpha) << 24) | (c(colour[0]) << 16) | (c(colour[1]) << 8) | c(colour[2])) as i32
+}
+
+impl EngineGoo {
+    /// DIPs to one of the engine's radii: Ripple size, never more than the goo's half thickness.
+    fn radius(&self) -> f32 {
+        self.physics.ripple.min(self.half).max(1.0)
+    }
+
+    /// See `goo::Goo::fit`: the outline `shape` (DIPs from its box's top left), the box's top
+    /// left `at` on screen, and the goo's half thickness `half` (DIPs).
+    pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
+        if let Some(was) = self.at {
+            self.moved.0 += at.0 - was.0;
+            self.moved.1 += at.1 - was.1;
+        }
+        self.at = Some(at);
+        if shape == self.shape && half == self.half {
+            return;
+        }
+        self.shape = shape.to_vec();
+        self.half = half.max(1.0);
+        self.size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+        self.remake_domain();
+    }
+
+    fn remake_domain(&mut self) {
+        if self.shape.len() < 3 {
+            self.domain = None;
+            return;
+        }
+        let r = self.radius();
+        let (cx, cy) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let points: Vec<(f32, f32)> = self.shape.iter().map(|&(x, y)| ((x - cx) / r, (y - cy) / r)).collect();
+        self.domain = Some(Arc::new(Domain::polygon(&points, SHAPE_STEP)));
+    }
+
+    /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
+    /// there, out and up as the text goes, back in as it's taken away.
+    pub fn typed(&mut self, at: (f32, f32), added: bool) {
+        self.pushes.push((at, added));
+    }
+
+    /// The tab switched `forward` or back to the pill at `at` (DIPs in the box), whose icon's
+    /// colour `colour` pours in as ink there.
+    pub fn switch(&mut self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
+        self.switches += 1;
+        let r = self.radius();
+        self.input.pour_x = (at.0 - self.size.0 / 2.0) / r;
+        self.input.pour_y = (at.1 - self.size.1 / 2.0) / r;
+        self.input.ink_color = colour.map_or(0, |c| argb(c, 1.0));
+        let way = if forward { 1.0 } else { -1.0 };
+        let k = KICK * self.physics.shake;
+        self.kicks.extend([(way * k, 0.0), (0.0, 0.0), (0.0, 0.0), (-way * k * LAND, 0.0)]);
+    }
+
+    /// Something keeps it stirred (an answer being written): `level` 0..1.
+    pub fn keep_stirred(&mut self, level: f32) {
+        self.stirred = self.stirred.max(level.clamp(0.0, 1.0));
+    }
+
+    pub fn set_physics(&mut self, physics: Physics) {
+        let regrid = physics.ripple != self.physics.ripple;
+        self.physics = physics;
+        if regrid {
+            self.remake_domain();
+        }
+    }
+
+    /// The liquid's physics as swipely's settings have them.
+    fn liquid(&self) -> LiquidPhysics {
+        let p = &self.physics;
+        LiquidPhysics {
+            density: (p.density * 100.0).round() as i32,
+            viscosity: p.viscosity.round() as i32,
+            flow: (p.flow * 100.0).round() as i32,
+            temperature: p.temperature.round() as i32,
+            slip: (p.slip * 100.0).round() as i32,
+            grip: LiquidPhysics::GRIP,
+            eddies: (p.eddies * 100.0).round() as i32,
+        }
+    }
+
+    /// Moves on by `dt` seconds, a step at a time at Liquid rate.
+    pub fn advance(&mut self, dt: f32) {
+        const SLACK: f32 = 1e-4;
+        let step = 1.0 / self.physics.rate.clamp(15.0, 480.0);
+        let mut left = self.left + dt.clamp(0.0, step * MOST_STEPS as f32);
+        let mut moved = false;
+        while left >= step - SLACK {
+            self.step(step);
+            left = (left - step).max(0.0);
+            moved = true;
+        }
+        self.left = left;
+        if moved {
+            self.make_field();
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        let Some(domain) = self.domain.clone() else { return };
+        let p = self.physics;
+        let r = self.radius();
+        let lp = self.liquid();
+        let mut motion = lp.motion(0.4, p.body.squash);
+        motion.drift += STIR_DRIFT * self.stirred;
+        self.stirred = 0.0;
+        // The box's own motion: its velocity and the acceleration that changed it.
+        let vel = (self.moved.0 / dt * p.carry, self.moved.1 / dt * p.carry);
+        self.moved = (0.0, 0.0);
+        let acc = ((vel.0 - self.vel.0) / dt, (vel.1 - self.vel.1) / dt);
+        self.vel = vel;
+        let i = &mut self.input;
+        i.tick_n = 0;
+        let mut tick = |ax: f32, ay: f32| {
+            if i.tick_n < FluidInput::TICKS && (ax != 0.0 || ay != 0.0) {
+                i.tick_ax[i.tick_n] = ax;
+                i.tick_ay[i.tick_n] = ay;
+                i.tick_n += 1;
+            }
+        };
+        tick(acc.0, acc.1);
+        if !self.kicks.is_empty() {
+            let (kx, ky) = self.kicks.remove(0);
+            tick(kx * r, ky * r);
+        }
+        // The slosh: the box's motion, a surface `2 r` big, and what the grid measured.
+        let size = 2.0 * r;
+        self.slosh.step(
+            &motion,
+            vel.0 / size,
+            vel.1 / size,
+            0.0,
+            0.0,
+            self.switches,
+            dt * 1000.0,
+            true,
+            Some(&self.grid),
+            0.0,
+            0.0,
+        );
+        let i = &mut self.input;
+        i.drift_x = self.slosh.drift_x;
+        i.drift_y = self.slosh.drift_y;
+        i.drift_way = self.slosh.drift_way;
+        i.domain = Some(domain.clone());
+        i.r = r;
+        i.cx = self.size.0 / 2.0;
+        i.cy = self.size.1 / 2.0;
+        i.dt = dt;
+        i.cells = p.detail.round() as i32;
+        i.most_cells = p.most_cells.round() as i32;
+        i.body_vx = vel.0;
+        i.body_vy = vel.1;
+        i.want_push = true;
+        i.base_color = argb(BODY_DYE, BODY_ALPHA);
+        i.sparkles = 1.0;
+        // A typed character: a push at the caret, as a finger's.
+        i.finger_x = f32::NAN;
+        i.finger_y = f32::NAN;
+        if !self.pushes.is_empty() {
+            let ((x, y), added) = self.pushes.remove(0);
+            let way = if added { 1.0 } else { -1.0 };
+            i.finger_x = x;
+            i.finger_y = y;
+            i.finger_vx = way * TYPE_PUSH * p.typing * r * 0.6 + vel.0;
+            i.finger_vy = -way * TYPE_PUSH * p.typing * r * 0.8 + vel.1;
+        }
+        let area = polygon_area(&self.shape) / (r * r);
+        i.look = engine::fluid::FluidLook {
+            density: (p.sparkle_count / (260.0 * area / std::f32::consts::PI).max(1.0)).clamp(0.0, 400.0),
+            brightness: p.sparkles,
+            size: p.sparkle_size,
+            twinkle: p.twinkle.clamp(0.0, 1.0),
+            motion,
+            ink: p.ink_saturation.clamp(0.0, 1.0),
+            ink_pour: (0.5 * p.ink_pour).clamp(0.0, 1.0),
+            ink_diffusion: (0.3 * p.ink_spread).clamp(0.0, 1.0),
+            compress: p.compress.clamp(0.0, 1.0),
+            see_through: p.see_through.clamp(0.0, 1.0),
+            surface_from_liquid: 1.0,
+            ..engine::fluid::FluidLook::default()
+        };
+        self.core.step(&self.input, &mut self.out);
+        self.input.fresh = false;
+        self.input.forget = false;
+        let o = &self.out;
+        self.grid = Grid {
+            on: true,
+            flow_x: o.core_x / size,
+            flow_y: o.core_y / size,
+            spin: o.swirl,
+            kinetic: o.kinetic / (size * size),
+        };
+        self.steps += 1;
+    }
+
+    /// The liquid as the frame draws it, made anew after each step.
+    pub fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+
+    /// Makes the [`Field`] from the engine's maps: on the frame's box, its cells as big as the
+    /// engine's.
+    pub fn make_field(&mut self) {
+        let o = &self.out;
+        let r = self.radius();
+        let (cx, cy) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
+        let stride = cx + 2;
+        if self.domain.is_none() || self.steps == 0 || o.height.len() < stride * (cy + 2) {
+            return;
+        }
+        // One engine cell, radii and DIPs.
+        let h = 2.0 * o.reach_x / cx as f32;
+        let cell = h * r;
+        let width = ((self.size.0 / cell).ceil() as usize).max(1);
+        let height = ((self.size.1 / cell).ceil() as usize).max(1);
+        let grid = |x: f32, y: f32| -> (usize, usize) {
+            // DIPs in the box to the engine's cell (with its walls, 0..cells + 1).
+            let gx = ((x - self.size.0 / 2.0) / r + o.reach_x) / h + 0.5;
+            let gy = ((y - self.size.1 / 2.0) / r + o.reach_y) / h + 0.5;
+            ((gx.max(0.0) as usize).min(cx + 1), (gy.max(0.0) as usize).min(cy + 1))
+        };
+        let ev = 6.0 / 127.0;
+        let flow = |k: usize| {
+            let c = o.liquid[k] as u32;
+            ((((c >> 16) & 0xFF) as f32 - 128.0) * ev, (((c >> 8) & 0xFF) as f32 - 128.0) * ev)
+        };
+        let mut cells = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let (i, j) = grid((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
+                let k = j * stride + i;
+                let (colour, amount) = if o.ink_drawn {
+                    let c = o.ink[k] as u32;
+                    let a = ((c >> 24) & 0xFF) as f32 / 255.0;
+                    let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
+                    if a > 0.0 { ([ch(16), ch(8), ch(0)], a) } else { (BODY_DYE, 0.0) }
+                } else {
+                    (BODY_DYE, BODY_ALPHA)
+                };
+                let (depth, tilt) = if o.height_drawn {
+                    let c = o.height[k] as u32;
+                    let b = (c & 0xFF) as f32;
+                    let thick = ((b - 64.0) / 191.0).clamp(0.0, 1.0);
+                    let slope = |s: u32| (((c >> s) & 0xFF) as f32 - 128.0) * 2.0 / 127.0;
+                    ((thick - 0.5) / 0.8 + 1.0, (slope(16), slope(8)))
+                } else {
+                    (1.0, (0.0, 0.0))
+                };
+                let stir = if o.liquid_drawn {
+                    let (u, v) = flow(k);
+                    let (l, rr) = (flow(j * stride + i.saturating_sub(1)), flow(j * stride + (i + 1).min(cx + 1)));
+                    let (t, b) = (flow(j.saturating_sub(1) * stride + i), flow((j + 1).min(cy + 1) * stride + i));
+                    let (ux, vx) = ((rr.0 - l.0) / (2.0 * h), (rr.1 - l.1) / (2.0 * h));
+                    let (uy, vy) = ((b.0 - t.0) / (2.0 * h), (b.1 - t.1) / (2.0 * h));
+                    let shear = (ux * ux + vx * vx + uy * uy + vy * vy).sqrt();
+                    0.75 * shear / SHEAR + 0.25 * (u * u + v * v).sqrt() / FAST
+                } else {
+                    0.0
+                };
+                cells.push(Cell { colour, amount, depth, tilt, stir });
+            }
+        }
+        let mut flakes = Vec::with_capacity(self.core.sparkle_count());
+        for k in 0..self.core.sparkle_count() {
+            let sx = self.core.sparkle_x(k);
+            if sx.is_nan() {
+                continue;
+            }
+            let sy = self.core.sparkle_y(k);
+            let x = (sx * r + self.size.0 / 2.0) / cell;
+            let y = (sy * r + self.size.1 / 2.0) / cell;
+            let turn = 0.5 + 0.5 * self.core.sparkle_phase(k).sin();
+            flakes.push((x, y, (0.15 + 0.85 * turn.powi(4)) * self.physics.glint.max(0.3)));
+        }
+        let push = (o.core_x, o.push[5]);
+        self.field = Arc::new(Field {
+            width,
+            height,
+            cells,
+            flakes,
+            step: self.steps,
+            physics: self.physics,
+            cell,
+            half: self.half / cell,
+            quick: o.top * r,
+            push,
+        });
+    }
+}
+
+/// The area inside `points` (shoelace), in their units squared.
+fn polygon_area(points: &[(f32, f32)]) -> f32 {
+    let n = points.len();
+    let mut a = 0.0;
+    for k in 0..n {
+        let (x0, y0) = points[k];
+        let (x1, y1) = points[(k + 1) % n];
+        a += x0 * y1 - x1 * y0;
+    }
+    (a / 2.0).abs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame: a rounded rectangle `w` by `h` DIPs.
+    fn frame(w: f32, h: f32) -> Vec<(f32, f32)> {
+        let round = h * 0.45;
+        let mut p = Vec::new();
+        for (cx, cy, a0) in
+            [(w - round, h - round, 0.0f32), (round, h - round, 90.0), (round, round, 180.0), (w - round, round, 270.0)]
+        {
+            for k in 0..=6 {
+                let a = (a0 + 15.0 * k as f32).to_radians();
+                p.push((cx + round * a.cos(), cy + round * a.sin()));
+            }
+        }
+        p
+    }
+
+    fn goo() -> EngineGoo {
+        let mut g = EngineGoo::default();
+        g.fit(&frame(560.0, 40.0), (100.0, 100.0), 20.0);
+        g
+    }
+
+    #[test]
+    fn it_fills_the_frame_and_draws_it() {
+        let mut g = goo();
+        g.advance(0.2);
+        let f = g.field();
+        assert!(f.width > 5 * f.height && f.width * f.height > 100, "{} {}", f.width, f.height);
+        assert!((f.width as f32 * f.cell - 560.0).abs() <= f.cell + 0.01);
+        assert!(f.flakes.len() > 500, "{}", f.flakes.len());
+        assert!(f.flakes.iter().all(|&(x, y, b)| x >= -1.0
+            && y >= -1.0
+            && x <= f.width as f32 + 1.0
+            && y <= f.height as f32 + 1.0
+            && (0.0..=1.5).contains(&b)));
+        assert!(f.cells.iter().all(|c| c.depth.is_finite() && c.stir.is_finite() && c.amount >= 0.0));
+    }
+
+    #[test]
+    fn a_switch_pours_its_colour_where_the_tab_is_and_sloshes() {
+        let mut g = goo();
+        g.advance(0.1);
+        let calm = g.field().quick;
+        g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
+        for _ in 0..60 {
+            g.advance(1.0 / 60.0);
+        }
+        let f = g.field();
+        assert!(f.quick > calm, "{} {calm}", f.quick);
+        let at = |x: f32| f.at(x / f.cell, 20.0 / f.cell);
+        // Greener at the new tab than at the far end.
+        assert!(at(80.0).colour[1] > at(500.0).colour[1] + 0.1, "{:?} {:?}", at(80.0), at(500.0));
+        assert!(f.push.0.is_finite() && f.push.1.is_finite());
+    }
+
+    #[test]
+    fn typing_and_moving_stir_it_and_it_calms() {
+        let mut g = goo();
+        g.advance(0.5);
+        g.typed((300.0, 25.0), true);
+        g.fit(&frame(560.0, 40.0), (140.0, 100.0), 20.0);
+        g.advance(1.0 / 60.0);
+        g.fit(&frame(560.0, 40.0), (140.0, 100.0), 20.0);
+        for _ in 0..10 {
+            g.advance(1.0 / 60.0);
+        }
+        let stirred = g.field().quick;
+        assert!(stirred > 0.0);
+        for _ in 0..600 {
+            g.advance(1.0 / 60.0);
+        }
+        assert!(g.field().quick < stirred, "{} {stirred}", g.field().quick);
+    }
+
+    #[test]
+    fn a_taller_frame_keeps_its_liquid() {
+        let mut g = goo();
+        g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
+        for _ in 0..30 {
+            g.advance(1.0 / 60.0);
+        }
+        g.fit(&frame(560.0, 80.0), (100.0, 60.0), 20.0);
+        g.advance(1.0 / 60.0);
+        let f = g.field();
+        assert!((f.height as f32 * f.cell - 80.0).abs() <= f.cell + 0.01);
+        assert!(f.cells.iter().all(|c| c.depth.is_finite()));
+    }
+}

@@ -2296,7 +2296,8 @@ pub struct Runner {
 
 impl Default for Runner {
     fn default() -> Self {
-        let goo = Goo::default();
+        // The shared engine's liquid ([`crate::liquid`]); [`Goo`] was oryx-win's own.
+        let goo = crate::liquid::EngineGoo::default();
         let shared = Arc::new(Shared {
             inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
             wake: std::sync::Condvar::new(),
@@ -2382,7 +2383,7 @@ impl Runner {
 
 /// The liquid's thread: takes what was asked, steps it on in real time, hands the launcher
 /// each new state, and sleeps while it isn't shown.
-fn run(mut goo: Goo, shared: &Shared) {
+fn run(mut goo: crate::liquid::EngineGoo, shared: &Shared) {
     let mut last = std::time::Instant::now();
     loop {
         let asks = {
