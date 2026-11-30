@@ -1896,6 +1896,7 @@ impl SettingsWindow {
     fn animation_page(&self) -> SettingPage {
         let mut page = SettingPage::new("Animation");
         let groups = [
+            ("Body", "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."),
             ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
             ("Motion", "What moves it: each switch kicks and shakes it, and moving the launcher sloshes it."),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),

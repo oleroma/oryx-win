@@ -447,6 +447,10 @@ pub struct Launcher {
     /// Characters typed (or taken away) that the liquid is still to feel, and how long the
     /// text was, to tell which.
     goo_typed: Vec<bool>,
+    /// The chosen tab's way from pill to pill, when it last moved on, and the row it's on.
+    tab_spring: oryx_win::spring::TabSpring,
+    tab_spring_at: std::time::Instant,
+    tab_top: Option<f32>,
     typed_len: usize,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
     glow_now: Glow,
@@ -669,6 +673,9 @@ impl Launcher {
             goo_since: std::time::Instant::now(),
             goo_switch: None,
             goo_typed: Vec::new(),
+            tab_spring: Default::default(),
+            tab_spring_at: std::time::Instant::now(),
+            tab_top: None,
             typed_len: 0,
             glow_now: Glow::Off,
             glow_was: Glow::Off,
@@ -3842,10 +3849,35 @@ impl Render for Launcher {
             // Where the tab meets the frame it bends round the pill beside it, the same gap
             // from it all the way: one centre with that pill's end.
             let fillet = round + PILL_GAP;
+            // The tab goes from pill to pill as swipely's goo dot does: see `oryx_win::spring`.
+            let body = Store::get(cx).config.goo_physics().body;
+            let pill = self.tab_at.get();
+            let top = pill.map(|(_, _, top)| top);
+            self.tab_spring.aim(
+                pill.map(|(left, right, _)| (left, right)),
+                self.goo_switch.is_some(),
+                top == self.tab_top,
+            );
+            self.tab_top = top;
+            let now = std::time::Instant::now();
+            self.tab_spring.step((now - std::mem::replace(&mut self.tab_spring_at, now)).as_secs_f32(), &body);
+            let tab = pill.and_then(|(left, right, top)| {
+                // A tab clear of the frame's corner stays clear of it, so its curve into the
+                // frame never flips to a flush side and back as it lands.
+                let clear = radius.min((well_bottom - well_top) / 2.0).max(0.0) + fillet;
+                let (low, high) = (INPUT_WELL_INSET, outline.width - INPUT_WELL_INSET);
+                let bounds = (
+                    if left - low >= clear { low + clear } else { low },
+                    if high - right >= clear { high - clear } else { high },
+                );
+                let height = self.deck_look.cell_height() - PILL_GAP;
+                let (left, right) = self.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
+                Some((left, right, top))
+            });
             oryx_win::shape::inset_tab_frame(
                 outline.width,
                 (well_top, well_bottom),
-                self.tab_at.get(),
+                tab,
                 (radius, fillet),
                 round,
                 INPUT_WELL_INSET,

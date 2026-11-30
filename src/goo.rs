@@ -49,6 +49,8 @@ pub struct Physics {
     pub ink_pour: f32,
     pub ink_spread: f32,
     pub ink_saturation: f32,
+    /// The gel body the tab moves with from pill to pill.
+    pub body: crate::spring::Body,
 }
 
 impl Default for Physics {
@@ -69,6 +71,7 @@ impl Default for Physics {
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
+            body: crate::spring::Body::default(),
         }
     }
 }
@@ -89,7 +92,62 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 15] = [
+pub const KNOBS: [Knob; 20] = [
+    Knob {
+        key: "gooOvershoot",
+        group: "Body",
+        title: "Overshoot",
+        description: "How far a switch throws the tab past its pill before it comes back (0 none).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |p| p.body.overshoot * 100.0,
+        set: |p, v| p.body.overshoot = v / 100.0,
+    },
+    Knob {
+        key: "gooSquash",
+        group: "Body",
+        title: "Softness",
+        description: "How much the tab stretches on its way and flattens as it lands (0 rigid).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        get: |p| p.body.squash * 100.0,
+        set: |p, v| p.body.squash = v / 100.0,
+    },
+    Knob {
+        key: "gooStiffness",
+        group: "Body",
+        title: "Stiffness",
+        description: "How stiff the gel is: stiffer rings faster.",
+        min: 25.0,
+        max: 800.0,
+        unit: "%",
+        get: |p| p.body.stiffness * 100.0,
+        set: |p, v| p.body.stiffness = v / 100.0,
+    },
+    Knob {
+        key: "gooDensity",
+        group: "Body",
+        title: "Density",
+        description: "How heavy the gel is: heavier rings slower.",
+        min: 25.0,
+        max: 400.0,
+        unit: "%",
+        get: |p| p.body.density * 100.0,
+        set: |p, v| p.body.density = v / 100.0,
+    },
+    Knob {
+        key: "gooDamping",
+        group: "Body",
+        title: "Wobble damping",
+        description: "How soon the wobble settles after a switch.",
+        min: 25.0,
+        max: 400.0,
+        unit: "%",
+        get: |p| p.body.damping * 100.0,
+        set: |p, v| p.body.damping = v / 100.0,
+    },
     Knob {
         key: "gooSettle",
         group: "Liquid",
