@@ -50,6 +50,10 @@ pub struct Physics {
     pub sparkles: f32,
     pub sparkle_count: f32,
     pub sparkle_size: f32,
+    /// How far the liquid tumbles each flake from lying flat, 0 to 1, and how bright it glints
+    /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
+    pub twinkle: f32,
+    pub glint: f32,
     /// The ink: how fast it pours in and spreads (1 as made), and how saturated it is.
     pub ink_pour: f32,
     pub ink_spread: f32,
@@ -75,6 +79,8 @@ impl Default for Physics {
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
+            twinkle: 1.0,
+            glint: 1.0,
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
@@ -209,7 +215,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 21] = [
+pub const KNOBS: [Knob; 23] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -457,6 +463,34 @@ pub const KNOBS: [Knob; 21] = [
         set: |p, v| p.sparkle_size = v / 100.0,
     },
     Knob {
+        key: "gooTwinkle",
+        group: "Sparkles and ink",
+        title: "Twinkle",
+        description: "How far the liquid tumbles each flake from lying flat, so it flickers as it turns (its drift at \
+                      rest, faster where it flows).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.twinkle * 100.0,
+        set: |p, v| p.twinkle = v / 100.0,
+    },
+    Knob {
+        key: "gooGlint",
+        group: "Sparkles and ink",
+        title: "Glint",
+        description: "How brightly a flake flashes white as it turns through the angle that mirrors the light to \
+                      your eye (0 none: they only glow).",
+        min: 0.0,
+        max: 300.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.glint * 100.0,
+        set: |p, v| p.glint = v / 100.0,
+    },
+    Knob {
         key: "gooInkPour",
         group: "Sparkles and ink",
         title: "Ink pour",
@@ -569,11 +603,20 @@ const CARRY: f32 = 0.2;
 const FEEL: f32 = 30.0;
 const MOST_CARRY: f32 = 20.0;
 const JUMP: f32 = 1500.0;
+/// Eddies shed off the walls as the frame is moved: how hard each turns for the flow past the
+/// wall (at the default liquid's eddies), and how many a step.
+const SHED: f32 = 6.0;
+const SHED_EDDIES: usize = 3;
 /// How hard a typed character pushes the liquid out from the caret (half widths a second),
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
 const TYPE_SPIN: f32 = 3.0;
 const MOST_FLAKES: usize = 100_000;
+/// The flakes' glint: the face that mirrors the light to the eye (the half way between them),
+/// for a light from the top of the screen 13° over it (swipely's lamp, as Olex has it set), and
+/// how sharp the flash is: GGX's α² for a flake as glossy as swipely's (sparkle roughness 28 %).
+const GLINT_HALF: (f32, f32, f32) = (0.0, -0.6223, 0.7828);
+const GLINT_A2: f32 = 0.01654;
 
 /// One cell of the liquid, for drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -696,6 +739,8 @@ pub struct Goo {
     /// Where the frame is felt to be on screen and how fast it moves, in DIPs and DIPs a
     /// second, following where it's shown (`place`).
     felt: Option<((f32, f32), (f32, f32))>,
+    /// The cells by its walls and which way is in from each.
+    rim: Vec<(usize, (f32, f32))>,
     /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
     cell: f32,
     half_cells: f32,
@@ -747,6 +792,7 @@ impl Goo {
             place: None,
             carried: (0.0, 0.0),
             felt: None,
+            rim: Vec::new(),
             cell: CELL,
             half_cells: 1.0,
             physics: Physics::default(),
@@ -865,6 +911,21 @@ impl Goo {
             }
             const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
             self.near = (0..n).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d).unwrap_or(i))).collect();
+            // The cells along its walls, with which way is in from each: where moving the frame
+            // sheds eddies.
+            self.rim = (0..n)
+                .filter(|&i| self.open[i])
+                .filter_map(|i| {
+                    let walled = self.near[i].map(|j| j == i);
+                    let normal = SIDES
+                        .iter()
+                        .zip(walled)
+                        .filter(|(_, w)| *w)
+                        .fold((0.0f32, 0.0f32), |n, (d, _)| (n.0 - d.0 as f32, n.1 - d.1 as f32));
+                    let size = normal.0.hypot(normal.1);
+                    (size > 0.0).then(|| (i, (normal.0 / size, normal.1 / size)))
+                })
+                .collect();
             self.place_flakes(false);
         }
         if fresh {
@@ -1153,9 +1214,36 @@ impl Goo {
             return;
         }
         self.carried = (self.carried.0 + push.0, self.carried.1 + push.1);
+        self.shed(push);
         // A hard start or stop stirs it up, in half widths a second gained this step.
         let jolt = push.0.hypot(push.1) / dt / self.half();
         self.stir((jolt / 400.0).min(1.0));
+    }
+
+    /// Eddies peeling off the walls as the frame drags the liquid along them by `push` (cells
+    /// a second, the liquid against the frame): it clings to the wall, so a sheared layer
+    /// forms there and rolls up into an eddy turning against the flow past it, as in a shaken
+    /// snow globe. Shaken to and fro, eddies of both turns build up all through it.
+    fn shed(&mut self, push: (f32, f32)) {
+        if self.rim.is_empty() {
+            return;
+        }
+        let half = self.half();
+        let gain = SHED * self.physics.turbulence().max(0.2) / 3.0;
+        for _ in 0..SHED_EDDIES {
+            let pick = (self.uniform() * self.rim.len() as f32) as usize % self.rim.len();
+            let (i, n) = self.rim[pick];
+            // The flow past the wall, along it.
+            let across = push.0 * n.0 + push.1 * n.1;
+            let along = (push.0 - across * n.0, push.1 - across * n.1);
+            let spin = (along.1 * n.0 - along.0 * n.1) * gain * (0.6 + 0.8 * self.uniform());
+            if spin.abs() < 1e-3 {
+                continue;
+            }
+            let size = half * (0.35 + 0.35 * self.uniform());
+            let (x, y) = ((i % self.width) as f32 + 0.5, (i / self.width) as f32 + 0.5);
+            self.vortex((x + n.0 * size, y + n.1 * size), size, spin);
+        }
     }
 
     /// A switch's shake: the frame jolts to and fro, fading, so the whole liquid sloshes, and
@@ -1650,11 +1738,17 @@ impl Goo {
             .flakes
             .iter()
             .map(|f| {
-                // Tilting as it tumbles: how much it faces the eye.
-                let tilt = std::f32::consts::FRAC_PI_2 * f.phase.sin();
-                let (st, ct) = f.facing.1.sin_cos();
-                let facing = (st * f.facing.0.cos() * tilt.sin() + ct * tilt.cos()).clamp(-1.0, 1.0);
-                (f.at.0, f.at.1, 1.0 - facing.acos() / std::f32::consts::PI)
+                // A tiny flat mirror, rocked by the liquid about its own axis as far from flat as
+                // Twinkle says (swipely's `bin`): how near its face is to the one that mirrors
+                // the light to the eye, as a lobe as sharp as the flake is glossy, 1 at the full
+                // flash.
+                let tilt = self.physics.twinkle * std::f32::consts::FRAC_PI_2 * f.phase.sin();
+                let (st, ct) = tilt.sin_cos();
+                let (sa, ca) = f.facing.0.sin_cos();
+                let nh = (st * ca * GLINT_HALF.0 + st * sa * GLINT_HALF.1 + ct * GLINT_HALF.2).max(0.0);
+                let q = nh * nh * (GLINT_A2 - 1.0) + 1.0;
+                let lobe = GLINT_A2 * GLINT_A2 / q.max(1e-4);
+                (f.at.0, f.at.1, (lobe * lobe).min(1.0))
             })
             .collect();
         self.field = Rc::new(Field {
@@ -1978,6 +2072,34 @@ mod tests {
         let (across, down) = (left - right, top - bottom);
         assert!(across > 0.05 && down > 0.05, "{across} {down}");
         assert!((across - down).abs() < 0.25 * across.max(down), "{across} {down}");
+    }
+
+    #[test]
+    fn shaking_the_frame_to_and_fro_sets_the_liquid_swirling() {
+        let shape = [(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)];
+        let mut goo = liquid();
+        goo.advance(2.0);
+        let curl = |goo: &Goo| {
+            let (w, h) = (goo.width, goo.height);
+            let mut sum = 0.0;
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let i = y * w + x;
+                    sum += ((goo.flow.1[i + 1] - goo.flow.1[i - 1]) - (goo.flow.0[i + w] - goo.flow.0[i - w])).abs();
+                }
+            }
+            sum / (w * h) as f32
+        };
+        let calm = curl(&goo);
+        // Shaken sideways, a few times a second.
+        for k in 0..60 {
+            let x = 40.0 * (k as f32 * 0.6).sin();
+            goo.fit(&shape, (x, 0.0), 30.0);
+            goo.advance(1.0 / 60.0);
+        }
+        let shaken = curl(&goo);
+        assert!(shaken > 3.0 * calm.max(0.01), "{calm} {shaken}");
+        assert!(goo.flow.0.iter().chain(&goo.flow.1).all(|v| v.is_finite()));
     }
 
     #[test]

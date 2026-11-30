@@ -392,6 +392,9 @@ pub struct GooLook {
     /// The flakes' brightness and size, in half widths (swipely's sparkle size 121 %).
     pub flakes: f32,
     pub flake_size: f32,
+    /// How bright a flake's glint is as it tumbles through the angle that mirrors the light
+    /// to the eye, 0 none.
+    pub glint: f32,
     /// The goo's half width, in pixels: its dome rises round over that from its edge.
     pub half: f32,
 }
@@ -411,6 +414,7 @@ impl Default for GooLook {
             reflect: 1.0,
             flakes: 1.4,
             flake_size: 1.21,
+            glint: 1.0,
             half: 24.0,
         }
     }
@@ -556,7 +560,12 @@ const BODY_SOLID: f32 = 0.46;
 
 impl<'a> GooShader<'a> {
     fn new(liquid: &crate::goo::Field, origin: Point, cell: Point, look: GooLook) -> Self {
-        let look = GooLook { flakes: liquid.physics.sparkles, flake_size: liquid.physics.sparkle_size, ..look };
+        let look = GooLook {
+            flakes: liquid.physics.sparkles,
+            flake_size: liquid.physics.sparkle_size,
+            glint: liquid.physics.glint,
+            ..look
+        };
         let sh = look.skin_thickness.clamp(0.001, 1.0);
         let clr = look.clear_thin;
         let flow = look.flow_clear;
@@ -636,7 +645,7 @@ impl<'a> GooShader<'a> {
     /// off: the body's dye only darkens what's behind it, and all that shows is the light the
     /// goo gives off.
     #[inline(always)]
-    fn pixel(&self, (d, deep): (f32, f32), x: f32, y: f32, speck: f32) -> Option<([f32; 3], f32)> {
+    fn pixel(&self, (d, deep): (f32, f32), x: f32, y: f32, (speck, glint): (f32, f32)) -> Option<([f32; 3], f32)> {
         let ac = coverage(d);
         if ac <= 0.0 {
             return None;
@@ -713,6 +722,11 @@ impl<'a> GooShader<'a> {
             let ff = dye_filter(self.pass_of(dye_log, half), self.pass_of(body_log, half));
             let gf = self.srgb(std::array::from_fn(|i| self.emission[i] * ff[i])).map(|v| v * fe * ac);
             o = glow_on(o, gf, 0.0);
+            // Its glint: the light mirrored off it, white through the dye in front, added.
+            let gg = (look.glint * glint).min(1.0) * ac;
+            if gg > 0.0 {
+                o = glow_on(o, self.srgb(ff).map(|v| v * gg), 0.0);
+            }
         }
         // The dye's own light all through the water, as the eye sees it (swipely's
         // `liquidLight`, with a clear skin), brighter where it's stirred, added in linear light
@@ -751,14 +765,14 @@ pub fn goo(
     let shader = GooShader::new(liquid, origin, cell, look);
     // The flakes: each pixel shows the brightest one there, a speck (swipely's
     // `particleGlints`), as bright as it is (they give off their own light).
-    let mut specks = vec![0.0f32; w * h];
+    let mut specks = vec![(0.0f32, 0.0f32); w * h];
     let r0 = 0.035 * shader.look.flake_size * shader.half;
     let r = r0.max(1.5);
     let dim = r0 * r0 / (r * r);
     let rho = 1.7 * r;
     let reach = rho.ceil() as isize;
     if shader.look.flakes > 0.0 {
-        for &(fx, fy, _) in &liquid.flakes {
+        for &(fx, fy, catch) in &liquid.flakes {
             let (px, py) = (origin.0 + fx * cell.0, origin.1 + fy * cell.1);
             for y in (py as isize - reach).max(0)..(py as isize + reach + 1).min(h as isize) {
                 for x in (px as isize - reach).max(0)..(px as isize + reach + 1).min(w as isize) {
@@ -770,7 +784,7 @@ pub fn goo(
                     }
                     let spot = (-2.0 * d2 / (r * r)).exp() * fall * fall * dim;
                     let i = y as usize * w + x as usize;
-                    specks[i] = specks[i].max(spot);
+                    specks[i] = (specks[i].0.max(spot), specks[i].1.max(spot * catch));
                 }
             }
         }

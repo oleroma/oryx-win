@@ -136,6 +136,9 @@ fn picture(window: &mut Window, cx: &App, key: u64, draw: impl FnOnce() -> Pictu
 /// As `picture`, for one that's drawn anew as it moves (a glow): `slot` names what it shows,
 /// and the pictures drawn for it before are let go once they're off the screen, instead of
 /// filling the window's store with every frame of it.
+/// A picture slower than this to draw is logged, to tell from the log what drops frames.
+const SLOW_PICTURE: Duration = Duration::from_millis(4);
+
 fn picture_in(
     window: &mut Window,
     cx: &App,
@@ -153,7 +156,18 @@ fn picture_in(
     }) {
         return Some(image);
     }
+    let started = Instant::now();
     let picture = draw();
+    let took = started.elapsed();
+    if took > SLOW_PICTURE {
+        log::info!(
+            target: "oryx::frame",
+            "picture {}x{} took {:.1} ms",
+            picture.width,
+            picture.height,
+            took.as_secs_f32() * 1000.0
+        );
+    }
     if picture.width == 0 || picture.height == 0 || picture.is_clear() {
         return None;
     }
@@ -672,8 +686,12 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field
         let key = key("goo", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
             // Its dome's creases rounded, as the glow's light over it is.
+            // The same field the frame's light over it reads (`polygon_glow`, reaching as deep
+            // as the flicker lets it): worked out once a frame for both, not twice. The goo only
+            // needs it to its own thickness; past that it reads the same.
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
-            let made = fields(&snapped, &placed, look.half + rounding as f32 * 2.0 + 2.0, rounding);
+            let made =
+                fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
         });
         paint_image(window, snapped.bounds, image);
