@@ -1415,8 +1415,10 @@ impl Launcher {
         polygon.iter().map(|&(x, y)| (x + left, y + top)).collect()
     }
 
+    /// The input row runs a DIP past the panel's bottom (the panel's top border is counted
+    /// above it), so a button as tall as the row ends on the panel's bottom only from a DIP up.
     fn side_button_top(&self) -> f32 {
-        self.outline.top + 1.0 + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag
+        self.outline.top + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
@@ -1455,12 +1457,10 @@ impl Launcher {
         for step in 0..=steps {
             let y = top + tall * step as f32 / steps as f32;
             let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
-            let cut = oryx_win::shape::span_at(&grown, y);
-            let (from, to) = if right {
-                (cut.map_or(pill_left, |(_, x)| x), pill_right)
-            } else {
-                (pill_left, cut.map_or(pill_right, |(x, _)| x))
-            };
+            // Past the panel's top or bottom the button has nothing to sit beside: without this
+            // a row there ran the pill's whole width, a line under the panel.
+            let Some((cut_left, cut_right)) = oryx_win::shape::span_at(&grown, y) else { continue };
+            let (from, to) = if right { (cut_right, pill_right) } else { (pill_left, cut_left) };
             if to - from > 0.5 {
                 if right {
                     inner.push((from, y));
