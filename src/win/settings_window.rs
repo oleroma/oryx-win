@@ -1903,6 +1903,7 @@ impl SettingsWindow {
                 "What else moves it: each switch shakes it, moving the launcher sloshes it, and typing pushes it.",
             ),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
+            ("Performance", "What the liquid may spend: how fine it is, how often it steps, and how often it's drawn."),
         ];
         for (n, (group, description)) in groups.into_iter().enumerate() {
             let mut items = Vec::new();

@@ -246,7 +246,7 @@ pub fn smooth_depths(field: &[f32], width: u32, height: u32, radius: u32) -> Vec
 #[derive(Clone, Debug, Default)]
 pub struct Relief {
     pub amount: f32,
-    pub field: std::rc::Rc<crate::goo::Field>,
+    pub field: std::sync::Arc<crate::goo::Field>,
     /// Where the liquid's top left corner is in the picture, and how many pixels a cell is
     /// across and down.
     pub origin: Point,
@@ -1196,15 +1196,28 @@ mod look {
         ];
         let mut liquid = crate::goo::Goo::new(11);
         liquid.fit(&polygon, (0.0, 0.0), 24.0);
+        let mut physics = crate::goo::Physics::default();
         if let Some(count) = std::env::var("SPARKLES").ok().and_then(|n| n.parse::<f32>().ok()) {
-            liquid.set_physics(crate::goo::Physics { sparkle_count: count, ..Default::default() });
+            physics.sparkle_count = count;
         }
+        if let Some(detail) = std::env::var("DETAIL").ok().and_then(|n| n.parse::<f32>().ok()) {
+            physics.detail = detail;
+        }
+        liquid.set_physics(physics);
+        liquid.fit(&polygon, (0.0, 0.0), 24.0);
         liquid.switch(true, (265.0, 18.0), Some([0.2, 0.7, 1.0]));
         let started = std::time::Instant::now();
         for _ in 0..120 {
             liquid.advance(1.0 / 60.0);
         }
-        println!("step + field: {:.2} ms", started.elapsed().as_secs_f32() * 1000.0 / 120.0);
+        let field = liquid.field();
+        println!(
+            "step + field ({}x{} cells, {} Hz): {:.2} ms a step",
+            field.width,
+            field.height,
+            liquid.physics().rate,
+            started.elapsed().as_secs_f32() * 1000.0 / 120.0 / (liquid.physics().rate / 60.0)
+        );
         let scale = 1.5;
         let (w, h) = ((dw * scale) as u32, (dh * scale) as u32);
         let placed: Vec<Point> = polygon.iter().map(|&(x, y)| (x * scale, y * scale)).collect();

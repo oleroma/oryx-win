@@ -615,7 +615,7 @@ pub fn polygon_glow(
     polygon: Vec<Point>,
     band: Option<(f32, f32)>,
     layers: Vec<oryx_win::glow::Layer>,
-    (flicker, field): (f32, std::rc::Rc<oryx_win::goo::Field>),
+    (flicker, field): (f32, std::sync::Arc<oryx_win::goo::Field>),
 ) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || layers.iter().all(|l| l.color[3] <= 0.0) {
@@ -666,7 +666,7 @@ pub fn polygon_glow(
 
 /// The goo filling `polygon` (in the parent's DIPs), over the whole of its parent, as
 /// swipely draws its goo dot: `liquid` fills the polygon's box (see `oryx_win::goo`).
-pub fn polygon_goo(polygon: Vec<Point>, liquid: std::rc::Rc<oryx_win::goo::Field>) -> gpui::AnyElement {
+pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Field>) -> gpui::AnyElement {
     over_parent(move |bounds, window, cx| {
         if polygon.len() < 3 || liquid.cells.is_empty() {
             return;

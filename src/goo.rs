@@ -19,7 +19,7 @@
 //!
 //! The frame reads it as a [`Field`] (see `raster::goo`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// How the liquid behaves and looks, as Settings → Animation sets it; the defaults are Olex's
 /// swipely settings.
@@ -50,6 +50,12 @@ pub struct Physics {
     pub sparkles: f32,
     pub sparkle_count: f32,
     pub sparkle_size: f32,
+    /// How fine the liquid is: its cells across a line's thickness; and how many times a second
+    /// it steps (swipely's Liquid detail and Liquid rate).
+    pub detail: f32,
+    pub rate: f32,
+    /// How many times a second it's drawn while it moves fast (swipely's frame cap).
+    pub fps: f32,
     /// How far the liquid tumbles each flake from lying flat, 0 to 1, and how bright it glints
     /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
     pub twinkle: f32,
@@ -79,6 +85,9 @@ impl Default for Physics {
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
+            detail: 16.0,
+            rate: 120.0,
+            fps: 60.0,
             twinkle: 1.0,
             glint: 1.0,
             ink_pour: 1.0,
@@ -215,7 +224,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 23] = [
+pub const KNOBS: [Knob; 26] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -530,17 +539,57 @@ pub const KNOBS: [Knob; 23] = [
         get: |p| p.ink_saturation * 100.0,
         set: |p, v| p.ink_saturation = v / 100.0,
     },
+    Knob {
+        key: "gooDetail",
+        group: "Performance",
+        title: "Liquid detail",
+        description: "How fine the liquid is: its cells across a line's thickness. Finer shows smaller eddies and \
+                      threads; a step costs about as the square of it. Swipely's finest is about 30.",
+        min: 6.0,
+        max: 40.0,
+        unit: " cells",
+        show: None,
+        exact: false,
+        get: |p| p.detail,
+        set: |p, v| p.detail = v.round(),
+    },
+    Knob {
+        key: "gooRate",
+        group: "Performance",
+        title: "Liquid rate",
+        description: "How many times a second the liquid steps.",
+        min: 30.0,
+        max: 240.0,
+        unit: " Hz",
+        show: None,
+        exact: false,
+        get: |p| p.rate,
+        set: |p, v| p.rate = v.round(),
+    },
+    Knob {
+        key: "gooFps",
+        group: "Performance",
+        title: "Frame rate",
+        description: "How many times a second the goo is drawn while its liquid runs fast; a calm one is drawn \
+                      30 times a second.",
+        min: 30.0,
+        max: 240.0,
+        unit: " fps",
+        show: None,
+        exact: false,
+        get: |p| p.fps,
+        set: |p, v| p.fps = v.round(),
+    },
 ];
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
-/// The steps the liquid moves in, in seconds.
-const STEP: f32 = 1.0 / 60.0;
 /// The most one frame moves it: after a stall it goes on, it doesn't catch up.
 const MOST: f32 = 0.1;
 
-/// How big a cell of the liquid is, in DIPs, and the most cells it has each way.
+/// The cell its forces are tuned on, in DIPs (11 across a line's thickness), and the most cells
+/// it has.
 pub const CELL: f32 = 4.0;
-const MOST_CELLS: (usize, usize) = (200, 48);
+const MOST_CELLS: f32 = 160_000.0;
 /// A switch's slosh, and its eddies' spin at their middle, in cells a second.
 const SNAP_PUSH: f32 = 26.0;
 const SNAP_SPIN: f32 = 40.0;
@@ -607,6 +656,9 @@ const JUMP: f32 = 1500.0;
 /// wall (at the default liquid's eddies), and how many a step.
 const SHED: f32 = 6.0;
 const SHED_EDDIES: usize = 3;
+/// How hard a frame's wall moving in (or out) pushes the liquid by it, cells a second for each
+/// cell it moved.
+const WALL_PUSH: f32 = 12.0;
 /// How hard a typed character pushes the liquid out from the caret (half widths a second),
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
@@ -752,7 +804,7 @@ pub struct Goo {
     /// Scratch room for each step.
     spare: (Vec<f32>, Vec<f32>, Vec<f32>),
     spare_dye: Vec<[f32; 4]>,
-    field: Rc<Field>,
+    field: Arc<Field>,
     steps: u64,
     /// What's left of a step from the last frame.
     left: f32,
@@ -800,7 +852,7 @@ impl Goo {
             tab: None,
             spare: (Vec::new(), Vec::new(), Vec::new()),
             spare_dye: Vec::new(),
-            field: Rc::default(),
+            field: Arc::default(),
             steps: 0,
             left: 0.0,
             random: seed | 1,
@@ -821,8 +873,10 @@ impl Goo {
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
         // Square cells, larger only where the frame would take more than the grid holds.
-        let most = (MOST_CELLS.0 * MOST_CELLS.1) as f32;
-        let cell = CELL * (width * height / (CELL * CELL * most)).sqrt().max(1.0);
+        // As many cells across a line's thickness as Liquid detail says, larger only where the
+        // frame would take more than the grid holds.
+        let fine = (2.0 * half / self.physics.detail.max(2.0)).max(0.5);
+        let cell = fine * (width * height / (fine * fine * MOST_CELLS)).sqrt().max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
         self.half_cells = (half / cell).max(1.0);
@@ -854,7 +908,71 @@ impl Goo {
                             depth[i] = SHALLOWEST * 2.0;
                         }
                     }
+                    // The liquid a shrinking frame's walls passed isn't lost: it's squeezed in with
+                    // them, piling up at the wall that moved in (and a growing frame's new room
+                    // starts thin, so the liquid runs out into it).
+                    let area = (old / cell) * (old / cell);
+                    for oy in 0..oh {
+                        for ox in 0..ow {
+                            let (sx, sy) =
+                                ((ox as f32 + 0.5) * old + was.0 - at.0, (oy as f32 + 0.5) * old + was.1 - at.1);
+                            let (x, y) = (sx / cell, sy / cell);
+                            if x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32 {
+                                continue;
+                            }
+                            let j = (y.clamp(0.0, h as f32 - 1.0) as usize) * w + x.clamp(0.0, w as f32 - 1.0) as usize;
+                            depth[j] += self.depth[oy * ow + ox] * area;
+                        }
+                    }
+                    // What piles past the deepest it gets runs on in, toward the middle.
+                    for _ in 0..w.max(h) {
+                        let mut over = false;
+                        for i in 0..n {
+                            let extra = depth[i] - DEEPEST;
+                            if extra <= 0.0 {
+                                continue;
+                            }
+                            over = true;
+                            let (x, y) = (i % w, i / w);
+                            let (dx, dy) = ((w as f32 / 2.0 - x as f32), (h as f32 / 2.0 - y as f32));
+                            let j = if dx.abs() * h as f32 >= dy.abs() * w as f32 {
+                                y * w + if dx > 0.0 { (x + 1).min(w - 1) } else { x.saturating_sub(1) }
+                            } else {
+                                (if dy > 0.0 { (y + 1).min(h - 1) } else { y.saturating_sub(1) }) * w + x
+                            };
+                            if j == i {
+                                continue;
+                            }
+                            depth[i] = DEEPEST;
+                            depth[j] += extra;
+                        }
+                        if !over {
+                            break;
+                        }
+                    }
+                    for d in &mut depth {
+                        *d = d.min(DEEPEST);
+                    }
                     (self.flow, self.pressure, self.depth, self.dye) = (flow, pressure, depth, dye);
+                    // Each wall that moved pushes the liquid by it as it goes, or draws it after
+                    // it going out: the cells within a half width of it, fading inward.
+                    let moved_in = [
+                        (at.0 - was.0) / cell,
+                        ((was.0 + ow as f32 * old) - (at.0 + w as f32 * cell)) / cell,
+                        (at.1 - was.1) / cell,
+                        ((was.1 + oh as f32 * old) - (at.1 + h as f32 * cell)) / cell,
+                    ];
+                    let reach = self.half_cells.max(1.0);
+                    let gain = WALL_PUSH * self.physics.carry;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                            let fade = |d: f32| (-d / reach).exp();
+                            let i = y * w + x;
+                            self.flow.0[i] += gain * (moved_in[0] * fade(fx) - moved_in[1] * fade(w as f32 - fx));
+                            self.flow.1[i] += gain * (moved_in[2] * fade(fy) - moved_in[3] * fade(h as f32 - fy));
+                        }
+                    }
                     let back = |p: (f32, f32)| ((p.0 * old + was.0 - at.0) / cell, (p.1 * old + was.1 - at.1) / cell);
                     // Every flake stays where it was on screen: one the frame shrank past is
                     // pushed in with the wall (`place_flakes`), none is added or taken away.
@@ -1050,6 +1168,11 @@ impl Goo {
     }
 
     /// Sets how it behaves and looks.
+    /// How it behaves and looks now.
+    pub fn physics(&self) -> &Physics {
+        &self.physics
+    }
+
     pub fn set_physics(&mut self, physics: Physics) {
         if physics == self.physics {
             return;
@@ -1088,14 +1211,14 @@ impl Goo {
         let way = if forward { 1.0 } else { -1.0 };
         let size = across * 0.45;
         // The slosh: the liquid lags behind the tab's move.
-        self.splat(at, size * 1.6, (-way * SNAP_PUSH * self.physics.slip * kick, 0.0));
+        self.splat(at, size * 1.6, (-way * SNAP_PUSH * self.fine() * self.physics.slip * kick, 0.0));
         // Two to six eddies round the tab, mostly turning as the slosh does: the liquid drags
         // behind the tab, so it rolls back on itself against the move.
         let count = 2 + (self.uniform() * 4.99) as usize;
         for _ in 0..count {
             let spot = (at.0 + (self.uniform() - 0.5) * size * 5.0, at.1 + (self.uniform() - 0.5) * size * 1.5);
             let turn = if self.uniform() < 0.75 { -way } else { way };
-            let strength = SNAP_SPIN * kick * (0.5 + self.uniform()) * self.physics.turbulence() / 3.0;
+            let strength = SNAP_SPIN * self.fine() * kick * (0.5 + self.uniform()) * self.physics.turbulence() / 3.0;
             let wide = size * (0.5 + 0.5 * self.uniform());
             self.vortex(spot, wide, turn * strength);
         }
@@ -1126,10 +1249,11 @@ impl Goo {
         // one step, never none now and two the next frame.
         const SLACK: f32 = 1e-4;
         let mut left = self.left + dt.clamp(0.0, MOST);
-        let moved = left >= STEP - SLACK;
-        while left >= STEP - SLACK {
-            self.step(STEP);
-            left = (left - STEP).max(0.0);
+        let step = 1.0 / self.physics.rate.clamp(15.0, 480.0);
+        let moved = left >= step - SLACK;
+        while left >= step - SLACK {
+            self.step(step);
+            left = (left - step).max(0.0);
         }
         self.left = left;
         if moved {
@@ -1173,9 +1297,10 @@ impl Goo {
             return;
         }
         let (w, h) = (self.width as f32, self.height as f32);
+        let fine = self.fine();
         for d in self.drifters {
-            let push = (d.nudge.0 * DRIFT_PUSH * dt, d.nudge.1 * DRIFT_PUSH * dt);
-            self.splat((d.at.0 * w, d.at.1 * h), DRIFT_SIZE, push);
+            let push = (d.nudge.0 * DRIFT_PUSH * fine * dt, d.nudge.1 * DRIFT_PUSH * fine * dt);
+            self.splat((d.at.0 * w, d.at.1 * h), DRIFT_SIZE * fine, push);
         }
         self.shake_step(dt);
         self.carry_step(dt);
@@ -1207,7 +1332,7 @@ impl Goo {
         let speed = (speed.0 + accel.0 * dt, speed.1 + accel.1 * dt);
         self.felt = Some(((felt.0 + speed.0 * dt, felt.1 + speed.1 * dt), speed));
         let gain = CARRY * self.physics.carry * self.physics.slip.max(0.25) * dt / self.cell;
-        let most = MOST_CARRY;
+        let most = MOST_CARRY * self.fine();
         // Limited by its size, softly, never per axis: a diagonal drag pushes diagonally.
         let push = soft_limit((-accel.0 * gain, -accel.1 * gain), most);
         if push.0.hypot(push.1) < 1e-3 {
@@ -1324,6 +1449,7 @@ impl Goo {
         }
         let (u, v) = (&self.flow.0, &self.flow.1);
         let at = |x: usize, y: usize| y * w + x;
+        let fine = self.fine();
         let curl = &mut self.spare.2;
         for y in 0..h {
             for x in 0..w {
@@ -1332,7 +1458,7 @@ impl Goo {
                 curl[at(x, y)] = 0.5 * (dv - du);
             }
         }
-        let eps = CONFINE * (1.0 + 2.5 * self.physics.turbulence()) / 3.0;
+        let eps = CONFINE * fine * (1.0 + 2.5 * self.physics.turbulence()) / 3.0;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let gx = curl[at(x + 1, y)].abs() - curl[at(x - 1, y)].abs();
@@ -1364,6 +1490,7 @@ impl Goo {
         // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
         let slow = (-dt * (1.0 + 8.0 * self.physics.curve() * self.energy).max(0.15) / self.physics.settle()).exp();
         let grip = (-dt * GRIP).exp();
+        let fastest = FASTEST * self.fine();
         {
             let (u, v) = (&self.flow.0, &self.flow.1);
             let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
@@ -1377,7 +1504,7 @@ impl Goo {
                 // A cell that touches a wall grips it.
                 let keep = slow * if self.near[i].contains(&i) { grip } else { 1.0 };
                 let flow = (sample(u, w, h, bx, by) * keep, sample(v, w, h, bx, by) * keep);
-                (nu[i], nv[i]) = limit(flow, FASTEST);
+                (nu[i], nv[i]) = limit(flow, fastest);
             }
         }
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);
@@ -1404,6 +1531,7 @@ impl Goo {
         // Pressure: the flow made free of divergence, from where it was last step. A wall has no
         // flow, and the pressure against it is the liquid's own beside it.
         let (u, v) = (&self.flow.0, &self.flow.1);
+        let fine = self.fine();
         let div = &mut self.spare.2;
         for i in 0..w * h {
             if !self.open[i] {
@@ -1414,8 +1542,10 @@ impl Goo {
             let flow = |j: usize, of: &Vec<f32>| if j == i { 0.0 } else { of[j] };
             div[i] = -0.5 * (flow(n[1], u) - flow(n[0], u) + flow(n[3], v) - flow(n[2], v));
         }
+        // A finer grid needs more rounds to push as far.
+        let rounds = ((ROUNDS as f32 * fine.max(1.0)).round() as usize).min(80);
         let p = &mut self.pressure;
-        for _ in 0..ROUNDS {
+        for _ in 0..rounds {
             for i in 0..w * h {
                 if !self.open[i] {
                     continue;
@@ -1540,6 +1670,13 @@ impl Goo {
     /// The goo's half width, in cells: what swipely measures in (its radius).
     fn half(&self) -> f32 {
         self.half_cells.max(1.0)
+    }
+
+    /// How many of its cells one of the cells its forces were tuned on (`CELL` DIPs) makes:
+    /// a push or a speed in cells is that many times as many of a finer grid's, so the liquid
+    /// moves the same at any detail.
+    fn fine(&self) -> f32 {
+        CELL / self.cell.max(0.1)
     }
 
     /// The dye, as swipely's: ink pouring in at the tab, exchanging the water there until it's
@@ -1751,7 +1888,7 @@ impl Goo {
                 (f.at.0, f.at.1, (lobe * lobe).min(1.0))
             })
             .collect();
-        self.field = Rc::new(Field {
+        self.field = Arc::new(Field {
             width: w,
             height: h,
             cells,
@@ -1784,7 +1921,7 @@ impl Goo {
     }
 
     /// The liquid as the frame draws it.
-    pub fn field(&self) -> Rc<Field> {
+    pub fn field(&self) -> Arc<Field> {
         self.field.clone()
     }
 }
@@ -1840,6 +1977,170 @@ fn sample_dye(values: &[[f32; 4]], c: usize, w: usize, h: usize, x: f32, y: f32)
     let top = at(gx, gy) + (at(nx, gy) - at(gx, gy)) * tx;
     let bottom = at(gx, ny) + (at(nx, ny) - at(gx, ny)) * tx;
     top + (bottom - top) * ty
+}
+
+/// A frame's shape, where it is on screen and its half thickness (see [`Goo::fit`]).
+type Fitted = (Vec<(f32, f32)>, (f32, f32), f32);
+
+/// What the launcher asks of the liquid, for its own thread.
+enum Ask {
+    Fit(Fitted),
+    Typed((f32, f32), bool),
+    Switch(bool, (f32, f32), Option<[f32; 3]>),
+    Physics(Physics),
+    KeepStirred(f32),
+}
+
+struct Inbox {
+    asks: Vec<Ask>,
+    /// Until when it's shown and so moves on; then its thread sleeps until asked again.
+    until: std::time::Instant,
+    stop: bool,
+}
+
+struct Shared {
+    inbox: std::sync::Mutex<Inbox>,
+    wake: std::sync::Condvar,
+    field: std::sync::Mutex<Arc<Field>>,
+}
+
+/// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
+/// the launcher hands it what happens (a fit, a key, a switch) and draws the newest liquid
+/// there is.
+pub struct Runner {
+    shared: Arc<Shared>,
+    physics: Physics,
+    sent: Option<Fitted>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        let goo = Goo::default();
+        let shared = Arc::new(Shared {
+            inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
+            wake: std::sync::Condvar::new(),
+            field: std::sync::Mutex::new(goo.field()),
+        });
+        let physics = goo.physics;
+        let work = shared.clone();
+        _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, &work));
+        Runner { shared, physics, sent: None }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.stop = true;
+        }
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Runner {
+    fn ask(&self, ask: Ask) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.asks.push(ask);
+        }
+    }
+
+    /// Keeps it moving for a while yet: the launcher calls this every frame it shows.
+    pub fn keep_alive(&self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            let was = inbox.until;
+            inbox.until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            if was <= std::time::Instant::now() {
+                self.shared.wake.notify_one();
+            }
+        }
+    }
+
+    /// See [`Goo::fit`]; sent on only when something changed.
+    pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
+        if self.sent.as_ref().is_some_and(|(s, a, h)| s == shape && *a == at && *h == half) {
+            return;
+        }
+        self.sent = Some((shape.to_vec(), at, half));
+        self.ask(Ask::Fit((shape.to_vec(), at, half)));
+    }
+
+    pub fn typed(&self, at: (f32, f32), added: bool) {
+        self.ask(Ask::Typed(at, added));
+    }
+
+    pub fn switch(&self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
+        self.ask(Ask::Switch(forward, at, colour));
+    }
+
+    pub fn keep_stirred(&self, level: f32) {
+        self.ask(Ask::KeepStirred(level));
+    }
+
+    pub fn set_physics(&mut self, physics: Physics) {
+        if physics != self.physics {
+            self.physics = physics;
+            self.ask(Ask::Physics(physics));
+        }
+    }
+
+    pub fn physics(&self) -> &Physics {
+        &self.physics
+    }
+
+    /// The newest liquid it has stepped to.
+    pub fn field(&self) -> Arc<Field> {
+        self.shared.field.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+}
+
+/// The liquid's thread: takes what was asked, steps it on in real time, hands the launcher
+/// each new state, and sleeps while it isn't shown.
+fn run(mut goo: Goo, shared: &Shared) {
+    let mut last = std::time::Instant::now();
+    loop {
+        let asks = {
+            let Ok(mut inbox) = shared.inbox.lock() else { return };
+            let mut slept = false;
+            while !inbox.stop && std::time::Instant::now() >= inbox.until {
+                let Ok(woken) = shared.wake.wait(inbox) else { return };
+                inbox = woken;
+                slept = true;
+            }
+            if inbox.stop {
+                return;
+            }
+            if slept {
+                last = std::time::Instant::now();
+            }
+            std::mem::take(&mut inbox.asks)
+        };
+        let asked = !asks.is_empty();
+        for ask in asks {
+            match ask {
+                Ask::Fit((shape, at, half)) => goo.fit(&shape, at, half),
+                Ask::Typed(at, added) => goo.typed(at, added),
+                Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
+                Ask::Physics(physics) => goo.set_physics(physics),
+                Ask::KeepStirred(level) => goo.keep_stirred(level),
+            }
+        }
+        let now = std::time::Instant::now();
+        let before = goo.steps;
+        goo.advance((now - last).as_secs_f32());
+        last = now;
+        if asked || goo.steps != before {
+            if asked && goo.steps == before {
+                goo.make_field();
+            }
+            if let Ok(mut field) = shared.field.lock() {
+                *field = goo.field();
+            }
+        }
+        // Until the next step is due.
+        let step = 1.0 / goo.physics.rate.clamp(15.0, 480.0);
+        let wait = (step - goo.left).max(0.001);
+        std::thread::sleep(std::time::Duration::from_secs_f32(wait));
+    }
 }
 
 #[cfg(test)]
@@ -1944,12 +2245,8 @@ mod tests {
         goo.advance(2.0);
         let calm = goo.energy();
         let flakes = goo.field().flakes.len();
-        let (w, h) = (goo.width as f32, goo.height as f32);
-        goo.fit(
-            &[(0.0, 0.0), (w * CELL * 1.5, 0.0), (w * CELL * 1.5, h * CELL), (0.0, h * CELL)],
-            (0.0, 0.0),
-            h * CELL / 2.0,
-        );
+        let (w, h) = (goo.width as f32 * goo.cell, goo.height as f32 * goo.cell);
+        goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h), (0.0, h)], (0.0, 0.0), 30.0);
         goo.advance(0.1);
         let field = goo.field();
         assert!(goo.energy() > calm);
@@ -1963,21 +2260,23 @@ mod tests {
     fn resizing_and_moving_the_tab_keep_every_sparkle_in_place() {
         let mut goo = liquid();
         goo.advance(0.5);
-        let (w, h) = (goo.width as f32 * CELL, goo.height as f32 * CELL);
+        let (w, h) = (goo.width as f32 * goo.cell, goo.height as f32 * goo.cell);
         let before: Vec<_> = goo.flakes.iter().map(|f| f.at).collect();
         // Grown down and right: nothing added, nothing moved.
-        goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h * 2.0), (0.0, h * 2.0)], (0.0, 0.0), h / 2.0);
+        goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h * 2.0), (0.0, h * 2.0)], (0.0, 0.0), 30.0);
         assert_eq!(goo.flakes.len(), before.len());
         assert!(
             goo.flakes.iter().zip(&before).all(|(f, b)| (f.at.0 - b.0).abs() < 1e-3 && (f.at.1 - b.1).abs() < 1e-3)
         );
         // Shrunk to half: every one kept, pushed in with the wall, none flung elsewhere.
-        goo.fit(&[(0.0, 0.0), (w / 2.0, 0.0), (w / 2.0, h), (0.0, h)], (0.0, 0.0), h / 2.0);
+        goo.fit(&[(0.0, 0.0), (w / 2.0, 0.0), (w / 2.0, h), (0.0, h)], (0.0, 0.0), 30.0);
         assert_eq!(goo.flakes.len(), before.len());
         let cols = goo.width as f32;
         for (f, b) in goo.flakes.iter().zip(&before) {
             assert!(goo.is_open(f.at));
-            assert!((f.at.0 - b.0.min(cols)).abs() < 0.05, "{:?} from {:?}", f.at, b);
+            // Where it was, or at the wall that passed it (the last open column).
+            let to = b.0.min(cols);
+            assert!(f.at.0 <= to + 0.05 && f.at.0 >= to - 1.1, "{:?} from {:?}", f.at, b);
         }
         // Only the Sparkle count setting changes how many there are.
         goo.set_physics(Physics { sparkle_count: 300.0, ..goo.physics });
@@ -2100,6 +2399,41 @@ mod tests {
         let shaken = curl(&goo);
         assert!(shaken > 3.0 * calm.max(0.01), "{calm} {shaken}");
         assert!(goo.flow.0.iter().chain(&goo.flow.1).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn shrinking_squeezes_the_liquid_in_and_keeps_it() {
+        let mut goo = liquid();
+        goo.advance(1.0);
+        let (w, h) = (goo.width as f32 * goo.cell, goo.height as f32 * goo.cell);
+        let volume = |goo: &Goo| goo.depth.iter().sum::<f32>() * goo.cell * goo.cell;
+        let before = volume(&goo);
+        // The right wall moves in by a quarter.
+        goo.fit(&[(0.0, 0.0), (w * 0.75, 0.0), (w * 0.75, h), (0.0, h)], (0.0, 0.0), 30.0);
+        let after = volume(&goo);
+        assert!(after > 0.9 * before, "{before} {after}");
+        // Piled at the wall that moved, and pushed in.
+        let (cols, rows) = (goo.width, goo.height);
+        let edge: f32 = (0..rows).map(|y| goo.depth[y * cols + cols - 1]).sum::<f32>() / rows as f32;
+        assert!(edge > 1.5, "{edge}");
+        let pushed: f32 = (0..rows).map(|y| goo.flow.0[y * cols + cols - 2]).sum::<f32>() / rows as f32;
+        assert!(pushed < -1.0, "{pushed}");
+    }
+
+    #[test]
+    fn the_liquid_steps_on_its_own_thread_while_shown() {
+        let mut runner = Runner::default();
+        runner.fit(&[(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)], (0.0, 0.0), 30.0);
+        runner.keep_alive();
+        let first = runner.field().step;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let later = runner.field();
+        assert!(later.width > 0 && later.step > first, "{first} {}", later.step);
+        // Not shown: it sleeps.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let resting = runner.field().step;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(runner.field().step, resting);
     }
 
     #[test]

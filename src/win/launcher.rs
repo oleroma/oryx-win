@@ -438,7 +438,9 @@ pub struct Launcher {
     glow_since: std::time::Instant,
     /// The liquid filling the chosen tab's frame, and how far it has run, in the glow's steps
     /// since `goo_since`.
-    goo: oryx_win::goo::Goo,
+    goo: oryx_win::goo::Runner,
+    /// The liquid as drawn now: the newest the goo's thread had when it was last due.
+    goo_shown: std::sync::Arc<oryx_win::goo::Field>,
     goo_secs: f32,
     goo_since: std::time::Instant,
     /// A switch the liquid is still to feel, forward or back: once the new tab is laid out,
@@ -669,6 +671,7 @@ impl Launcher {
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
             goo: Default::default(),
+            goo_shown: Default::default(),
             goo_secs: 0.0,
             goo_since: std::time::Instant::now(),
             goo_switch: None,
@@ -1626,12 +1629,18 @@ impl Launcher {
             self.goo_since = std::time::Instant::now();
             self.goo_secs = 0.0;
         }
-        // Drawn anew as often as the liquid moves: twice as often while it runs fast, so a
-        // shake or a swirl is smooth, and no more than the glow while it only drifts.
-        let rate = if self.goo.field().quick > GOO_QUICK { GOO_RATE } else { GLOW_RATE };
+        // The liquid steps on its own thread; it's drawn anew at its Frame rate while it runs
+        // fast, so a shake or a swirl is smooth, and no more than the glow while it only drifts.
+        self.goo.keep_alive();
+        let fps = self.goo.physics().fps.max(GLOW_RATE);
+        let rate = if self.goo_shown.quick > GOO_QUICK { fps } else { GLOW_RATE };
         let secs = (self.goo_since.elapsed().as_secs_f32() * rate).floor() / rate;
-        if secs > self.goo_secs {
-            self.goo.advance(secs - self.goo_secs);
+        let newest = self.goo.field();
+        // A new grid (the frame grew or shrank) is taken at once, so the liquid fits its frame.
+        let regrid = (newest.width, newest.height, newest.cell)
+            != (self.goo_shown.width, self.goo_shown.height, self.goo_shown.cell);
+        if secs > self.goo_secs || regrid {
+            self.goo_shown = newest;
             self.goo_secs = secs;
         }
         window.request_animation_frame();
@@ -3923,8 +3932,13 @@ impl Render for Launcher {
                 }
             }
             (
-                super::shape::polygon_goo(placed.clone(), self.goo.field()),
-                super::shape::polygon_glow(placed, None, glow.light_layers(), (glow.style.flicker, self.goo.field())),
+                super::shape::polygon_goo(placed.clone(), self.goo_shown.clone()),
+                super::shape::polygon_glow(
+                    placed,
+                    None,
+                    glow.light_layers(),
+                    (glow.style.flicker, self.goo_shown.clone()),
+                ),
             )
         };
         // Neon light from behind pinned pills, where
@@ -4717,9 +4731,9 @@ pub fn glow_layers(
 /// often than the eye needs for its slow shimmer, however fast the display is.
 const GLOW_RATE: f32 = 30.0;
 
-/// How many times a second the goo is drawn while its liquid runs faster than `GOO_QUICK`
-/// DIPs a second anywhere: slower than that, a step at the glow's rate moves nothing a DIP.
-const GOO_RATE: f32 = 60.0;
+/// The goo is drawn at its Frame rate (Settings → Animation → Performance) while its liquid
+/// runs faster than this, DIPs a second, anywhere: slower than that, a step at the glow's rate
+/// moves nothing a DIP.
 const GOO_QUICK: f32 = 24.0;
 
 /// The seconds since `since`, in the glow's steps.
