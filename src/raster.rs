@@ -601,21 +601,31 @@ impl<'a> GooShader<'a> {
         }
     }
 
-    /// The liquid at a pixel, blended between its cells (see `cells`).
+    /// The liquid at a pixel, blended between its cells (see `cells`): over the three nearest
+    /// each way, by a smooth bump (a quadratic spline), so its slope never steps at a cell's
+    /// edge and a peak a cell wide shows round, not as a four-pointed star.
     #[inline(always)]
     fn liquid(&self, x: f32, y: f32) -> [f32; 8] {
         let (w, h) = self.size;
         let x = ((x - self.origin.0) / self.cell.0 - 0.5).clamp(0.0, (w - 1) as f32);
         let y = ((y - self.origin.1) / self.cell.1 - 0.5).clamp(0.0, (h - 1) as f32);
-        let (gx, gy) = (x as usize, y as usize);
-        let (nx, ny) = ((gx + 1).min(w - 1), (gy + 1).min(h - 1));
-        let (tx, ty) = (x - gx as f32, y - gy as f32);
-        let (a, b, c, d) =
-            (&self.cells[gy * w + gx], &self.cells[gy * w + nx], &self.cells[ny * w + gx], &self.cells[ny * w + nx]);
-        std::array::from_fn(|i| {
-            let (top, bottom) = (a[i] + (b[i] - a[i]) * tx, c[i] + (d[i] - c[i]) * tx);
-            top + (bottom - top) * ty
-        })
+        let (gx, gy) = (x.round(), y.round());
+        let shares = |f: f32| [0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f)];
+        let (sx, sy) = (shares(x - gx), shares(y - gy));
+        let (gx, gy) = (gx as usize, gy as usize);
+        let cols = [gx.saturating_sub(1), gx, (gx + 1).min(w - 1)];
+        let rows = [gy.saturating_sub(1), gy, (gy + 1).min(h - 1)];
+        let mut sum = [0.0f32; 8];
+        for (row, wy) in rows.iter().zip(sy) {
+            for (col, wx) in cols.iter().zip(sx) {
+                let cell = &self.cells[row * w + col];
+                let share = wx * wy;
+                for (s, c) in sum.iter_mut().zip(cell) {
+                    *s += c * share;
+                }
+            }
+        }
+        sum
     }
 
     /// To display colour from linear light.

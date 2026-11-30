@@ -111,22 +111,32 @@ float4 glowOn(float4 o, float3 e, float t) {
     return float4(rgb, a);
 }
 
-// The liquid at a pixel, blended between its cells.
+// A quadratic spline's shares of the three cells round a spot f from the middle one's centre.
+float3 shares(float f) { return float3(0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f)); }
+
+// The liquid at a pixel, blended between its cells: over the three nearest each way, by a smooth
+// bump, so its slope never steps at a cell's edge and a peak a cell wide shows round, not as a star.
 void liquidAt(float2 p, out float4 a, out float4 b) {
     float x = clamp((p.x - origin.x) / cell.x - 0.5, 0.0, grid.x - 1.0);
     float y = clamp((p.y - origin.y) / cell.y - 0.5, 0.0, grid.y - 1.0);
-    uint gx = (uint)x;
-    uint gy = (uint)y;
-    uint nx = min(gx + 1, grid.x - 1);
-    uint ny = min(gy + 1, grid.y - 1);
-    float tx = x - gx;
-    float ty = y - gy;
-    uint i00 = (gy * grid.x + gx) * 2;
-    uint i10 = (gy * grid.x + nx) * 2;
-    uint i01 = (ny * grid.x + gx) * 2;
-    uint i11 = (ny * grid.x + nx) * 2;
-    a = lerp(lerp(cellBuf[i00], cellBuf[i10], tx), lerp(cellBuf[i01], cellBuf[i11], tx), ty);
-    b = lerp(lerp(cellBuf[i00 + 1], cellBuf[i10 + 1], tx), lerp(cellBuf[i01 + 1], cellBuf[i11 + 1], tx), ty);
+    float rx = floor(x + 0.5);
+    float ry = floor(y + 0.5);
+    float3 sx = shares(x - rx);
+    float3 sy = shares(y - ry);
+    int gx = (int)rx;
+    int gy = (int)ry;
+    a = float4(0.0, 0.0, 0.0, 0.0);
+    b = float4(0.0, 0.0, 0.0, 0.0);
+    for (int j = 0; j < 3; j++) {
+        int cy = clamp(gy + j - 1, 0, (int)grid.y - 1);
+        for (int i = 0; i < 3; i++) {
+            int cx = clamp(gx + i - 1, 0, (int)grid.x - 1);
+            uint at = (uint)(cy * (int)grid.x + cx) * 2;
+            float share = sx[i] * sy[j];
+            a += cellBuf[at] * share;
+            b += cellBuf[at + 1] * share;
+        }
+    }
 }
 
 float counted(float th, float cz, float w, float thin) {

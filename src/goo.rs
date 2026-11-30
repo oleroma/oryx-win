@@ -50,8 +50,9 @@ pub struct Physics {
     pub sparkles: f32,
     pub sparkle_count: f32,
     pub sparkle_size: f32,
-    /// How fine the liquid is: how big a cell is on screen, in DIPs; and how many times a
-    /// second it steps (swipely's Liquid detail and Liquid rate).
+    /// How fine the liquid is, as swipely's Liquid detail: the cells across swipely's grid, which
+    /// spans `GRID_REACH` of its dot's radii each way (so across 5.2 Ripple sizes here); and how
+    /// many times a second it steps (swipely's Liquid rate).
     pub detail: f32,
     pub rate: f32,
     /// How many times a second it's drawn while it moves fast (swipely's frame cap).
@@ -89,11 +90,11 @@ impl Default for Physics {
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
-            detail: 3.5,
+            detail: DETAIL,
             rate: 120.0,
             fps: 60.0,
             twinkle: 1.0,
-            glint: 1.0,
+            glint: 0.0,
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
@@ -598,18 +599,19 @@ pub const KNOBS: [Knob; 30] = [
         set: |p, v| p.ink_saturation = v / 100.0,
     },
     Knob {
-        key: "gooCellSize",
+        key: "gooLiquidCells",
         group: "Performance",
-        title: "Cell size",
-        description: "How big each of the liquid's cells is on screen, the same on any screen. Smaller shows finer \
-                      eddies and threads; a step costs about as one over its square. Swipely's is about 1 DIP.",
-        min: 5.0,
+        title: "Liquid detail",
+        description: "Swipely's Liquid detail: the cells across its grid, 5.2 Ripple sizes wide. More makes the \
+                      liquid smoother; a step costs about as its square. A long or grown frame gets coarser cells, \
+                      so the grid stays one the processor can step.",
+        min: 24.0,
         max: 80.0,
-        unit: " DIP",
-        show: Some(|v| format!("{:.1} DIP", v / 10.0)),
+        unit: " cells",
+        show: None,
         exact: false,
-        get: |p| p.detail * 10.0,
-        set: |p, v| p.detail = v.round() / 10.0,
+        get: |p| p.detail,
+        set: |p, v| p.detail = v.round(),
     },
     Knob {
         key: "gooRate",
@@ -647,7 +649,15 @@ const MOST: f32 = 0.1;
 /// The cell its forces are tuned on, in DIPs (11 across a line's thickness), and the most cells
 /// it has.
 pub const CELL: f32 = 4.0;
-const MOST_CELLS: f32 = 160_000.0;
+/// Liquid detail as it starts: swipely's finest (Olex's own). The tests' forces are tuned on
+/// coarse cells, so they run on its coarsest.
+#[cfg(not(test))]
+const DETAIL: f32 = 80.0;
+#[cfg(test)]
+const DETAIL: f32 = 24.0;
+const MOST_CELLS: f32 = 24_000.0;
+/// How far swipely's grid reaches from its dot's middle, in the dot's radii (its `MIN_R`).
+const GRID_REACH: f32 = 2.6;
 /// A switch's slosh, and its eddies' spin at their middle, in cells a second.
 const SNAP_PUSH: f32 = 26.0;
 const SNAP_SPIN: f32 = 40.0;
@@ -939,10 +949,10 @@ impl Goo {
     /// sloshes it against the move; a resize stirs it.
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells as big as Cell size says while the frame is as small as it's been (a
+        // Square cells as fine as Liquid detail says while the frame is as small as it's been (a
         // line of input, the panel at its narrowest); grown past that, they grow with it, so
         // the grid never holds more cells than then, nor ever more than the most.
-        let fine = self.physics.detail.max(0.5);
+        let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(0.5);
         let area = (width * height).max(1.0);
         self.least_area = if self.least_area > 0.0 { self.least_area.min(area) } else { area };
         let cell =
