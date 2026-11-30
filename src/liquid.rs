@@ -141,7 +141,8 @@ impl EngineGoo {
         let r = self.radius();
         self.input.pour_x = (at.0 - self.size.0 / 2.0) / r;
         self.input.pour_y = (at.1 - self.size.1 / 2.0) / r;
-        self.input.ink_color = colour.map_or(0, |c| argb(c, 1.0));
+        let sat = self.physics.ink_saturation;
+        self.input.ink_color = colour.map_or(0, |c| ink_adjust(argb(c, 1.0), sat));
         let way = if forward { 1.0 } else { -1.0 };
         let k = KICK * self.physics.shake;
         self.kicks.extend([(way * k, 0.0), (0.0, 0.0), (0.0, 0.0), (-way * k * LAND, 0.0)]);
@@ -267,7 +268,10 @@ impl EngineGoo {
             size: p.sparkle_size,
             twinkle: p.twinkle.clamp(0.0, 1.0),
             motion,
-            ink: p.ink_saturation.clamp(0.0, 1.0),
+            ink: 1.0,
+            flake_gloss: self.gel.flake_gloss,
+            flake_reflect: self.gel.flake_reflect,
+            flake_glow: self.gel.flake_glow,
             ink_pour: (0.5 * p.ink_pour).clamp(0.0, 1.0),
             ink_diffusion: (0.3 * p.ink_spread).clamp(0.0, 1.0),
             compress: p.compress.clamp(0.0, 1.0),
@@ -439,6 +443,24 @@ impl EngineGoo {
     }
 }
 
+/// An icon's ink as Ink saturation (`saturation`, 1 as it is) makes it: swipely's `InkColor.adjust`
+/// at Ink brightness 100 %.
+fn ink_adjust(color: i32, saturation: f32) -> i32 {
+    let pct = (saturation * 100.0).round() as i32;
+    if color == 0 || pct == 100 {
+        return color;
+    }
+    let s = pct.clamp(0, 200) as f32 / 100.0;
+    let ch = |sh: u32| ((color as u32 >> sh) & 0xFF) as f32;
+    let (r, g, b) = (ch(16), ch(8), ch(0));
+    let grey = 0.299 * r + 0.587 * g + 0.114 * b;
+    let tone = |c: f32| ((c.clamp(0.0, 255.0) + 0.5) as i32).clamp(0, 255) as u32;
+    ((color as u32 & 0xFF00_0000)
+        | (tone(grey + (r - grey) * s) << 16)
+        | (tone(grey + (g - grey) * s) << 8)
+        | tone(grey + (b - grey) * s)) as i32
+}
+
 /// An argb colour premultiplied by its alpha, as Android's bitmaps hold it (Skia's rounding),
 /// so the dye map is read as swipely's shader reads it.
 fn premultiplied(c: u32) -> u32 {
@@ -491,7 +513,8 @@ pub struct Maps {
 }
 
 /// How the goo is lit and what its skin and water do to the light: swipely's Goo and Lamp
-/// settings, as its `GooPass.gel` and `innerGlow` take them. The defaults are Olex's.
+/// settings, as its `GooPass.gel` and `innerGlow` take them. The defaults are Olex's, from his swipely settings of 2026-11-30
+/// (build/scratch/swipely-settings-2026-11-30.json on the PC).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gel {
     pub fullness: f32,
@@ -516,6 +539,10 @@ pub struct Gel {
     pub glow: engine::frame::glow::InnerFx,
     /// How soft the goo's edge is, DIPs (0 crisp).
     pub soft: f32,
+    /// The sparkles' own gloss, reflection and glow (less than 0: the skin's).
+    pub flake_gloss: f32,
+    pub flake_reflect: f32,
+    pub flake_glow: f32,
 }
 
 impl Default for Gel {
@@ -524,12 +551,12 @@ impl Default for Gel {
         let grey = 0x9d as f32 / 255.0;
         Gel {
             fullness: 1.0,
-            gloss: 0.35,
+            gloss: 0.0,
             reflect: 1.0,
             cloud: 0.0,
             clear_thin: 3.0,
             clear_thick: false,
-            skin_tight: 0.0,
+            skin_tight: 0.5,
             liquid_glow: 1.29,
             flow_glow: 3.0,
             flow_clear: -1.0,
@@ -537,11 +564,14 @@ impl Default for Gel {
             surface_strength: 0.0,
             surface_size: 1.0,
             // The lamp off and the room dark: the goo shows only its own light.
-            lamp: lamp::Lamp { strength: 0.0, ambient: 0.0, ..lamp::DEFAULT },
+            lamp: lamp::Lamp::of(Some(false), None, Some(100), Some(359), Some(13), Some(0)),
             emission: [grey; 3],
             inner: true,
             glow: InnerFx { thickness: 0.005, strength: 0.88, clarity: 1.0, edge_focus: 3.37, ..InnerFx::default() },
             soft: 0.0,
+            flake_gloss: 0.72,
+            flake_reflect: 1.0,
+            flake_glow: 3.0,
         }
     }
 }
