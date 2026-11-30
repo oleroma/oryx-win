@@ -49,11 +49,62 @@ pub struct Body {
     pub damping: f32,
     /// How much the liquid inside pushes it back (swipely's Liquid pushes rim), 0 to 1.
     pub liquid: f32,
+    /// Surface tension and skin tightness, 0 to 1: both pull its flattening back faster (the
+    /// squash rings faster), and a tight skin lets less of the liquid's push through.
+    pub tension: f32,
+    pub skin: f32,
+}
+
+/// At full surface tension (water) the squash rings this many times as fast as the gel alone,
+/// and at full skin tightness this many times; the least of the liquid's push the tightest
+/// skin lets through (swipely's).
+const TENSION_TOP: f32 = 1.6;
+const SKIN_TOP: f32 = 2.0;
+const SKIN_YIELD_LEAST: f32 = 0.2;
+
+impl Body {
+    /// How fast the gel rings, radians a second.
+    fn ring(&self) -> f32 {
+        std::f32::consts::TAU * 5.0 * (self.stiffness.max(0.01) / self.density.max(0.01)).sqrt()
+    }
+
+    /// Surface tension's and the skin's part of the squash's frequency, radians a second
+    /// squared, for n = 1 (swipely's `tensionOf`, `skinTensionOf`).
+    fn pulls(&self) -> (f32, f32) {
+        let w = std::f32::consts::TAU * 5.0;
+        let of = |top: f32, t: f32| (top * top - 1.0) / 6.0 * w * w * t.clamp(0.0, 1.0) / self.density.max(0.3);
+        (of(TENSION_TOP, self.tension), of(SKIN_TOP, self.skin))
+    }
+
+    /// How fast the squash rings: the gel's, with surface tension and the skin (n = 2).
+    fn squash_ring(&self) -> f32 {
+        let (tension, skin) = self.pulls();
+        (self.ring().powi(2) + 6.0 * (tension + skin)).sqrt()
+    }
+
+    /// How much of the liquid's push a skin this tight lets through (swipely's `skinYield`).
+    fn skin_yield(&self) -> f32 {
+        let (tension, skin) = self.pulls();
+        if skin <= 0.0 {
+            return 1.0;
+        }
+        let free = self.ring().powi(2) + 6.0 * tension;
+        (free / (free + 6.0 * skin)).sqrt().clamp(SKIN_YIELD_LEAST, 1.0)
+    }
 }
 
 impl Default for Body {
     fn default() -> Self {
-        Body { overshoot: 0.38, squash: 0.32, stiffness: 4.0, density: 1.37, damping: 1.51, liquid: 0.4 }
+        Body {
+            overshoot: 0.38,
+            squash: 0.32,
+            stiffness: 4.0,
+            density: 1.37,
+            damping: 1.51,
+            liquid: 0.4,
+            tension: 0.72,
+            skin: 0.5,
+        }
     }
 }
 
@@ -112,15 +163,16 @@ impl TabSpring {
     pub fn step(&mut self, dt: f32, body: &Body) {
         let Some(to) = self.target else { return };
         let mut left = dt.clamp(0.0, LONGEST);
-        // One swing is `sin(wd·t)·exp(−σ·t)`: speeds are kept in swings per `1/wd`.
-        let wd = std::f32::consts::TAU * 5.0 * (body.stiffness.max(0.01) / body.density.max(0.01)).sqrt();
+        // One swing is `sin(wd·t)·exp(−σ·t)`: speeds are kept in swings per `1/wd`, each its
+        // own: the squash rings faster with surface tension and a tight skin.
         let sigma = body.damping.max(0.01) / 0.16;
-        let natural = wd * wd + sigma * sigma;
+        let rings = [body.ring(), body.squash_ring()];
         while left > 0.0 {
             let h = left.min(STEP);
             left -= h;
-            for (x, v) in [&mut self.swing, &mut self.flat].map(|s| (&mut s.0, &mut s.1)) {
+            for ((x, v), wd) in [&mut self.swing, &mut self.flat].map(|s| (&mut s.0, &mut s.1)).into_iter().zip(rings) {
                 // `v` is the speed over `wd`, so a kick of 1 is one swing.
+                let natural = wd * wd + sigma * sigma;
                 *v += (-natural * *x / wd - 2.0 * sigma * *v) * h;
                 *x = (*x + *v * wd * h).clamp(-MOST_SWING, MOST_SWING);
             }
@@ -148,9 +200,8 @@ impl TabSpring {
             return;
         }
         let dt = dt.min(LONGEST);
-        let wd = std::f32::consts::TAU * 5.0 * (body.stiffness.max(0.01) / body.density.max(0.01)).sqrt();
         let awake = self.moving();
-        let nudge = |s: &mut (f32, f32), dv: f32| {
+        let nudge = |s: &mut (f32, f32), dv: f32, wd: f32| {
             // Kept as speeds over `wd`, as `step` keeps them.
             let dv = dv / wd;
             if !dv.is_finite() || (!awake && dv.abs() < REST) {
@@ -165,11 +216,13 @@ impl TabSpring {
         // A pill, in the half heights the liquid's flow is measured in.
         let item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
         if body.overshoot > 0.0 && item > 0.05 {
-            nudge(&mut self.swing, l * TUG_RATE * dt * along / (OVERSHOOT * body.overshoot * item));
+            nudge(&mut self.swing, l * TUG_RATE * dt * along / (OVERSHOOT * body.overshoot * item), body.ring());
         }
         if body.squash > 0.02 {
             // Drawn out along the row is flat the other way.
-            nudge(&mut self.flat, -l * (RIM_RATE * dt).min(1.0) * flat / (FLATTEN * body.squash));
+            // A taut skin lets less of it through.
+            let k = l * body.skin_yield() * (RIM_RATE * dt).min(1.0);
+            nudge(&mut self.flat, -k * flat / (FLATTEN * body.squash), body.squash_ring());
         }
     }
 

@@ -229,7 +229,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 28] = [
+pub const KNOBS: [Knob; 30] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -281,6 +281,32 @@ pub const KNOBS: [Knob; 28] = [
         exact: false,
         get: |p| p.body.damping * 100.0,
         set: |p, v| p.body.damping = v / 100.0,
+    },
+    Knob {
+        key: "gooTension",
+        group: "Body",
+        title: "Surface tension",
+        description: "How hard the tab's surface pulls it round again: its squash rings faster (water is 100).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.body.tension * 100.0,
+        set: |p, v| p.body.tension = v / 100.0,
+    },
+    Knob {
+        key: "gooSkinTight",
+        group: "Body",
+        title: "Skin tightness",
+        description: "How taut the skin round the tab is: tighter, its squash rings faster and the liquid bulges it less.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.body.skin * 100.0,
+        set: |p, v| p.body.skin = v / 100.0,
     },
     Knob {
         key: "gooLiquidPush",
