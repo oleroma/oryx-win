@@ -57,6 +57,9 @@ pub struct Physics {
     pub rate: f32,
     /// How many times a second it's drawn while it moves fast (swipely's frame cap).
     pub fps: f32,
+    /// The most cells the liquid has: a frame bigger than Liquid detail fits in them gets
+    /// coarser cells.
+    pub most_cells: f32,
     /// How far the liquid tumbles each flake from lying flat, 0 to 1, and how bright it glints
     /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
     pub twinkle: f32,
@@ -93,6 +96,7 @@ impl Default for Physics {
             detail: DETAIL,
             rate: 120.0,
             fps: 60.0,
+            most_cells: 40_000.0,
             twinkle: 1.0,
             glint: 0.0,
             ink_pour: 1.0,
@@ -230,7 +234,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 30] = [
+pub const KNOBS: [Knob; 31] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -640,6 +644,20 @@ pub const KNOBS: [Knob; 30] = [
         get: |p| p.fps,
         set: |p, v| p.fps = v.round(),
     },
+    Knob {
+        key: "gooMostCells",
+        group: "Performance",
+        title: "Most cells",
+        description: "The most cells the liquid steps. Up to this many, it's as fine as Liquid detail says; a \
+                      bigger frame gets coarser cells. More is smoother and costs the processor about as much more.",
+        min: 10_000.0,
+        max: 200_000.0,
+        unit: " cells",
+        show: None,
+        exact: false,
+        get: |p| p.most_cells,
+        set: |p, v| p.most_cells = (v / 1000.0).round() * 1000.0,
+    },
 ];
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
@@ -655,7 +673,6 @@ pub const CELL: f32 = 4.0;
 const DETAIL: f32 = 80.0;
 #[cfg(test)]
 const DETAIL: f32 = 24.0;
-const MOST_CELLS: f32 = 24_000.0;
 /// How far swipely's grid reaches from its dot's middle, in the dot's radii (its `MIN_R`).
 const GRID_REACH: f32 = 2.6;
 /// A switch's slosh, and its eddies' spin at their middle, in cells a second.
@@ -869,9 +886,6 @@ pub struct Goo {
     /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
     cell: f32,
     half_cells: f32,
-    /// The least room the frame has taken (DIPs squared): the grid's cells are their set size
-    /// there, and as many as that at most.
-    least_area: f32,
     physics: Physics,
     /// Where the last switch's tab was, in cells: the next one kicks as hard as its tab moved.
     tab: Option<(f32, f32)>,
@@ -923,7 +937,6 @@ impl Goo {
             rim: Vec::new(),
             cell: CELL,
             half_cells: 1.0,
-            least_area: 0.0,
             physics: Physics::default(),
             pour: None,
             tab: None,
@@ -949,14 +962,11 @@ impl Goo {
     /// sloshes it against the move; a resize stirs it.
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells as fine as Liquid detail says while the frame is as small as it's been (a
-        // line of input, the panel at its narrowest); grown past that, they grow with it, so
-        // the grid never holds more cells than then, nor ever more than the most.
+        // Square cells as fine as Liquid detail says while the frame fits in Most cells; a
+        // bigger frame gets coarser ones, so the grid never holds more.
         let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(0.5);
         let area = (width * height).max(1.0);
-        self.least_area = if self.least_area > 0.0 { self.least_area.min(area) } else { area };
-        let cell =
-            fine * (area / self.least_area).sqrt().max(1.0) * (area / (fine * fine * MOST_CELLS)).sqrt().max(1.0);
+        let cell = fine * (area / (fine * fine * self.physics.most_cells.max(1000.0))).sqrt().max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
         self.half_cells = (half / cell).max(1.0);
@@ -2534,7 +2544,6 @@ mod tests {
         let before: Vec<_> = goo.flakes.iter().map(|f| (f.at.0 * cell, f.at.1 * cell)).collect();
         // Grown down and right: nothing added, nothing moved on screen (its cells grow).
         goo.fit(&[(0.0, 0.0), (w * 1.5, 0.0), (w * 1.5, h * 2.0), (0.0, h * 2.0)], (0.0, 0.0), 30.0);
-        assert!(goo.cell > cell);
         assert_eq!(goo.flakes.len(), before.len());
         let c = goo.cell;
         assert!(
