@@ -89,6 +89,22 @@ const TURBULENCE_KNEE: f32 = 1.5;
 const TURBULENCE_PAST: f32 = 0.18;
 const MOST_TURBULENCE: f32 = 3.0;
 
+/// `v` no longer than `most`, its way kept.
+fn limit(v: (f32, f32), most: f32) -> (f32, f32) {
+    let size = v.0.hypot(v.1);
+    if size <= most { v } else { (v.0 * most / size, v.1 * most / size) }
+}
+
+/// `v` eased toward `most` long as it grows, its way kept.
+fn soft_limit(v: (f32, f32), most: f32) -> (f32, f32) {
+    let size = v.0.hypot(v.1);
+    if size < 1e-9 {
+        return v;
+    }
+    let to = most * (size / most).tanh();
+    (v.0 * to / size, v.1 * to / size)
+}
+
 /// `v` as it is up to `at`, and `past` of what it has over that.
 fn knee(v: f32, at: f32, past: f32) -> f32 {
     if v <= at { v } else { at + (v - at) * past }
@@ -1078,7 +1094,8 @@ impl Goo {
         self.felt = Some(((felt.0 + speed.0 * dt, felt.1 + speed.1 * dt), speed));
         let gain = CARRY * self.physics.carry * self.physics.slip.max(0.25) * dt / self.cell;
         let most = MOST_CARRY;
-        let push = ((-accel.0 * gain).clamp(-most, most), (-accel.1 * gain).clamp(-most, most));
+        // Limited by its size, softly, never per axis: a diagonal drag pushes diagonally.
+        let push = soft_limit((-accel.0 * gain, -accel.1 * gain), most);
         if push.0.hypot(push.1) < 1e-3 {
             return;
         }
@@ -1218,8 +1235,8 @@ impl Goo {
                 let (bx, by) = (x as f32 - u[i] * dt, y as f32 - v[i] * dt);
                 // A cell that touches a wall grips it.
                 let keep = slow * if self.near[i].contains(&i) { grip } else { 1.0 };
-                nu[i] = (sample(u, w, h, bx, by) * keep).clamp(-FASTEST, FASTEST);
-                nv[i] = (sample(v, w, h, bx, by) * keep).clamp(-FASTEST, FASTEST);
+                let flow = (sample(u, w, h, bx, by) * keep, sample(v, w, h, bx, by) * keep);
+                (nu[i], nv[i]) = limit(flow, FASTEST);
             }
         }
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);
@@ -1519,9 +1536,10 @@ impl Goo {
                 // The surface's slope, a half width across (a wall's side as flat as the liquid by
                 // it), at swipely's strength and kept within its range.
                 let high = |d: (isize, isize)| self.beside(x, y, d).map_or(self.surface[i], |j| self.surface[j]);
-                let slope = |a: f32, b: f32| ((b - a) * 0.5 * half * SLOPE).clamp(-MOST_SLOPE, MOST_SLOPE);
+                let slope = |a: f32, b: f32| (b - a) * 0.5 * half * SLOPE;
                 let tilt = if self.open[i] {
-                    (slope(high((-1, 0)), high((1, 0))), slope(high((0, -1)), high((0, 1))))
+                    let tilt = (slope(high((-1, 0)), high((1, 0))), slope(high((0, -1)), high((0, 1))));
+                    limit(tilt, MOST_SLOPE)
                 } else {
                     (0.0, 0.0)
                 };
@@ -1875,6 +1893,38 @@ mod tests {
         still.fit(&shape, (5000.0, 0.0), 30.0);
         still.advance(1.0 / 60.0);
         assert!(still.energy() <= before + 1e-3);
+    }
+
+    #[test]
+    fn limits_keep_the_way_of_a_diagonal() {
+        let (x, y) = limit((300.0, 300.0), 60.0);
+        assert!((x - y).abs() < 1e-4 && (x.hypot(y) - 60.0).abs() < 1e-3);
+        let (x, y) = soft_limit((90.0, 30.0), 20.0);
+        assert!((x / y - 3.0).abs() < 1e-4 && x.hypot(y) < 20.0);
+        assert_eq!(limit((3.0, -4.0), 10.0), (3.0, -4.0));
+    }
+
+    #[test]
+    fn a_diagonal_drag_sloshes_diagonally() {
+        // A square frame, so neither way is favoured: dragged down and right, the liquid piles
+        // as much at the top as at the left.
+        let shape = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)];
+        let mut goo = Goo::new(7);
+        goo.fit(&shape, (0.0, 0.0), 30.0);
+        goo.advance(0.5);
+        for k in 1..=8 {
+            goo.fit(&shape, (k as f32 * 40.0, k as f32 * 40.0), 30.0);
+            goo.advance(1.0 / 60.0);
+        }
+        let (w, h) = (goo.width, goo.height);
+        let mean = |cells: Vec<usize>| cells.iter().map(|&i| goo.depth[i]).sum::<f32>() / cells.len() as f32;
+        let left = mean((0..h).flat_map(|y| (0..w / 4).map(move |x| y * w + x)).collect());
+        let right = mean((0..h).flat_map(|y| (w - w / 4..w).map(move |x| y * w + x)).collect());
+        let top = mean((0..h / 4).flat_map(|y| (0..w).map(move |x| y * w + x)).collect());
+        let bottom = mean((h - h / 4..h).flat_map(|y| (0..w).map(move |x| y * w + x)).collect());
+        let (across, down) = (left - right, top - bottom);
+        assert!(across > 0.05 && down > 0.05, "{across} {down}");
+        assert!((across - down).abs() < 0.25 * across.max(down), "{across} {down}");
     }
 
     #[test]
