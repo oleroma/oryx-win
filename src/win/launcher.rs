@@ -82,6 +82,8 @@ const ROW_FADE: f32 = 3.0;
 const TAB_SHADOW_MAX: f32 = 12.0;
 /// The widest a deck pill's label gets, in DIPs; a longer one is cut short.
 const PILL_LABEL_MAX: f32 = 160.0;
+/// How far inside where the deck row's end fades start its pills are cut, in DIPs.
+const FADE_CLEAR: f32 = 3.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
 const DECK_PADDING: f32 = PILL_GAP / 2.0;
@@ -3487,9 +3489,10 @@ impl Launcher {
                     (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
                 });
                 let shown = if chosen { 1.0 } else { near_tab };
-                // Cut a DIP inside where the end fades start: their first screen pixel is only
-                // partly covered, and a pill under it showed through as a thin line.
-                let cut = (inside.0 + 1.0, inside.1 - 1.0);
+                // Cut well inside where the end fades start: a fade's first screen pixels are
+                // only partly covered, and so is a pill's last one at its cut, and where the
+                // two met a pill showed through as a thin line.
+                let cut = (inside.0 + FADE_CLEAR, inside.1 - FADE_CLEAR);
                 let clear =
                     chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
                 // A pill: the icon, its label to the right; the chosen one filled, and ringed
