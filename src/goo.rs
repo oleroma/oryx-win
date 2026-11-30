@@ -359,7 +359,8 @@ pub const KNOBS: [Knob; 20] = [
         key: "gooCarry",
         group: "Motion",
         title: "Slosh when moved",
-        description: "How hard moving the launcher, or its window, sloshes the liquid against the move.",
+        description: "How much the liquid feels the launcher being moved: it lags as a drag starts, runs on as it stops \
+                      and lies still while it moves steadily, as in a carried glass.",
         min: 0.0,
         max: 200.0,
         unit: "%",
@@ -505,14 +506,19 @@ const SKIN_REACH: f32 = 0.25;
 const SHAKE_TIME: f32 = 0.45;
 const SHAKE_RATE: f32 = 11.0;
 const SHAKE_PUSH: f32 = 9.0;
-/// How hard moving the frame sloshes the liquid: the flow a cell's move gives it (cells a
-/// second), and the most one frame's move gives.
-const CARRY: f32 = 9.0;
+/// Moving the frame: the liquid feels the frame's acceleration, as in a glass that's carried
+/// (in the frame, a push the other way): how much of it reaches the liquid at full settings,
+/// how fast the frame's felt motion follows where it is shown (radians a second: smooths the
+/// steps the window moves in), and the most a single step adds to the flow (cells a second).
+/// A move farther than `JUMP` DIPs at once (another screen) isn't felt.
+const CARRY: f32 = 0.2;
+const FEEL: f32 = 30.0;
+const MOST_CARRY: f32 = 20.0;
+const JUMP: f32 = 1500.0;
 /// How hard a typed character pushes the liquid out from the caret (half widths a second),
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
 const TYPE_SPIN: f32 = 3.0;
-const MOST_CARRY: f32 = 45.0;
 const MOST_FLAKES: usize = 1600;
 
 /// One cell of the liquid, for drawing.
@@ -633,6 +639,9 @@ pub struct Goo {
     /// Where the frame was on screen (DIPs), and the slosh its moves since the last step give.
     place: Option<(f32, f32)>,
     carried: (f32, f32),
+    /// Where the frame is felt to be on screen and how fast it moves, in DIPs and DIPs a
+    /// second, following where it's shown (`place`).
+    felt: Option<((f32, f32), (f32, f32))>,
     /// How big a cell is (DIPs), and the goo's thickness (half of it, in cells).
     cell: f32,
     half_cells: f32,
@@ -683,6 +692,7 @@ impl Goo {
             shake: (0.0, 0.0, 0.0),
             place: None,
             carried: (0.0, 0.0),
+            felt: None,
             cell: CELL,
             half_cells: 1.0,
             physics: Physics::default(),
@@ -772,18 +782,14 @@ impl Goo {
             self.spare = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
             self.spare_dye = vec![[0.0; 4]; n];
             self.open = vec![true; n];
-        } else if let Some(was) = self.place {
-            // Moved: the liquid lags behind, sloshing against the move.
-            let moved = ((at.0 - was.0) / cell, (at.1 - was.1) / cell);
-            if moved != (0.0, 0.0) {
-                let most = MOST_CARRY;
-                self.carried = (
-                    (self.carried.0 - moved.0 * CARRY * self.physics.carry).clamp(-most, most),
-                    (self.carried.1 - moved.1 * CARRY * self.physics.carry).clamp(-most, most),
-                );
-                let far = moved.0.hypot(moved.1) / self.half();
-                self.stir((far * 0.5).min(1.0));
-            }
+        }
+        // The frame is felt where it's shown: a resize that moves its corner moves the liquid
+        // with it (remapped above), so it isn't felt as a move; a jump to another screen isn't
+        // either. Otherwise `carry_step` follows it and the liquid feels its acceleration.
+        match (self.place, &mut self.felt) {
+            (Some(was), Some((felt, _))) if fresh => *felt = (felt.0 + at.0 - was.0, felt.1 + at.1 - was.1),
+            (_, Some((felt, _))) if (at.0 - felt.0).hypot(at.1 - felt.1) < JUMP => {}
+            _ => self.felt = Some((at, (0.0, 0.0))),
         }
         self.place = Some(at);
         if fresh || shape != self.shape.as_slice() {
@@ -1042,6 +1048,7 @@ impl Goo {
             self.splat((d.at.0 * w, d.at.1 * h), DRIFT_SIZE, push);
         }
         self.shake_step(dt);
+        self.carry_step(dt);
         if self.carried != (0.0, 0.0) {
             let (cu, cv) = std::mem::take(&mut self.carried);
             for i in 0..self.open.len() {
@@ -1057,6 +1064,28 @@ impl Goo {
         self.dye_step(dt);
         self.flake_step(dt);
         self.steps += 1;
+    }
+
+    /// The frame's own motion: its felt place follows where it's shown, critically damped, and
+    /// the liquid feels that place's acceleration the other way (a carried glass's liquid
+    /// lags as it starts, runs on as it stops, and lies still while it moves steadily), as a
+    /// push all through it that the walls and its weight then turn into a slosh.
+    fn carry_step(&mut self, dt: f32) {
+        let (Some(at), Some((felt, speed))) = (self.place, self.felt) else { return };
+        let pull = (at.0 - felt.0, at.1 - felt.1);
+        let accel = (FEEL * FEEL * pull.0 - 2.0 * FEEL * speed.0, FEEL * FEEL * pull.1 - 2.0 * FEEL * speed.1);
+        let speed = (speed.0 + accel.0 * dt, speed.1 + accel.1 * dt);
+        self.felt = Some(((felt.0 + speed.0 * dt, felt.1 + speed.1 * dt), speed));
+        let gain = CARRY * self.physics.carry * self.physics.slip.max(0.25) * dt / self.cell;
+        let most = MOST_CARRY;
+        let push = ((-accel.0 * gain).clamp(-most, most), (-accel.1 * gain).clamp(-most, most));
+        if push.0.hypot(push.1) < 1e-3 {
+            return;
+        }
+        self.carried = (self.carried.0 + push.0, self.carried.1 + push.1);
+        // A hard start or stop stirs it up, in half widths a second gained this step.
+        let jolt = push.0.hypot(push.1) / dt / self.half();
+        self.stir((jolt / 400.0).min(1.0));
     }
 
     /// A switch's shake: the frame jolts to and fro, fading, so the whole liquid sloshes, and
@@ -1804,6 +1833,48 @@ mod tests {
         assert!(honey.settle() < 1.0 && honey.turbulence() < 0.2 && honey.drift() == 0.0);
         assert_eq!(cp_text(0.0), "1.0 cP · water");
         assert_eq!(flow_text(200.0), "n 2.00 · thickens");
+    }
+
+    #[test]
+    fn a_carried_frame_sloshes_back_as_it_starts_and_on_as_it_stops() {
+        let shape = [(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)];
+        let mut goo = liquid();
+        goo.advance(0.5);
+        // Mean depth at the right end less at the left: above 0, piled to the right.
+        let lean = |goo: &Goo| {
+            let (w, h) = (goo.width, goo.height);
+            let side = |xs: std::ops::Range<usize>| {
+                let n = (xs.len() * h) as f32;
+                xs.flat_map(|x| (0..h).map(move |y| y * w + x)).map(|i| goo.depth[i]).sum::<f32>() / n
+            };
+            side(w - w / 4..w) - side(0..w / 4)
+        };
+        let calm = lean(&goo);
+        let mut x = 0.0;
+        let mut most_back = 0.0f32;
+        // Dragged right, steadily, a second.
+        for _ in 0..60 {
+            x += 12.0;
+            goo.fit(&shape, (x, 0.0), 30.0);
+            goo.advance(1.0 / 60.0);
+            most_back = most_back.min(lean(&goo) - calm);
+        }
+        // Then stopped.
+        let mut most_on = 0.0f32;
+        for _ in 0..30 {
+            goo.fit(&shape, (x, 0.0), 30.0);
+            goo.advance(1.0 / 60.0);
+            most_on = most_on.max(lean(&goo) - calm);
+        }
+        assert!(most_back < -0.05, "starting piles it at the back: {most_back}");
+        assert!(most_on > 0.05, "stopping throws it on: {most_on}");
+        // A jump to another screen is not felt.
+        let mut still = liquid();
+        still.advance(3.0);
+        let before = still.energy();
+        still.fit(&shape, (5000.0, 0.0), 30.0);
+        still.advance(1.0 / 60.0);
+        assert!(still.energy() <= before + 1e-3);
     }
 
     #[test]
