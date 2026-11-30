@@ -10,6 +10,7 @@ pub mod deck;
 pub mod drag;
 pub mod duration;
 pub mod frame_gov;
+pub mod gel_shader;
 pub mod glow;
 pub mod goo;
 pub mod hotkey;

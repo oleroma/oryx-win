@@ -4,7 +4,8 @@
 //! and the picture comes back from memory the processor shares), else on whatever card there is;
 //! with none that works, `draw` gives nothing and the processor draws it.
 
-use oryx_win::liquid::{Gel, Maps};
+use oryx_win::gel_shader::{Place, STILL, Uniforms, uniforms};
+use oryx_win::liquid::Maps;
 use oryx_win::raster::Picture;
 use std::cell::RefCell;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -27,13 +28,6 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, PCSTR, s};
 
 const SHADER: &str = include_str!("goo.hlsl");
-
-/// The shader's `Goo` constants: 24 float4s, in its order.
-type Uniforms = [[f32; 4]; 24];
-
-/// What a map holds where the engine drew none: no flow, a flat surface outside the liquid, no
-/// dye, no glint.
-const STILL: u32 = 0xFF80_8000;
 
 /// A buffer the processor writes each picture, and the shader's view of it.
 struct Input {
@@ -77,15 +71,6 @@ thread_local! {
     static GPU: RefCell<Option<Result<Gpu, ()>>> = const { RefCell::new(None) };
 }
 
-/// Where the goo is in its picture: its box (left, top, right, bottom, pixels), pixels a DIP, and
-/// its half width (pixels).
-#[derive(Clone, Copy, Debug)]
-pub struct Place {
-    pub bounds: (f32, f32, f32, f32),
-    pub scale: f32,
-    pub half: f32,
-}
-
 /// The goo, as swipely's shader draws it, drawn on the graphics card; None where no card can, or
 /// the liquid has no engine maps, and the processor draws it instead.
 pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Field, place: Place) -> Option<Picture> {
@@ -115,70 +100,6 @@ pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Fiel
             }
         }
     })
-}
-
-/// The shader's constants for the goo `place`d in its picture, with the engine's `maps` and the
-/// look `gel`: what swipely's `GooPass.draw` sets.
-fn uniforms(maps: &Maps, gel: &Gel, place: Place, size: (u32, u32)) -> Uniforms {
-    let (l, t, r, b) = place.bounds;
-    let s = place.scale;
-    let half = place.half.max(1.0);
-    let look = &maps.look;
-    let glow = &gel.glow;
-    let lamp = &gel.lamp;
-    let col = |c: i32, sh: u32| ((c as u32 >> sh) & 0xFF) as f32 / 255.0;
-    // The skin glow, as `innerGlow` and `put` set it (no flare: Skin glow motion isn't read here).
-    let inner = if gel.inner && glow.strength > 0.0 { glow.thickness.max(engine::frame::glow::MIN_SHELL) } else { 0.0 };
-    let (sa, ia) =
-        if inner > 0.0 { (glow.strength, (inner * half).max(0.25 * (inner / 0.01).min(1.0))) } else { (0.0, 0.0) };
-    let tau = if inner > 0.0 { glow.tau() } else { 0.0 };
-    let flow_lit = if gel.liquid_glow > 0.0 && look.flow_glow { gel.flow_glow } else { 0.0 };
-    let flow_clr = if look.flow_clear { gel.flow_clear.clamp(-1.0, 1.0) } else { 0.0 };
-    let flake_glow = if look.flake_glow >= 0.0 { look.flake_glow } else { sa };
-    let surface = if gel.surface_strength > 0.0 { gel.surface } else { 0 };
-    let st = &maps.surface;
-    let (cx, cy) = (l + maps.middle.0 * s, t + maps.middle.1 * s);
-    // The spine its round ends are drawn round: the box, its half width in from each side.
-    let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
-    let spine = [(l + half).min(mx), (t + half).min(my), (r - half).max(mx), (b - half).max(my)];
-    let (dye, solid) = maps.base;
-    [
-        [tau, glow.bloom, 0.0, gel.soft * s],
-        [0.0, 0.0, 10.0 * s, gel.fullness.clamp(0.0, 1.0)],
-        [col(lamp.color, 16), col(lamp.color, 8), col(lamp.color, 0), lamp.strength],
-        [lamp.x, lamp.y, lamp.z, lamp.ambient],
-        [gel.emission[0], gel.emission[1], gel.emission[2], gel.cloud.clamp(0.0, 1.0)],
-        [gel.clear_thin.clamp(0.0, 3.0), if gel.clear_thick { 1.0 } else { 0.0 }, flow_clr, 0.0],
-        [gel.liquid_glow.max(0.0), glow.thickness.clamp(engine::frame::glow::MIN_SHELL, 1.0), glow.tau(), flow_lit],
-        [glow.edge_focus, glow.edge_focus, gel.gloss.clamp(0.0, 1.0), gel.reflect.clamp(0.0, 1.0)],
-        [gel.skin_tight.clamp(0.0, 1.0), skin_reach(gel.skin_tight), -1e5, -1e5],
-        [surface as f32, gel.surface_strength, gel.surface_size, st.time],
-        [st.offset.0, st.offset.1, st.warp, 0.0],
-        [st.zoom, st.clock, look.ink, look.pearl],
-        st.turn,
-        st.waves,
-        [cx, cy, maps.radius * s, 1.0],
-        [look.brightness, look.size, 0.0, 0.0],
-        [maps.reach.0, maps.reach.1, maps.cells.0, maps.cells.1],
-        [maps.glint_cols as f32, maps.glint_rows as f32, maps.glint_cell, 0.0],
-        [
-            if look.flake_gloss >= 0.0 { look.flake_gloss } else { gel.gloss },
-            if look.flake_reflect >= 0.0 { look.flake_reflect } else { gel.reflect },
-            flake_glow,
-            0.0,
-        ],
-        [look.surface_from_liquid, look.see_through, size.0 as f32, size.1 as f32],
-        [dye[0], dye[1], dye[2], solid],
-        [sa, ia, half, 1.0],
-        [gel.emission[0], gel.emission[1], gel.emission[2], 1.0],
-        spine,
-    ]
-}
-
-/// Skin tightness as the membrane's screening length, radii (swipely's `GooPass.skinReach`).
-fn skin_reach(skin: f32) -> f32 {
-    let t = skin.clamp(0.0, 1.0);
-    0.25 * t / (1.0 - t).max(0.02)
 }
 
 impl Gpu {

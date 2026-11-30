@@ -702,10 +702,15 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let made =
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             // On the graphics card where there is one, else on the processor: the same picture.
-            let place = super::gpu_goo::Place { bounds: (l, t, r, b), scale, half: look.half };
+            let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: look.half };
             let picture =
                 super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place).unwrap_or_else(|| {
-                    raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                    match &liquid.maps {
+                        Some(maps) => oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place),
+                        None => {
+                            raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                        }
+                    }
                 });
             GOO_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             picture
