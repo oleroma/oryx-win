@@ -640,7 +640,9 @@ pub fn polygon_glow(
         let key = key("glow", &snapped, &placed, &numbers);
         let image = picture_in(window, cx, Some(slot), key, || {
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
-            let made = fields(&snapped, &placed, GLOW_REACH * scale + rounding as f32 * 2.0 + 1.0, rounding);
+            // As deep as the flicker stretches the light at most.
+            let deepest = if flicker.amount > 0.0 { raster::DEEPEST } else { 1.0 };
+            let made = fields(&snapped, &placed, GLOW_REACH * scale * deepest + rounding as f32 * 2.0 + 1.0, rounding);
             raster::glow(&made.0, &made.1, snapped.width, snapped.height, &lights, reach, flicker)
         });
         paint_image(window, snapped.bounds, image);

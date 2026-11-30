@@ -238,11 +238,16 @@ impl Flicker {
     }
 }
 
+/// The most times deeper than its own reach a flickering light shines in: a glow's distance
+/// field has to reach that far.
+pub const DEEPEST: f32 = 2.2;
+
 /// A flicker worked out every few pixels and blended between them: its patches are dozens of
 /// pixels across, so that looks the same and spares the waves' work on every pixel.
 struct FlickerGrid {
-    /// Empty when the light is even.
-    values: Vec<f32>,
+    /// How bright and how deep the light burns at every few pixels, side by side; empty when
+    /// the light is even.
+    values: Vec<(f32, f32)>,
     across: usize,
 }
 
@@ -253,24 +258,42 @@ impl FlickerGrid {
         if flicker.amount <= 0.0 || flicker.size <= 0.0 {
             return Self { values: Vec::new(), across: 0 };
         }
+        // How deep it reaches wanders on its own, in longer tongues and a little quicker than
+        // the brightness, so a patch can burn bright but shallow, or dim but lick far in.
+        let tongues = Flicker { amount: flicker.amount, size: flicker.size * 1.7, time: flicker.time * 1.35 + 17.0 };
         let across = width as usize / Self::STEP + 2;
         let down = height as usize / Self::STEP + 2;
         let values = (0..across * down)
-            .map(|i| flicker.at(((i % across) * Self::STEP) as f32, ((i / across) * Self::STEP) as f32))
+            .map(|i| {
+                let (x, y) = (((i % across) * Self::STEP) as f32, ((i / across) * Self::STEP) as f32);
+                let bright = flicker.at(x, y);
+                // Partly with the brightness, as a flame flaring up reaches further too.
+                let deep = 0.5 * tongues.at(x + 311.0, y - 173.0) + 0.5 * bright;
+                (bright, (1.0 + (deep - 1.0) * 1.6).clamp(0.35, DEEPEST))
+            })
             .collect();
         Self { values, across }
     }
 
-    fn at(&self, x: usize, y: usize) -> f32 {
+    /// How bright, around 1, and how many times as deep as it would be, the light is here.
+    fn at(&self, x: usize, y: usize) -> (f32, f32) {
         if self.values.is_empty() {
-            return 1.0;
+            return (1.0, 1.0);
         }
         let (gx, gy) = (x / Self::STEP, y / Self::STEP);
         let (tx, ty) = ((x % Self::STEP) as f32 / Self::STEP as f32, (y % Self::STEP) as f32 / Self::STEP as f32);
         let value = |x: usize, y: usize| self.values[y * self.across + x];
-        let top = value(gx, gy) + (value(gx + 1, gy) - value(gx, gy)) * tx;
-        let bottom = value(gx, gy + 1) + (value(gx + 1, gy + 1) - value(gx, gy + 1)) * tx;
-        top + (bottom - top) * ty
+        let blend = |pick: fn((f32, f32)) -> f32| {
+            let top = pick(value(gx, gy)) + (pick(value(gx + 1, gy)) - pick(value(gx, gy))) * tx;
+            let bottom = pick(value(gx, gy + 1)) + (pick(value(gx + 1, gy + 1)) - pick(value(gx, gy + 1))) * tx;
+            top + (bottom - top) * ty
+        };
+        (blend(|v| v.0), blend(|v| v.1))
+    }
+
+    /// The deepest any patch reaches, as a share of the light's own reach.
+    fn deepest(&self) -> f32 {
+        self.values.iter().map(|v| v.1).fold(1.0, f32::max)
     }
 }
 
@@ -288,12 +311,18 @@ pub fn glow(
 ) -> Picture {
     let mut picture = Picture::new(width, height);
     let patches = FlickerGrid::new(flicker, width, height);
+    let furthest = reach * patches.deepest();
     for (i, (&d, &inside)) in field.iter().zip(depths).enumerate().take(width as usize * height as usize) {
         let shown = coverage(d);
-        if shown <= 0.0 || inside >= reach + 0.5 {
+        if shown <= 0.0 || inside >= furthest + 0.5 {
             continue;
         }
-        let shown = shown * patches.at(i % width as usize, i / width as usize);
+        let (bright, deep) = patches.at(i % width as usize, i / width as usize);
+        // A deeper patch is lit as a shallower point would be: its light stretched inward.
+        let (shown, inside) = (shown * bright, inside / deep);
+        if inside >= reach + 0.5 {
+            continue;
+        }
         let (mut r, mut g, mut b, mut a) = (0.0, 0.0, 0.0, 0.0);
         for light in lights {
             let over = (light.alpha(inside) * shown).min(1.0);
@@ -488,9 +517,12 @@ mod tests {
         let flicker = Flicker { amount: 0.6, size: 36.0, time: 3.7 };
         let grid = FlickerGrid::new(flicker, 97, 53);
         for (x, y) in [(0, 0), (1, 2), (50, 31), (96, 52), (95, 3)] {
-            assert!((grid.at(x, y) - flicker.at(x as f32, y as f32)).abs() < 0.02, "at {x}, {y}");
+            assert!((grid.at(x, y).0 - flicker.at(x as f32, y as f32)).abs() < 0.02, "at {x}, {y}");
         }
-        assert_eq!(FlickerGrid::new(Flicker::default(), 97, 53).at(5, 5), 1.0);
+        // How deep it shines varies too, and not just with the brightness.
+        let depths: Vec<f32> = (0..90).step_by(9).map(|x| grid.at(x, 20).1).collect();
+        assert!(depths.iter().fold(0.0f32, |m, d| m.max(*d)) - depths.iter().fold(9.0f32, |m, d| m.min(*d)) > 0.1);
+        assert_eq!(FlickerGrid::new(Flicker::default(), 97, 53).at(5, 5), (1.0, 1.0));
     }
 
     #[test]
