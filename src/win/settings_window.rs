@@ -365,9 +365,9 @@ impl SettingsWindow {
                 let key = knob.key;
                 cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
                     let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                    let value = value.start().round().max(0.0) as u64;
-                    if Store::get(cx).config.number_of(key) != Some(value) {
-                        save(cx, |config| config.set_number(key, value));
+                    let value = value.start().round() as i64;
+                    if Store::get(cx).config.signed_of(key) != Some(value) {
+                        save(cx, |config| config.set_signed(key, value));
                     }
                     cx.notify();
                 })
@@ -1898,21 +1898,22 @@ impl SettingsWindow {
         let groups = [
             ("Body", "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."),
             ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
-            ("Motion", "What moves it: each switch kicks and shakes it, and moving the launcher sloshes it."),
+            ("Motion", "What else moves it: each switch shakes it, and moving the launcher sloshes it."),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
         ];
         for (n, (group, description)) in groups.into_iter().enumerate() {
             let mut items = Vec::new();
             for (knob, slider) in oryx_win::goo::KNOBS.iter().zip(&self.goo_sliders).filter(|(k, _)| k.group == group) {
                 let slider = slider.clone();
-                let unit = knob.unit;
+                let (unit, show) = (knob.unit, knob.show);
                 let field = SettingField::render(move |_, _, cx| {
                     let value = slider.read(cx).value().start().round();
+                    let text = show.map_or_else(|| format!("{value:.0}{unit}"), |show| show(value));
                     h_flex()
-                        .w(px(260.0))
+                        .w(px(340.0))
                         .gap_3()
                         .child(div().flex_1().child(Slider::new(&slider)))
-                        .child(div().w(px(44.0)).text_sm().text_right().child(format!("{value:.0}{unit}")))
+                        .child(div().w(px(132.0)).text_sm().text_right().child(text))
                 });
                 items.push(SettingItem::new(knob.title, field).description(knob.description));
             }

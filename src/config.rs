@@ -356,7 +356,7 @@ impl Config {
     pub fn goo_physics(&self) -> crate::goo::Physics {
         let mut physics = crate::goo::Physics::default();
         for knob in &crate::goo::KNOBS {
-            if let Some(n) = self.number_of(knob.key) {
+            if let Some(n) = self.signed_of(knob.key) {
                 (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
             }
         }
@@ -637,6 +637,15 @@ impl Config {
     /// A whole number setting as it's stored, if it is.
     pub fn number_of(&self, key: &str) -> Option<u64> {
         self.root.get(key).and_then(Value::as_u64)
+    }
+
+    /// A whole number that may be below 0, as the liquid's viscosity step.
+    pub fn signed_of(&self, key: &str) -> Option<i64> {
+        self.root.get(key).and_then(Value::as_i64)
+    }
+
+    pub fn set_signed(&mut self, key: &str, value: i64) {
+        self.root.insert(key.into(), Value::from(value));
     }
 
     pub fn set_number(&mut self, key: &str, value: u64) {

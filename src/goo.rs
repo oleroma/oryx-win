@@ -25,12 +25,15 @@ use std::rc::Rc;
 /// swipely settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Physics {
-    /// How long the stir energy, and the flow, take to calm on their own, in seconds.
-    pub settle: f32,
-    /// How much faster hard stirring calms: the liquid thickens as it's stirred.
-    pub curve: f32,
-    /// How far the liquid wanders on its own (its temperature), and how wild its eddies are.
-    pub drift: f32,
+    /// The liquid itself, as swipely's (`LiquidPhysics`): its density, times water's (the gel
+    /// body's too); its viscosity as a log step (`10^(step/25)` cP: 0 water, 100 honey, below 0
+    /// thinner than water); its flow index n (1 plain, more thickens when stirred hard); its
+    /// temperature, °C; and how much of the eddies its density and viscosity give it it has.
+    /// How long it calms, how it wanders and how it swirls all follow from these.
+    pub density: f32,
+    pub viscosity: f32,
+    pub flow: f32,
+    pub temperature: f32,
     pub eddies: f32,
     /// How much a switch slips the liquid against its frame: what kicks energy in.
     pub slip: f32,
@@ -56,10 +59,11 @@ pub struct Physics {
 impl Default for Physics {
     fn default() -> Self {
         Physics {
-            settle: 24.78,
-            curve: 1.5,
-            drift: 4.0,
-            eddies: 3.0,
+            density: 1.37,
+            viscosity: -35.0,
+            flow: 2.0,
+            temperature: 100.0,
+            eddies: 2.0,
             slip: 1.0,
             compress: 1.0,
             see_through: 1.0,
@@ -76,6 +80,96 @@ impl Default for Physics {
     }
 }
 
+/// The viscosity swipely counts from (30 cP), and its knees: past them the calm time and the
+/// eddies grow only by these shares, so the thinnest liquid still calms and stays sane.
+const REF_CP: f32 = 30.0;
+const SETTLE_KNEE: f32 = 15.0;
+const SETTLE_PAST: f32 = 0.1;
+const TURBULENCE_KNEE: f32 = 1.5;
+const TURBULENCE_PAST: f32 = 0.18;
+const MOST_TURBULENCE: f32 = 3.0;
+
+/// `v` as it is up to `at`, and `past` of what it has over that.
+fn knee(v: f32, at: f32, past: f32) -> f32 {
+    if v <= at { v } else { at + (v - at) * past }
+}
+
+impl Physics {
+    /// Its viscosity, centipoise.
+    pub fn centipoise(&self) -> f32 {
+        10f32.powf(self.viscosity.clamp(-50.0, 100.0) / 25.0)
+    }
+
+    /// How thin it is next to swipely's default liquid: 1 that, more thinner.
+    fn thin(&self) -> f32 {
+        REF_CP / self.centipoise()
+    }
+
+    fn rho(&self) -> f32 {
+        self.density.clamp(0.3, 3.0)
+    }
+
+    /// How long its motion takes to die off, seconds: longer heavy and thin (as ρL²/μ).
+    pub fn settle(&self) -> f32 {
+        knee(3.0 * self.rho() * self.thin().sqrt(), SETTLE_KNEE, SETTLE_PAST).clamp(0.08, 45.0)
+    }
+
+    /// How much faster hard stirring calms it, from its flow index: below 0 slower.
+    pub fn curve(&self) -> f32 {
+        (self.flow.clamp(0.5, 2.0) - 1.0) * 1.5
+    }
+
+    /// Its Brownian wander: with the temperature, damped by its thickness.
+    pub fn drift(&self) -> f32 {
+        (self.temperature.clamp(0.0, 100.0) / 20.0 * self.thin().powf(0.25)).clamp(0.0, 4.0)
+    }
+
+    /// Its eddies, from its Reynolds number (density over viscosity), times `eddies`.
+    pub fn turbulence(&self) -> f32 {
+        let own = knee(0.6 * (self.rho() * self.thin()).powf(0.35), TURBULENCE_KNEE, TURBULENCE_PAST);
+        (own * self.eddies.clamp(0.0, 2.0)).clamp(0.0, MOST_TURBULENCE)
+    }
+}
+
+/// How a setting's value reads: its number and unit, or in words.
+fn cp_text(step: f32) -> String {
+    let c = 10f32.powf(step / 25.0);
+    let n = if c < 0.095 {
+        format!("{c:.2}")
+    } else if c < 10.0 {
+        format!("{c:.1}")
+    } else {
+        format!("{}", c as i32)
+    };
+    let like = match c {
+        c if c < 0.095 => "superfluid-like",
+        c if c < 0.25 => "ether",
+        c if c < 0.6 => "acetone",
+        c if c < 2.0 => "water",
+        c if c < 20.0 => "milk",
+        c if c < 150.0 => "cream",
+        c if c < 600.0 => "oil",
+        c if c < 3000.0 => "syrup",
+        _ => "honey",
+    };
+    format!("{n} cP · {like}")
+}
+
+fn density_text(pct: f32) -> String {
+    format!("{:.2}× water", pct / 100.0)
+}
+
+fn flow_text(n: f32) -> String {
+    let how = if n < 95.0 {
+        "thins"
+    } else if n > 105.0 {
+        "thickens"
+    } else {
+        "plain"
+    };
+    format!("n {:.2} · {how}", n / 100.0)
+}
+
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
 /// range in the units shown, and how it sets the liquid's [`Physics`] (the setting is stored
 /// as a whole number in those units).
@@ -87,6 +181,8 @@ pub struct Knob {
     pub min: f32,
     pub max: f32,
     pub unit: &'static str,
+    /// How its value reads, when not as its number and unit.
+    pub show: Option<fn(f32) -> String>,
     pub get: fn(&Physics) -> f32,
     pub set: fn(&mut Physics, f32),
 }
@@ -101,6 +197,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 100.0,
         unit: "%",
+        show: None,
         get: |p| p.body.overshoot * 100.0,
         set: |p, v| p.body.overshoot = v / 100.0,
     },
@@ -112,6 +209,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 100.0,
         unit: "%",
+        show: None,
         get: |p| p.body.squash * 100.0,
         set: |p, v| p.body.squash = v / 100.0,
     },
@@ -123,19 +221,9 @@ pub const KNOBS: [Knob; 20] = [
         min: 25.0,
         max: 800.0,
         unit: "%",
+        show: None,
         get: |p| p.body.stiffness * 100.0,
         set: |p, v| p.body.stiffness = v / 100.0,
-    },
-    Knob {
-        key: "gooDensity",
-        group: "Body",
-        title: "Density",
-        description: "How heavy the gel is: heavier rings slower.",
-        min: 25.0,
-        max: 400.0,
-        unit: "%",
-        get: |p| p.body.density * 100.0,
-        set: |p, v| p.body.density = v / 100.0,
     },
     Knob {
         key: "gooDamping",
@@ -145,53 +233,52 @@ pub const KNOBS: [Knob; 20] = [
         min: 25.0,
         max: 400.0,
         unit: "%",
+        show: None,
         get: |p| p.body.damping * 100.0,
         set: |p, v| p.body.damping = v / 100.0,
     },
     Knob {
-        key: "gooSettle",
+        key: "gooDensity",
         group: "Liquid",
-        title: "Settle time",
-        description: "How long the liquid takes to calm down on its own after it's stirred.",
-        min: 1.0,
-        max: 60.0,
-        unit: " s",
-        get: |p| p.settle,
-        set: |p, v| p.settle = v,
-    },
-    Knob {
-        key: "gooCurve",
-        group: "Liquid",
-        title: "Flow behaviour",
-        description: "How much faster hard stirring calms: higher, it thickens while stirred hard (cornstarch), so a \
-                      kick dies fast and then lingers; 0, a plain liquid.",
-        min: 0.0,
+        title: "Density",
+        description: "How heavy the liquid, and the gel the tab is made of, is: heavier, it coasts on longer, swirls \
+                      more and the tab rings slower.",
+        min: 30.0,
         max: 300.0,
         unit: "%",
-        get: |p| p.curve * 100.0,
-        set: |p, v| p.curve = v / 100.0,
+        show: Some(density_text),
+        get: |p| p.density * 100.0,
+        set: |p, v| {
+            p.density = v / 100.0;
+            p.body.density = p.density;
+        },
     },
     Knob {
-        key: "gooDrift",
+        key: "gooViscosity",
         group: "Liquid",
-        title: "Temperature",
-        description: "Its never-ending drift: how far the liquid wanders on its own (0 still).",
-        min: 0.0,
-        max: 200.0,
-        unit: "%",
-        get: |p| p.drift * 25.0,
-        set: |p, v| p.drift = v / 25.0,
+        title: "Viscosity",
+        description: "How thick it is: water churns for long and swirls into eddies, honey calms at once. How long \
+                      it takes to settle follows from density and viscosity together, as in a real liquid, and so do \
+                      its eddies.",
+        min: -50.0,
+        max: 100.0,
+        unit: "",
+        show: Some(cp_text),
+        get: |p| p.viscosity,
+        set: |p, v| p.viscosity = v,
     },
     Knob {
-        key: "gooEddies",
+        key: "gooFlowIndex",
         group: "Liquid",
-        title: "Eddies",
-        description: "How wild its eddies are, and how tightly they keep turning.",
-        min: 0.0,
+        title: "Flow behaviour",
+        description: "n 1 a plain liquid; above, it thickens while stirred hard (cornstarch), so a kick dies fast \
+                      and then lingers; below, it thins (ketchup) and keeps churning.",
+        min: 50.0,
         max: 200.0,
-        unit: "%",
-        get: |p| p.eddies / 3.0 * 100.0,
-        set: |p, v| p.eddies = v / 100.0 * 3.0,
+        unit: "",
+        show: Some(flow_text),
+        get: |p| p.flow * 100.0,
+        set: |p, v| p.flow = v / 100.0,
     },
     Knob {
         key: "gooCompress",
@@ -202,8 +289,21 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 100.0,
         unit: "%",
+        show: None,
         get: |p| p.compress * 100.0,
         set: |p, v| p.compress = v / 100.0,
+    },
+    Knob {
+        key: "gooTemperature",
+        group: "Liquid",
+        title: "Temperature",
+        description: "Its never-ending Brownian jiggle (0 still), weaker the thicker it is.",
+        min: 0.0,
+        max: 100.0,
+        unit: " °C",
+        show: None,
+        get: |p| p.temperature,
+        set: |p, v| p.temperature = v,
     },
     Knob {
         key: "gooSeeThrough",
@@ -214,6 +314,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 100.0,
         unit: "%",
+        show: None,
         get: |p| p.see_through * 100.0,
         set: |p, v| p.see_through = v / 100.0,
     },
@@ -226,8 +327,21 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 100.0,
         unit: "%",
+        show: None,
         get: |p| p.slip * 100.0,
         set: |p, v| p.slip = v / 100.0,
+    },
+    Knob {
+        key: "gooLiquidEddies",
+        group: "Liquid",
+        title: "Eddies",
+        description: "Scales the eddies its density and viscosity give it: 100% as they are.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        show: None,
+        get: |p| p.eddies * 100.0,
+        set: |p, v| p.eddies = v / 100.0,
     },
     Knob {
         key: "gooShake",
@@ -237,6 +351,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 200.0,
         unit: "%",
+        show: None,
         get: |p| p.shake * 100.0,
         set: |p, v| p.shake = v / 100.0,
     },
@@ -248,6 +363,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 200.0,
         unit: "%",
+        show: None,
         get: |p| p.carry * 100.0,
         set: |p, v| p.carry = v / 100.0,
     },
@@ -259,6 +375,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 300.0,
         unit: "%",
+        show: None,
         get: |p| p.sparkles * 100.0,
         set: |p, v| p.sparkles = v / 100.0,
     },
@@ -270,6 +387,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 25.0,
         max: 400.0,
         unit: "%",
+        show: None,
         get: |p| p.sparkle_count * 100.0,
         set: |p, v| p.sparkle_count = v / 100.0,
     },
@@ -281,6 +399,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 25.0,
         max: 300.0,
         unit: "%",
+        show: None,
         get: |p| p.sparkle_size * 100.0,
         set: |p, v| p.sparkle_size = v / 100.0,
     },
@@ -292,6 +411,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 200.0,
         unit: "%",
+        show: None,
         get: |p| p.ink_pour * 100.0,
         set: |p, v| p.ink_pour = v / 100.0,
     },
@@ -304,6 +424,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 300.0,
         unit: "%",
+        show: None,
         get: |p| p.ink_spread * 100.0,
         set: |p, v| p.ink_spread = v / 100.0,
     },
@@ -315,6 +436,7 @@ pub const KNOBS: [Knob; 20] = [
         min: 0.0,
         max: 200.0,
         unit: "%",
+        show: None,
         get: |p| p.ink_saturation * 100.0,
         set: |p, v| p.ink_saturation = v / 100.0,
     },
@@ -784,7 +906,7 @@ impl Goo {
         let way = if added { 1.0 } else { -1.0 };
         let wobble = (self.uniform() - 0.5) * push;
         self.splat(at, size * 1.3, (way * push * 1.5, wobble));
-        let spin = TYPE_SPIN * half * (0.7 + 0.6 * self.uniform()) * self.physics.eddies / 3.0;
+        let spin = TYPE_SPIN * half * (0.7 + 0.6 * self.uniform()) * self.physics.turbulence() / 3.0;
         let off = size * (1.2 + 0.6 * self.uniform());
         self.vortex((at.0, at.1 - off), size, way * spin);
         self.vortex((at.0, at.1 + off), size, -way * spin);
@@ -837,7 +959,7 @@ impl Goo {
         for _ in 0..count {
             let spot = (at.0 + (self.uniform() - 0.5) * size * 5.0, at.1 + (self.uniform() - 0.5) * size * 1.5);
             let turn = if self.uniform() < 0.75 { -way } else { way };
-            let strength = SNAP_SPIN * kick * (0.5 + self.uniform()) * self.physics.eddies / 3.0;
+            let strength = SNAP_SPIN * kick * (0.5 + self.uniform()) * self.physics.turbulence() / 3.0;
             let wide = size * (0.5 + 0.5 * self.uniform());
             self.vortex(spot, wide, turn * strength);
         }
@@ -885,14 +1007,15 @@ impl Goo {
         self.slip *= (-dt / SLIP).exp();
         let q = sl * sl / (sl * sl + 9.0);
         let p = self.physics;
-        let a = 1.0 / p.settle;
-        let b = (8.0 * p.curve / p.settle).max(-0.85 * a);
+        let (settle, curve) = (p.settle(), p.curve());
+        let a = 1.0 / settle;
+        let b = (8.0 * curve / settle).max(-0.85 * a);
         let fade = (-a * dt).exp();
         let e = self.energy;
         let decayed = a * e * fade / (a + b * e * (1.0 - fade));
         self.energy = if q > decayed { ease(decayed, q, 0.05, dt) } else { decayed };
         // The drifters wander, wilder while stirred, and bounce off the frame's walls.
-        let spread = 0.12 * p.drift * (1.0 + 6.0 * p.eddies * self.energy);
+        let spread = 0.12 * p.drift() * (1.0 + 6.0 * p.turbulence() * self.energy);
         let keep = (-dt / 1.2).exp();
         let kick = spread * (1.0 - keep * keep).sqrt();
         for i in 0..DRIFTERS {
@@ -1022,7 +1145,7 @@ impl Goo {
                 curl[at(x, y)] = 0.5 * (dv - du);
             }
         }
-        let eps = CONFINE * (1.0 + 2.5 * self.physics.eddies) / 3.0;
+        let eps = CONFINE * (1.0 + 2.5 * self.physics.turbulence()) / 3.0;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let gx = curl[at(x + 1, y)].abs() - curl[at(x - 1, y)].abs();
@@ -1052,7 +1175,7 @@ impl Goo {
     fn flow_step(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
         // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
-        let slow = (-dt * (1.0 + 8.0 * self.physics.curve * self.energy).max(0.15) / self.physics.settle).exp();
+        let slow = (-dt * (1.0 + 8.0 * self.physics.curve() * self.energy).max(0.15) / self.physics.settle()).exp();
         let grip = (-dt * GRIP).exp();
         {
             let (u, v) = (&self.flow.0, &self.flow.1);
@@ -1665,6 +1788,22 @@ mod tests {
         // Only the Sparkle count setting changes how many there are.
         goo.set_physics(Physics { sparkle_count: 0.25, ..goo.physics });
         assert!(goo.flakes.len() < before.len());
+    }
+
+    #[test]
+    fn the_liquid_follows_from_its_physics_as_swipelys() {
+        // Olex's swipely liquid gives what the frame was tuned on.
+        let p = Physics::default();
+        assert!((p.settle() - 24.78).abs() < 0.05, "{}", p.settle());
+        assert!((p.curve() - 1.5).abs() < 1e-4);
+        assert!((p.drift() - 4.0).abs() < 1e-4);
+        assert!((p.turbulence() - 3.0).abs() < 1e-4);
+        assert_eq!(p.body.density, p.density);
+        // Honey calms at once and barely swirls; cold, it doesn't wander.
+        let honey = Physics { viscosity: 100.0, temperature: 0.0, ..p };
+        assert!(honey.settle() < 1.0 && honey.turbulence() < 0.2 && honey.drift() == 0.0);
+        assert_eq!(cp_text(0.0), "1.0 cP · water");
+        assert_eq!(flow_text(200.0), "n 2.00 · thickens");
     }
 
     #[test]
