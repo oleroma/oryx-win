@@ -692,7 +692,11 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
             let made =
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
-            raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+            // On the graphics card where there is one, else on the processor: the same picture.
+            super::gpu_goo::draw((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                .unwrap_or_else(|| {
+                    raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                })
         });
         paint_image(window, snapped.bounds, image);
     })
