@@ -21,6 +21,12 @@ fn local_dir() -> PathBuf {
     known_dir("LOCALAPPDATA").join("Oryx")
 }
 
+/// `%LOCALAPPDATA%\Oryx\engine-frames.csv`: the goo's latest run of frames (see
+/// `oryx_win::frame_gov::Recorder`), as swipely's engine-frames.csv on the phone.
+pub fn engine_frames() -> PathBuf {
+    local_dir().join("engine-frames.csv")
+}
+
 pub fn apps_cache() -> PathBuf {
     local_dir().join("cache").join("apps.json")
 }

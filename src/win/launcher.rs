@@ -439,6 +439,8 @@ pub struct Launcher {
     /// The liquid filling the chosen tab's frame, and how far it has run, in the glow's steps
     /// since `goo_since`.
     goo: oryx_win::goo::Runner,
+    /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth.
+    sound: oryx_win::sound::Sound,
     /// The liquid as drawn now: the newest the goo's thread had when it was last due.
     goo_shown: std::sync::Arc<oryx_win::goo::Field>,
     goo_secs: f32,
@@ -446,12 +448,24 @@ pub struct Launcher {
     /// A switch the liquid is still to feel, forward or back: once the new tab is laid out,
     /// so it sloshes and pours where that tab is.
     goo_switch: Option<bool>,
+    /// When the sound's clock started (its glide and tune timing count from it).
+    sound_epoch: std::time::Instant,
     /// Characters typed (or taken away) that the liquid is still to feel, and how long the
     /// text was, to tell which.
     goo_typed: Vec<bool>,
     /// The chosen tab's way from pill to pill, when it last moved on, and the row it's on.
     tab_spring: oryx_win::spring::TabSpring,
     tab_spring_at: std::time::Instant,
+    /// The shared engine's frame-time governor, what it follows (Windows' power mode, the
+    /// screen's rate), how long the last render took, ms, and the clock its frames are timed on.
+    frame_gov: oryx_win::frame_gov::FrameGov,
+    /// The liquid grid picked for this PC, and the settings it was picked for (Liquid detail and
+    /// rate, power mode, screen Hz).
+    goo_cells: Option<((i32, i32, oryx_win::frame_gov::Power, i32), i32)>,
+    power_watch: super::power::Watch,
+    render_ms: f32,
+    gov_clock: std::time::Instant,
+    gov_written: std::time::Instant,
     tab_top: Option<f32>,
     typed_len: usize,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
@@ -671,13 +685,25 @@ impl Launcher {
             card_dismissed: None,
             glow_since: std::time::Instant::now(),
             goo: Default::default(),
+            sound: oryx_win::sound::Sound::new(super::audio::start()),
             goo_shown: Default::default(),
             goo_secs: 0.0,
             goo_since: std::time::Instant::now(),
             goo_switch: None,
+            sound_epoch: std::time::Instant::now(),
             goo_typed: Vec::new(),
             tab_spring: Default::default(),
             tab_spring_at: std::time::Instant::now(),
+            frame_gov: oryx_win::frame_gov::FrameGov::new(
+                oryx_win::frame_gov::Power::Balanced,
+                60,
+                engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
+            ),
+            goo_cells: None,
+            power_watch: Default::default(),
+            render_ms: 0.0,
+            gov_clock: std::time::Instant::now(),
+            gov_written: std::time::Instant::now(),
             tab_top: None,
             typed_len: 0,
             glow_now: Glow::Off,
@@ -1642,6 +1668,10 @@ impl Launcher {
         if secs > self.goo_secs || regrid {
             self.goo_shown = newest;
             self.goo_secs = secs;
+            // The sound follows how the liquid churns (a click held on by its eddies).
+            let [energy, fx, fy, curl, shear] = self.goo_shown.churn;
+            self.sound.liquid(energy, (fx, fy), curl, shear);
+            self.governor_frame(rate >= fps);
         }
         window.request_animation_frame();
         if glow == Glow::Off {
@@ -1651,6 +1681,91 @@ impl Launcher {
         if !std::mem::replace(&mut self.glow_running, true) {
             self.glow_since = std::time::Instant::now();
         }
+    }
+
+    /// The Animation settings `physics` as the frame-time governor lets them run now: its frame
+    /// rate, liquid cells, liquid rate, sparkles and rim lobes (see `oryx_win::frame_gov`).
+    fn governed(&mut self, mut physics: oryx_win::goo::Physics) -> oryx_win::goo::Physics {
+        let (power, screen_hz) = self.power_watch.now(self.hwnd());
+        // The grid this PC runs at, picked from the liquid's measured steps (once they are): the
+        // finest level at or under Liquid detail that fits the frame. The governor only ever
+        // brakes it one level lower.
+        // Picked again only when those settings change, not as the frame grows or shrinks.
+        let detail = physics.detail.round() as i32;
+        let rate = physics.rate.round() as i32;
+        let key = (detail, rate, power, screen_hz);
+        let cells = match self.goo_cells {
+            Some((k, cells)) if k == key => cells,
+            _ if self.goo.step_ms(engine::governor::CELLS[0]).is_some() => {
+                let goo = &self.goo;
+                let cells = engine::governor::pick_cells(power.mode(), screen_hz, detail, rate, |c| {
+                    goo.step_ms(c).unwrap_or(f32::MAX)
+                });
+                log::info!("Goo grid: {cells} cells (Liquid detail {detail}, {power:?}, {screen_hz} Hz)");
+                self.goo_cells = Some((key, cells));
+                cells
+            }
+            _ => detail,
+        };
+        let base = engine::governor::Base {
+            liquid_cells: cells,
+            liquid_hz: physics.rate.round() as i32,
+            sparkles: 1.0,
+            rim_lobes: oryx_win::spring::RIM_LOBES,
+        };
+        self.frame_gov.set(power, screen_hz, base);
+        let plan = self.frame_gov.plan();
+        physics.fps = plan.fps as f32;
+        physics.rate = plan.liquid_hz as f32;
+        physics.detail = plan.liquid_cells as f32;
+        physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
+        self.tab_spring.set_rim_lobes(plan.rim_lobes);
+        physics
+    }
+
+    /// The goo drew a new frame: at the governor's rate when `animated` (it moves fast), else at
+    /// the glow's slow drift, which the governor doesn't judge. Its record is written at most
+    /// once a second.
+    fn governor_frame(&mut self, animated: bool) {
+        let work = self.render_ms + super::shape::take_goo_ms();
+        let liquid = self.goo.take_work_ms();
+        if !animated {
+            self.frame_gov.pause();
+            return;
+        }
+        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        self.frame_gov.frame(now, work, liquid);
+        if self.gov_written.elapsed() >= std::time::Duration::from_secs(1)
+            && let Some(csv) = self.frame_gov.recorder.take_csv()
+        {
+            self.gov_written = std::time::Instant::now();
+            std::thread::spawn(move || {
+                let path = super::paths::engine_frames();
+                if let Some(dir) = path.parent() {
+                    _ = std::fs::create_dir_all(dir);
+                }
+                _ = std::fs::write(path, csv);
+            });
+        }
+    }
+
+    /// The engine's debug line (Settings → Animation → Debug), over the input's top left.
+    fn engine_debug_line(&self, cx: &App) -> Option<gpui::AnyElement> {
+        if !Store::get(cx).config.engine_debug() {
+            return None;
+        }
+        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        let text = format!("{}   {}", self.frame_gov.line(), self.frame_gov.recorder.countdown(now));
+        Some(
+            div()
+                .absolute()
+                .left(px(self.outline.left + 14.0))
+                .top(px(self.outline.top - self.root_y() + 2.0))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element(),
+        )
     }
 
     /// What the glow in the panel shows now.
@@ -3746,6 +3861,16 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Timed for the frame-time governor: the next animated frame hands it in.
+        let started = std::time::Instant::now();
+        let element = self.render_launcher(window, cx);
+        self.render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        element
+    }
+}
+
+impl Launcher {
+    fn render_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
@@ -3757,7 +3882,8 @@ impl Render for Launcher {
         let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
-        self.goo.set_physics(Store::get(cx).config.goo_physics());
+        let physics = self.governed(Store::get(cx).config.goo_physics());
+        self.goo.set_physics(physics);
         self.tick_glow(glow, window);
         let style = Store::get(cx).config.glow_style();
         let tint = self.chip_tint(cx);
@@ -3868,7 +3994,8 @@ impl Render for Launcher {
             // from it all the way: one centre with that pill's end.
             let fillet = round + PILL_GAP;
             // The tab goes from pill to pill as swipely's goo dot does: see `oryx_win::spring`.
-            let body = Store::get(cx).config.goo_physics().body;
+            let liquid = Store::get(cx).config.goo_physics();
+            let body = liquid.body;
             let pill = self.tab_at.get();
             let top = pill.map(|(_, _, top)| top);
             self.tab_spring.aim(
@@ -3882,8 +4009,8 @@ impl Render for Launcher {
             // The liquid inside pushes the tab back as it sloshes.
             let pill_height = self.deck_look.cell_height() - PILL_GAP;
             let (along, flat) = self.goo_shown.push;
-            self.tab_spring.liquid(along, flat, dt, &body, pill_height);
-            self.tab_spring.step(dt, &body);
+            self.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
+            self.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
             let tab = pill.and_then(|(left, right, top)| {
                 // A tab clear of the frame's corner stays clear of it, so its curve into the
                 // frame never flips to a flush side and back as it lands.
@@ -3943,6 +4070,17 @@ impl Render for Launcher {
                     });
                     let tint = self.chip_tint(cx);
                     self.goo.switch(forward, (at.0 - l, at.1 - t), tint);
+                    // The click, on the pill's own note of the tune.
+                    let count = self.deck.items.len();
+                    let index = self
+                        .chip
+                        .as_ref()
+                        .and_then(|id| self.deck.items.iter().position(|item| &item.id == id))
+                        .unwrap_or(0);
+                    let liquid = Store::get(cx).config.goo_physics();
+                    let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+                    let now = self.sound_epoch.elapsed().as_millis() as i64;
+                    self.sound.switch(index, count, 1.0, None, physics, now);
                 }
             }
             (
@@ -4596,12 +4734,14 @@ impl Render for Launcher {
             })
             .child(frame_goo)
             .child(frame_glow)
+            .children(self.engine_debug_line(cx))
             .children(open_button)
             .children(esc_button)
             // Over the panels, which would otherwise take the clicks on the grips' inner halves.
             .children(sides)
             .children(split)
             .children(corners)
+            .into_any_element()
     }
 }
 

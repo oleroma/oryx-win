@@ -125,6 +125,12 @@ impl Config {
         self.root.get("wheelSteps").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// Whether the launcher shows the engine's debug line (the frame-time governor and the
+    /// frame record) under the input. Off unless turned on.
+    pub fn engine_debug(&self) -> bool {
+        self.root.get("engineDebug").and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// Whether a long prompt wraps onto more lines at the panel's width, growing upward,
     /// instead of running on along one line.
     pub fn wrap_prompts(&self) -> bool {

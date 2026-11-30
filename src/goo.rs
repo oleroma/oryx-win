@@ -795,6 +795,12 @@ pub struct Field {
     /// (half of it) a second: how fast it flows along the row on the whole, and how it moves
     /// out and in at the walls, drawn out along the row against flattened.
     pub push: (f32, f32),
+    /// The shared engine's own maps, as swipely's goo shader reads them (the liquid on the engine
+    /// gives them; the old liquid none).
+    pub maps: Option<std::sync::Arc<crate::liquid::Maps>>,
+    /// How the liquid moves, for its sound: its surface's energy, its flow (radii a second,
+    /// across and down), and its mean |curl| and strain rate (the liquid on the engine; the old one none).
+    pub churn: [f32; 5],
 }
 
 impl Field {
@@ -2154,6 +2160,8 @@ impl Goo {
             half: self.half_cells.max(1.0),
             quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
             push: self.push(),
+            maps: None,
+            churn: [0.0; 5],
         });
     }
 
@@ -2277,10 +2285,18 @@ struct Inbox {
     stop: bool,
 }
 
+/// What a step takes at each grid level (ms), the area that was measured on, and the area now.
+type Costs = (Vec<(i32, f32)>, f32, f32);
+
 struct Shared {
     inbox: std::sync::Mutex<Inbox>,
     wake: std::sync::Condvar,
     field: std::sync::Mutex<Arc<Field>>,
+    /// The time its steps took since the launcher last asked, ns (for the frame-time governor).
+    work_ns: std::sync::atomic::AtomicU64,
+    /// What a step takes at each grid level (ms, measured once on the first shape), the area it
+    /// was measured on and the shape's area now (DIPs²).
+    costs: std::sync::Mutex<Costs>,
 }
 
 /// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
@@ -2294,15 +2310,18 @@ pub struct Runner {
 
 impl Default for Runner {
     fn default() -> Self {
-        let goo = Goo::default();
+        // The shared engine's liquid ([`crate::liquid`]); [`Goo`] was oryx-win's own.
+        let goo = crate::liquid::EngineGoo::default();
         let shared = Arc::new(Shared {
             inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
             wake: std::sync::Condvar::new(),
             field: std::sync::Mutex::new(goo.field()),
+            work_ns: std::sync::atomic::AtomicU64::new(0),
+            costs: std::sync::Mutex::new((Vec::new(), 0.0, 0.0)),
         });
         let physics = goo.physics;
         let work = shared.clone();
-        _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, &work));
+        _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
         Runner { shared, physics, sent: None }
     }
 }
@@ -2366,6 +2385,20 @@ impl Runner {
         &self.physics
     }
 
+    /// How long its steps took since this was last asked, ms.
+    pub fn take_work_ms(&self) -> f32 {
+        self.shared.work_ns.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6
+    }
+
+    /// What a step takes at `cells` (a grid level), ms, on the shape as it is now: measured once at
+    /// launch, scaled by area since. None until it has been measured.
+    pub fn step_ms(&self, cells: i32) -> Option<f32> {
+        let c = self.shared.costs.lock().ok()?;
+        let (costs, measured, now) = &*c;
+        let ms = costs.iter().find(|&&(level, _)| level == cells)?.1;
+        Some(if *measured > 0.0 { ms * now / measured } else { ms })
+    }
+
     /// The newest liquid it has stepped to.
     pub fn field(&self) -> Arc<Field> {
         self.shared.field.lock().map(|f| f.clone()).unwrap_or_default()
@@ -2374,8 +2407,9 @@ impl Runner {
 
 /// The liquid's thread: takes what was asked, steps it on in real time, hands the launcher
 /// each new state, and sleeps while it isn't shown.
-fn run(mut goo: Goo, shared: &Shared) {
+fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
     let mut last = std::time::Instant::now();
+    let mut measuring = false;
     loop {
         let asks = {
             let Ok(mut inbox) = shared.inbox.lock() else { return };
@@ -2394,13 +2428,32 @@ fn run(mut goo: Goo, shared: &Shared) {
             std::mem::take(&mut inbox.asks)
         };
         let asked = !asks.is_empty();
+        let mut fitted = false;
         for ask in asks {
+            fitted |= matches!(ask, Ask::Fit(_));
             match ask {
                 Ask::Fit((shape, at, half)) => goo.fit(&shape, at, half),
                 Ask::Typed(at, added) => goo.typed(at, added),
                 Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
                 Ask::Physics(physics) => goo.set_physics(physics),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
+            }
+        }
+        if fitted && let Ok(mut c) = shared.costs.lock() {
+            c.2 = goo.area();
+            if !measuring && let Some(costing) = goo.costing() {
+                // The first shape: time a few steps at each grid level, once, on a thread of its
+                // own (the liquid starts meanwhile), so the launcher picks the grid this PC runs
+                // at (`engine::governor::pick_cells`).
+                measuring = true;
+                let area = c.2;
+                let to = shared.clone();
+                _ = std::thread::Builder::new().name("goo-costs".into()).spawn(move || {
+                    let costs = costing.measure();
+                    if let Ok(mut c) = to.costs.lock() {
+                        (c.0, c.1) = (costs, area);
+                    }
+                });
             }
         }
         let now = std::time::Instant::now();
@@ -2411,10 +2464,12 @@ fn run(mut goo: Goo, shared: &Shared) {
             if asked && goo.steps == before {
                 goo.make_field();
             }
+            let made = goo.field();
             if let Ok(mut field) = shared.field.lock() {
-                *field = goo.field();
+                *field = made;
             }
         }
+        shared.work_ns.fetch_add(now.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Until the next step is due.
         let step = 1.0 / goo.physics.rate.clamp(15.0, 480.0);
         let wait = (step - goo.left).max(0.001);

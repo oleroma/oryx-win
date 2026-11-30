@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# The shared simulation engine (oleroma/modules engine/rust): swipely's goo, ported and proven
+# against swipely's own traces. Its copy in engine/ arrives by the "Engine <commit>" PR; never edit it here.
+engine = { path = "engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 roxmltree = "0.20"
