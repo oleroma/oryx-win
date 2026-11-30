@@ -11,8 +11,11 @@
 # files or documentation: Olex tests those himself. Only Olex passes --force to build anyway.
 # Usage:
 #   .agents/agent-build pc <branch> [--replace] [--force]   on the PC, in D:\dev\<repo>: checks out <branch> there and builds it
-#   .agents/agent-build ci <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in CI,
-#                                                           or in the cloud session itself while main's .agents/away-builds says cloud
+#   .agents/agent-build ci <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in CI
+#   .agents/agent-build cloud <branch> [--replace] [--force]   in the cloud: checks out <branch>, builds it in the
+#                                                           cloud session itself (repos with a cloud-setup hook)
+#   .agents/agent-build auto <branch> --pc-online|--pc-offline   in the cloud: builds in CI, or ends "use-pc"
+#                                                           when the feature builds on the PC (lib.sh pick_mode)
 # Without <branch> it builds what's checked out where it runs.
 source "$(dirname "$0")/lib.sh"
 cd "$WORKTREE"
@@ -157,6 +160,7 @@ read_build_files() {
 
 build_pc() {
   report() { report_pr "PC build" "$@"; }
+  count_rounds "${AGENT_BRANCH:-}"
 
   take_lock "$(git rev-parse --short=7 HEAD)"
   # The commit is read once: everything below builds, publishes and reports this one.
@@ -199,19 +203,17 @@ build_pc() {
     fetch_ci_build "$ci_tag" "$BUILD_DIR/logs/ci-build"
   else
     if [ -f "$HOOKS/quick-test" ]; then
-      bash "$HOOKS/quick-test" || { status "❌$what Quick tests failed at $commit."; finish checks-failed "Quick tests failed at $commit (see the log). Not built."; }
+      run_hook quick-test "$out_file" || { status "❌$what Quick tests failed at $commit."; checks_failed "Quick tests failed at $commit. Not built." "${TAIL[@]}"; }
     fi
 
     # The repo's next build number, claimed on GitHub; the build hook makes the version from it.
     BUILD_NUMBER="$(bash "$AGENTS_DIR/build-number")" || die "Couldn't get a build number from GitHub. Not built."
     export BUILD_NUMBER
 
-    if ! bash "$HOOKS/build" >"$out_file"; then
-      cat "$out_file"
+    if ! run_hook build "$out_file"; then
       status "❌$what Build failed at $commit."
-      finish checks-failed "Build failed at $commit (see the log)."
+      checks_failed "Build failed at $commit." "${TAIL[@]}"
     fi
-    cat "$out_file"
 
     read_build_files "$out_file"
   fi
@@ -312,12 +314,15 @@ build_pc() {
   finish done "${summary[@]}"
 }
 
-# build_cloud: builds in this cloud session instead of CI, while main's .agents/away-builds says
-# cloud (away_builds), to save CI minutes. The repo's cloud-setup hook sets the session up (SDK,
+# build_cloud: builds in this cloud session instead of CI, to save CI minutes (private repos, which
+# have a cloud-setup hook). The hook sets the session up (SDK,
 # signing key); quick tests and build run here, and cloud-publish.yml publishes the files as the
 # usual build/<n> pre-release (cloud_publish), since a cloud session can't.
 build_cloud() {
   local what commit sha out_file="$BUILD_DIR/logs/build-output.txt" version="" files=() names=() url
+  [ -f "$HOOKS/cloud-setup" ] || die "This repo doesn't build in the cloud session (no .agents/hooks/cloud-setup): use agent-build ci."
+  prepare_away
+  count_rounds "$BRANCH"
   what="$(what_emoji)"
   sha="$(git rev-parse HEAD)"
   commit="${sha:0:7}"
@@ -327,19 +332,17 @@ build_cloud() {
   # shellcheck source=/dev/null
   source "$HOOKS/cloud-setup" || die "The cloud-setup hook failed (see the log). Not built."
   if [ -f "$HOOKS/quick-test" ]; then
-    bash "$HOOKS/quick-test" || { status "❌$what Quick tests failed at $commit."; finish checks-failed "Quick tests failed at $commit (see the log). Not built."; }
+    run_hook quick-test "$out_file" || { status "❌$what Quick tests failed at $commit."; checks_failed "Quick tests failed at $commit. Not built." "${TAIL[@]}"; }
   fi
   BUILD_NUMBER="$(bash "$AGENTS_DIR/build-number" --cloud)" || die "Couldn't claim a build number on GitHub. Not built."
   export BUILD_NUMBER
   # A build that ends before cloud_publish pushed its result gives its number back.
   CLAIM="cloud-results/$BUILD_NUMBER"
   cleanup() { if [ -n "${CLAIM:-}" ]; then git push -q origin --delete "$CLAIM" || true; fi; }
-  if ! bash "$HOOKS/build" >"$out_file"; then
-    cat "$out_file"
+  if ! run_hook build "$out_file"; then
     status "❌$what Build failed at $commit."
-    finish checks-failed "Build failed at $commit (see the log)."
+    checks_failed "Build failed at $commit." "${TAIL[@]}"
   fi
-  cat "$out_file"
   read_build_files "$out_file"
   VERSION="$version"
   CLAIM=""
@@ -354,7 +357,9 @@ build_cloud() {
   finish done "${summary[@]}"
 }
 
-build_ci() {
+# prepare_away: what a CI or cloud build checks first: the branch is pushed, it changed more than
+# pipeline files, it doesn't replace another feature's build under test.
+prepare_away() {
   require_feature_branch
   git fetch origin "$BRANCH"
   [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$BRANCH")" ] ||
@@ -362,15 +367,19 @@ build_ci() {
   guard_workflow_change
   guard_other_build "$(git rev-parse HEAD)"
   warn_unbuilt "$(git rev-parse HEAD)"
-  if [ "$(away_builds)" = cloud ]; then build_cloud; fi
+}
+
+build_ci() {
+  prepare_away
+  count_rounds "$BRANCH"
 
   # The run does what a PC build does: quick tests, build, publish. run_fallback shows the
   # release links as soon as the build is published. The full checks run before the merge.
   if ! run_fallback; then
     status "❌$(what_emoji) CI build failed: [CI run]($RUN_URL)"
     failed="$(failed_steps "$RUN" | paste -sd ';' -)"
-    finish checks-failed "The CI build failed: $RUN_URL" "Failed: ${failed:-(see the run)}" \
-      "The cause is in that job's step log in the CI run."
+    ci_tail "$RUN"
+    checks_failed "The CI build failed: $RUN_URL" "Failed: ${failed:-(see the run)}" "${TAIL[@]}"
   fi
   local n summary=("Built in CI: $RUN_URL" "Full checks: before the merge (agent-check).")
   n="$(newest_build_tag "$(git rev-parse HEAD)")"
@@ -380,7 +389,8 @@ build_ci() {
   finish done "${summary[@]}"
 }
 
-USAGE="Usage: agent-build pc|ci <branch> [--replace] [--force]"
+USAGE="Usage: agent-build pc|ci|cloud <branch> [--replace] [--force] | agent-build auto <branch> --pc-online|--pc-offline [--replace] [--force]"
+PC_STATE=""
 REPLACE=0
 FORCE=0
 BRANCH=""
@@ -391,10 +401,16 @@ for arg in "$@"; do
   case "$arg" in
     --replace) REPLACE=1; FLAGS+=("$arg") ;;
     --force) FORCE=1; FLAGS+=("$arg") ;;
+    --pc-online | --pc-offline) PC_STATE="$arg" ;;
     -*) die "$USAGE" ;;
     *) [ -z "$BRANCH" ] || die "$USAGE"; BRANCH="$arg" ;;
   esac
 done
+
+if [ "$MODE" = auto ]; then
+  [ -n "$BRANCH" ] || die "$USAGE"
+  pick_mode "$BRANCH" "$PC_STATE"
+fi
 
 # With a branch, first check out that branch, then build it with its own scripts. On the PC that
 # happens in the repo itself, from copies of the scripts (run_from_copy).
@@ -404,11 +420,12 @@ if [ -n "$BRANCH" ]; then
   case "$MODE" in
     pc)
       checkout_branch "$BRANCH"
+      export AGENT_BRANCH="$BRANCH"
       AGENTS_DIR="" run_from_copy agent-build pc "${FLAGS[@]}"
       ;;
-    ci)
+    ci | cloud)
       git checkout "$BRANCH" && git merge --ff-only "origin/$BRANCH" || die "Couldn't check out $BRANCH."
-      exec bash "$WORKTREE/.agents/agent-build" ci "${FLAGS[@]}" >&3 2>&3 3>&-
+      exec bash "$WORKTREE/.agents/agent-build" "$MODE" "${FLAGS[@]}" >&3 2>&3 3>&-
       ;;
   esac
 fi
@@ -416,5 +433,6 @@ fi
 case "$MODE" in
   pc) build_pc ;;
   ci) build_ci ;;
+  cloud) build_cloud ;;
   *) die "$USAGE" ;;
 esac
