@@ -10,6 +10,7 @@
 // Made by the generator, laid out as it writes it.
 #[rustfmt::skip]
 pub mod goo;
+pub mod golden;
 pub mod rt;
 
 /// The look as AGSL, for Android.
