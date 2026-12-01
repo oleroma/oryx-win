@@ -169,6 +169,23 @@ fn model(i: i32) -> &'static Model {
     }
 }
 
+/// The time constant, ms, of instrument `i`'s main tone at ring `ring` (0..100), before a patch's
+/// `ring_k`: what [`Voice::start`] gives its first partial (or its wave).
+pub fn main_decay_ms(i: i32, ring: i32) -> f32 {
+    let r = ring.clamp(0, 100);
+    let m = model(i);
+    if i == instrument::RATCHET || !(0..instrument::N).contains(&i) {
+        let k = 0.2 * 15.0f64.powf(r.min(50) as f64 / 50.0) as f32;
+        let tone = at_least((r - 50) as f32 / 50.0, 0.0);
+        return RATCHET_MODEL.decays_ms[0] * k * (1.0 + 50.0 * tone);
+    }
+    let k = 2.0f64.powf((r - 50) as f64 / 25.0) as f32;
+    match m.decays_ms.first() {
+        Some(d) => d * k,
+        None => instrument::WAVE_DECAY_MS * k,
+    }
+}
+
 /// One struck note (swipely's `Patch`): levels 0..1, times ms, pan -1..1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patch {
@@ -567,6 +584,15 @@ impl Voice {
             swell: 1.0 - jm::exp(-1.0 / (Self::LIQUID_SWELL_MS / 1000.0 * sr)),
             liquid_most: (Self::LIQUID_MOST_MS / 1000.0 * sr) as i32,
         }
+    }
+
+    /// The highest it rings now before any bend but its glide, Hz: its wave's, or its top partial's.
+    pub fn top_hz(&self) -> f32 {
+        let mut top = if self.wave > 0 { self.osc_hz } else { 0.0 };
+        for k in 0..self.parts {
+            top = jm::max(top, self.f[k]);
+        }
+        top * jm::max(self.glide, 1.0)
     }
 
     /// Still waiting for its start.
@@ -1550,7 +1576,26 @@ pub mod fx {
             return;
         }
         let (shift, d) = driver(e, v);
-        match e.param {
+        strike_by(p, e.param, a, shift, d);
+    }
+
+    /// Signal `s` at `v` as a driver reads it before its curve: whether it shifts, and how far it is
+    /// (from neutral when it shifts, else 0..1).
+    pub fn reading(s: i32, v: f32) -> (bool, f32) {
+        let shift = signal::shifts(s);
+        (
+            shift,
+            if shift {
+                delta(s, v)
+            } else {
+                jm::coerce(v, 0.0, 1.0)
+            },
+        )
+    }
+
+    /// `p` shaped as it is struck by a driver `d` (curved already) moving param `prm` `a` of the way.
+    pub fn strike_by(p: &mut Patch, prm: i32, a: f32, shift: bool, d: f32) {
+        match prm {
             param::LEVEL => {
                 p.level *= if shift {
                     jm::coerce(1.0 + LEVEL_K * a * d, 0.1, 2.0)
@@ -1601,7 +1646,12 @@ pub mod fx {
             return;
         }
         let (shift, d) = driver(e, v);
-        match e.param {
+        live_by(out, e.param, a, shift, d);
+    }
+
+    /// As [`live`], for a driver `d` (curved already) moving param `prm` `a` of the way.
+    pub fn live_by(out: &mut [f32; 4], prm: i32, a: f32, shift: bool, d: f32) {
+        match prm {
             param::LEVEL => {
                 out[0] *= if shift {
                     jm::coerce(1.0 + LEVEL_K * a * d, 0.0, 2.0)

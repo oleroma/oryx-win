@@ -249,6 +249,41 @@ impl GelBody {
         (self.natural2(2) - self.sigma * self.sigma).max(1.0).sqrt() / (2.0 * PI)
     }
 
+    /// Its modes as the sound's Body modes source hears them ([`crate::bank::mode`]'s order: core,
+    /// rim, three lobes, four lobes, breathing): each one's amplitude, swings (how far it would
+    /// swing at most now, from where it is and how fast it moves), then its ring, Hz. Interleaved:
+    /// amplitude, Hz, amplitude, Hz...
+    pub fn modes(&self) -> [f32; 10] {
+        let amp = |x: f32, v: f32, w: f32| (x * x + v * v / (w * w).max(1e-6)).sqrt();
+        let hz = |n2: f32| n2.max(1e-6).sqrt() / (2.0 * PI);
+        let pair = |k: usize, n: i32| {
+            let w2 = self.natural2(n);
+            (self.rim[k] * self.rim[k]
+                + self.rim[k + 1] * self.rim[k + 1]
+                + (self.rim_vel[k] * self.rim_vel[k] + self.rim_vel[k + 1] * self.rim_vel[k + 1])
+                    / w2.max(1e-6))
+            .sqrt()
+        };
+        let rim_w = 2.0 * PI * self.rim_hz();
+        let n0 = self.natural2(0);
+        [
+            amp(self.swing, self.swing_vel, self.wd),
+            self.hz(),
+            amp(self.flat, self.flat_vel, rim_w),
+            self.rim_hz(),
+            pair(Self::RIM3, 3),
+            hz(self.natural2(3)),
+            pair(Self::RIM4, 4),
+            hz(self.natural2(4)),
+            amp(
+                self.rim[Self::BREATH],
+                self.rim_vel[Self::BREATH],
+                n0.sqrt(),
+            ),
+            hz(n0),
+        ]
+    }
+
     /// The rim's springs: `tension` is surface tension's part of their frequency, radians a second
     /// squared (0 none), `mode_damp` how much sooner the liquid's viscosity settles the lobes, per
     /// n² - 4 (0 none), `skin` a taut skin's tension over the gel (Skin tightness), which also makes
