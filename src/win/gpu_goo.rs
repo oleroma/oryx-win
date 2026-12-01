@@ -27,7 +27,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, PCSTR, s};
 
-const SHADER: &str = include_str!("goo.hlsl");
+/// The goo's shader: the frame's part (goo.hlsl) with the look, shared with swipely, put in at its
+/// "// @look" line.
+static SHADER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| engine::look::splice(include_str!("goo.hlsl"), engine::look::HLSL));
 
 /// A buffer the processor writes each picture, and the shader's view of it.
 struct Input {
