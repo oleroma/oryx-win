@@ -2,6 +2,7 @@
 //! that must reproduce swipely's traces (`engine/spec`). No platform code.
 
 pub mod bank;
+pub mod blocks;
 pub mod body;
 pub mod click;
 pub mod feedback;
