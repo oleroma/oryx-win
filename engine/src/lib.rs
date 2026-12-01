@@ -10,6 +10,7 @@ pub mod fluid;
 pub mod frame;
 pub mod governor;
 pub mod jm;
+pub mod look;
 pub mod material;
 pub mod physics;
 pub mod slosh;

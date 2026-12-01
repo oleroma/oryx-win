@@ -27,7 +27,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, PCSTR, s};
 
-const SHADER: &str = include_str!("goo.hlsl");
+/// The goo's shader: the frame's part (goo.hlsl) with the look, shared with swipely, put in at its
+/// "// @look" line.
+static SHADER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| engine::look::splice(include_str!("goo.hlsl"), engine::look::HLSL));
 
 /// A buffer the processor writes each picture, and the shader's view of it.
 struct Input {
@@ -178,22 +181,35 @@ impl Gpu {
         maps: &Maps,
         place: Place,
     ) -> windows::core::Result<Picture> {
-        let (w, h) = (width as usize, height as usize);
         let numbers = uniforms(maps, &maps.gel, place, (width, height));
         let (cols, rows) = (maps.cols, maps.rows);
         let glint_size = (maps.glint_cols.max(1), maps.glint_rows.max(1));
+        let sources: [(&[u32], (u32, u32), u32); 4] = [
+            (&maps.glints, glint_size, 0),
+            (&maps.liquid, (cols, rows), STILL),
+            (&maps.ink, (cols, rows), 0),
+            (&maps.height, (cols, rows), STILL),
+        ];
+        self.draw_with(&numbers, field, width, height, sources)
+    }
+
+    /// Draws with these constants, field and maps (the glints, the flow, the dye and the
+    /// surface: argb words, their size, and what an empty one holds).
+    fn draw_with(
+        &mut self,
+        numbers: &Uniforms,
+        field: &[f32],
+        width: u32,
+        height: u32,
+        sources: [(&[u32], (u32, u32), u32); 4],
+    ) -> windows::core::Result<Picture> {
+        let (w, h) = (width as usize, height as usize);
         // SAFETY: Direct3D calls on this thread's own device; each mapped buffer is written
         // within its size and unmapped before it's used.
         unsafe {
-            write(&self.context, &self.uniforms, std::slice::from_ref(&numbers))?;
+            write(&self.context, &self.uniforms, std::slice::from_ref(numbers))?;
             let field_data: Vec<[f32; 2]> = (0..w * h).map(|i| [field[i], 0.0]).collect();
             let field_view = fill(&self.device, &self.context, &mut self.field, &field_data)?;
-            let sources: [(&[u32], (u32, u32), u32); 4] = [
-                (&maps.glints, glint_size, 0),
-                (&maps.liquid, (cols, rows), STILL),
-                (&maps.ink, (cols, rows), 0),
-                (&maps.height, (cols, rows), STILL),
-            ];
             let mut views: Vec<Option<ID3D11ShaderResourceView>> = vec![Some(field_view)];
             for (slot, (data, size, none)) in self.maps.iter_mut().zip(sources) {
                 views.push(Some(upload(&self.device, &self.context, slot, data, size, none)?));
@@ -452,6 +468,79 @@ mod tests {
                 })
                 .unwrap_or_default();
             assert!(made.is_ok() && code.is_some(), "{text}");
+        }
+    }
+
+    /// The card draws the look's golden scenes (engine/spec/look) as the frame's shader, on a round
+    /// frame: the pictures go to build/look-golden/pc, for modules' check
+    /// (`LOOK_CHECK=<that folder> cargo test --test look_golden` in engine/rust).
+    #[test]
+    fn the_card_draws_the_golden_scenes() {
+        use engine::look::golden::{self, SIZE, png};
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(here.join("engine/spec/look/scenes.txt")).expect("scenes.txt");
+        let out = here.join("build/look-golden/pc");
+        std::fs::create_dir_all(&out).unwrap();
+        let Ok(mut gpu) = Gpu::new() else {
+            eprintln!("no graphics card: nothing drawn");
+            return;
+        };
+        let n = SIZE as u32;
+        let c = SIZE as f32 / 2.0;
+        for scene in golden::scenes(&text) {
+            let v = |k: &str, i: usize| scene.n(k, 4)[i];
+            let r = scene.f("shape.r");
+            let reach = v("flowS", 2);
+            let cells = scene.f("cells");
+            // The frame's distance inside its edge, a pixel each: a circle, its middle c.
+            let field: Vec<f32> = (0..SIZE * SIZE)
+                .map(|i| {
+                    let (x, y) = ((i % SIZE) as f32 + 0.5 - c, (i / SIZE) as f32 + 0.5 - c);
+                    r - (x * x + y * y).sqrt()
+                })
+                .collect();
+            let four = |k: &str| [v(k, 0), v(k, 1), v(k, 2), v(k, 3)];
+            let numbers: Uniforms = [
+                [v("fxA", 0), v("fxA", 1), v("fxB", 0), 0.0],
+                [v("fxF", 0), v("fxF", 1), 10.0, scene.f("fullness")],
+                four("lightCol"),
+                four("lamp"),
+                [v("emitCol", 0), v("emitCol", 1), v("emitCol", 2), scene.f("cloud")],
+                [scene.f("clr"), v("thk", 0), v("thk", 1), scene.f("glowOver")],
+                four("lqG"),
+                [v("edgeN", 0), v("edgeN", 1), v("gelM", 0), v("gelM", 1)],
+                [v("skinK", 0), v("skinK", 1), v("surfF", 0), v("surfF", 1)],
+                four("surf"),
+                [v("surfM", 0), v("surfM", 1), v("surfM", 2), scene.f("flowAge")],
+                [v("surfK", 0), v("surfK", 1), v("liqK", 0), v("liqK", 1)],
+                four("surfD"),
+                four("surfW"),
+                [v("flowK", 0), v("flowK", 1), v("flowK", 2), 1.0],
+                [v("flowS", 0), v("flowS", 1), 0.0, 0.0],
+                [reach, reach, cells, cells],
+                [128.0, 128.0, 2.0 * reach / 128.0, 0.0],
+                [v("flake", 0), v("flake", 1), v("flake", 2), 0.0],
+                [v("hgtK", 0), v("hgtK", 1), SIZE as f32, SIZE as f32],
+                four("shape.ca"),
+                [scene.f("shape.sa"), scene.f("shape.ia"), r, scene.f("shape.pa")],
+                four("shape.ga"),
+                [c, c, c, c],
+            ];
+            let maps = golden::maps(cells as usize, scene.f("maps.seed") as u32);
+            let argb: Vec<Vec<u32>> = maps
+                .iter()
+                .map(|m| m.px.iter().map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]])).collect())
+                .collect();
+            let size = |m: &golden::Map| (m.w as u32, m.h as u32);
+            let sources: [(&[u32], (u32, u32), u32); 4] = [
+                (&argb[3], size(&maps[3]), 0),
+                (&argb[0], size(&maps[0]), STILL),
+                (&argb[1], size(&maps[1]), 0),
+                (&argb[2], size(&maps[2]), STILL),
+            ];
+            let pic = gpu.draw_with(&numbers, &field, n, n, sources).expect("drawn");
+            let rgba: Vec<u8> = pic.bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            std::fs::write(out.join(format!("{}.png", scene.name)), png::encode(SIZE, SIZE, &rgba)).unwrap();
         }
     }
 }
