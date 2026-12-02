@@ -3323,6 +3323,8 @@ impl Launcher {
         if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
             ai::preload(ai::Setup::from(config));
         }
+        // Opening it stirs the liquid: one burst of random swirls.
+        self.goo.burst();
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
         if !shown.cloaked {

@@ -18,6 +18,8 @@ const KICK: f32 = 600.0;
 const LAND: f32 = 0.6;
 /// A typed character pushes the liquid at the caret this fast, radii a second.
 const TYPE_PUSH: f32 = 24.0;
+/// How hard opening the launcher stirs the liquid: one burst of random swirls (a hard jolt is 1).
+const OPEN_BURST: f32 = 0.6;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
 const STIR_DRIFT: f32 = 2.0;
 /// The liquid feels the box's motion where it's shown, critically damped at this rate (radians a
@@ -62,6 +64,8 @@ pub struct EngineGoo {
     pushes: Vec<((f32, f32), bool)>,
     switches: i64,
     stirred: f32,
+    /// A burst of random swirls still to give ([`EngineGoo::burst`]).
+    burst: bool,
     pub steps: u64,
     pub left: f32,
     field: Arc<Field>,
@@ -88,6 +92,7 @@ impl Default for EngineGoo {
             pushes: Vec::new(),
             switches: 0,
             stirred: 0.0,
+            burst: false,
             steps: 0,
             left: 0.0,
             field: Arc::new(Field::default()),
@@ -153,6 +158,11 @@ impl EngineGoo {
     /// there, out and up as the text goes, back in as it's taken away.
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
         self.pushes.push((at, added));
+    }
+
+    /// The launcher opened: one burst of random swirls all through the liquid.
+    pub fn burst(&mut self) {
+        self.burst = true;
     }
 
     /// The tab switched `forward` or back to the pill at `at` (DIPs in the box), whose icon's
@@ -344,6 +354,11 @@ impl EngineGoo {
         i.want_push = true;
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
         i.sparkles = 1.0;
+        // Moving the box: real sloshing (its strength is the felt motion's, Slosh when moved), and
+        // the random swirls as much as Swirls when moved asks.
+        i.move_slosh = 1.0;
+        i.move_swirls = p.move_swirls.max(0.0);
+        i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // A typed character: a push at the caret, as a finger's.
         i.finger_x = f32::NAN;
         i.finger_y = f32::NAN;
@@ -377,6 +392,7 @@ impl EngineGoo {
             depth_glow: self.gel.liquid_glow > 0.0,
             flow_glow: self.gel.flow_glow > 0.0,
             flow_clear: self.gel.flow_clear != 0.0,
+            soft_edges: p.edge_soft.clamp(0.0, 1.0),
             cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
@@ -827,6 +843,48 @@ mod tests {
             g.advance(1.0 / 60.0);
         }
         assert!(g.field().quick < stirred, "{} {stirred}", g.field().quick);
+    }
+
+    #[test]
+    fn opening_bursts_the_still_liquid_into_swirls() {
+        let mut g = goo();
+        for _ in 0..300 {
+            g.advance(1.0 / 60.0);
+        }
+        let still = g.field().quick;
+        g.burst();
+        for _ in 0..6 {
+            g.advance(1.0 / 60.0);
+        }
+        assert!(g.field().quick > 5.0 * still.max(0.5), "{still} {}", g.field().quick);
+    }
+
+    #[test]
+    fn a_drag_piles_the_liquid_against_the_back_wall() {
+        let mut g = goo();
+        g.physics.move_swirls = 0.0;
+        for _ in 0..120 {
+            g.advance(1.0 / 60.0);
+        }
+        // Dragged right, speeding up.
+        let mut x = 100.0;
+        for s in 0..12 {
+            x += 4.0 * s as f32;
+            g.fit(&frame(560.0, 40.0), (x, 100.0), 20.0);
+            g.advance(1.0 / 60.0);
+        }
+        let f = g.field();
+        let third = |a: usize, b: usize| {
+            let mut d = 0.0;
+            for y in 0..f.height {
+                for x in a..b {
+                    d += f.cells[y * f.width + x].depth;
+                }
+            }
+            d / ((b - a) * f.height) as f32
+        };
+        let (left, right) = (third(0, f.width / 3), third(2 * f.width / 3, f.width));
+        assert!(left > right + 0.05, "{left} {right}");
     }
 
     #[test]

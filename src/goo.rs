@@ -44,6 +44,12 @@ pub struct Physics {
     /// How hard a switch shakes the whole goo, and moving the frame sloshes it, 1 as made.
     pub shake: f32,
     pub carry: f32,
+    /// How much moving the frame also sets random swirls going all through the liquid, which all
+    /// rush the same way (oryx-win's first liquid's way; 0 none, real sloshing only), 1 as made.
+    pub move_swirls: f32,
+    /// How softly fast swirls ease into what the picture can show, 0 to 1 (0: flat patches with
+    /// hard edges where the liquid is fastest, deepest or thinnest).
+    pub edge_soft: f32,
     /// How hard each typed character pushes the liquid out and swirls it, 1 as made.
     pub typing: f32,
     /// The sparkles: how bright, exactly how many, and how big.
@@ -89,6 +95,8 @@ impl Default for Physics {
             see_through: 1.0,
             shake: 1.0,
             carry: 1.0,
+            move_swirls: 0.0,
+            edge_soft: 1.0,
             typing: 1.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
@@ -234,7 +242,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 31] = [
+pub const KNOBS: [Knob; 33] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -414,6 +422,20 @@ pub const KNOBS: [Knob; 31] = [
         set: |p, v| p.see_through = v / 100.0,
     },
     Knob {
+        key: "gooEdgeSoftness",
+        group: "Liquid",
+        title: "Edge softness",
+        description: "How smoothly the fastest swirls and the deepest and thinnest liquid show: 100 % keeps fast swirls \
+                      smooth, 0 % shows them as flat patches with hard edges.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.edge_soft * 100.0,
+        set: |p, v| p.edge_soft = v / 100.0,
+    },
+    Knob {
         key: "gooRipple",
         group: "Liquid",
         title: "Ripple size",
@@ -471,8 +493,9 @@ pub const KNOBS: [Knob; 31] = [
         key: "gooCarry",
         group: "Motion",
         title: "Slosh when moved",
-        description: "How much the liquid feels the launcher being moved: it lags as a drag starts, runs on as it stops \
-                      and lies still while it moves steadily, as in a carried glass.",
+        description: "How much the liquid feels the launcher being moved: it lags as a drag starts, piles up against \
+                      the back wall and rolls back as a wave as it stops, as in a carried tray. A side moved in a \
+                      resize pushes it ahead of it.",
         min: 0.0,
         max: 200.0,
         unit: "%",
@@ -480,6 +503,20 @@ pub const KNOBS: [Knob; 31] = [
         exact: false,
         get: |p| p.carry * 100.0,
         set: |p, v| p.carry = v / 100.0,
+    },
+    Knob {
+        key: "gooMoveSwirls",
+        group: "Motion",
+        title: "Swirls when moved",
+        description: "Random swirls all through the liquid as the launcher is moved, rushing the same way, on top of \
+                      its sloshing (0 sloshing only). Opening the launcher always sets off one burst of them.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.move_swirls * 100.0,
+        set: |p, v| p.move_swirls = v / 100.0,
     },
     Knob {
         key: "gooTyping",
@@ -2276,6 +2313,7 @@ enum Ask {
     Switch(bool, (f32, f32), Option<[f32; 3]>),
     Physics(Physics),
     KeepStirred(f32),
+    Burst,
 }
 
 struct Inbox {
@@ -2374,6 +2412,11 @@ impl Runner {
         self.ask(Ask::KeepStirred(level));
     }
 
+    /// The launcher opened: one burst of random swirls (see `EngineGoo::burst`).
+    pub fn burst(&self) {
+        self.ask(Ask::Burst);
+    }
+
     pub fn set_physics(&mut self, physics: Physics) {
         if physics != self.physics {
             self.physics = physics;
@@ -2437,6 +2480,7 @@ fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
                 Ask::Physics(physics) => goo.set_physics(physics),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
+                Ask::Burst => goo.burst(),
             }
         }
         if fitted && let Ok(mut c) = shared.costs.lock() {
