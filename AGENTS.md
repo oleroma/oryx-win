@@ -48,3 +48,34 @@ When Olex says "sup", reply with one line per piece of current work, the ones th
 - So that every session has the latest rules, project memory keeps an exact copy of this repo's `AGENTS.md` in files `rules-1` to `rules-N`, and the first line of the memory index says "Read rules-1 to rules-N before any work." At the start of every session, run `bash .agents/agent-rules <commit in rules-1>`; when it writes a new copy, replace the rules files with its files, adding only each memory file's header, and fix N. When `agent-merge` prints a `rules-changed` line, post its ❓ line with one line on what changed, and run `agent-rules` only when Olex says yes. Keep no other rules in memory or project instructions. A coordinator passes Olex's words on by attaching his message, not by rewording it.
 - Rules for one repo go below the end marker, written by Olex or by an agent when Olex asks. Where they disagree with a shared rule, the repo rule wins in that repo. Otherwise leave all agent instruction files alone and bring any needed change to Olex.
 <!-- shared rules: end -->
+
+# oryx-win
+
+Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`). `src/` is the platform-neutral library, `src/win/` the Windows app, `engine/` a copy of the shared liquid engine.
+
+## Checks
+- Quick tests (every build): `cargo test --release --locked --lib`. Full checks (before merge): `.agents/hooks/full-check`. Both keep Cargo's output in `build/target` (`CARGO_TARGET_DIR`).
+- In the cloud, check the Windows code before handing a build to the PC with the `windows-check` skill. It works in debug only: a release build needs GPUI's compiled Windows shaders.
+
+## Traps
+- `engine/` is a copy of `oleroma/modules` (`engine/rust`). Never edit it here; it changes only through the "Engine <version>" PR that modules opens (`.agents/docs/modules.md`).
+- A Claude Code shell on the PC reads stale copies of `%APPDATA%` and `%LOCALAPPDATA%\Oryx` (the desktop app's package redirect). Read Oryx's real config and logs at `\\localhost\C$\Users\alexa\AppData\…`.
+- PC allow rules live in `D:\dev\.claude\settings.local.json`. Hand the PC plain commands (no `cd` prefix, no redirects) so they match them.
+- The launcher window opens tall and never moves or resizes while open (its region is cut to the launcher box): moving it blips the last frame.
+
+## Decisions (Olex)
+- Never paste into other apps. An app gets text through its own link or command line; otherwise Oryx copies the text and opens the app.
+- Nothing Russian-affiliated anywhere in the app: no Yandex, VK, Mail.ru or similar services, presets or icons.
+- The page popup keeps no real sign-ins and has no "sign in to sites" button.
+- No-text system actions (Lock, volume, Play/Pause…) are only searchable "Shortcuts" matches, never deck items.
+- Layout: the deck is above the input; the popup and results are right below it. Tab highlights the first deck item too and skips items that take no text.
+- All AI settings live in Settings → AI: a Popup and an Answer window model, each with its own GPU placement; items inherit and can override.
+
+## Docs
+- `.agents/docs/pc.md`: before working on the PC or the phone.
+- `.agents/docs/pipeline.md`: before changing hooks, workflows, build numbers or releases.
+- `.agents/docs/modules.md`: when a feature touches `engine/` or other shared module code.
+- `engine/README.md`, `engine/spec/`: what the engine copy is and its reference scenes.
+- `README.md`: building, installing and how Oryx updates itself.
+- `.claude/skills/windows-check/`: checking Windows code from a cloud session.
+- `.claude/rules/`: rules Claude Code loads when it works in `engine/` or `src/win/`.
