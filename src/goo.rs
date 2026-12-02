@@ -55,11 +55,13 @@ pub struct Physics {
     /// Shallows: how deep the water is held under the letters typed and the chosen tab's icon
     /// and label, 1 off (as deep as anywhere) to 0 (as thin as it gets); how hard thin water rubs
     /// on the floor, 0 to 1; how blurred the shallows' edges are, 0 to 1; and how long a letter
-    /// takes to push the water out, seconds.
+    /// takes to push the water out, seconds; how far apart shapes still melt into one shallow,
+    /// DIPs (a smooth min; 0 each its own).
     pub shallow: f32,
     pub shallow_drag: f32,
     pub shallow_soft: f32,
     pub shallow_rise: f32,
+    pub shallow_blend: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -118,6 +120,7 @@ impl Default for Physics {
             shallow_drag: 0.5,
             shallow_soft: 0.3,
             shallow_rise: 0.15,
+            shallow_blend: 4.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -296,7 +299,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 40] = [
+pub const KNOBS: [Knob; 41] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -642,6 +645,20 @@ pub const KNOBS: [Knob; 40] = [
         exact: false,
         get: |p| p.shallow_rise * 1000.0,
         set: |p, v| p.shallow_rise = v / 1000.0,
+    },
+    Knob {
+        key: "gooShallowBlend",
+        group: "Shallows",
+        title: "Shallow blend",
+        description: "How close letters must be to melt into one shallow, as drops merge: 0 keeps every letter its \
+                      own island, more joins whole words into soft shapes.",
+        min: 0.0,
+        max: 20.0,
+        unit: " DIP",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_blend,
+        set: |p, v| p.shallow_blend = v,
     },
     Knob {
         key: "gooSparkles",

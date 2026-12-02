@@ -1,6 +1,6 @@
 //! What lies on the liquid, for the engine's Shallows: the letters typed in the input, and the
 //! chosen tab's icon and label. Each is a rounded box (a [`Mark`]) in DIPs from the frame's box's
-//! top left; [`cover`] draws them into the cover the engine reads ([`engine::fluid::Floor`]).
+//! top left; the liquid hands them to the engine as its shapes ([`engine::fluid::Marks`]).
 //!
 //! A letter's box is its body as the font draws it, near enough: lowercase letters from the
 //! x-height down to the baseline, capitals, digits and tall letters from the cap height, and
@@ -19,7 +19,7 @@ pub struct Mark {
 
 impl Mark {
     /// Its signed distance at (`x`, `y`): negative inside.
-    fn distance(&self, x: f32, y: f32) -> f32 {
+    pub fn distance(&self, x: f32, y: f32) -> f32 {
         let (cx, cy) = ((self.left + self.right) / 2.0, (self.top + self.bottom) / 2.0);
         let (hx, hy) = ((self.right - self.left) / 2.0, (self.bottom - self.top) / 2.0);
         let r = self.round.clamp(0.0, hx.min(hy));
@@ -56,33 +56,6 @@ pub fn glyph(ch: char, left: f32, right: f32, middle: f32, size: f32) -> Option<
     Some(Mark { left: left + side, top, right: right - side, bottom, round: 0.12 * size })
 }
 
-/// The marks drawn as cover, 0 to 1, a spot every `step` DIPs over a `size` box (DIPs), rows
-/// downward: (columns, rows, cover). Each spot's edge is smoothed over one spot.
-pub fn cover(marks: &[Mark], size: (f32, f32), step: f32) -> (usize, usize, Vec<f32>) {
-    let step = step.max(0.25);
-    let cols = ((size.0 / step).ceil() as usize).clamp(1, 4096);
-    let rows = ((size.1 / step).ceil() as usize).clamp(1, 4096);
-    let mut cover = vec![0f32; cols * rows];
-    for m in marks {
-        if m.right <= m.left || m.bottom <= m.top {
-            continue;
-        }
-        let c0 = ((m.left / step).floor() as isize - 1).max(0) as usize;
-        let c1 = (((m.right / step).ceil() as isize + 1).max(0) as usize).min(cols);
-        let r0 = ((m.top / step).floor() as isize - 1).max(0) as usize;
-        let r1 = (((m.bottom / step).ceil() as isize + 1).max(0) as usize).min(rows);
-        for r in r0..r1 {
-            for c in c0..c1 {
-                let (x, y) = ((c as f32 + 0.5) * step, (r as f32 + 0.5) * step);
-                let a = (0.5 - m.distance(x, y) / step).clamp(0.0, 1.0);
-                let k = r * cols + c;
-                cover[k] = cover[k].max(a);
-            }
-        }
-    }
-    (cols, rows, cover)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,18 +69,5 @@ mod tests {
         assert!(h.top < x.top);
         assert!(g.bottom > x.bottom);
         assert!(glyph(' ', 0.0, 10.0, 50.0, 20.0).is_none());
-    }
-
-    #[test]
-    fn cover_fills_inside_and_smooths_the_edge() {
-        let m = Mark { left: 10.0, top: 10.0, right: 30.0, bottom: 20.0, round: 0.0 };
-        let (cols, rows, c) = cover(&[m], (40.0, 30.0), 1.0);
-        assert_eq!((cols, rows), (40, 30));
-        assert_eq!(c[15 * cols + 20], 1.0);
-        assert_eq!(c[2 * cols + 2], 0.0);
-        // On the edge, half.
-        let m2 = Mark { left: 10.5, ..m };
-        let (_, _, c2) = cover(&[m2], (40.0, 30.0), 1.0);
-        assert!((c2[15 * cols + 10] - 0.5).abs() < 1e-4);
     }
 }

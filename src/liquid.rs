@@ -5,7 +5,8 @@
 //! engine's maps into the [`Field`] the frame draws. One radius of swipely's dot is Ripple size.
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
-use engine::fluid::{Domain, Floor, FluidCore, FluidInput, FluidOutput};
+use engine::blocks::shape::Shape;
+use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput, Marks, Placed};
 use engine::material::LiquidPhysics;
 use engine::slosh::{Grid, Slosh};
 use std::sync::Arc;
@@ -41,9 +42,6 @@ const MOST_STEPS: usize = 4;
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
 
-/// How finely what lies on the liquid is drawn for Shallows, DIPs a spot: finer than any grid.
-const FLOOR_STEP: f32 = 1.0;
-
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
     core: FluidCore,
@@ -61,9 +59,9 @@ pub struct EngineGoo {
     at: Option<(f32, f32)>,
     half: f32,
     domain: Option<Arc<Domain>>,
-    /// What lies on the liquid (DIPs in the box), and it drawn as the engine's floor.
+    /// What lies on the liquid (DIPs in the box), and it as the engine's shapes (radii).
     marks: Vec<crate::shallows::Mark>,
-    floor: Option<Arc<Floor>>,
+    floor: Option<Arc<Marks>>,
     /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
     /// velocity (DIPs a second).
     moved: (f32, f32),
@@ -136,7 +134,8 @@ impl EngineGoo {
             // the liquid sloshes), the rest is a resize (the walls that moved push the liquid or
             // draw it after them, and it stays where it is on screen). A box that moves while its
             // size wobbles by a pixel is still a box moving.
-            let way = |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
+            let way =
+                |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
             let (l, t) = (at.0 - was.0, at.1 - was.1);
             let (rr, bb) = (l + size.0 - self.size.0, t + size.1 - self.size.1);
             let d = if resized { (way(l, rr), way(t, bb)) } else { (l, t) };
@@ -188,15 +187,23 @@ impl EngineGoo {
             return;
         }
         let r = self.radius();
-        let (cols, rows, cover) = crate::shallows::cover(&self.marks, self.size, FLOOR_STEP);
-        self.floor = Some(Arc::new(Floor {
-            x0: -self.size.0 / 2.0 / r,
-            y0: -self.size.1 / 2.0 / r,
-            step: FLOOR_STEP / r,
-            cols,
-            rows,
-            cover,
-        }));
+        let (mx, my) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let shapes = self
+            .marks
+            .iter()
+            .filter(|m| m.right > m.left && m.bottom > m.top)
+            .map(|m| Placed {
+                x: ((m.left + m.right) / 2.0 - mx) / r,
+                y: ((m.top + m.bottom) / 2.0 - my) / r,
+                shape: Shape::Box {
+                    hx: (m.right - m.left) / 2.0 / r,
+                    hy: (m.bottom - m.top) / 2.0 / r,
+                    round: m.round / r,
+                },
+            })
+            .collect();
+        let blend = self.physics.shallow_blend.max(0.0) / r;
+        self.floor = Some(Arc::new(Marks { shapes, blend }));
     }
 
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
@@ -243,9 +250,12 @@ impl EngineGoo {
 
     pub fn set_physics(&mut self, physics: Physics) {
         let regrid = physics.ripple != self.physics.ripple;
+        let reblend = physics.shallow_blend != self.physics.shallow_blend;
         self.physics = physics;
         if regrid {
             self.remake_domain();
+        } else if reblend {
+            self.remake_floor();
         }
     }
 
@@ -425,7 +435,7 @@ impl EngineGoo {
         i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
         i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // Shallows: the water under the letters and the tab's icon and label held thin.
-        i.floor = self.floor.clone();
+        i.marks = self.floor.clone();
         i.shallow = p.shallow.clamp(0.0, 1.0);
         i.shallow_drag = p.shallow_drag.clamp(0.0, 1.0);
         i.shallow_soft = p.shallow_soft.clamp(0.0, 1.0);
