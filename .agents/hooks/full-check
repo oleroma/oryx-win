@@ -10,3 +10,6 @@ export CARGO_TARGET_DIR=build/target
 # In the dev profile they'd be compiled again, optimised (Cargo.toml optimises all dependencies
 # in dev builds), which took over 11 minutes on a fresh GitHub runner.
 cargo clippy --release --locked --all-targets -- -D warnings
+
+# The Windows part's own tests (src/win), which the quick tests skip so each build compiles the app once.
+cargo test --release --locked --bins
