@@ -747,7 +747,9 @@ pub struct SurfaceState {
     pub waves: [f32; 4],
 }
 
-/// One liquid step as [`EngineGoo::trace_ink`] keeps it.
+/// One liquid step as [`EngineGoo::trace_ink`] keeps it. Its fields are only read by printing it
+/// (Debug) into the log.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 struct InkTrace {
     step: u64,
