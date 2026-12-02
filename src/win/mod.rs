@@ -8,6 +8,7 @@ mod audio;
 mod autostart;
 mod catalog;
 mod command;
+mod engine_file;
 mod file_icon;
 mod gpu_goo;
 mod gpu_load;
@@ -94,6 +95,8 @@ pub fn run() {
     autostart::sync(config.autostart());
     // Live tuning: the engine looks at tune.json about twice a second, so a change shows with no build.
     engine::tune::watch(&paths::tune_file());
+    // The engine as a file of its own (engine.dll next to Oryx), swapped in while Oryx runs.
+    engine_file::start();
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
     if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {

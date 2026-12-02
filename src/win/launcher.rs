@@ -1785,6 +1785,8 @@ impl Launcher {
         if !tune.is_empty() && !tune.contains("no file") {
             text = format!("{text}   {tune}");
         }
+        // Which engine runs: the built-in one, or engine.dll (engine::link).
+        text = format!("{text}   {}", engine::link::status());
         Some(
             div()
                 .absolute()

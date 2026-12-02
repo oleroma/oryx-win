@@ -28,9 +28,22 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, PCSTR, s};
 
 /// The goo's shader: the frame's part (goo.hlsl) with the look, shared with swipely, put in at its
-/// "// @look" line.
-static SHADER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| engine::look::splice(include_str!("goo.hlsl"), engine::look::HLSL));
+/// "// @look" line. The look is the running engine's (an engine.dll brings its own), with the
+/// engine's generation it was made for.
+fn shader_source() -> (u32, std::sync::Arc<String>) {
+    use std::sync::{Arc, Mutex};
+    static MADE: Mutex<Option<(u32, Arc<String>)>> = Mutex::new(None);
+    let (generation, _) = engine::link::current();
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, s)) = made.as_ref()
+        && *g == generation
+    {
+        return (*g, s.clone());
+    }
+    let source = Arc::new(engine::look::splice(include_str!("goo.hlsl"), &engine::link::look_hlsl()));
+    *made = Some((generation, source.clone()));
+    (generation, source)
+}
 
 /// A buffer the processor writes each picture, and the shader's view of it.
 struct Input {
@@ -67,6 +80,8 @@ struct Gpu {
     maps: [Option<Map>; 4],
     target: Option<Target>,
     name: String,
+    /// The engine generation its shader's look came from (`engine::link`).
+    look: u32,
 }
 
 thread_local! {
@@ -90,6 +105,23 @@ pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Fiel
             );
             if let Some(Ok(made)) = gpu.as_ref() {
                 log::info!("goo: drawn on {}", made.name);
+            }
+        }
+        // A swapped engine brings its own look: the shader is made again. A look that doesn't
+        // compile against this Oryx's shader keeps the one it has.
+        let now = engine::link::current().0;
+        if matches!(gpu.as_ref(), Some(Ok(made)) if made.look != now) {
+            match Gpu::new() {
+                Ok(fresh) => {
+                    log::info!("goo: the look made again for {}", engine::link::status());
+                    *gpu = Some(Ok(fresh));
+                }
+                Err(err) => {
+                    log::warn!("goo: the new engine's look doesn't fit this Oryx, kept the old one: {err}");
+                    if let Some(Ok(made)) = gpu.as_mut() {
+                        made.look = now;
+                    }
+                }
             }
         }
         let Some(Ok(made)) = gpu.as_mut() else { return None };
@@ -140,7 +172,8 @@ impl Gpu {
             )?;
             let (device, context): (ID3D11Device, ID3D11DeviceContext) =
                 (device.ok_or_else(windows::core::Error::empty)?, context.ok_or_else(windows::core::Error::empty)?);
-            let main = shader(&device, s!("main"))?;
+            let (look, source) = shader_source();
+            let main = shader(&device, &source, s!("main"))?;
             let uniforms = {
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: std::mem::size_of::<Uniforms>() as u32,
@@ -178,6 +211,7 @@ impl Gpu {
                 maps: Default::default(),
                 target: None,
                 name,
+                look,
             })
         }
     }
@@ -321,15 +355,15 @@ unsafe fn upload(
 ///
 /// # Safety
 /// `device` is a working Direct3D device.
-unsafe fn shader(device: &ID3D11Device, entry: PCSTR) -> windows::core::Result<ID3D11ComputeShader> {
+unsafe fn shader(device: &ID3D11Device, source: &str, entry: PCSTR) -> windows::core::Result<ID3D11ComputeShader> {
     // SAFETY: the source and the names live through the call; the blobs are read within
     // their sizes.
     unsafe {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         let made = D3DCompile(
-            SHADER.as_ptr().cast(),
-            SHADER.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("goo.hlsl"),
             None,
             None,
@@ -461,9 +495,10 @@ mod tests {
         unsafe {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
+            let (_, source) = shader_source();
             let made = D3DCompile(
-                SHADER.as_ptr().cast(),
-                SHADER.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 s!("goo.hlsl"),
                 None,
                 None,
