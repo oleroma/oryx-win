@@ -324,7 +324,7 @@ impl Slosh {
         let vl = jm::hypot(kvx, kvy);
         let phi = jm::atan2(kvy, kvx);
         let amp = 0.35 * tb * (1.0 + 1.5 * m.squash) * vl / (vl + 2.0);
-        let rim_k = Self::RIM_STRAIN * flat * jm::min(tb, 1.0);
+        let rim_k = crate::tune::get(crate::tune::K::SLOSH_RIM_STRAIN) * flat * jm::min(tb, 1.0);
         let t1 = -amp * jm::cos(2.0 * phi) - rim_k * jm::cos(2.0 * angle);
         let t2 = -amp * jm::sin(2.0 * phi) - rim_k * jm::sin(2.0 * angle);
         self.s1 = lp(self.s1, t1, 0.04, dt);

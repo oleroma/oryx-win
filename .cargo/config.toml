@@ -1,0 +1,4 @@
+# Link the Windows exe with Rust's own lld (shipped with the toolchain) instead of Microsoft's
+# link.exe: linking the big GPUI exe is a large part of every incremental build, and lld does it faster.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

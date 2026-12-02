@@ -17,3 +17,4 @@ pub mod slosh;
 pub mod sound;
 pub mod taps;
 pub mod trail;
+pub mod tune;
