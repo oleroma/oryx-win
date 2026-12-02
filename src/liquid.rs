@@ -462,7 +462,9 @@ impl EngineGoo {
         i.cy = self.size.1 / 2.0;
         i.dt = dt;
         i.cells = p.detail.round() as i32;
-        i.most_cells = p.most_cells.round() as i32;
+        // Full detail up to an area in DIPs: as many of the engine's cells as fit in it.
+        let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
+        i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
         i.body_vx = vel.0;
         i.body_vy = vel.1;
         i.want_push = true;
@@ -550,7 +552,8 @@ impl EngineGoo {
         if lost && self.ink_lost_logged < 3 {
             self.ink_lost_logged += 1;
             let steps: Vec<String> = self.ink_trace.iter().map(|t| format!("{t:?}")).collect();
-            let text = format!("goo: the dye went from coloured to empty in one step; last steps:\n  {}", steps.join("\n  "));
+            let text =
+                format!("goo: the dye went from coloured to empty in one step; last steps:\n  {}", steps.join("\n  "));
             #[cfg(windows)]
             log::warn!("{text}");
             #[cfg(not(windows))]
