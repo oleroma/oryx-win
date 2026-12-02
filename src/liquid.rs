@@ -130,19 +130,25 @@ impl EngineGoo {
         // A resize that moves the box's corner moves the liquid with it, so it isn't felt; nor
         // is a jump to another screen.
         let resized = shape != self.shape || half != self.half;
-        if let (Some(was), true) = (self.at, resized && self.domain.is_some()) {
-            // Where the new box's middle is in the old one's, in radii: the liquid stays where it
-            // is on screen, and the walls that moved push it or draw it after them (the engine).
-            let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-            let r = self.radius();
-            self.input.shift_x += (at.0 + size.0 / 2.0 - was.0 - self.size.0 / 2.0) / r;
-            self.input.shift_y += (at.1 + size.1 / 2.0 - was.1 - self.size.1 / 2.0) / r;
-        }
         if let Some(was) = self.at {
-            let d = (at.0 - was.0, at.1 - was.1);
-            if !resized && d.0.hypot(d.1) < JUMP {
+            let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+            // Each way, how far its two sides moved; what both moved alike is the box moving (felt:
+            // the liquid sloshes), the rest is a resize (the walls that moved push the liquid or
+            // draw it after them, and it stays where it is on screen). A box that moves while its
+            // size wobbles by a pixel is still a box moving.
+            let way = |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
+            let (l, t) = (at.0 - was.0, at.1 - was.1);
+            let (rr, bb) = (l + size.0 - self.size.0, t + size.1 - self.size.1);
+            let d = if resized { (way(l, rr), way(t, bb)) } else { (l, t) };
+            if d.0.hypot(d.1) < JUMP {
                 self.moved.0 += d.0;
                 self.moved.1 += d.1;
+            }
+            if resized && self.domain.is_some() {
+                // Where the new box's middle is in the old one's, in radii, past what it moved.
+                let r = self.radius();
+                self.input.shift_x += ((l + rr) / 2.0 - d.0) / r;
+                self.input.shift_y += ((t + bb) / 2.0 - d.1) / r;
             }
         }
         self.at = Some(at);
@@ -784,6 +790,35 @@ mod tests {
             }
         }
         p
+    }
+
+    /// A window shaken hard while its size wobbles by a pixel (rounding) is moved, not resized: its
+    /// sparkles stay spread all through it instead of being swept into one corner.
+    #[test]
+    fn a_shake_with_a_wobbling_size_keeps_the_sparkles_spread() {
+        let spread = |g: &EngineGoo| {
+            let f = g.field();
+            let mut cells = std::collections::HashSet::new();
+            for &(x, y, _) in f.flakes.iter() {
+                cells.insert(((x / f.width.max(1) as f32 * 20.0) as i32, (y / f.height.max(1) as f32 * 4.0) as i32));
+            }
+            cells.len()
+        };
+        let mut g = EngineGoo::default();
+        let pts = frame(492.0, 60.0);
+        g.fit(&pts, (500.0, 300.0), 25.0);
+        for _ in 0..60 {
+            g.advance(1.0 / 60.0);
+        }
+        assert!(spread(&g) >= 76, "spread before: {}", spread(&g));
+        let mut t = 0.0f32;
+        for k in 0..120 {
+            t += 1.0 / 60.0;
+            let at = (500.0 + 400.0 * (t * 25.0).sin(), 300.0 + 200.0 * (t * 16.0).cos());
+            g.fit(&frame(492.0 + (k % 2) as f32, 60.0 + ((k / 2) % 2) as f32), at, 25.0);
+            g.advance(1.0 / 60.0);
+        }
+        assert!(spread(&g) >= 70, "spread after the shake: {}", spread(&g));
     }
 
     fn goo() -> EngineGoo {
