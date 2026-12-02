@@ -6,9 +6,10 @@
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::blocks::shape::Shape;
-use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput, Marks, Placed};
+use engine::fluid::{Domain, FluidInput, FluidOutput, Marks, Placed};
+use engine::link::{Fluid, LinkedSlosh};
 use engine::material::LiquidPhysics;
-use engine::slosh::{Grid, Slosh};
+use engine::slosh::Grid;
 use std::sync::Arc;
 
 /// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`).
@@ -44,13 +45,15 @@ const SHEAR: f32 = 20.0;
 
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
-    core: FluidCore,
+    /// The liquid and its surface: the built-in engine's, or an engine file's once one is loaded
+    /// (`engine::link`; a swap starts them again from calm).
+    core: Fluid,
     /// The last few steps, for a log when the dye goes empty (see `trace_ink`).
     ink_trace: std::collections::VecDeque<InkTrace>,
     ink_lost_logged: u32,
     input: FluidInput,
     out: FluidOutput,
-    slosh: Slosh,
+    slosh: LinkedSlosh,
     grid: Grid,
     pub physics: Physics,
     /// How it's lit and what its skin and water do to the light.
@@ -87,12 +90,12 @@ pub struct EngineGoo {
 impl Default for EngineGoo {
     fn default() -> Self {
         EngineGoo {
-            core: FluidCore::new(),
+            core: Fluid::new(),
             ink_trace: std::collections::VecDeque::new(),
             ink_lost_logged: 0,
             input: FluidInput { fresh: true, ..FluidInput::default() },
             out: FluidOutput::default(),
-            slosh: Slosh::new(11),
+            slosh: LinkedSlosh::new(11),
             grid: Grid::default(),
             physics: Physics::default(),
             gel: Gel::default(),
@@ -397,7 +400,7 @@ impl EngineGoo {
         let p = self.physics;
         let r = self.radius();
         let lp = self.liquid();
-        let mut motion = lp.motion(0.4, p.body.squash);
+        let mut motion = self.core.motion(&lp, 0.4, p.body.squash);
         motion.drift += STIR_DRIFT * self.stirred;
         self.stirred = 0.0;
         // The box's own motion as felt: its felt place follows where it's shown, critically

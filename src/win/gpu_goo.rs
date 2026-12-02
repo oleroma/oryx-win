@@ -8,6 +8,7 @@ use oryx_win::gel_shader::{Place, STILL, Uniforms, uniforms};
 use oryx_win::liquid::Maps;
 use oryx_win::raster::Picture;
 use std::cell::RefCell;
+use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::{
@@ -28,9 +29,22 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{Interface, PCSTR, s};
 
 /// The goo's shader: the frame's part (goo.hlsl) with the look, shared with swipely, put in at its
-/// "// @look" line.
-static SHADER: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| engine::look::splice(include_str!("goo.hlsl"), engine::look::HLSL));
+/// "// @look" line. The look is the running engine's (an engine.dll brings its own), with the
+/// engine's generation it was made for.
+fn shader_source() -> (u32, std::sync::Arc<String>) {
+    use std::sync::{Arc, Mutex};
+    static MADE: Mutex<Option<(u32, Arc<String>)>> = Mutex::new(None);
+    let (generation, _) = engine::link::current();
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, s)) = made.as_ref()
+        && *g == generation
+    {
+        return (*g, s.clone());
+    }
+    let source = Arc::new(engine::look::splice(include_str!("goo.hlsl"), &engine::link::look_hlsl()));
+    *made = Some((generation, source.clone()));
+    (generation, source)
+}
 
 /// A buffer the processor writes each picture, and the shader's view of it.
 struct Input {
@@ -63,10 +77,16 @@ struct Gpu {
     sampler: ID3D11SamplerState,
     /// The distance field (two floats a pixel).
     field: Option<Input>,
+    /// What's in `field`: the shape's field and Shallows' cover it was made from, at that size.
+    /// Held, so the same ones are known again by their address: the field changes only with the
+    /// frame's shape and the cover with the text, not with every frame of the liquid.
+    field_from: Option<FieldFrom>,
     /// The glints, the flow, the dye and the surface.
     maps: [Option<Map>; 4],
     target: Option<Target>,
     name: String,
+    /// The engine generation its shader's look came from (`engine::link`).
+    look: u32,
 }
 
 thread_local! {
@@ -76,7 +96,14 @@ thread_local! {
 
 /// The goo, as swipely's shader draws it, drawn on the graphics card; None where no card can, or
 /// the liquid has no engine maps, and the processor draws it instead.
-pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Field, place: Place) -> Option<Picture> {
+/// A shape's distance field and its smoothed depths (see `shape::fields`).
+pub type Shape = Arc<(Vec<f32>, Vec<f32>)>;
+
+/// What a field sent to the card was made from: the shape's field, Shallows' cover, the size.
+type FieldFrom = (Shape, Option<Arc<Vec<f32>>>, (u32, u32));
+
+pub fn draw(shape: &Shape, width: u32, height: u32, liquid: &oryx_win::goo::Field, place: Place) -> Option<Picture> {
+    let field = &shape.0;
     let maps = liquid.maps.as_ref()?;
     let (w, h) = (width as usize, height as usize);
     if w * h == 0 || field.len() < w * h || maps.cols * maps.rows == 0 {
@@ -92,8 +119,25 @@ pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Fiel
                 log::info!("goo: drawn on {}", made.name);
             }
         }
+        // A swapped engine brings its own look: the shader is made again. A look that doesn't
+        // compile against this Oryx's shader keeps the one it has.
+        let now = engine::link::current().0;
+        if matches!(gpu.as_ref(), Some(Ok(made)) if made.look != now) {
+            match Gpu::new() {
+                Ok(fresh) => {
+                    log::info!("goo: the look made again for {}", engine::link::status());
+                    *gpu = Some(Ok(fresh));
+                }
+                Err(err) => {
+                    log::warn!("goo: the new engine's look doesn't fit this Oryx, kept the old one: {err}");
+                    if let Some(Ok(made)) = gpu.as_mut() {
+                        made.look = now;
+                    }
+                }
+            }
+        }
         let Some(Ok(made)) = gpu.as_mut() else { return None };
-        match made.draw(field, width, height, maps, place) {
+        match made.draw(shape, width, height, maps, place) {
             Ok(picture) => Some(picture),
             Err(err) => {
                 // A lost device (a driver update, the card switched off): made again next time.
@@ -131,7 +175,8 @@ impl Gpu {
             )?;
             let (device, context): (ID3D11Device, ID3D11DeviceContext) =
                 (device.ok_or_else(windows::core::Error::empty)?, context.ok_or_else(windows::core::Error::empty)?);
-            let main = shader(&device, s!("main"))?;
+            let (look, source) = shader_source();
+            let main = shader(&device, &source, s!("main"))?;
             let uniforms = {
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: std::mem::size_of::<Uniforms>() as u32,
@@ -166,16 +211,18 @@ impl Gpu {
                 uniforms,
                 sampler,
                 field: None,
+                field_from: None,
                 maps: Default::default(),
                 target: None,
                 name,
+                look,
             })
         }
     }
 
     fn draw(
         &mut self,
-        field: &[f32],
+        shape: &Shape,
         width: u32,
         height: u32,
         maps: &Maps,
@@ -194,16 +241,30 @@ impl Gpu {
             .shoal
             .as_ref()
             .map(|s| oryx_win::shallows::pixels(s, width, height, (place.bounds.0, place.bounds.1), place.scale));
-        self.draw_with(&numbers, field, shoal.as_deref().map(|v| v.as_slice()), width, height, sources)
+        let same = self.field_from.as_ref().is_some_and(|(was, cover, size)| {
+            Arc::ptr_eq(was, shape)
+                && *size == (width, height)
+                && match (cover, &shoal) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        });
+        let field = (!same).then(|| (shape.0.as_slice(), shoal.as_deref().map(|v| v.as_slice())));
+        // Forgotten while it's being sent, so a failed send is sent again next time.
+        self.field_from = None;
+        let picture = self.draw_with(&numbers, field, width, height, sources)?;
+        self.field_from = Some((shape.clone(), shoal, (width, height)));
+        Ok(picture)
     }
 
     /// Draws with these constants, field and maps (the glints, the flow, the dye and the
-    /// surface: argb words, their size, and what an empty one holds).
+    /// surface: argb words, their size, and what an empty one holds). `field` None draws with
+    /// the field sent before.
     fn draw_with(
         &mut self,
         numbers: &Uniforms,
-        field: &[f32],
-        shoal: Option<&[f32]>,
+        field: Option<(&[f32], Option<&[f32]>)>,
         width: u32,
         height: u32,
         sources: [(&[u32], (u32, u32), u32); 4],
@@ -213,10 +274,16 @@ impl Gpu {
         // within its size and unmapped before it's used.
         unsafe {
             write(&self.context, &self.uniforms, std::slice::from_ref(numbers))?;
-            // y: Shallows' cover at the pixel (shoalAt), 0 where there's none.
-            let shoal = shoal.filter(|c| c.len() >= w * h);
-            let field_data: Vec<[f32; 2]> = (0..w * h).map(|i| [field[i], shoal.map_or(0.0, |c| c[i])]).collect();
-            let field_view = fill(&self.device, &self.context, &mut self.field, &field_data)?;
+            let field_view = match field {
+                Some((field, shoal)) => {
+                    // y: Shallows' cover at the pixel (shoalAt), 0 where there's none.
+                    let shoal = shoal.filter(|c| c.len() >= w * h);
+                    let field_data: Vec<[f32; 2]> =
+                        (0..w * h).map(|i| [field[i], shoal.map_or(0.0, |c| c[i])]).collect();
+                    fill(&self.device, &self.context, &mut self.field, &field_data)?
+                }
+                None => self.field.as_ref().map(|f| f.view.clone()).ok_or_else(windows::core::Error::empty)?,
+            };
             let mut views: Vec<Option<ID3D11ShaderResourceView>> = vec![Some(field_view)];
             for (slot, (data, size, none)) in self.maps.iter_mut().zip(sources) {
                 views.push(Some(upload(&self.device, &self.context, slot, data, size, none)?));
@@ -312,15 +379,15 @@ unsafe fn upload(
 ///
 /// # Safety
 /// `device` is a working Direct3D device.
-unsafe fn shader(device: &ID3D11Device, entry: PCSTR) -> windows::core::Result<ID3D11ComputeShader> {
+unsafe fn shader(device: &ID3D11Device, source: &str, entry: PCSTR) -> windows::core::Result<ID3D11ComputeShader> {
     // SAFETY: the source and the names live through the call; the blobs are read within
     // their sizes.
     unsafe {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         let made = D3DCompile(
-            SHADER.as_ptr().cast(),
-            SHADER.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("goo.hlsl"),
             None,
             None,
@@ -452,9 +519,10 @@ mod tests {
         unsafe {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
+            let (_, source) = shader_source();
             let made = D3DCompile(
-                SHADER.as_ptr().cast(),
-                SHADER.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 s!("goo.hlsl"),
                 None,
                 None,
@@ -545,7 +613,7 @@ mod tests {
                 (&argb[1], size(&maps[1]), 0),
                 (&argb[2], size(&maps[2]), STILL),
             ];
-            let pic = gpu.draw_with(&numbers, &field, None, n, n, sources).expect("drawn");
+            let pic = gpu.draw_with(&numbers, Some((&field, None)), n, n, sources).expect("drawn");
             let rgba: Vec<u8> = pic.bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             std::fs::write(out.join(format!("{}.png", scene.name)), png::encode(SIZE, SIZE, &rgba)).unwrap();
         }
