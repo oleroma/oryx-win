@@ -126,8 +126,7 @@ impl<'a> Val<'a> {
             Val::Is(b) => (b, true),
             _ => (&[][..], false),
         };
-        bytes.chunks_exact(4).map(move |c| {
-            let b = [c[0], c[1], c[2], c[3]];
+        bytes.as_chunks::<4>().0.iter().map(move |&b| {
             if int {
                 i32::from_le_bytes(b) as f32
             } else {
@@ -142,8 +141,7 @@ impl<'a> Val<'a> {
             Val::Fs(b) => (b, true),
             _ => (&[][..], false),
         };
-        bytes.chunks_exact(4).map(move |c| {
-            let b = [c[0], c[1], c[2], c[3]];
+        bytes.as_chunks::<4>().0.iter().map(move |&b| {
             if float {
                 f32::from_le_bytes(b) as i32
             } else {
