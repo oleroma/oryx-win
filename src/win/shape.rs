@@ -6,7 +6,9 @@
 //! as GPU paths: GPUI smooths a path's edge with four samples a pixel, which leaves a curved
 //! border stepped, more so on some GPUs. A picture's edge is smooth with every shade, the same
 //! on every GPU, and its straight sides fall on whole pixels. Pictures are kept while their
-//! shape stays the same, so an unchanged frame draws nothing new.
+//! shape stays the same, so an unchanged frame draws nothing new. A big one is cut into tiles
+//! (see `oryx_win::tiles`), so a shape that changes in one place (the frame as its tab sways)
+//! draws only the tiles round that place again.
 
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
@@ -20,6 +22,7 @@ use gpui::{
 };
 use oryx_win::raster::{self, Picture, Rgba};
 use oryx_win::shape::{Point, outline_corners, points};
+use oryx_win::tiles;
 
 /// How many points each curve of a shape is drawn with: on the largest corners, under a
 /// hundredth of a pixel off the true curve.
@@ -129,8 +132,14 @@ const KEEP_BYTES: usize = 48 << 20;
 const IN_USE: Duration = Duration::from_millis(250);
 
 /// The picture for `key` in this window, drawn by `draw` unless it's kept from before.
-fn picture(window: &mut Window, cx: &App, key: u64, draw: impl FnOnce() -> Picture) -> Option<Arc<RenderImage>> {
-    picture_in(window, cx, None, key, draw)
+fn picture(
+    window: &mut Window,
+    cx: &App,
+    kind: &str,
+    key: u64,
+    draw: impl FnOnce() -> Picture,
+) -> Option<Arc<RenderImage>> {
+    picture_in(window, cx, kind, None, key, draw)
 }
 
 /// As `picture`, for one that's drawn anew as it moves (a glow): `slot` names what it shows,
@@ -142,6 +151,7 @@ const SLOW_PICTURE: Duration = Duration::from_millis(4);
 fn picture_in(
     window: &mut Window,
     cx: &App,
+    kind: &str,
     slot: Option<u64>,
     key: u64,
     draw: impl FnOnce() -> Picture,
@@ -162,7 +172,7 @@ fn picture_in(
     if took > SLOW_PICTURE {
         log::info!(
             target: "oryx::frame",
-            "picture {}x{} took {:.1} ms",
+            "picture {kind} {}x{} took {:.1} ms",
             picture.width,
             picture.height,
             took.as_secs_f32() * 1000.0
@@ -248,11 +258,17 @@ fn paint_panel(
     let (fill, border) = (rgba(fill), border.map_or(Rgba::default(), rgba));
     let numbers: Vec<f32> =
         colour_numbers(fill).into_iter().chain(colour_numbers(border)).chain([snapped.hairline]).collect();
-    let key = key("panel", &snapped, &polygon, &numbers);
-    let image = picture(window, cx, key, || {
-        raster::panel(&polygon, snapped.width, snapped.height, snapped.hairline, fill, border)
-    });
-    paint_image(window, snapped.bounds, image);
+    // It reads the edge as far in as its border and the edge's smoothing (see `raster::panel`).
+    let margin = snapped.hairline + 3.0;
+    paint_tiled(
+        window,
+        cx,
+        ("panel", base_key("panel", &numbers)),
+        &snapped,
+        &polygon,
+        ((tiles::TILE, tiles::TILE), margin),
+        |polygon, w, h| raster::panel(polygon, w, h, snapped.hairline, fill, border),
+    );
 }
 
 fn paint_image(window: &mut Window, bounds: Bounds<Pixels>, image: Option<Arc<RenderImage>>) {
@@ -261,6 +277,48 @@ fn paint_image(window: &mut Window, bounds: Bounds<Pixels>, image: Option<Arc<Re
     {
         log::warn!("shape: couldn't draw: {err}");
     }
+}
+
+/// A picture of `polygon` (in the `snapped` box's pixels) drawn in tiles `tile` pixels big, each
+/// by `draw` (the polygon from the tile's top left, the tile's width and height) and kept by its
+/// own key: `base` (all the picture is drawn from but its shape) and the shape near the tile,
+/// within `margin` pixels, as far as `draw` reads it. A change to the shape redraws only the
+/// tiles it reaches.
+fn paint_tiled(
+    window: &mut Window,
+    cx: &App,
+    (kind, base): (&str, u64),
+    snapped: &Snapped,
+    polygon: &[Point],
+    (tile, margin): ((u32, u32), f32),
+    draw: impl Fn(&[Point], u32, u32) -> Picture,
+) {
+    let scale = window.scale_factor();
+    let origin = snapped.bounds.origin;
+    for part in tiles::grid(snapped.width, snapped.height, tile) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (base, part.w, part.h).hash(&mut hasher);
+        tiles::hash_shape(&mut hasher, polygon, part, margin);
+        let image = picture(window, cx, kind, hasher.finish(), || {
+            draw(&tiles::local(polygon, (part.x as f32, part.y as f32)), part.w, part.h)
+        });
+        // On the box's own pixels: it starts on a whole pixel.
+        let bounds = Bounds::new(
+            point(origin.x + px(part.x as f32 / scale), origin.y + px(part.y as f32 / scale)),
+            gpui::size(px(part.w as f32 / scale), px(part.h as f32 / scale)),
+        );
+        paint_image(window, bounds, image);
+    }
+}
+
+/// A key for what a tiled picture is drawn from beside its shape.
+fn base_key(kind: &str, numbers: &[f32]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut hasher);
+    for n in numbers {
+        n.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The polygon of a rounded rectangle over `bounds`, with corners of `radii` (top left, top
@@ -451,11 +509,17 @@ pub fn shade(radii: [f32; 4], smoothing: f32, cut: Cut, strength: f32, depth: f3
         let polygon = snapped.place(&shape);
         let (color, depth) = (rgba(color), depth * snapped.x_scale);
         let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([strength, depth, snapped.hairline]).collect();
-        let key = key("shade", &snapped, &polygon, &numbers);
-        let image = picture(window, cx, key, || {
-            raster::shade(&polygon, snapped.width, snapped.height, snapped.hairline, depth, strength, color)
-        });
-        paint_image(window, snapped.bounds, image);
+        // It reads the edge as far in as it shades (see `raster::shade`).
+        let margin = snapped.hairline + depth + 3.0;
+        paint_tiled(
+            window,
+            cx,
+            ("shade", base_key("shade", &numbers)),
+            &snapped,
+            &polygon,
+            ((tiles::TILE, tiles::TILE), margin),
+            |polygon, w, h| raster::shade(polygon, w, h, snapped.hairline, depth, strength, color),
+        );
     })
 }
 
@@ -473,11 +537,17 @@ pub fn polygon_well(polygon: Vec<Point>, fill: Hsla, shadow: Option<(f32, f32, f
         let depth = depth * snapped.x_scale;
         let from = snapped.place(&[(0.0, from)])[0].1;
         let color = rgba(gpui::black());
-        let key = key("top-shade", &snapped, &placed, &[strength, depth, from]);
-        let image = picture(window, cx, key, || {
-            raster::top_shade(&placed, snapped.width, snapped.height, (depth, Some(from)), strength, color)
-        });
-        paint_image(window, snapped.bounds, image);
+        // Each column is shaded from where the shape starts down it, so it's drawn in strips the
+        // picture's height: a change at the tab redraws only the strip under it.
+        paint_tiled(
+            window,
+            cx,
+            ("top shade", base_key("top shade", &[strength, depth, from])),
+            &snapped,
+            &placed,
+            ((tiles::TILE, snapped.height), 3.0),
+            |polygon, w, h| raster::top_shade(polygon, w, h, (depth, Some(from)), strength, color),
+        );
     })
 }
 
@@ -547,8 +617,9 @@ pub fn lines(lines: Vec<(Vec<Point>, Hsla)>, width: f32) -> gpui::AnyElement {
             let (color, line_width) = (rgba(*color), width * snapped.x_scale);
             let numbers: Vec<f32> = colour_numbers(color).into_iter().chain([line_width]).collect();
             let key = key("line", &snapped, &placed, &numbers);
-            let image =
-                picture(window, cx, key, || raster::line(&placed, snapped.width, snapped.height, line_width, color));
+            let image = picture(window, cx, "line", key, || {
+                raster::line(&placed, snapped.width, snapped.height, line_width, color)
+            });
             paint_image(window, snapped.bounds, image);
         }
     })
@@ -580,28 +651,115 @@ thread_local! {
     /// The distance fields made lately, so a glow that changes every frame (it shimmers and
     /// eases) only works out its shape's again when the shape changes.
     static FIELDS: RefCell<Vec<(u64, Fields)>> = const { RefCell::new(Vec::new()) };
+    /// Their tiles (see `oryx_win::tiles`), so a shape that changes in one place (the frame as
+    /// its tab sways) works out only the tiles round that place again. Each with when it was
+    /// last used.
+    static FIELD_TILES: RefCell<std::collections::HashMap<u64, (Arc<tiles::Fields>, u64)>> =
+        RefCell::new(std::collections::HashMap::new());
+    static FIELD_USES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// How many bytes of field tiles are kept at most: a maximized frame's whole field twice over.
+const FIELD_TILE_BYTES: usize = 64 << 20;
+
 /// The signed distance field of `polygon` in a `snapped` picture and its smoothed depths, made
-/// once per shape.
+/// tile by tile, each tile once per shape near it.
 fn fields(snapped: &Snapped, polygon: &[Point], reach: f32, rounding: u32) -> Fields {
-    let key = key("field", snapped, polygon, &[reach, rounding as f32]);
+    let size = (snapped.width, snapped.height);
+    let parts: Vec<(tiles::Rect, u64)> = tiles::grid(size.0, size.1, (tiles::TILE, tiles::TILE))
+        .into_iter()
+        .map(|tile| (tile, tiles::field_key(polygon, size, tile, reach, rounding)))
+        .collect();
+    let key = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        size.hash(&mut hasher);
+        for (_, k) in &parts {
+            k.hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    if let Some(found) = FIELDS.with(|fields| {
+        let mut fields = fields.borrow_mut();
+        let at = fields.iter().position(|(k, _)| *k == key)?;
+        let found = fields.remove(at);
+        fields.push(found.clone());
+        Some(found.1)
+    }) {
+        return found;
+    }
+    let started = Instant::now();
+    let uses = FIELD_USES.with(|u| {
+        u.set(u.get() + 1);
+        u.get()
+    });
+    // The tiles kept from before, and the rest worked out, all at once.
+    let kept: Vec<Option<Arc<tiles::Fields>>> = FIELD_TILES.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        parts
+            .iter()
+            .map(|(_, k)| {
+                kept.get_mut(k).map(|(made, used)| {
+                    *used = uses;
+                    made.clone()
+                })
+            })
+            .collect()
+    });
+    let missing: Vec<usize> = (0..parts.len()).filter(|&i| kept[i].is_none()).collect();
+    use rayon::prelude::*;
+    let made: Vec<(usize, Arc<tiles::Fields>)> = missing
+        .par_iter()
+        .map(|&i| (i, Arc::new(tiles::field_tile(polygon, size, parts[i].0, reach, rounding))))
+        .collect();
+    let (mut field, mut depths) = (vec![0.0; (size.0 * size.1) as usize], vec![0.0; (size.0 * size.1) as usize]);
+    for (i, (tile, _)) in parts.iter().enumerate() {
+        let part = kept[i].as_ref().or_else(|| made.iter().find(|(m, _)| *m == i).map(|(_, f)| f));
+        if let Some(part) = part {
+            tiles::place(&mut field, size.0, *tile, &part.field);
+            tiles::place(&mut depths, size.0, *tile, &part.depths);
+        }
+    }
+    FIELD_TILES.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        for (i, part) in &made {
+            kept.insert(parts[*i].1, (part.clone(), uses));
+        }
+        // Over the budget, the ones used longest ago go first.
+        let bytes = |f: &tiles::Fields| (f.field.len() + f.depths.len()) * 4;
+        let mut total: usize = kept.values().map(|(f, _)| bytes(f)).sum();
+        if total > FIELD_TILE_BYTES {
+            let mut by_age: Vec<(u64, u64, usize)> = kept.iter().map(|(k, (f, used))| (*used, *k, bytes(f))).collect();
+            by_age.sort_unstable();
+            for (used, k, size) in by_age {
+                if total <= FIELD_TILE_BYTES || used == uses {
+                    break;
+                }
+                kept.remove(&k);
+                total -= size;
+            }
+        }
+    });
+    let took = started.elapsed();
+    if took > SLOW_PICTURE {
+        log::info!(
+            target: "oryx::frame",
+            "picture field {}x{}: {} of {} tiles took {:.1} ms",
+            size.0,
+            size.1,
+            made.len(),
+            parts.len(),
+            took.as_secs_f32() * 1000.0
+        );
+    }
+    let made = Arc::new((field, depths));
     FIELDS.with(|fields| {
         let mut fields = fields.borrow_mut();
-        if let Some(at) = fields.iter().position(|(k, _)| *k == key) {
-            let found = fields.remove(at);
-            fields.push(found.clone());
-            return found.1;
-        }
-        let field = raster::signed_field(polygon, snapped.width, snapped.height, reach);
-        let depths = raster::smooth_depths(&field, snapped.width, snapped.height, rounding);
-        let made = Arc::new((field, depths));
         fields.push((key, made.clone()));
         if fields.len() > 4 {
             fields.remove(0);
         }
-        made
-    })
+    });
+    made
 }
 
 /// Light shining inward from the edge of `polygon` (in the parent's DIPs), over the whole of
@@ -653,7 +811,7 @@ pub fn polygon_glow(
             .collect();
         let slot = key("glow", &snapped, &placed, &[]);
         let key = key("glow", &snapped, &placed, &numbers);
-        let image = picture_in(window, cx, Some(slot), key, || {
+        let image = picture_in(window, cx, "glow", Some(slot), key, || {
             let rounding = (GLOW_ROUNDING * scale).round() as u32;
             // As deep as the flicker stretches the light at most.
             let deepest = if relief.amount > 0.0 { raster::DEEPEST } else { 1.0 };
@@ -692,7 +850,7 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
         let numbers = [liquid.step as f32, liquid.width as f32, liquid.height as f32, scale];
         let slot = key("goo", &snapped, &placed, &[]);
         let key = key("goo", &snapped, &placed, &numbers);
-        let image = picture_in(window, cx, Some(slot), key, || {
+        let image = picture_in(window, cx, "goo", Some(slot), key, || {
             let started = std::time::Instant::now();
             // Its dome's creases rounded, as the glow's light over it is.
             // The same field the frame's light over it reads (`polygon_glow`, reaching as deep
@@ -703,14 +861,18 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             // On the graphics card where there is one, else on the processor: the same picture.
             let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: look.half };
-            let on_card = super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place);
+            let on_card = super::gpu_goo::draw(&made, snapped.width, snapped.height, &liquid, place);
             let picture = match (on_card, &liquid.maps) {
                 (Some(card), Some(maps)) if mean_alpha(&card) < EMPTY_ALPHA || check_due() => {
                     // Diagnostic: now and then, and whenever the card drew the liquid (nearly)
-                    // empty, it is drawn on the processor too and the two are logged (the card's
-                    // is shown either way).
-                    let cpu = oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place);
-                    check_goo(&card, &cpu, &made.0, maps, place, liquid.step);
+                    // empty, the processor works out the same pixels and the two are logged (the
+                    // card's is shown either way). Only a spread of pixels, as many at any size:
+                    // the whole picture on the processor took over a second at a maximized
+                    // window, every two seconds.
+                    let every = check_every(&card);
+                    let cpu =
+                        oryx_win::gel_shader::sampled_means(&made.0, snapped.width, snapped.height, maps, place, every);
+                    check_goo(&card, sampled_means(&card, every), cpu, &made.0, maps, place, liquid.step);
                     card
                 }
                 (Some(card), _) => card,
@@ -758,35 +920,51 @@ fn check_due() -> bool {
     })
 }
 
-fn mean_alpha(p: &Picture) -> f32 {
-    means(p)[3]
+/// How many pixels a goo check looks at, about, whatever the picture's size.
+const CHECK_PIXELS: f32 = 5_000.0;
+
+/// Every how many pixels, across and down, a goo check looks.
+fn check_every(p: &Picture) -> u32 {
+    ((p.width as f32 * p.height as f32 / CHECK_PIXELS).sqrt().floor() as u32).max(1)
 }
 
-/// A picture's mean blue, green, red and alpha, 0 to 255.
-fn means(p: &Picture) -> [f32; 4] {
-    let n = (p.width as usize * p.height as usize).max(1) as f32;
+fn mean_alpha(p: &Picture) -> f32 {
+    sampled_means(p, check_every(p))[3]
+}
+
+/// A picture's mean blue, green, red and alpha, 0 to 255, over every `every`th pixel across and
+/// down from the first.
+fn sampled_means(p: &Picture, every: u32) -> [f32; 4] {
+    let every = every.max(1) as usize;
+    let (w, h) = (p.width as usize, p.height as usize);
     let mut sum = [0.0f32; 4];
-    for px in p.bgra.as_chunks::<4>().0 {
-        for c in 0..4 {
-            sum[c] += px[c] as f32;
+    let mut n = 0usize;
+    for y in (0..h).step_by(every) {
+        for x in (0..w).step_by(every) {
+            let i = (y * w + x) * 4;
+            for (sum, &v) in sum.iter_mut().zip(&p.bgra[i..i + 4]) {
+                *sum += v as f32;
+            }
+            n += 1;
         }
     }
-    sum.map(|v| v / n)
+    sum.map(|v| v / n.max(1) as f32)
 }
 
-/// Checks the card's goo picture against the processor's of the same maps, and logs it: true when
-/// the card's is wrong (empty, or its colour or alpha far from the processor's) and the processor's
-/// isn't empty. The first wrong one in a run also writes the maps
-/// and constants to `logs\goo-empty.txt`.
+/// Checks the card's goo picture against the processor's of the same maps, by their mean blue,
+/// green, red and alpha over the same pixels (`a` the card's, `b` the processor's), and logs it:
+/// true when the card's is wrong (empty, or its colour or alpha far from the processor's) and the
+/// processor's isn't empty. The first wrong one in a run also writes the maps and constants to
+/// `logs\goo-empty.txt`.
 fn check_goo(
     card: &Picture,
-    cpu: &Picture,
+    a: [f32; 4],
+    b: [f32; 4],
     field: &[f32],
     maps: &oryx_win::liquid::Maps,
     place: oryx_win::gel_shader::Place,
     step: u64,
 ) -> bool {
-    let (a, b) = (means(card), means(cpu));
     let apart = (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0f32, f32::max);
     let wrong = (a[3] < EMPTY_ALPHA || apart > CHECK_APART) && b[3] >= EMPTY_ALPHA;
     let checks = CHECKS.with(|c| {
@@ -811,8 +989,14 @@ fn check_goo(
         if wrong { "WRONG on the card" } else { "ok" },
         card.width,
         card.height,
-        a[0], a[1], a[2], a[3],
-        b[0], b[1], b[2], b[3],
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        b[0],
+        b[1],
+        b[2],
+        b[3],
         maps.cols,
         maps.rows,
         maps.liquid.len(),
@@ -867,7 +1051,7 @@ pub fn outer_shadow(
         let numbers: Vec<f32> =
             [above, strength, depth].into_iter().chain(within.iter().flat_map(|&(x, y)| [x, y])).collect();
         let key = key("outer shadow", &snapped, &placed, &numbers);
-        let image = picture(window, cx, key, || {
+        let image = picture(window, cx, "outer shadow", key, || {
             let field = raster::signed_field(&placed, snapped.width, snapped.height, depth + 1.0);
             let mut shadow = raster::outer_shadow(&field, snapped.width, snapped.height, above, strength, depth);
             raster::keep_inside(&mut shadow, &within);

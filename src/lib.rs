@@ -33,6 +33,7 @@ pub mod sound;
 pub mod spring;
 pub mod system;
 pub mod taps;
+pub mod tiles;
 pub mod units;
 pub mod update;
 pub mod wheel;

@@ -151,16 +151,16 @@ struct Shader<'a> {
     shoal: Option<std::sync::Arc<Vec<f32>>>,
 }
 
-/// The goo on the processor: as `win/goo.hlsl` draws it on the card. `field` is the frame's distance
-/// inside its edge (pixels, a pixel each).
-pub fn draw(field: &[f32], width: u32, height: u32, maps: &Maps, place: Place) -> Picture {
-    let (w, h) = (width as usize, height as usize);
-    let mut picture = Picture { width, height, bgra: vec![0; w * h * 4] };
-    if w * h == 0 || field.len() < w * h || maps.cols * maps.rows == 0 {
-        return picture;
+/// The shader for a picture `width` × `height` pixels, or None when there's nothing to draw.
+fn shader<'a>(field: &'a [f32], width: u32, height: u32, maps: &'a Maps, place: Place) -> Option<Shader<'a>> {
+    if width as usize * height as usize == 0
+        || field.len() < width as usize * height as usize
+        || maps.cols * maps.rows == 0
+    {
+        return None;
     }
     let (cols, rows) = (maps.cols as usize, maps.rows as usize);
-    let sh = Shader {
+    Some(Shader {
         u: uniforms(maps, &maps.gel, place, (width, height)),
         field,
         glint_map: map(&maps.glints, maps.glint_cols as usize, maps.glint_rows as usize, 0),
@@ -171,24 +171,63 @@ pub fn draw(field: &[f32], width: u32, height: u32, maps: &Maps, place: Place) -
             .shoal
             .as_ref()
             .map(|s| crate::shallows::pixels(s, width, height, (place.bounds.0, place.bounds.1), place.scale)),
-    };
+    })
+}
+
+/// The goo on the processor: as `win/goo.hlsl` draws it on the card. `field` is the frame's distance
+/// inside its edge (pixels, a pixel each).
+pub fn draw(field: &[f32], width: u32, height: u32, maps: &Maps, place: Place) -> Picture {
+    let w = width as usize;
+    let mut picture = Picture { width, height, bgra: vec![0; w * height as usize * 4] };
+    let Some(sh) = shader(field, width, height, maps, place) else { return picture };
     use rayon::prelude::*;
     picture.bgra.par_chunks_mut(w * 4).enumerate().with_min_len(4).for_each(|(y, row)| {
         for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let o = sh.shade(v2(x as f32 + 0.5, y as f32 + 0.5));
-            if o.w <= 0.0 {
-                continue;
-            }
-            let c = |v: f32| (v / o.w).clamp(0.0, 1.0);
-            let a = o.w.clamp(0.0, 1.0);
-            let byte = |v: f32| (v * 255.0 + 0.5) as u8;
-            *px = [byte(c(o.z)), byte(c(o.y)), byte(c(o.x)), byte(a)];
+            *px = sh.bgra(x, y);
         }
     });
     picture
 }
 
+/// The mean blue, green, red and alpha (0 to 255) of what [`draw`] draws, over every `every`th
+/// pixel across and down from the first: the same as `Picture`'s pixels there would give,
+/// without drawing the rest.
+pub fn sampled_means(field: &[f32], width: u32, height: u32, maps: &Maps, place: Place, every: u32) -> [f32; 4] {
+    let Some(sh) = shader(field, width, height, maps, place) else { return [0.0; 4] };
+    let every = every.max(1) as usize;
+    use rayon::prelude::*;
+    let rows: Vec<usize> = (0..height as usize).step_by(every).collect();
+    let (sum, n) = rows
+        .par_iter()
+        .map(|&y| {
+            let mut sum = [0.0f32; 4];
+            let mut n = 0usize;
+            for x in (0..width as usize).step_by(every) {
+                let px = sh.bgra(x, y);
+                for c in 0..4 {
+                    sum[c] += px[c] as f32;
+                }
+                n += 1;
+            }
+            (sum, n)
+        })
+        .reduce(|| ([0.0; 4], 0), |(a, n), (b, m)| ([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]], n + m));
+    sum.map(|v| v / n.max(1) as f32)
+}
+
 impl Shader<'_> {
+    /// The pixel at `x`, `y`: blue, green, red, alpha bytes, premultiplied as the card's.
+    fn bgra(&self, x: usize, y: usize) -> [u8; 4] {
+        let o = self.shade(v2(x as f32 + 0.5, y as f32 + 0.5));
+        if o.w <= 0.0 {
+            return [0; 4];
+        }
+        let c = |v: f32| (v / o.w).clamp(0.0, 1.0);
+        let a = o.w.clamp(0.0, 1.0);
+        let byte = |v: f32| (v * 255.0 + 0.5) as u8;
+        [byte(c(o.z)), byte(c(o.y)), byte(c(o.x)), byte(a)]
+    }
+
     /// The frame's distance at p (negative inside), px, between its pixels.
     fn field_at(&self, p: V2) -> f32 {
         let (sw, shh) = (self.u[19][2], self.u[19][3]);
@@ -420,6 +459,29 @@ mod tests {
         assert!(pic.alpha(44, 5) > 0, "edge");
         assert_eq!(pic.alpha(1, 1), 0, "outside");
         assert!(pic.alpha(44, 5) < pic.alpha(44, 14), "{} {}", pic.alpha(44, 5), pic.alpha(44, 14));
+    }
+
+    #[test]
+    fn sampled_means_are_the_drawn_pictures_means_at_those_pixels() {
+        let (field, w, h, place) = pill(80, 20);
+        let pic = draw(&field, w, h, &maps(), place);
+        for every in [1u32, 3, 7] {
+            let (mut sum, mut n) = ([0.0f32; 4], 0.0f32);
+            for y in (0..h).step_by(every as usize) {
+                for x in (0..w).step_by(every as usize) {
+                    let i = ((y * w + x) * 4) as usize;
+                    for (sum, &v) in sum.iter_mut().zip(&pic.bgra[i..i + 4]) {
+                        *sum += v as f32;
+                    }
+                    n += 1.0;
+                }
+            }
+            let want = sum.map(|v| v / n);
+            let got = sampled_means(&field, w, h, &maps(), place, every);
+            for c in 0..4 {
+                assert!((want[c] - got[c]).abs() < 1e-3, "every {every}: {want:?} {got:?}");
+            }
+        }
     }
 
     #[test]
