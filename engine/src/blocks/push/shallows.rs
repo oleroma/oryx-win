@@ -105,6 +105,8 @@ pub struct Shallows {
     made: (usize, usize, u32, u32, u32, u32),
     /// Whether anything is covered now or heading to be.
     pub on: bool,
+    /// The first and last rows with any cover, one more each way (the pushers only look there).
+    rows: (usize, usize),
 }
 
 impl Shallows {
@@ -158,13 +160,17 @@ impl Shallows {
             self.now.extend_from_slice(&self.target);
         }
         let k = 1.0 - jm::exp(-dt / jm::max(rise, RISE_MIN_S));
-        let mut on = false;
+        let (mut lo, mut hi) = (usize::MAX, 0);
         for q in 0..len {
             let n = self.now[q] + (self.target[q] - self.now[q]) * k;
             self.now[q] = if g.solid[q] { 0.0 } else { n };
-            on |= self.now[q] > 1e-4 || self.target[q] > 1e-4;
+            if self.now[q] > 1e-4 || self.target[q] > 1e-4 {
+                let j = q / g.w;
+                (lo, hi) = (lo.min(j), hi.max(j));
+            }
         }
-        self.on = on;
+        self.on = lo <= hi;
+        self.rows = if self.on { (lo.saturating_sub(1).max(1), (hi + 1).min(g.ny)) } else { (1, 0) };
     }
 
     /// How deep the water is let be at cell `q` with `level` the depth asked for (1 off).
@@ -185,7 +191,7 @@ impl Shallows {
         let most = 0.25 * g.h * g.h / (dt * dt);
         let w = g.w;
         let bed = |q: usize| 1.0 - self.cap(q, level);
-        for j in 1..=g.ny {
+        for j in self.rows.0..=self.rows.1 {
             for i in 1..=g.nx {
                 let q = j * w + i;
                 if g.solid[q] {
@@ -219,7 +225,7 @@ impl Shallows {
             return;
         }
         let hard = (1.0 - lv) * (1.0 - lv);
-        for q in 0..g.w * g.wy {
+        for q in self.rows.0 * g.w..(self.rows.1 + 1) * g.w {
             let c = self.now[q];
             if c <= 1e-4 || g.solid[q] {
                 continue;
@@ -236,7 +242,7 @@ impl Shallows {
         if !self.on || drag <= 0.0 {
             return;
         }
-        for q in 0..g.w * g.wy {
+        for q in self.rows.0 * g.w..(self.rows.1 + 1) * g.w {
             let c = self.now[q];
             if c <= 1e-4 || g.solid[q] {
                 continue;
@@ -256,8 +262,9 @@ impl Shallows {
         }
         let w = g.w;
         let len = g.w * g.wy;
-        tmp[..len].fill(0.0);
-        for j in 1..=g.ny {
+        let (a, b) = (self.rows.0.saturating_sub(1) * w, ((self.rows.1 + 2) * w).min(len));
+        tmp[a..b].fill(0.0);
+        for j in self.rows.0..=self.rows.1 {
             for i in 1..=g.nx {
                 let q = j * w + i;
                 if g.solid[q] || self.now[q] <= 1e-4 {
@@ -294,7 +301,7 @@ impl Shallows {
                 }
             }
         }
-        for q in 0..len {
+        for q in a..b {
             if !g.solid[q] {
                 d.dep[q] = coerce(d.dep[q] + tmp[q], THINNEST, 3.0);
             }
