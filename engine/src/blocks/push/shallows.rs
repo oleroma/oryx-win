@@ -17,6 +17,9 @@ pub const THINNEST: f32 = 0.15;
 /// How fast thin water rubs to a stop, a second, at Drag 1 over water a full depth thin
 /// (thinner water rubs harder, as one over its depth).
 pub const DRAG_RATE: f32 = 4.0;
+/// How hard a shallow fully covered at Shallows 0 holds back the flow into it, a second (as a
+/// wall: the flow there all but stops within a step).
+pub const BLOCK_RATE: f32 = 400.0;
 /// How far Softness 1 blurs a shallow's edge, radii.
 pub const SOFT_R: f32 = 0.2;
 /// How long the floor takes to rise at Rise time 0, seconds: a step or two, never a jump.
@@ -207,6 +210,26 @@ impl Shallows {
         }
     }
 
+    /// The shallows stand in the flow's way, as rocks in a stream do: the flow into them is
+    /// held back, all of it where the floor reaches the top (`level` 0) and none with Shallows
+    /// off (`level` 1), so Squeeze, which runs next, sends it round them instead.
+    pub fn block(&self, g: &Grid, l: &mut Liquid, level: f32, dt: f32) {
+        let lv = coerce(level, 0.0, 1.0);
+        if !self.on || lv >= 1.0 {
+            return;
+        }
+        let hard = (1.0 - lv) * (1.0 - lv);
+        for q in 0..g.w * g.wy {
+            let c = self.now[q];
+            if c <= 1e-4 || g.solid[q] {
+                continue;
+            }
+            let keep = 1.0 / (1.0 + BLOCK_RATE * hard * c * c * dt);
+            l.u[q] *= keep;
+            l.v[q] *= keep;
+        }
+    }
+
     /// Thin water rubs on the floor: slows the flow over the shallows, harder the thinner it is
     /// (`drag` 0..1).
     pub fn drag(&self, g: &Grid, l: &mut Liquid, d: &Depth, drag: f32, dt: f32) {
@@ -382,6 +405,62 @@ mod tests {
         let mut l2 = Liquid::new(g.w * g.wy);
         s.lift(&g, &mut l2, &d, 1.0, 1.0 / 60.0, 1.0);
         assert!(l2.u.iter().all(|&u| u == 0.0));
+    }
+
+    #[test]
+    fn block_holds_back_the_flow_as_hard_as_the_shallows_are_shallow() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        let run = |level: f32| {
+            let mut l = Liquid::new(g.w * g.wy);
+            l.u.fill(1.0);
+            s.block(&g, &mut l, level, 1.0 / 60.0);
+            (l.u[g.ix(20, 20)], l.u[g.ix(2, 2)])
+        };
+        let (wall, open) = run(0.0);
+        assert!(wall < 0.15 && open == 1.0, "{wall} {open}");
+        let (half, _) = run(0.5);
+        assert!(half > wall && half < 1.0);
+        assert_eq!(run(1.0).0, 1.0);
+    }
+
+    #[test]
+    fn the_flow_goes_round_a_full_shallow() {
+        let mut g = grid(40);
+        for j in 0..g.wy {
+            for i in 0..g.w {
+                let q = g.ix(i, j);
+                g.solid[q] = i == 0 || j == 0 || i == g.w - 1 || j == g.wy - 1;
+            }
+        }
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.4)), 0.0, 0.0, 1.0);
+        // One big loop: up the middle band, back down along the sides.
+        let flow = |l: &mut Liquid| {
+            for j in 1..=g.ny {
+                for i in 1..=g.nx {
+                    l.v[g.ix(i, j)] = if (11..=30).contains(&i) { 1.0 } else { -1.0 };
+                }
+            }
+        };
+        let run = |level: f32| {
+            let mut l = Liquid::new(g.w * g.wy);
+            flow(&mut l);
+            for _ in 0..20 {
+                s.block(&g, &mut l, level, 1.0 / 60.0);
+                super::super::squeeze::squeeze(&g, &mut l, 60, 1.8, 0.0, 1.0 / 60.0);
+            }
+            (l.v[g.ix(20, 20)], l.v[g.ix(27, 20)])
+        };
+        let (open_mid, open_beside) = run(1.0);
+        let (mid, beside) = run(0.0);
+        // Fully shallow: hardly any goes through, and more goes by beside it.
+        assert!(mid < 0.25 * open_mid, "through {mid} of {open_mid}");
+        assert!(beside > open_beside, "beside {beside} of {open_beside}");
+        // Half shallow: some goes over it.
+        let (half, _) = run(0.5);
+        assert!(half > mid && half < open_mid, "half {half}");
     }
 
     #[test]

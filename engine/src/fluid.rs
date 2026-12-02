@@ -1320,11 +1320,13 @@ impl FluidCore {
         }
         self.shallows
             .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
+        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
             self.damp(Self::SQUEEZE_DAMP * coerce(f.compress, 0.0, 1.0));
         }
+        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         let mut top = 0f32;
         let span = Self::H_REF / self.g.h;
