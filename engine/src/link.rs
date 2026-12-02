@@ -266,7 +266,9 @@ fn take_shared(i: &mut FluidInput, name: &str, v: &Val) -> bool {
         _ => {
             i.marks = (!f.is_empty()).then(|| {
                 let shapes = f[1..]
-                    .chunks_exact(6)
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
                     .map(|c| Placed {
                         x: c[0],
                         y: c[1],
