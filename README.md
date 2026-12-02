@@ -1,5 +1,65 @@
 # oryx-win
-oryx for windows
+
+Oryx for Windows: a keyboard launcher in the tray, a port of the Android launcher Oryx
+(`oleroma/oryx`). Alt+Space (or the hotkey set in Settings) shows it; Esc hides it, and
+so does a click elsewhere unless Settings > Look says otherwise.
+
+## What it does
+
+- **Search.** Typing finds apps from the Start menu (by name or initials, ranked by how
+  often they're opened), Windows Settings pages and Control Panel tools, and, when
+  **Shortcuts** is on, Windows buttons such as Lock, Sleep, Play/Pause and volume. With
+  an embedding model in Settings > AI, it also finds things by meaning ("change my
+  wallpaper" finds Background).
+- **Answers as you type.** Math (`12*3+4`, `200*15%`, `√16`), unit conversions (`5 km in mi`,
+  `70f to c`) and, when on, currencies (`20 usd eur`, rates fetched at most once a day).
+  `!` runs a command hidden in your shell (`!git pull`), with its output in `commands.log`.
+- **The deck.** Rows of items above the input that take the typed text somewhere: apps
+  (through their own links or command lines, never by pasting), websites, Terminal, Copy,
+  Share, saved Text, Timer (`10m tea`), Settings pages, Screenshot and Ask. Tab moves
+  through the items that take text. The deck is edited in Settings > Deck.
+- **Answer popup.** Right below the input: a website item's results as a page (phone pages
+  in a narrow popup), an article from the offline sources, or the local model's answer.
+  The popup keeps no sign-ins.
+- **Answer window.** A conversation with the local model, with follow-up questions, Deep
+  answers that read many sources in the background, and a searchable history saved as
+  Markdown.
+- **Local AI.** Oryx talks to `llama-server` (llama.cpp) over the OpenAI-style API, starts it
+  when needed, keeps llama.cpp up to date and downloads models. The server keeps running
+  after Oryx quits, so other apps can use the same models. Settings > AI picks a Popup and
+  an Answer window model, each with its own GPU placement.
+- **Offline sources.** Kiwix ZIM files (Wikipedia, medical, dictionaries, recipes, Q&A)
+  downloaded in Settings > Sources and served by `kiwix-serve`, searched for answers.
+- **Shortcut remaps.** Global key remaps such as Alt+J → Down, per program or everywhere,
+  and shortcuts that open or bring forward an app. Tapping the hotkey's key a few times with
+  its modifier held opens Settings.
+- **The goo.** The chosen tab's frame holds swipely's liquid, run by the shared engine
+  (`engine/`) and drawn on the integrated GPU when there is one, with its click sounds. The
+  frame rate follows Windows' power mode.
+
+## Settings
+
+Double-clicking the tray icon opens Settings, as does "Oryx settings" in search. Every change is
+saved at once. Pages:
+
+| Page | What's on it |
+|---|---|
+| General | Hotkey, start at login, tray double-click, the shell for `!`, Amazon store |
+| Search | Shortcuts, Google suggestions, the "Search Settings for" row, currency conversion, rescan apps |
+| Keyboard | Shortcut remaps, hotkey taps |
+| AI | Server, models folder and downloads, Popup and Answer window models and GPU placement, memory, search by meaning, answers as you type, the instruction |
+| Sources | Offline sources: your books, the Kiwix library, whether answers use them |
+| Look | Theme, deck labels, the answer popup, how the launcher moves and closes, corners, gaps, glow |
+| Animation | The goo's motion and shallows, performance and battery saver, the engine debug line |
+| Files | Open the settings or logs folder, export settings |
+| Deck | The deck editor: each item's type, name, icon, what it opens and what happens to the text |
+
+## Files
+
+- Settings: `%APPDATA%\Oryx\config.json`, one hand-editable JSON file; unknown fields are kept.
+- Log: `%LOCALAPPDATA%\Oryx\logs\oryx.log` (restarted past 1 MB), commands in `commands.log` beside it.
+- Caches (apps, icons, rates, meaning vectors): `%LOCALAPPDATA%\Oryx\cache\`.
+- Models: `D:\models` when there's a D: drive, else `%USERPROFILE%\models`, unless set in Settings > AI.
 
 ## Build
 

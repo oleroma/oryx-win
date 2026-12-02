@@ -76,6 +76,6 @@ Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`)
 - `.agents/docs/pipeline.md`: before changing hooks, workflows, build numbers or releases.
 - `.agents/docs/modules.md`: when a feature touches `engine/` or other shared module code.
 - `engine/README.md`, `engine/spec/`: what the engine copy is and its reference scenes.
-- `README.md`: building, installing and how Oryx updates itself.
+- `README.md`: what Oryx does, its settings pages and files, building, installing and how it updates itself. Update it when a feature or setting changes.
 - `.claude/skills/windows-check/`: checking Windows code from a cloud session.
 - `.claude/rules/`: rules Claude Code loads when it works in `engine/` or `src/win/`.
