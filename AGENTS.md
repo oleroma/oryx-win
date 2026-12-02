@@ -65,7 +65,7 @@ Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`)
 
 ## Decisions (Olex)
 - Never paste into other apps. An app gets text through its own link or command line; otherwise Oryx copies the text and opens the app.
-- No Yandex anywhere in the app.
+- Nothing Russian-affiliated anywhere in the app: no Yandex, VK, Mail.ru or similar services, presets or icons.
 - The page popup keeps no real sign-ins and has no "sign in to sites" button.
 - No-text system actions (Lock, volume, Play/Pause…) are only searchable "Shortcuts" matches, never deck items.
 - Layout: the deck is above the input; the popup and results are right below it. Tab highlights the first deck item too and skips items that take no text.
