@@ -94,7 +94,7 @@ impl Default for Physics {
             compress: 1.0,
             see_through: 1.0,
             shake: 1.0,
-            carry: 1.0,
+            carry: 1.5,
             move_swirls: 0.0,
             edge_soft: 1.0,
             typing: 1.0,
@@ -497,7 +497,7 @@ pub const KNOBS: [Knob; 33] = [
                       the back wall and rolls back as a wave as it stops, as in a carried tray. A side moved in a \
                       resize pushes it ahead of it.",
         min: 0.0,
-        max: 200.0,
+        max: 300.0,
         unit: "%",
         show: None,
         exact: false,

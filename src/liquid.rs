@@ -324,7 +324,7 @@ impl EngineGoo {
             self.moved = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
         }
         let vel = (self.vel.0 * p.carry, self.vel.1 * p.carry);
-        let acc = ((self.vel.0 - v0.0) / dt * p.carry, (self.vel.1 - v0.1) / dt * p.carry);
+        let acc = ((self.vel.0 - v0.0) / dt, (self.vel.1 - v0.1) / dt);
         let i = &mut self.input;
         i.tick_n = 0;
         let mut tick = |ax: f32, ay: f32| {
@@ -377,9 +377,10 @@ impl EngineGoo {
         i.want_push = true;
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
         i.sparkles = 1.0;
-        // Moving the box: real sloshing (its strength is the felt motion's, Slosh when moved), and
-        // the random swirls as much as Swirls when moved asks.
-        i.move_slosh = 1.0;
+        // Moving the box: real sloshing as strong as Slosh when moved asks (the engine takes up to
+        // 3, harder and with more room before it eases off), and the random swirls as much as
+        // Swirls when moved asks.
+        i.move_slosh = p.carry.clamp(0.0, 3.0);
         i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
         i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // A typed character: a push at the caret, as a finger's.
