@@ -278,6 +278,11 @@ pub fn knobs_json() -> String {
 /// The file `watch` is looking at, so a second call only moves it.
 static WATCHED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// The tune file being watched, if any (an engine loaded as a file is told it: `link::install`).
+pub fn watched() -> Option<PathBuf> {
+    WATCHED.lock().ok().and_then(|w| w.clone())
+}
+
 /// How often the watcher looks at the file.
 pub const LOOK_EVERY: Duration = Duration::from_millis(500);
 
