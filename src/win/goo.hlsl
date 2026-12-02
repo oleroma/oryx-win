@@ -30,7 +30,7 @@ cbuffer Goo : register(b0) {
     float4 surfD;
     float4 surfW;
     float4 flowK;       // the liquid's middle (px), its radius (px); w: whether the liquid's maps are bound
-    float4 flowS;       // flowS.x (sparkles' brightness), flowS.y (their size); zw unused
+    float4 flowS;       // flowS.x (sparkles' brightness), flowS.y (their size); z unused, w mapSmooth
     float4 reachCells;  // Frame: the liquid's reach each way (radii), and its cells across and down
     float4 glint;       // Frame: the sparkles' cells across and down, a cell's size (radii); w unused
     float4 flakeHgt;    // flake.xyz, unused
@@ -70,6 +70,7 @@ RWTexture2D<unorm float4> outTex : register(u0);
 #define surfK surfKLiqK.xy
 #define liqK surfKLiqK.zw
 #define flake flakeHgt.xyz
+#define mapSmooth flowS.w
 #define hgtK hgtSize.xy
 
 

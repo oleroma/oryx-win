@@ -5,7 +5,7 @@
 //! engine's maps into the [`Field`] the frame draws. One radius of swipely's dot is Ripple size.
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
-use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput};
+use engine::fluid::{Domain, Floor, FluidCore, FluidInput, FluidOutput};
 use engine::material::LiquidPhysics;
 use engine::slosh::{Grid, Slosh};
 use std::sync::Arc;
@@ -16,8 +16,14 @@ const BODY_ALPHA: f32 = 0.46;
 /// this many radii a second squared along the row, then a smaller one back as the tab lands.
 const KICK: f32 = 600.0;
 const LAND: f32 = 0.6;
-/// A typed character pushes the liquid at the caret this fast, radii a second.
-const TYPE_PUSH: f32 = 24.0;
+/// A typed character pushes the liquid at the caret this fast, radii a second, for this long
+/// (seconds, whatever the Liquid rate): a short jet that rolls up into a pair of swirls. Fast typing
+/// keeps at most two characters' pushes waiting, so it never runs on after the typing stops.
+const TYPE_PUSH: f32 = 60.0;
+const TYPE_TIME: f32 = 1.0 / 30.0;
+
+/// How hard opening the launcher stirs the liquid: one burst of random swirls (a hard jolt is 1).
+const OPEN_BURST: f32 = 0.6;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
 const STIR_DRIFT: f32 = 2.0;
 /// The liquid feels the box's motion where it's shown, critically damped at this rate (radians a
@@ -34,6 +40,9 @@ const MOST_STEPS: usize = 4;
 /// liquid's `FAST` and `SHEAR`).
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
+
+/// How finely what lies on the liquid is drawn for Shallows, DIPs a spot: finer than any grid.
+const FLOOR_STEP: f32 = 1.0;
 
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
@@ -52,6 +61,9 @@ pub struct EngineGoo {
     at: Option<(f32, f32)>,
     half: f32,
     domain: Option<Arc<Domain>>,
+    /// What lies on the liquid (DIPs in the box), and it drawn as the engine's floor.
+    marks: Vec<crate::shallows::Mark>,
+    floor: Option<Arc<Floor>>,
     /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
     /// velocity (DIPs a second).
     moved: (f32, f32),
@@ -62,6 +74,8 @@ pub struct EngineGoo {
     pushes: Vec<((f32, f32), bool)>,
     switches: i64,
     stirred: f32,
+    /// A burst of random swirls still to give ([`EngineGoo::burst`]).
+    burst: bool,
     pub steps: u64,
     pub left: f32,
     field: Arc<Field>,
@@ -82,12 +96,15 @@ impl Default for EngineGoo {
             at: None,
             half: 1.0,
             domain: None,
+            marks: Vec::new(),
+            floor: None,
             moved: (0.0, 0.0),
             vel: (0.0, 0.0),
             kicks: Vec::new(),
             pushes: Vec::new(),
             switches: 0,
             stirred: 0.0,
+            burst: false,
             steps: 0,
             left: 0.0,
             field: Arc::new(Field::default()),
@@ -113,19 +130,25 @@ impl EngineGoo {
         // A resize that moves the box's corner moves the liquid with it, so it isn't felt; nor
         // is a jump to another screen.
         let resized = shape != self.shape || half != self.half;
-        if let (Some(was), true) = (self.at, resized && self.domain.is_some()) {
-            // Where the new box's middle is in the old one's, in radii: the liquid stays where it
-            // is on screen, and the walls that moved push it or draw it after them (the engine).
-            let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-            let r = self.radius();
-            self.input.shift_x += (at.0 + size.0 / 2.0 - was.0 - self.size.0 / 2.0) / r;
-            self.input.shift_y += (at.1 + size.1 / 2.0 - was.1 - self.size.1 / 2.0) / r;
-        }
         if let Some(was) = self.at {
-            let d = (at.0 - was.0, at.1 - was.1);
-            if !resized && d.0.hypot(d.1) < JUMP {
+            let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+            // Each way, how far its two sides moved; what both moved alike is the box moving (felt:
+            // the liquid sloshes), the rest is a resize (the walls that moved push the liquid or
+            // draw it after them, and it stays where it is on screen). A box that moves while its
+            // size wobbles by a pixel is still a box moving.
+            let way = |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
+            let (l, t) = (at.0 - was.0, at.1 - was.1);
+            let (rr, bb) = (l + size.0 - self.size.0, t + size.1 - self.size.1);
+            let d = if resized { (way(l, rr), way(t, bb)) } else { (l, t) };
+            if d.0.hypot(d.1) < JUMP {
                 self.moved.0 += d.0;
                 self.moved.1 += d.1;
+            }
+            if resized && self.domain.is_some() {
+                // Where the new box's middle is in the old one's, in radii, past what it moved.
+                let r = self.radius();
+                self.input.shift_x += ((l + rr) / 2.0 - d.0) / r;
+                self.input.shift_y += ((t + bb) / 2.0 - d.1) / r;
             }
         }
         self.at = Some(at);
@@ -147,12 +170,51 @@ impl EngineGoo {
         let (cx, cy) = (self.size.0 / 2.0, self.size.1 / 2.0);
         let points: Vec<(f32, f32)> = self.shape.iter().map(|&(x, y)| ((x - cx) / r, (y - cy) / r)).collect();
         self.domain = Some(Arc::new(Domain::polygon(&points, SHAPE_STEP)));
+        self.remake_floor();
+    }
+
+    /// What lies on the liquid now: the letters typed, the chosen tab's icon and label (DIPs in
+    /// the box). The water under them is held shallow (Shallows).
+    pub fn set_marks(&mut self, marks: Vec<crate::shallows::Mark>) {
+        if marks != self.marks {
+            self.marks = marks;
+            self.remake_floor();
+        }
+    }
+
+    fn remake_floor(&mut self) {
+        if self.marks.is_empty() || self.size.0 <= 0.0 || self.size.1 <= 0.0 {
+            self.floor = None;
+            return;
+        }
+        let r = self.radius();
+        let (cols, rows, cover) = crate::shallows::cover(&self.marks, self.size, FLOOR_STEP);
+        self.floor = Some(Arc::new(Floor {
+            x0: -self.size.0 / 2.0 / r,
+            y0: -self.size.1 / 2.0 / r,
+            step: FLOOR_STEP / r,
+            cols,
+            rows,
+            cover,
+        }));
     }
 
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
     /// there, out and up as the text goes, back in as it's taken away.
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
-        self.pushes.push((at, added));
+        let steps = self.steps_for(TYPE_TIME);
+        let most = 2 * steps;
+        if self.pushes.len() + steps > most {
+            self.pushes.drain(..(self.pushes.len() + steps - most).min(self.pushes.len()));
+        }
+        for _ in 0..steps {
+            self.pushes.push((at, added));
+        }
+    }
+
+    /// The launcher opened: one burst of random swirls all through the liquid.
+    pub fn burst(&mut self) {
+        self.burst = true;
     }
 
     /// The tab switched `forward` or back to the pill at `at` (DIPs in the box), whose icon's
@@ -167,6 +229,11 @@ impl EngineGoo {
         let way = if forward { 1.0 } else { -1.0 };
         let k = KICK * self.physics.shake;
         self.kicks.extend([(way * k, 0.0), (0.0, 0.0), (0.0, 0.0), (-way * k * LAND, 0.0)]);
+    }
+
+    /// How many of the liquid's steps (at Liquid rate) make `secs` seconds, at least one.
+    fn steps_for(&self, secs: f32) -> usize {
+        (secs * self.physics.rate.clamp(15.0, 480.0)).round().max(1.0) as usize
     }
 
     /// Something keeps it stirred (an answer being written): `level` 0..1.
@@ -298,7 +365,7 @@ impl EngineGoo {
             self.moved = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
         }
         let vel = (self.vel.0 * p.carry, self.vel.1 * p.carry);
-        let acc = ((self.vel.0 - v0.0) / dt * p.carry, (self.vel.1 - v0.1) / dt * p.carry);
+        let acc = ((self.vel.0 - v0.0) / dt, (self.vel.1 - v0.1) / dt);
         let i = &mut self.input;
         i.tick_n = 0;
         let mut tick = |ax: f32, ay: f32| {
@@ -308,9 +375,16 @@ impl EngineGoo {
                 i.tick_n += 1;
             }
         };
-        tick(acc.0, acc.1);
+        // The engine's ticks are the box speeding up for a 60th of a second each (as swipely's
+        // dot's are); this step's is that much of it.
+        let share = dt * 60.0;
+        tick(acc.0 * share, acc.1 * share);
+        // A switch's kick is a tick of its own; it always swirls the liquid, as it did before
+        // sloshing (Switch shake).
+        let mut kicked = false;
         if !self.kicks.is_empty() {
             let (kx, ky) = self.kicks.remove(0);
+            kicked = kx != 0.0 || ky != 0.0;
             tick(kx * r, ky * r);
         }
         // The slosh: the box's motion, a surface `2 r` big, and what the grid measured.
@@ -344,6 +418,18 @@ impl EngineGoo {
         i.want_push = true;
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
         i.sparkles = 1.0;
+        // Moving the box: real sloshing as strong as Slosh when moved asks (the engine takes up to
+        // 3, harder and with more room before it eases off), and the random swirls as much as
+        // Swirls when moved asks.
+        i.move_slosh = p.carry.clamp(0.0, 3.0);
+        i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
+        i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
+        // Shallows: the water under the letters and the tab's icon and label held thin.
+        i.floor = self.floor.clone();
+        i.shallow = p.shallow.clamp(0.0, 1.0);
+        i.shallow_drag = p.shallow_drag.clamp(0.0, 1.0);
+        i.shallow_soft = p.shallow_soft.clamp(0.0, 1.0);
+        i.shallow_rise = p.shallow_rise.clamp(0.0, 2.0);
         // A typed character: a push at the caret, as a finger's.
         i.finger_x = f32::NAN;
         i.finger_y = f32::NAN;
@@ -377,6 +463,7 @@ impl EngineGoo {
             depth_glow: self.gel.liquid_glow > 0.0,
             flow_glow: self.gel.flow_glow > 0.0,
             flow_clear: self.gel.flow_clear != 0.0,
+            soft_edges: p.edge_soft.clamp(0.0, 1.0),
             cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
@@ -705,6 +792,35 @@ mod tests {
         p
     }
 
+    /// A window shaken hard while its size wobbles by a pixel (rounding) is moved, not resized: its
+    /// sparkles stay spread all through it instead of being swept into one corner.
+    #[test]
+    fn a_shake_with_a_wobbling_size_keeps_the_sparkles_spread() {
+        let spread = |g: &EngineGoo| {
+            let f = g.field();
+            let mut cells = std::collections::HashSet::new();
+            for &(x, y, _) in f.flakes.iter() {
+                cells.insert(((x / f.width.max(1) as f32 * 20.0) as i32, (y / f.height.max(1) as f32 * 4.0) as i32));
+            }
+            cells.len()
+        };
+        let mut g = EngineGoo::default();
+        let pts = frame(492.0, 60.0);
+        g.fit(&pts, (500.0, 300.0), 25.0);
+        for _ in 0..60 {
+            g.advance(1.0 / 60.0);
+        }
+        assert!(spread(&g) >= 76, "spread before: {}", spread(&g));
+        let mut t = 0.0f32;
+        for k in 0..120 {
+            t += 1.0 / 60.0;
+            let at = (500.0 + 400.0 * (t * 25.0).sin(), 300.0 + 200.0 * (t * 16.0).cos());
+            g.fit(&frame(492.0 + (k % 2) as f32, 60.0 + ((k / 2) % 2) as f32), at, 25.0);
+            g.advance(1.0 / 60.0);
+        }
+        assert!(spread(&g) >= 70, "spread after the shake: {}", spread(&g));
+    }
+
     fn goo() -> EngineGoo {
         let mut g = EngineGoo::default();
         g.fit(&frame(560.0, 40.0), (100.0, 100.0), 20.0);
@@ -827,6 +943,48 @@ mod tests {
             g.advance(1.0 / 60.0);
         }
         assert!(g.field().quick < stirred, "{} {stirred}", g.field().quick);
+    }
+
+    #[test]
+    fn opening_bursts_the_still_liquid_into_swirls() {
+        let mut g = goo();
+        for _ in 0..300 {
+            g.advance(1.0 / 60.0);
+        }
+        let still = g.field().quick;
+        g.burst();
+        for _ in 0..6 {
+            g.advance(1.0 / 60.0);
+        }
+        assert!(g.field().quick > 5.0 * still.max(0.5), "{still} {}", g.field().quick);
+    }
+
+    #[test]
+    fn a_drag_piles_the_liquid_against_the_back_wall() {
+        let mut g = goo();
+        g.physics.move_swirls = 0.0;
+        for _ in 0..120 {
+            g.advance(1.0 / 60.0);
+        }
+        // Dragged right, speeding up.
+        let mut x = 100.0;
+        for s in 0..12 {
+            x += 4.0 * s as f32;
+            g.fit(&frame(560.0, 40.0), (x, 100.0), 20.0);
+            g.advance(1.0 / 60.0);
+        }
+        let f = g.field();
+        let third = |a: usize, b: usize| {
+            let mut d = 0.0;
+            for y in 0..f.height {
+                for x in a..b {
+                    d += f.cells[y * f.width + x].depth;
+                }
+            }
+            d / ((b - a) * f.height) as f32
+        };
+        let (left, right) = (third(0, f.width / 3), third(2 * f.width / 3, f.width));
+        assert!(left > right + 0.05, "{left} {right}");
     }
 
     #[test]

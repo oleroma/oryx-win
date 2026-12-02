@@ -1,5 +1,6 @@
 // Made by engine/shader/gen from engine/shader/goo.look (oleroma/modules): don't edit it, edit that
 // and run the generator. The app splices it in where its own shader says "// @look".
+uniform float mapSmooth;
 // The goo's look: everything that lights and colours the goo, written once for both apps. Not the
 // shapes: each app works out its own shapes' distances (swipely: its dot, panels, icons and rings;
 // oryx-win: its frame) and hands them to [look], which does the rest.
@@ -46,6 +47,7 @@
 // @host uniform float fxB         Finger dim
 // @host uniform float2 fxF        the finger, px
 // @host uniform float glowOver    1: the skin's glow is drawn by another pass
+// @host optional uniform float mapSmooth   1: the flow and height maps read smooth (liqSmooth, hgtSmooth), 0: straight; an app may leave it out (0)
 // @host float2 flowN2()           the liquid's cells across (x) and down (y)
 // @host float2 reach2()           the liquid's reach each way from its middle, radii
 // @host float2 gridAt(float2 q)   a place q (radii from the liquid's middle) on the liquid's grid, held inside it
@@ -279,6 +281,52 @@ float2 particleGlints(float2 q, float size, float a2) {
     }
     // Each stays a speck however they crowd: a spot shows the one flake brightest there, never a wider glint.
     return float2(dim * best.x, best.y);
+}
+
+// Reading the flow and height maps smooth: a cubic B-spline through the cells instead of straight lines
+// between them, so the liquid's slopes (and the light on them) bend across a cell's edge without a crease
+// and the grid never shows, however big its cells are on the screen. Four straight (linear) reads, each
+// placed between two cells so its own blend gives the B-spline's weights (Sigg and Hadwiger's trick).
+// mapSmooth 0 (an app that doesn't give it) reads them straight, as before.
+// For a place g (texel centres at .5): xy the first read's place, zw the second's, and the shares
+// the first takes each way (smoothShare).
+float4 smoothTaps(float2 g) {
+    float2 t = g - 0.5;
+    float2 i = floor(t);
+    float2 f = t - i;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 a = i - 0.5 + w1 / (w0 + w1);
+    float2 b = i + 1.5 + w3 / (w2 + w3);
+    return float4(a, b);
+}
+float2 smoothShare(float2 g) {
+    float2 f = (g - 0.5) - floor(g - 0.5);
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    return (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0 + (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+}
+// The flow map at g, smooth where mapSmooth asks.
+float4 liqSmooth(float2 g) {
+    if (mapSmooth < 0.5) return liqAt(g);
+    float4 t = smoothTaps(g);
+    float2 s = smoothShare(g);
+    float4 top = mix(liqAt(float2(t.z, t.y)), liqAt(t.xy), s.x);
+    float4 bot = mix(liqAt(t.zw), liqAt(float2(t.x, t.w)), s.x);
+    return mix(bot, top, s.y);
+}
+// The height map at g, smooth where mapSmooth asks.
+float4 hgtSmooth(float2 g) {
+    if (mapSmooth < 0.5) return hgtAt(g);
+    float4 t = smoothTaps(g);
+    float2 s = smoothShare(g);
+    float4 top = mix(hgtAt(float2(t.z, t.y)), hgtAt(t.xy), s.x);
+    float4 bot = mix(hgtAt(t.zw), hgtAt(float2(t.x, t.w)), s.x);
+    return mix(bot, top, s.y);
 }
 
 // One cell of the dye map (its texel centre [c]) as dye: w how much there is (its optical depth
@@ -774,7 +822,7 @@ float flowStirAt(float2 g) {
     for (int i = 0; i < FLOW_TAPS; i++) {
         float an = 0.2618 + 6.2832 * float(i) / float(FLOW_TAPS);
         float2 d = float2(cos(an), sin(an));
-        float2 v = (liqAt(clamp(g + d * tap, g0, g1)).rg * 255.0 - 128.0) / 127.0 * 6.0;
+        float2 v = (liqSmooth(clamp(g + d * tap, g0, g1)).rg * 255.0 - 128.0) / 127.0 * 6.0;
         spd += length(v);
         dx += v * d.x;
         dy += v * d.y;
@@ -885,7 +933,7 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
         float2 g = gridAt(q);
         if (fls) {
             // The liquid's flow here.
-            float4 lm = liqAt(g);
+            float4 lm = liqSmooth(g);
             shed = lm.b;
             // Little round dots: real particles the liquid carries, held in by the goo's own edge;
             // each where the flow has carried it since the liquid last stepped.
@@ -907,7 +955,7 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
             // What is the liquid's and what isn't is told by the shapes themselves ([ow]), exact to the
             // pixel, never by the grid: its maps hold the nearest liquid's values past the wall.
             float inside = ow;
-            float4 lm = liqAt(g);
+            float4 lm = liqSmooth(g);
             float2 vel = (lm.rg * 255.0 - 128.0) / 127.0 * 6.0;
             float spd = length(vel);
             if (liqK.x > 0.0 && ow > 0.0) {
@@ -928,7 +976,7 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
             }
         }
         if (hgts) {
-            float4 hm = hgtAt(g);
+            float4 hm = hgtSmooth(g);
             float b = hm.b;
             // The liquid's own shapes ([ow], exact to the pixel), wherever there is any liquid at all (the
             // map holds the nearest liquid's surface past the wall, so nothing here steps with the grid's cells).

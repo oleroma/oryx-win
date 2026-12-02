@@ -44,8 +44,22 @@ pub struct Physics {
     /// How hard a switch shakes the whole goo, and moving the frame sloshes it, 1 as made.
     pub shake: f32,
     pub carry: f32,
+    /// How much moving the frame also sets random swirls going all through the liquid, which all
+    /// rush the same way (oryx-win's first liquid's way; 0 none, real sloshing only), 1 as made.
+    pub move_swirls: f32,
+    /// How softly fast swirls ease into what the picture can show, 0 to 1 (0: flat patches with
+    /// hard edges where the liquid is fastest, deepest or thinnest).
+    pub edge_soft: f32,
     /// How hard each typed character pushes the liquid out and swirls it, 1 as made.
     pub typing: f32,
+    /// Shallows: how deep the water is held under the letters typed and the chosen tab's icon
+    /// and label, 1 off (as deep as anywhere) to 0 (as thin as it gets); how hard thin water rubs
+    /// on the floor, 0 to 1; how blurred the shallows' edges are, 0 to 1; and how long a letter
+    /// takes to push the water out, seconds.
+    pub shallow: f32,
+    pub shallow_drag: f32,
+    pub shallow_soft: f32,
+    pub shallow_rise: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -55,8 +69,16 @@ pub struct Physics {
     /// many times a second it steps (swipely's Liquid rate).
     pub detail: f32,
     pub rate: f32,
-    /// How many times a second it's drawn while it moves fast (swipely's frame cap).
+    /// How many times a second it's drawn while it moves fast (what the frame governor picks).
     pub fps: f32,
+    /// Quality per Windows power mode, 0 each for Oryx's own default. Normal (Balanced): the frame
+    /// rate it aims at (default: the screen's), with Liquid detail and Liquid rate as they are.
+    /// Battery saver (Energy saver or Best power efficiency): its frame rate (default 30), Liquid
+    /// detail and Liquid rate (default: as in normal).
+    pub normal_fps: f32,
+    pub saver_fps: f32,
+    pub saver_detail: f32,
+    pub saver_rate: f32,
     /// The most cells the liquid has: a frame bigger than Liquid detail fits in them gets
     /// coarser cells.
     pub most_cells: f32,
@@ -88,14 +110,24 @@ impl Default for Physics {
             compress: 1.0,
             see_through: 1.0,
             shake: 1.0,
-            carry: 1.0,
+            carry: 1.5,
+            move_swirls: 0.0,
+            edge_soft: 1.0,
             typing: 1.0,
+            shallow: 0.4,
+            shallow_drag: 0.5,
+            shallow_soft: 0.3,
+            shallow_rise: 0.15,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
             detail: DETAIL,
             rate: 120.0,
             fps: 60.0,
+            normal_fps: 0.0,
+            saver_fps: 0.0,
+            saver_detail: 0.0,
+            saver_rate: 0.0,
             most_cells: 40_000.0,
             twinkle: 1.0,
             glint: 0.0,
@@ -203,6 +235,36 @@ fn density_text(pct: f32) -> String {
     format!("{:.2}× water", pct / 100.0)
 }
 
+/// A per-mode setting: 0 is Oryx's own default; anything else is at least `least`.
+fn snap_default(v: f32, least: f32) -> f32 {
+    let v = v.round();
+    if v < least / 2.0 { 0.0 } else { v.max(least) }
+}
+
+fn fps_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} fps") }
+}
+
+fn cells_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} cells") }
+}
+
+fn hz_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} Hz") }
+}
+
+/// Quality for a Windows power `mode`: the frame rate aimed at (None: the mode's own), Liquid
+/// detail and Liquid rate, as `p` sets them (see [`Physics::normal_fps`]).
+pub fn quality_for(p: &Physics, mode: engine::governor::Mode) -> (Option<i32>, f32, f32) {
+    let set = |v: f32| (v >= 0.5).then_some(v.round() as i32);
+    let or = |v: f32, d: f32| if v >= 0.5 { v } else { d };
+    match mode {
+        engine::governor::Mode::Battery => (set(p.saver_fps), or(p.saver_detail, p.detail), or(p.saver_rate, p.rate)),
+        engine::governor::Mode::Normal => (set(p.normal_fps), p.detail, p.rate),
+        _ => (None, p.detail, p.rate),
+    }
+}
+
 fn flow_text(n: f32) -> String {
     let how = if n < 95.0 {
         "thins"
@@ -234,7 +296,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 31] = [
+pub const KNOBS: [Knob; 40] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -414,6 +476,20 @@ pub const KNOBS: [Knob; 31] = [
         set: |p, v| p.see_through = v / 100.0,
     },
     Knob {
+        key: "gooEdgeSoftness",
+        group: "Liquid",
+        title: "Edge softness",
+        description: "How smoothly the fastest swirls and the deepest and thinnest liquid show: 100 % keeps fast swirls \
+                      smooth, 0 % shows them as flat patches with hard edges.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.edge_soft * 100.0,
+        set: |p, v| p.edge_soft = v / 100.0,
+    },
+    Knob {
         key: "gooRipple",
         group: "Liquid",
         title: "Ripple size",
@@ -471,15 +547,30 @@ pub const KNOBS: [Knob; 31] = [
         key: "gooCarry",
         group: "Motion",
         title: "Slosh when moved",
-        description: "How much the liquid feels the launcher being moved: it lags as a drag starts, runs on as it stops \
-                      and lies still while it moves steadily, as in a carried glass.",
+        description: "How much the liquid feels the launcher being moved: it lags as a drag starts, piles up against \
+                      the back wall and rolls back as a wave as it stops, as in a carried tray. A side moved in a \
+                      resize pushes it ahead of it.",
         min: 0.0,
-        max: 200.0,
+        max: 300.0,
         unit: "%",
         show: None,
         exact: false,
         get: |p| p.carry * 100.0,
         set: |p, v| p.carry = v / 100.0,
+    },
+    Knob {
+        key: "gooMoveSwirls",
+        group: "Motion",
+        title: "Swirls when moved",
+        description: "Random swirls all through the liquid as the launcher is moved, rushing the same way, on top of \
+                      its sloshing (0 sloshing only). Opening the launcher always sets off one burst of them.",
+        min: 0.0,
+        max: 200.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.move_swirls * 100.0,
+        set: |p, v| p.move_swirls = v / 100.0,
     },
     Knob {
         key: "gooTyping",
@@ -494,6 +585,63 @@ pub const KNOBS: [Knob; 31] = [
         exact: false,
         get: |p| p.typing * 100.0,
         set: |p, v| p.typing = v / 100.0,
+    },
+    Knob {
+        key: "gooShallow",
+        group: "Shallows",
+        title: "Shallows",
+        description: "How deep the liquid stays under the letters you type and the chosen tab's icon and label: \
+                      each pushes the liquid out from under it, so typing swirls it. 100 % is off (as deep as \
+                      anywhere), 0 % as thin as it gets (needs Compressibility).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow * 100.0,
+        set: |p, v| p.shallow = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowDrag",
+        group: "Shallows",
+        title: "Shallow drag",
+        description: "How hard thin liquid rubs on the floor under the letters: the flow slows over them and curls \
+                      round them, leaving little eddies behind (0 none).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_drag * 100.0,
+        set: |p, v| p.shallow_drag = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowSoftness",
+        group: "Shallows",
+        title: "Shallow softness",
+        description: "How blurred the edges of the shallows are: 0 % follows the letters as sharply as the liquid's \
+                      cells can, 100 % blends them into soft patches.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_soft * 100.0,
+        set: |p, v| p.shallow_soft = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowRise",
+        group: "Shallows",
+        title: "Shallow rise time",
+        description: "How fast a new letter pushes the liquid out from under it: short is splashy, long is gentle. \
+                      A deleted letter lets it back in as fast.",
+        min: 0.0,
+        max: 1000.0,
+        unit: " ms",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_rise * 1000.0,
+        set: |p, v| p.shallow_rise = v / 1000.0,
     },
     Knob {
         key: "gooSparkles",
@@ -634,15 +782,57 @@ pub const KNOBS: [Knob; 31] = [
         key: "gooFps",
         group: "Performance",
         title: "Frame rate",
-        description: "How many times a second the goo is drawn while its liquid runs fast; a calm one is drawn \
-                      30 times a second.",
-        min: 30.0,
+        description: "How many times a second the goo is drawn while its liquid runs fast, in Windows' Balanced \
+                      mode. Default follows the screen (never below 60 before it lowers the liquid's detail); a \
+                      calm liquid is drawn 30 times a second.",
+        min: 0.0,
         max: 240.0,
         unit: " fps",
-        show: None,
+        show: Some(fps_or_default),
         exact: false,
-        get: |p| p.fps,
-        set: |p, v| p.fps = v.round(),
+        get: |p| p.normal_fps,
+        set: |p, v| p.normal_fps = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverFps",
+        group: "Battery saver",
+        title: "Frame rate",
+        description: "The goo's frame rate while Windows' Energy saver or Best power efficiency is on. Default is 30.",
+        min: 0.0,
+        max: 240.0,
+        unit: " fps",
+        show: Some(fps_or_default),
+        exact: false,
+        get: |p| p.saver_fps,
+        set: |p, v| p.saver_fps = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverCells",
+        group: "Battery saver",
+        title: "Liquid detail",
+        description: "Liquid detail while saving battery. Default is the same as in normal mode; the processor may \
+                      still need a coarser grid at this frame rate.",
+        min: 0.0,
+        max: 80.0,
+        unit: " cells",
+        show: Some(cells_or_default),
+        exact: false,
+        get: |p| p.saver_detail,
+        set: |p, v| p.saver_detail = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverRate",
+        group: "Battery saver",
+        title: "Liquid rate",
+        description: "How many times a second the liquid steps while saving battery. Default is the same as in \
+                      normal mode.",
+        min: 0.0,
+        max: 240.0,
+        unit: " Hz",
+        show: Some(hz_or_default),
+        exact: false,
+        get: |p| p.saver_rate,
+        set: |p, v| p.saver_rate = snap_default(v, 30.0),
     },
     Knob {
         key: "gooMostCells",
@@ -2276,6 +2466,8 @@ enum Ask {
     Switch(bool, (f32, f32), Option<[f32; 3]>),
     Physics(Physics),
     KeepStirred(f32),
+    Burst,
+    Marks(Vec<crate::shallows::Mark>),
 }
 
 struct Inbox {
@@ -2306,6 +2498,7 @@ pub struct Runner {
     shared: Arc<Shared>,
     physics: Physics,
     sent: Option<Fitted>,
+    marks: Vec<crate::shallows::Mark>,
 }
 
 impl Default for Runner {
@@ -2322,7 +2515,7 @@ impl Default for Runner {
         let physics = goo.physics;
         let work = shared.clone();
         _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
-        Runner { shared, physics, sent: None }
+        Runner { shared, physics, sent: None, marks: Vec::new() }
     }
 }
 
@@ -2366,12 +2559,25 @@ impl Runner {
         self.ask(Ask::Typed(at, added));
     }
 
+    /// What lies on the liquid now (see [`crate::shallows`]); sent on only when it changed.
+    pub fn marks(&mut self, marks: Vec<crate::shallows::Mark>) {
+        if marks != self.marks {
+            self.marks = marks.clone();
+            self.ask(Ask::Marks(marks));
+        }
+    }
+
     pub fn switch(&self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
         self.ask(Ask::Switch(forward, at, colour));
     }
 
     pub fn keep_stirred(&self, level: f32) {
         self.ask(Ask::KeepStirred(level));
+    }
+
+    /// The launcher opened: one burst of random swirls (see `EngineGoo::burst`).
+    pub fn burst(&self) {
+        self.ask(Ask::Burst);
     }
 
     pub fn set_physics(&mut self, physics: Physics) {
@@ -2437,6 +2643,8 @@ fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
                 Ask::Physics(physics) => goo.set_physics(physics),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
+                Ask::Burst => goo.burst(),
+                Ask::Marks(marks) => goo.set_marks(marks),
             }
         }
         if fitted && let Ok(mut c) = shared.costs.lock() {

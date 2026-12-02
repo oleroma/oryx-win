@@ -143,7 +143,15 @@ impl TabSpring {
     /// The tab goes to the pill from `left` to `right`. A `switch` to another pill on the same
     /// row slides there and kicks the body; anything else (the first pill, another row, the
     /// row sliding, the panel resized) puts it straight there.
-    pub fn aim(&mut self, pill: Option<(f32, f32)>, switch: bool, slide: bool) {
+    /// `slid`: how far the row slid this frame (DIPs, right positive). On a switch along the row
+    /// the tab first moves with it, as everything it went by did, so it travels from where its
+    /// old pill is now and stays over real pills all the way.
+    pub fn aim(&mut self, pill: Option<(f32, f32)>, switch: bool, slide: bool, slid: f32) {
+        if switch && slide && slid != 0.0 && slid.is_finite() {
+            for p in &mut self.pills {
+                (p.1, p.2) = (p.1 + slid, p.2 + slid);
+            }
+        }
         let (Some(to), Some(from)) = (pill, self.pill()) else {
             self.pills.clear();
             if let Some((l, r)) = pill {
@@ -270,7 +278,14 @@ impl TabSpring {
         // engine's radii is half a pill's height).
         let flat = GelBody::limit(self.trail.body.flat(), GooTrail::FLAT_KNEE, GooTrail::FLAT_TOP);
         let pinch = body.squash * GooTrail::FLATTEN * flat * pill / 2.0;
-        (left, right) = (left + pinch, right - pinch);
+        // Never pinched in past its pill's own edges: once it's there, the whole pill is lit.
+        (left, right) = ((left + pinch).min(left.max(to.0)), (right - pinch).max(right.min(to.1)));
+        // And once it has arrived (both ends within half a pill of the pill's), its ringing only
+        // bulges past the pill's ends, never uncovers them.
+        let near = (to.1 - to.0) / 2.0;
+        if (left - to.0).abs() < near && (right - to.1).abs() < near {
+            (left, right) = (left.min(to.0), right.max(to.1));
+        }
         let least = least.min(to.1 - to.0);
         if right - left < least {
             let middle = (left + right) / 2.0;
@@ -301,20 +316,48 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_as_the_row_slides_starts_from_where_the_old_pill_went() {
+        let body = Body::default();
+        let mut spring = TabSpring::default();
+        spring.aim(Some((300.0, 400.0)), true, true, 0.0);
+        // The row slid 100 left as the tab went on to the next pill.
+        spring.aim(Some((300.0, 420.0)), true, true, -100.0);
+        let first = run(&mut spring, 1.0 / 120.0, &body)[0];
+        assert!(first.0 < 250.0, "{first:?}");
+        let frames = run(&mut spring, 1.5, &body);
+        assert_eq!(frames.last(), Some(&(300.0, 420.0)));
+    }
+
+    #[test]
+    fn once_there_the_whole_pill_is_lit() {
+        let body = Body::default();
+        let mut spring = TabSpring::default();
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
+        spring.aim(Some((300.0, 420.0)), true, true, 0.0);
+        let frames = run(&mut spring, 1.5, &body);
+        // Landing flattens it and it rings, but never in past the pill's ends.
+        let there = frames.iter().position(|f| f.0 > 290.0).unwrap();
+        for f in &frames[there..] {
+            assert!(f.0 <= 300.0 && f.1 >= 420.0, "{f:?}");
+        }
+        assert_eq!(frames.last(), Some(&(300.0, 420.0)));
+    }
+
+    #[test]
     fn a_switch_slides_stretches_overshoots_and_lands_exactly() {
         let body = Body::default();
         let mut spring = TabSpring::default();
-        spring.aim(Some((100.0, 200.0)), true, true);
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
         assert_eq!(spring.drawn(&body, 36.0, 20.0, (0.0, 1000.0)), Some((100.0, 200.0)));
         assert!(!spring.moving());
-        spring.aim(Some((300.0, 420.0)), true, true);
+        spring.aim(Some((300.0, 420.0)), true, true, 0.0);
         let frames = run(&mut spring, 1.5, &body);
         // Stretched on the way: wider than either pill.
         assert!(frames.iter().any(|(l, r)| r - l > 150.0));
-        // Once there it swings back and on round the pill, never as far as the next one.
+        // Once there it swings on past the pill and back, never uncovering it nor reaching the next one.
         let there = frames.iter().position(|f| f.1 > 415.0).unwrap();
         let (least, most) = frames[there..].iter().fold((f32::MAX, f32::MIN), |(a, b), f| (a.min(f.1), b.max(f.1)));
-        assert!(least < 418.0 && most > 420.5 && most < 420.0 + 0.6 * 108.0, "{least} {most}");
+        assert!(least >= 420.0 && most > 420.5 && most < 420.0 + 0.6 * 108.0, "{least} {most}");
         assert_eq!(frames.last(), Some(&(300.0, 420.0)));
         assert!(!spring.moving());
         // Every frame finite, in order, and no further from the one before than the head runs in
@@ -329,12 +372,12 @@ mod tests {
     fn a_pill_that_only_moves_carries_the_tab_without_a_kick() {
         let body = Body::default();
         let mut spring = TabSpring::default();
-        spring.aim(Some((100.0, 200.0)), true, true);
-        spring.aim(Some((130.0, 230.0)), false, true);
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
+        spring.aim(Some((130.0, 230.0)), false, true, 0.0);
         assert!(!spring.moving());
         assert_eq!(spring.drawn(&body, 36.0, 20.0, (0.0, 1000.0)), Some((130.0, 230.0)));
         // Another row: straight there, but it still rings.
-        spring.aim(Some((400.0, 500.0)), true, false);
+        spring.aim(Some((400.0, 500.0)), true, false, 0.0);
         assert!(spring.moving());
         let frames = run(&mut spring, 1.5, &body);
         assert!(frames.iter().all(|(l, r)| (l - 400.0).abs() < 25.0 && (r - 500.0).abs() < 25.0));
@@ -345,13 +388,13 @@ mod tests {
     fn no_overshoot_or_squash_only_slides_and_stays_in_bounds() {
         let body = Body { overshoot: 0.0, squash: 0.0, ..Body::default() };
         let mut spring = TabSpring::default();
-        spring.aim(Some((100.0, 200.0)), true, true);
-        spring.aim(Some((880.0, 990.0)), true, true);
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
+        spring.aim(Some((880.0, 990.0)), true, true, 0.0);
         let frames = run(&mut spring, 1.0, &body);
         assert!(frames.iter().all(|(l, r)| *l >= 99.9 && *r <= 990.01));
         let lively = Body { overshoot: 1.0, squash: 1.0, ..Body::default() };
-        spring.aim(Some((100.0, 200.0)), true, true);
-        spring.aim(Some((880.0, 995.0)), true, true);
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
+        spring.aim(Some((880.0, 995.0)), true, true, 0.0);
         assert!(run(&mut spring, 1.0, &lively).iter().all(|(l, r)| *l >= 0.0 && *r <= 1000.01));
     }
 
@@ -359,7 +402,7 @@ mod tests {
     fn the_liquid_swings_a_moving_tab_but_never_wakes_one_at_rest_with_its_drift() {
         let body = Body::default();
         let mut spring = TabSpring::default();
-        spring.aim(Some((100.0, 200.0)), false, true);
+        spring.aim(Some((100.0, 200.0)), false, true, 0.0);
         // At rest, the liquid's restless drift leaves it be.
         for _ in 0..120 {
             spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
@@ -367,7 +410,7 @@ mod tests {
         }
         assert!(!spring.moving());
         // Sloshing hard along the row, it throws the tab that way, never past a swing.
-        spring.aim(Some((300.0, 400.0)), true, true);
+        spring.aim(Some((300.0, 400.0)), true, true, 0.0);
         let mut most: f32 = 0.0;
         for _ in 0..30 {
             spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
@@ -378,7 +421,7 @@ mod tests {
         assert!(most <= 1.0 + GelBody::PUSH_TOP);
         // None pushes nothing.
         let mut still = TabSpring::default();
-        still.aim(Some((100.0, 200.0)), false, true);
+        still.aim(Some((100.0, 200.0)), false, true, 0.0);
         still.liquid(40.0, 40.0, 1.0 / 60.0, &Body { liquid: 0.0, ..body }, 30.0, VISC, COMPRESS);
         assert!(!still.moving());
     }
