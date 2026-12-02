@@ -49,6 +49,7 @@ pub trait Goo {
     fn fxB(&self) -> f32;
     fn fxF(&self) -> V2;
     fn glowOver(&self) -> f32;
+    fn mapSmooth(&self) -> f32 { 0.0 }
     fn flowN2(&self, ) -> V2;
     fn reach2(&self, ) -> V2;
     fn gridAt(&self, q: V2) -> V2;
@@ -250,6 +251,54 @@ pub trait Goo {
             }
         }
         return V2::make((dim * best.x, best.y));
+    }
+
+    #[inline]
+    fn smoothTaps(&self, mut g: V2) -> V4 {
+        let mut t: V2 = g - 0.5f32;
+        let mut i: V2 = floor(t);
+        let mut f: V2 = t - i;
+        let mut f2: V2 = f * f;
+        let mut f3: V2 = f2 * f;
+        let mut w0: V2 = (1.0f32 - 3.0f32 * f + 3.0f32 * f2 - f3) / 6.0f32;
+        let mut w1: V2 = (4.0f32 - 6.0f32 * f2 + 3.0f32 * f3) / 6.0f32;
+        let mut w2: V2 = (1.0f32 + 3.0f32 * f + 3.0f32 * f2 - 3.0f32 * f3) / 6.0f32;
+        let mut w3: V2 = f3 / 6.0f32;
+        let mut a: V2 = i - 0.5f32 + w1 / (w0 + w1);
+        let mut b: V2 = i + 1.5f32 + w3 / (w2 + w3);
+        return V4::make((a, b));
+    }
+
+    #[inline]
+    fn smoothShare(&self, mut g: V2) -> V2 {
+        let mut f: V2 = g - 0.5f32 - floor(g - 0.5f32);
+        let mut f2: V2 = f * f;
+        let mut f3: V2 = f2 * f;
+        return (1.0f32 - 3.0f32 * f + 3.0f32 * f2 - f3) / 6.0f32 + (4.0f32 - 6.0f32 * f2 + 3.0f32 * f3) / 6.0f32;
+    }
+
+    #[inline]
+    fn liqSmooth(&self, mut g: V2) -> V4 {
+        if self.mapSmooth() < 0.5f32 {
+            return self.liqAt(g);
+        }
+        let mut t: V4 = self.smoothTaps(g);
+        let mut s: V2 = self.smoothShare(g);
+        let mut top: V4 = mix(self.liqAt(V2::make((t.z, t.y))), self.liqAt(t.xy()), s.x);
+        let mut bot: V4 = mix(self.liqAt(t.zw()), self.liqAt(V2::make((t.x, t.w))), s.x);
+        return mix(bot, top, s.y);
+    }
+
+    #[inline]
+    fn hgtSmooth(&self, mut g: V2) -> V4 {
+        if self.mapSmooth() < 0.5f32 {
+            return self.hgtAt(g);
+        }
+        let mut t: V4 = self.smoothTaps(g);
+        let mut s: V2 = self.smoothShare(g);
+        let mut top: V4 = mix(self.hgtAt(V2::make((t.z, t.y))), self.hgtAt(t.xy()), s.x);
+        let mut bot: V4 = mix(self.hgtAt(t.zw()), self.hgtAt(V2::make((t.x, t.w))), s.x);
+        return mix(bot, top, s.y);
     }
 
     #[inline]
@@ -574,7 +623,7 @@ pub trait Goo {
         for i in 0i32..FLOW_TAPS {
             let mut an: f32 = 0.2618f32 + 6.2832f32 * to_f32(i) / to_f32(FLOW_TAPS);
             let mut d: V2 = V2::make((cos(an), sin(an)));
-            let mut v: V2 = (self.liqAt(clamp(g + d * tap, g0, g1)).xy() * 255.0f32 - 128.0f32) / 127.0f32 * 6.0f32;
+            let mut v: V2 = (self.liqSmooth(clamp(g + d * tap, g0, g1)).xy() * 255.0f32 - 128.0f32) / 127.0f32 * 6.0f32;
             spd += length(v);
             dx += v * d.x;
             dy += v * d.y;
@@ -646,7 +695,7 @@ pub trait Goo {
             let mut q: V2 = (p - self.flowK().xy()) / max(self.flowK().z, 1.0f32);
             let mut g: V2 = self.gridAt(q);
             if fls {
-                let mut lm: V4 = self.liqAt(g);
+                let mut lm: V4 = self.liqSmooth(g);
                 shed = lm.z;
                 let mut qp: V2 = q;
                 if self.flowAge() > 0.0f32 {
@@ -661,7 +710,7 @@ pub trait Goo {
             }
             if liq {
                 let mut inside: f32 = ow;
-                let mut lm: V4 = self.liqAt(g);
+                let mut lm: V4 = self.liqSmooth(g);
                 let mut vel: V2 = (lm.xy() * 255.0f32 - 128.0f32) / 127.0f32 * 6.0f32;
                 let mut spd: f32 = length(vel);
                 if self.liqK().x > 0.0f32 && ow > 0.0f32 {
@@ -677,7 +726,7 @@ pub trait Goo {
                 }
             }
             if hgts {
-                let mut hm: V4 = self.hgtAt(g);
+                let mut hm: V4 = self.hgtSmooth(g);
                 let mut b: f32 = hm.z;
                 let mut inside: f32 = ow * step(0.1f32, b);
                 if self.hgtK().x > 0.0f32 {
