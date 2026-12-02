@@ -874,13 +874,13 @@ pub const KNOBS: [Knob; 42] = [
         title: "Most cells",
         description: "The most cells the liquid steps. Up to this many, it's as fine as Liquid detail says; a \
                       bigger frame gets coarser cells. More is smoother and costs the processor about as much more.",
-        min: 1_000.0,
+        min: 100.0,
         max: 60_000.0,
         unit: " cells",
         show: None,
         exact: false,
         get: |p| p.most_cells,
-        set: |p, v| p.most_cells = (v / 1000.0).round() * 1000.0,
+        set: |p, v| p.most_cells = (v / 100.0).round() * 100.0,
     },
 ];
 /// How quickly a push's slip passes, in seconds.
@@ -1196,7 +1196,7 @@ impl Goo {
         // bigger frame gets coarser ones, so the grid never holds more.
         let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(0.5);
         let area = (width * height).max(1.0);
-        let cell = fine * (area / (fine * fine * self.physics.most_cells.max(1000.0))).sqrt().max(1.0);
+        let cell = fine * (area / (fine * fine * self.physics.most_cells.max(100.0))).sqrt().max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
         self.half_cells = (half / cell).max(1.0);
