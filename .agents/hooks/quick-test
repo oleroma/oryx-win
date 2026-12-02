@@ -7,4 +7,6 @@ export CARGO_TARGET_DIR=build/target
 # --release so the tests reuse the dependencies the build hook compiles next. A debug test build
 # compiles all of GPUI a second time (dependencies are optimised in dev builds too), which
 # took over 20 minutes on a fresh GitHub runner and pushed the fallback build past its timeout.
-cargo test --release --locked
+# --lib: only the platform-neutral library's tests. The Windows part's own tests (src/win) would
+# compile the whole app a second time as a test program, doubling the compile; the full checks run them.
+cargo test --release --locked --lib
