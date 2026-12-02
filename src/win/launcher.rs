@@ -400,6 +400,9 @@ pub struct Launcher {
     deck_view: std::cell::Cell<f32>,
     /// How far the chosen pill's row slid in the last frame drawn, DIPs (right positive).
     deck_slid: std::cell::Cell<f32>,
+    /// Where the chosen pill's left end was in the last frame drawn, DIPs from the row's start
+    /// in the panel: the next pill is the copy round the loop beside it.
+    deck_tab_x: std::cell::Cell<Option<f32>>,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     /// The shape the last frame was planned with, and how many times a frame came out
@@ -674,6 +677,7 @@ impl Launcher {
             cycled_back: false,
             deck_view: Default::default(),
             deck_slid: Default::default(),
+            deck_tab_x: Default::default(),
             pin_spots: Default::default(),
             planned: Outline::default(),
             missed: 0,
@@ -3710,88 +3714,102 @@ impl Launcher {
         // they go on under the frame, into the shade along it, which is drawn over them.
         let width = |index: usize| widths.get(index).copied().unwrap_or(look.cell_height());
         let chosen_width = self.deck_rows().iter().flatten().find(|&&i| self.is_chosen(i)).map(|&i| width(i));
-        // A row longer than the panel is a loop, seen through the panel: Tab lights the next
-        // pill where it is, and only once it would go past the panel's end does the row scroll,
-        // just enough to show it whole, on round past the last item to the first, as tabs do in
-        // a browser. Shift+Tab the same the other way. A row that fits stays where it is.
+        // The chosen pill's row is always a loop, seen through the panel, its pills repeating to
+        // fill it however wide it is: Tab lights the next pill on, the tab sliding to it, and
+        // only once it would cross the margin (2 pills kept in view on the left, 2 and a share
+        // of the third on the right) does the row slide under it instead, just enough. Round
+        // past the last item it goes on to the first, the next pill along: the tab never jumps
+        // back across the panel. Shift+Tab the same the other way.
         let room = outline.width - 2.0 - pad * 2.0;
         let mut view = self.deck_view.get();
-        let view_was = view;
         let mut slid = 0.0;
-        // Each long row from the pill at the panel's left end on, and how far that pill is cut
-        // off at the left.
-        let rows: Vec<(Vec<usize>, f32)> = rows
+        let tab_was = self.deck_tab_x.get();
+        let mut tab_now = None;
+        // Each row's pills from the one at the panel's left end on, how far that one is cut
+        // off at the left, and which of them is the chosen pill (in its row only).
+        let rows: Vec<(Vec<usize>, f32, Option<usize>)> = rows
             .into_iter()
-            .map(|mut row| {
+            .map(|row| {
                 let length: f32 = row.iter().map(|&i| width(i)).sum();
                 let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else {
-                    return (row, 0.0);
+                    return (row, 0.0, None);
                 };
-                if length <= room + 0.5 {
-                    return (row, 0.0);
+                if length < 1.0 {
+                    return (row, 0.0, None);
                 }
                 let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
                 let cell = width(row[at]);
-                // Where the chosen pill is in the panel now, round the loop.
-                // (Of its places round the loop, the one nearer the panel's middle.)
+                // Where the chosen pill is in the panel now: of its places round the loop, the
+                // one nearest where the tab was (so the next pill along is the one beside it),
+                // else the one nearest the panel's middle.
                 let x = {
                     let x = (before - view).rem_euclid(length);
-                    let mid = |x: f32| (x + cell / 2.0 - room / 2.0).abs();
-                    if mid(x - length) < mid(x) { x - length } else { x }
+                    let aim = tab_was.unwrap_or(room / 2.0 - cell / 2.0);
+                    (-3..=3)
+                        .map(|k| x + k as f32 * length)
+                        .min_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()))
+                        .unwrap_or(x)
                 };
-                // The chosen pill keeps the 2 pills before it in view on the left, and the 2 after
-                // it and a share of the third on the right; the row slides only when it would
-                // cross one of those lines, Tab or Shift+Tab alike. Where the two overlap (a
-                // narrow panel) it stays in the middle and the row slides on every switch.
                 let n = row.len();
                 let around = |k: isize| width(row[(at as isize + k).rem_euclid(n as isize) as usize]);
                 let lo = around(-1) + around(-2);
                 let hi = room - (around(1) + around(2) + ROW_PEEK * around(3));
-                if lo + cell > hi {
-                    view = before + cell / 2.0 - room / 2.0;
-                } else if x < lo || x + cell > hi {
-                    // Just enough, whichever way round the loop is shorter.
-                    let round = |to: f32| {
-                        let d = (to - view).rem_euclid(length);
-                        if d > length / 2.0 { d - length } else { d }
-                    };
-                    let (to_lo, to_hi) = (round(before - lo), round(before + cell - hi));
-                    view += if x < lo { to_lo } else { to_hi };
-                }
-                // How far the chosen row slid this frame (DIPs, right positive), shortest way
-                // round, so the tab can move with it before it travels pill to pill.
-                let d = (view_was - view).rem_euclid(length);
-                slid = if d > length / 2.0 { d - length } else { d };
-                let view_at = view.rem_euclid(length);
-                // The pill under the panel's left end, and how much of it is cut off.
+                // How far the row slides left, so the chosen pill lands within the margins (in
+                // the middle where they overlap, a narrow panel).
+                let shove = if lo + cell > hi {
+                    x + cell / 2.0 - room / 2.0
+                } else if x < lo {
+                    x - lo
+                } else if x + cell > hi {
+                    x + cell - hi
+                } else {
+                    0.0
+                };
+                view = (view + shove).rem_euclid(length);
+                slid = -shove;
+                let x = x - shove;
+                tab_now = Some(x);
+                // The pills from the one under the panel's left end on, round the loop as often
+                // as fills the panel.
                 let mut start = 0.0;
                 let mut first = 0;
                 for (i, &index) in row.iter().enumerate() {
-                    if start + width(index) > view_at {
+                    if start + width(index) > view {
                         first = i;
                         break;
                     }
                     start += width(index);
                 }
-                row.rotate_left(first);
-                (row, view_at - start)
+                let cut = view - start;
+                let mut laid = Vec::new();
+                let mut reach = -cut;
+                let mut chosen = None;
+                let mut k = first;
+                while reach < room + 1.0 || laid.len() < n {
+                    let index = row[k % n];
+                    if chosen.is_none() && k % n == at && (reach - x).abs() < 0.5 {
+                        chosen = Some(laid.len());
+                    }
+                    laid.push(index);
+                    reach += width(index);
+                    k += 1;
+                }
+                (laid, cut, chosen)
             })
             .collect();
         self.deck_view.set(view);
         self.deck_slid.set(slid);
-        let place = |(row, cut): &(Vec<usize>, f32), at: usize| -> (Option<f32>, f32) {
+        self.deck_tab_x.set(tab_now);
+        let place = |(row, cut, chosen): &(Vec<usize>, f32, Option<usize>), at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
             let half = width(row[at]) / 2.0;
-            if length <= room + 0.5 {
+            if chosen.is_none() && length <= room + 0.5 {
                 return (None, 1.0 + pad + ((room - length) / 2.0).max(0.0) + before + half);
             }
             (Some(-cut), 1.0 + pad + before + half - cut)
         };
-        let tab_x = rows.iter().find_map(|line| {
-            let at = line.0.iter().position(|&i| self.is_chosen(i))?;
-            Some(place(line, at).1)
-        });
+        let tab_x = rows.iter().find_map(|line| Some(place(line, line.2?).1));
         self.tab_at.set(None);
         self.pin_spots.borrow_mut().clear();
         // Where a corner curves in beside the pills, they and the fade at the row's end stop
@@ -3814,7 +3832,7 @@ impl Launcher {
                 lefts.push(length);
                 length += width(index);
             }
-            let chosen_at = row.iter().position(|&index| self.is_chosen(index));
+            let chosen_at = laid.2;
             let shift = chosen_at.and_then(|at| place(&laid, at).0);
             // The chosen item's row is slid by hand, exactly to where the tab is; a scroll
             // there would clamp it at the row's ends and part the pills from the tab.
@@ -3837,7 +3855,7 @@ impl Launcher {
             let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
                 // None for the Oryx pill.
                 let item = self.deck.items.get(index);
-                let chosen = self.is_chosen(index);
+                let chosen = chosen_at == Some(at);
                 let cell = width(index);
                 let centre = (start + lefts[at] + cell / 2.0, middle);
                 let half = cell / 2.0 - PILL_GAP / 2.0;
@@ -3905,9 +3923,15 @@ impl Launcher {
                         })
                     })
                     .when(shown > 0.05, |cell| {
+                        // Where this pill (this copy of it, round the loop) starts in its row.
+                        let copy_x = (chosen_at.is_some()).then_some(start - 1.0 - pad + lefts[at]);
                         cell.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
+                                // The tab goes to the copy clicked, not another round the loop.
+                                if copy_x.is_some() {
+                                    this.deck_tab_x.set(copy_x);
+                                }
                                 if index == this.search_index() {
                                     this.click_search(window, cx);
                                 } else {
