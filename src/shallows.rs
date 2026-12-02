@@ -56,6 +56,92 @@ pub fn glyph(ch: char, left: f32, right: f32, middle: f32, size: f32) -> Option<
     Some(Mark { left: left + side, top, right: right - side, bottom, round: 0.12 * size })
 }
 
+/// What lies on the liquid as the look draws it to the pixel (the look's `shoal`): the marks,
+/// joined by a smooth min `blend` DIPs round, their edge smoothed over `soft` DIPs more, and how
+/// much thinner the water over them is (`amount`, in the height map's depth; 0 off).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shoal {
+    pub marks: Vec<Mark>,
+    pub blend: f32,
+    pub soft: f32,
+    pub amount: f32,
+}
+
+impl Shoal {
+    /// The signed distance to the marks at (`x`, `y`) DIPs, joined as the engine joins them,
+    /// looking only `reach` DIPs out.
+    pub fn distance(&self, x: f32, y: f32, reach: f32) -> f32 {
+        let k = self.blend.max(0.0);
+        let mut d = reach + k;
+        for m in &self.marks {
+            if x < m.left - d - k || x > m.right + d + k || y < m.top - d - k || y > m.bottom + d + k {
+                continue;
+            }
+            d = engine::fluid::shallows::smooth_min(d, m.distance(x, y), k);
+        }
+        d.min(reach)
+    }
+
+    /// The cover (0 to 1) at each pixel of a picture `width` × `height` pixels whose box's top
+    /// left is at (`left`, `top`) pixels, `scale` pixels a DIP: antialiased over a pixel and
+    /// the softness more. Rows downward.
+    pub fn pixels(&self, width: u32, height: u32, (left, top): (f32, f32), scale: f32) -> Vec<f32> {
+        let (w, h) = (width as usize, height as usize);
+        let mut out = vec![0f32; w * h];
+        if self.marks.is_empty() || scale <= 0.0 {
+            return out;
+        }
+        let edge = 1.0 / scale + 2.0 * self.soft.max(0.0);
+        let reach = edge + self.blend.max(0.0);
+        // Only where the marks (and their reach) are.
+        let (l, t, r, b) = self.marks.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), m| {
+            (l.min(m.left), t.min(m.top), r.max(m.right), b.max(m.bottom))
+        });
+        let px = |d: f32, o: f32| (d * scale + o).floor().max(0.0) as usize;
+        let (x0, x1) = (px(l - reach, left).min(w), (px(r + reach, left) + 1).min(w));
+        let (y0, y1) = (px(t - reach, top).min(h), (px(b + reach, top) + 1).min(h));
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5 - top) / scale;
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5 - left) / scale;
+                let d = self.distance(dx, dy, reach);
+                out[y * w + x] = (0.5 - d / edge).clamp(0.0, 1.0);
+            }
+        }
+        out
+    }
+}
+
+thread_local! {
+    /// The last pixels made (each drawing thread its own), and what they were made for.
+    static PIXELS: std::cell::RefCell<Option<(PixelKey, std::sync::Arc<Vec<f32>>)>> = const { std::cell::RefCell::new(None) };
+}
+
+type PixelKey = (usize, u32, u32, u32, u32, u32);
+
+/// [`Shoal::pixels`], made again only when the shoal or the picture changed: the liquid is drawn
+/// every frame, its marks change only as the text or the tab does.
+pub fn pixels(
+    shoal: &std::sync::Arc<Shoal>,
+    width: u32,
+    height: u32,
+    at: (f32, f32),
+    scale: f32,
+) -> std::sync::Arc<Vec<f32>> {
+    let key = (std::sync::Arc::as_ptr(shoal) as usize, width, height, at.0.to_bits(), at.1.to_bits(), scale.to_bits());
+    PIXELS.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((k, made)) = last.as_ref()
+            && *k == key
+        {
+            return made.clone();
+        }
+        let made = std::sync::Arc::new(shoal.pixels(width, height, at, scale));
+        *last = Some((key, made.clone()));
+        made
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +155,30 @@ mod tests {
         assert!(h.top < x.top);
         assert!(g.bottom > x.bottom);
         assert!(glyph(' ', 0.0, 10.0, 50.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn pixels_cover_a_mark_sharply_and_nothing_else() {
+        let m = Mark { left: 10.0, top: 10.0, right: 30.0, bottom: 20.0, round: 0.0 };
+        let s = Shoal { marks: vec![m], blend: 0.0, soft: 0.0, amount: 1.0 };
+        // 2 pixels a DIP, the box at (4, 6) pixels.
+        let c = s.pixels(100, 60, (4.0, 6.0), 2.0);
+        let at = |x: f32, y: f32| c[((y * 2.0 + 6.0) as usize) * 100 + (x * 2.0 + 4.0) as usize];
+        assert_eq!(at(20.0, 15.0), 1.0);
+        assert_eq!(at(5.0, 5.0), 0.0);
+        // Sharp: a pixel in, all; a pixel out, none.
+        assert_eq!(at(10.5, 15.0), 1.0);
+        assert_eq!(at(9.0, 15.0), 0.0);
+    }
+
+    #[test]
+    fn close_marks_melt_together() {
+        let a = Mark { left: 0.0, top: 0.0, right: 10.0, bottom: 20.0, round: 0.0 };
+        let b = Mark { left: 12.0, ..a };
+        let b = Mark { right: 22.0, ..b };
+        let hard = Shoal { marks: vec![a, b], blend: 0.0, soft: 0.0, amount: 1.0 };
+        let soft = Shoal { blend: 6.0, ..hard.clone() };
+        assert!(hard.distance(11.0, 10.0, 50.0) > 0.0);
+        assert!(soft.distance(11.0, 10.0, 50.0) < 0.0);
     }
 }

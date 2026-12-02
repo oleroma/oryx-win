@@ -19,7 +19,7 @@ use crate::blocks::grid::{self, sample, Grid};
 use crate::blocks::look::{picture, readings};
 use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
-pub use crate::blocks::push::shallows::{self, Floor, Shallows};
+pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows};
 use crate::blocks::push::{
     calm, carry, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };
@@ -209,6 +209,9 @@ pub struct FluidInput {
     /// water rubs on the floor; `shallow_soft` 0..1: how blurred the shallows' edges are;
     /// `shallow_rise`: seconds the floor takes to rise. Needs `look.compress` above 0.
     pub floor: Option<std::sync::Arc<Floor>>,
+    /// What lies on the liquid as shapes (a fast SDF: exact edges at any grid size), with or in
+    /// place of `floor`.
+    pub marks: Option<std::sync::Arc<Marks>>,
     pub shallow: f32,
     pub shallow_drag: f32,
     pub shallow_soft: f32,
@@ -260,6 +263,7 @@ impl Default for FluidInput {
             move_slosh: 0.0,
             swirl_burst: 0.0,
             floor: None,
+            marks: None,
             shallow: 1.0,
             shallow_drag: 0.5,
             shallow_soft: 0.3,
@@ -716,7 +720,11 @@ impl FluidCore {
                 n += 1.0;
             }
         }
-        if n > 0.0 { (u / n, v / n) } else { (0.0, 0.0) }
+        if n > 0.0 {
+            (u / n, v / n)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
@@ -749,11 +757,12 @@ impl FluidCore {
                 // At most one flow step's worth: the flow carries a push on only that often, so
                 // fits coming faster must not stack their pushes.
                 let s = coerce(slosh, 0.0, 1.0);
-                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
-                self.liquid.u[k] += push
-                    * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
-                self.liquid.v[k] += push
-                    * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
+                let push =
+                    Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
+                self.liquid.u[k] +=
+                    push * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
+                self.liquid.v[k] +=
+                    push * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
             }
         }
     }
@@ -1021,13 +1030,21 @@ impl FluidCore {
                         // up, a higher most, and a faster run.
                         let ms = coerce(i.move_slosh, 0.0, Self::SLOSH_MOST_AMOUNT);
                         let al = jm::hypot(acc_x, acc_y);
-                        let felt =
-                            jm::soft_limit(al * Self::SLOSH_GAIN * ms, Self::SLOSH_MOST * jm::max(ms, 1.0), 1.0);
-                        let (dx, dy) = if al > 0.0 { (-acc_x / al, -acc_y / al) } else { (0.0, 0.0) };
+                        let felt = jm::soft_limit(
+                            al * Self::SLOSH_GAIN * ms,
+                            Self::SLOSH_MOST * jm::max(ms, 1.0),
+                            1.0,
+                        );
+                        let (dx, dy) = if al > 0.0 {
+                            (-acc_x / al, -acc_y / al)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         // And it runs only so fast against its walls: the push fades out as the
                         // liquid's mean flow that way nears SLOSH_RUN (radii a second).
                         let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
-                        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
+                        let felt =
+                            felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
                         // A tick is the box speeding up for TICK seconds (as the dot's are): its
                         // push, spread over this step.
                         let share = Self::TICK / dt;
@@ -1252,10 +1269,11 @@ impl FluidCore {
         let f = i.look;
         let m = f.motion;
         let ww = self.g.w * self.g.wy;
-        if i.shallow < 1.0 && (i.floor.is_some() || self.shallows.on) {
-            self.shallows.rise(
+        if i.shallow < 1.0 && (i.floor.is_some() || i.marks.is_some() || self.shallows.on) {
+            self.shallows.rise_with(
                 &self.g,
                 i.floor.as_ref(),
+                i.marks.as_ref(),
                 i.shallow_soft,
                 i.shallow_rise,
                 dt,
@@ -1320,13 +1338,15 @@ impl FluidCore {
         }
         self.shallows
             .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
             self.damp(Self::SQUEEZE_DAMP * coerce(f.compress, 0.0, 1.0));
         }
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         let mut top = 0f32;
         let span = Self::H_REF / self.g.h;
@@ -1713,10 +1733,22 @@ impl FluidCore {
                 } else {
                     0
                 };
-                o.height[c] = if lift {
-                    argb(0xFF, r, g, b)
+                // Alpha: 1 less the cell's share of the shallows (255 with none), so the look can
+                // swap it for the app's shapes' at each pixel (`shoal`).
+                let a = if self.shallows.on && open {
+                    let cover = self.shallows.now.get(c).copied().unwrap_or(0.0);
+                    coerce_i(
+                        (255.0 - 255.0 * coerce(cover, 0.0, 1.0)).round() as i32,
+                        0,
+                        255,
+                    )
                 } else {
-                    argb(0xFF, 128, 128, b)
+                    0xFF
+                };
+                o.height[c] = if lift {
+                    argb(a, r, g, b)
+                } else {
+                    argb(a, 128, 128, b)
                 };
             }
         }

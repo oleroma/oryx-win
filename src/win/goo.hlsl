@@ -30,7 +30,7 @@ cbuffer Goo : register(b0) {
     float4 surfD;
     float4 surfW;
     float4 flowK;       // the liquid's middle (px), its radius (px); w: whether the liquid's maps are bound
-    float4 flowS;       // flowS.x (sparkles' brightness), flowS.y (their size); z unused, w mapSmooth
+    float4 flowS;       // flowS.x (sparkles' brightness), flowS.y (their size); z shoal (Shallows to the pixel), w mapSmooth
     float4 reachCells;  // Frame: the liquid's reach each way (radii), and its cells across and down
     float4 glint;       // Frame: the sparkles' cells across and down, a cell's size (radii); w unused
     float4 flakeHgt;    // flake.xyz, unused
@@ -41,7 +41,7 @@ cbuffer Goo : register(b0) {
     float4 spine;       // Frame: the rectangle its round ends are drawn round (left, top, right, bottom, px)
 };
 
-StructuredBuffer<float2> fieldBuf : register(t0);   // distance inside the edge, px, a pixel
+StructuredBuffer<float2> fieldBuf : register(t0);   // distance inside the edge, px, and Shallows' cover (0..1), a pixel
 Texture2D<float4> glintMap : register(t1);
 Texture2D<float4> liqMap : register(t2);
 Texture2D<float4> inkMap : register(t3);           // premultiplied, as Android's bitmaps are
@@ -71,6 +71,7 @@ RWTexture2D<unorm float4> outTex : register(u0);
 #define liqK surfKLiqK.zw
 #define flake flakeHgt.xyz
 #define mapSmooth flowS.w
+#define shoal flowS.z
 #define hgtK hgtSize.xy
 
 
@@ -109,6 +110,22 @@ float fieldAt(float2 p) {
     float a = lerp(fieldBuf[y0 * w + x0].x, fieldBuf[y0 * w + x1].x, t.x);
     float b = lerp(fieldBuf[y1 * w + x0].x, fieldBuf[y1 * w + x1].x, t.x);
     return -lerp(a, b, t.y);
+}
+
+// Frame: Shallows' cover at p (0..1), from the letters' and icon's shapes, between its pixels.
+float shoalAt(float2 p) {
+    float2 sz = hgtSize.zw;
+    float2 c = clamp(p - 0.5, 0.0, sz - 1.0);
+    float2 f = floor(c);
+    float2 t = c - f;
+    uint w = (uint)sz.x;
+    uint x0 = (uint)f.x;
+    uint y0 = (uint)f.y;
+    uint x1 = min(x0 + 1, w - 1);
+    uint y1 = min(y0 + 1, (uint)sz.y - 1);
+    float a = lerp(fieldBuf[y0 * w + x0].y, fieldBuf[y0 * w + x1].y, t.x);
+    float b = lerp(fieldBuf[y1 * w + x0].y, fieldBuf[y1 * w + x1].y, t.x);
+    return lerp(a, b, t.y);
 }
 
 // Frame: [accentTaps], the frame's field at the four points [e] right, left, below and above p.

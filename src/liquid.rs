@@ -62,6 +62,8 @@ pub struct EngineGoo {
     /// What lies on the liquid (DIPs in the box), and it as the engine's shapes (radii).
     marks: Vec<crate::shallows::Mark>,
     floor: Option<Arc<Marks>>,
+    /// The same, as the look draws it to the pixel.
+    shoal: Option<Arc<crate::shallows::Shoal>>,
     /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
     /// velocity (DIPs a second).
     moved: (f32, f32),
@@ -96,6 +98,7 @@ impl Default for EngineGoo {
             domain: None,
             marks: Vec::new(),
             floor: None,
+            shoal: None,
             moved: (0.0, 0.0),
             vel: (0.0, 0.0),
             kicks: Vec::new(),
@@ -184,6 +187,7 @@ impl EngineGoo {
     fn remake_floor(&mut self) {
         if self.marks.is_empty() || self.size.0 <= 0.0 || self.size.1 <= 0.0 {
             self.floor = None;
+            self.shoal = None;
             return;
         }
         let r = self.radius();
@@ -204,6 +208,16 @@ impl EngineGoo {
             .collect();
         let blend = self.physics.shallow_blend.max(0.0) / r;
         self.floor = Some(Arc::new(Marks { shapes, blend }));
+        // How much thinner the water over a mark is, in the height map's depth (2 · its
+        // thickness, which moves 0.8 for each 1 of depth): it's held at `shallow` deep there.
+        let p = &self.physics;
+        let amount = if p.shallow < 1.0 { 1.6 * (1.0 - p.shallow.clamp(0.15, 1.0)) } else { 0.0 };
+        self.shoal = Some(Arc::new(crate::shallows::Shoal {
+            marks: self.marks.clone(),
+            blend: p.shallow_blend.max(0.0),
+            soft: p.shallow_soft.clamp(0.0, 1.0) * engine::fluid::shallows::SOFT_R * r,
+            amount,
+        }));
     }
 
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
@@ -250,7 +264,9 @@ impl EngineGoo {
 
     pub fn set_physics(&mut self, physics: Physics) {
         let regrid = physics.ripple != self.physics.ripple;
-        let reblend = physics.shallow_blend != self.physics.shallow_blend;
+        let reblend = physics.shallow_blend != self.physics.shallow_blend
+            || physics.shallow != self.physics.shallow
+            || physics.shallow_soft != self.physics.shallow_soft;
         self.physics = physics;
         if regrid {
             self.remake_domain();
@@ -634,6 +650,7 @@ impl EngineGoo {
             },
             base: (BODY_DYE, BODY_ALPHA),
             gel: self.gel,
+            shoal: self.shoal.clone(),
         }
     }
 }
@@ -705,6 +722,8 @@ pub struct Maps {
     /// The water's own dye (sRGB) and how solid it is.
     pub base: ([f32; 3], f32),
     pub gel: Gel,
+    /// What lies on the liquid, for the look to draw the shallows' edge to the pixel.
+    pub shoal: Option<Arc<crate::shallows::Shoal>>,
 }
 
 /// How the goo is lit and what its skin and water do to the light: swipely's Goo and Lamp
