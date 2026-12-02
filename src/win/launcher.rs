@@ -3730,70 +3730,17 @@ impl Launcher {
         let rows: Vec<(Vec<usize>, f32, Option<usize>)> = rows
             .into_iter()
             .map(|row| {
-                let length: f32 = row.iter().map(|&i| width(i)).sum();
                 let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else {
                     return (row, 0.0, None);
                 };
-                if length < 1.0 {
+                let widths: Vec<f32> = row.iter().map(|&i| width(i)).collect();
+                let Some(laid) = oryx_win::deck_row::lay(&widths, at, view, tab_was, room, ROW_PEEK) else {
                     return (row, 0.0, None);
-                }
-                let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
-                let cell = width(row[at]);
-                // Where the chosen pill is in the panel now: of its places round the loop, the
-                // one nearest where the tab was (so the next pill along is the one beside it),
-                // else the one nearest the panel's middle.
-                let x = {
-                    let x = (before - view).rem_euclid(length);
-                    let aim = tab_was.unwrap_or(room / 2.0 - cell / 2.0);
-                    (-3..=3)
-                        .map(|k| x + k as f32 * length)
-                        .min_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()))
-                        .unwrap_or(x)
                 };
-                let n = row.len();
-                let around = |k: isize| width(row[(at as isize + k).rem_euclid(n as isize) as usize]);
-                let lo = around(-1) + around(-2);
-                let hi = room - (around(1) + around(2) + ROW_PEEK * around(3));
-                // How far the row slides left, so the chosen pill lands within the margins (in
-                // the middle where they overlap, a narrow panel).
-                let shove = if lo + cell > hi {
-                    x + cell / 2.0 - room / 2.0
-                } else if x < lo {
-                    x - lo
-                } else if x + cell > hi {
-                    x + cell - hi
-                } else {
-                    0.0
-                };
-                view = (view + shove).rem_euclid(length);
-                slid = -shove;
-                let x = x - shove;
-                tab_now = Some(x);
-                // The pills from the one under the panel's left end on, round the loop as often
-                // as fills the panel.
-                let mut start = 0.0;
-                let mut first = 0;
-                for (i, &index) in row.iter().enumerate() {
-                    if start + width(index) > view {
-                        first = i;
-                        break;
-                    }
-                    start += width(index);
-                }
-                let cut = view - start;
-                let mut laid = Vec::new();
-                let mut reach = -cut;
-                let mut chosen = None;
-                let mut k = first;
-                while reach < room + 1.0 || laid.len() < n {
-                    let index = row[k % n];
-                    if chosen.is_none() && k % n == at && (reach - x).abs() < 0.5 {
-                        chosen = Some(laid.len());
-                    }
-                    laid.push(index);
-                    reach += width(index);
-                    k += 1;
-                }
+                view = laid.view;
+                slid = laid.slid;
+                tab_now = Some(laid.x);
+                let (laid, cut, chosen) = (laid.pills.iter().map(|&k| row[k]).collect(), laid.cut, laid.chosen);
                 (laid, cut, chosen)
             })
             .collect();
