@@ -433,6 +433,8 @@ impl FluidCore {
     /// The fastest a [`Domain`]'s sloshing runs its liquid against its walls, radii a second (the
     /// flow map holds up to `VEL`).
     pub const SLOSH_RUN: f32 = 5.0;
+    /// The most `move_slosh` takes: past 1 it scales the gain, the most and the run alike.
+    pub const SLOSH_MOST_AMOUNT: f32 = 3.0;
     pub const MIN_R: f32 = 2.6;
     /// The dot's own cell spacing at rest (radii): what the look's gradients are read over on any grid.
     pub const H_REF: f32 = 2.0 * Self::MIN_R / Self::CELLS as f32;
@@ -569,6 +571,7 @@ impl FluidCore {
                 strength: Self::JIGGLE / Self::SLOSH_DRIFT,
                 ref_step: Self::FLOW_S,
                 jiggles: 0,
+                seeds: Vec::new(),
             },
             flow_acc: 0.0,
             top_now: 0.0,
@@ -1014,14 +1017,17 @@ impl FluidCore {
                         // A liquid this thin only takes so much: SLOSH_GAIN of the box's
                         // acceleration, easing into SLOSH_MOST, so a hard drag rocks it hard but
                         // never floods the maps.
+                        // move_slosh past 1 makes it all stronger: more of the box's speeding
+                        // up, a higher most, and a faster run.
+                        let ms = coerce(i.move_slosh, 0.0, Self::SLOSH_MOST_AMOUNT);
                         let al = jm::hypot(acc_x, acc_y);
-                        let felt = jm::soft_limit(al * Self::SLOSH_GAIN, Self::SLOSH_MOST, 1.0)
-                            * coerce(i.move_slosh, 0.0, 1.0);
+                        let felt =
+                            jm::soft_limit(al * Self::SLOSH_GAIN * ms, Self::SLOSH_MOST * jm::max(ms, 1.0), 1.0);
                         let (dx, dy) = if al > 0.0 { (-acc_x / al, -acc_y / al) } else { (0.0, 0.0) };
                         // And it runs only so fast against its walls: the push fades out as the
                         // liquid's mean flow that way nears SLOSH_RUN (radii a second).
                         let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
-                        let felt = felt * jm::max(1.0 - run / Self::SLOSH_RUN, 0.0);
+                        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
                         // A tick is the box speeding up for TICK seconds (as the dot's are): its
                         // push, spread over this step.
                         let share = Self::TICK / dt;

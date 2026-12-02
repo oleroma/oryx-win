@@ -105,6 +105,15 @@ pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Fiel
     })
 }
 
+/// Lets the card's state go, so the next picture makes it anew (after it drew one wrong).
+pub fn forget() {
+    GPU.with(|gpu| {
+        if gpu.borrow_mut().take().is_some() {
+            log::warn!("goo: the graphics card's state made anew");
+        }
+    });
+}
+
 impl Gpu {
     fn new() -> windows::core::Result<Self> {
         // SAFETY: plain Direct3D and DXGI calls; every pointer handed over lives through its call.
