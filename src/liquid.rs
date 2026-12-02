@@ -16,10 +16,12 @@ const BODY_ALPHA: f32 = 0.46;
 /// this many radii a second squared along the row, then a smaller one back as the tab lands.
 const KICK: f32 = 600.0;
 const LAND: f32 = 0.6;
-/// A typed character pushes the liquid at the caret this fast, radii a second, for this many steps:
-/// a short jet that rolls up into a pair of swirls.
+/// A typed character pushes the liquid at the caret this fast, radii a second, for this long
+/// (seconds, whatever the Liquid rate): a short jet that rolls up into a pair of swirls. Fast typing
+/// keeps at most two characters' pushes waiting, so it never runs on after the typing stops.
 const TYPE_PUSH: f32 = 60.0;
-const TYPE_STEPS: usize = 4;
+const TYPE_TIME: f32 = 1.0 / 30.0;
+
 /// How hard opening the launcher stirs the liquid: one burst of random swirls (a hard jolt is 1).
 const OPEN_BURST: f32 = 0.6;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
@@ -159,7 +161,12 @@ impl EngineGoo {
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
     /// there, out and up as the text goes, back in as it's taken away.
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
-        for _ in 0..TYPE_STEPS {
+        let steps = self.steps_for(TYPE_TIME);
+        let most = 2 * steps;
+        if self.pushes.len() + steps > most {
+            self.pushes.drain(..(self.pushes.len() + steps - most).min(self.pushes.len()));
+        }
+        for _ in 0..steps {
             self.pushes.push((at, added));
         }
     }
@@ -181,6 +188,11 @@ impl EngineGoo {
         let way = if forward { 1.0 } else { -1.0 };
         let k = KICK * self.physics.shake;
         self.kicks.extend([(way * k, 0.0), (0.0, 0.0), (0.0, 0.0), (-way * k * LAND, 0.0)]);
+    }
+
+    /// How many of the liquid's steps (at Liquid rate) make `secs` seconds, at least one.
+    fn steps_for(&self, secs: f32) -> usize {
+        (secs * self.physics.rate.clamp(15.0, 480.0)).round().max(1.0) as usize
     }
 
     /// Something keeps it stirred (an answer being written): `level` 0..1.
@@ -322,9 +334,16 @@ impl EngineGoo {
                 i.tick_n += 1;
             }
         };
-        tick(acc.0, acc.1);
+        // The engine's ticks are the box speeding up for a 60th of a second each (as swipely's
+        // dot's are); this step's is that much of it.
+        let share = dt * 60.0;
+        tick(acc.0 * share, acc.1 * share);
+        // A switch's kick is a tick of its own; it always swirls the liquid, as it did before
+        // sloshing (Switch shake).
+        let mut kicked = false;
         if !self.kicks.is_empty() {
             let (kx, ky) = self.kicks.remove(0);
+            kicked = kx != 0.0 || ky != 0.0;
             tick(kx * r, ky * r);
         }
         // The slosh: the box's motion, a surface `2 r` big, and what the grid measured.
@@ -361,7 +380,7 @@ impl EngineGoo {
         // Moving the box: real sloshing (its strength is the felt motion's, Slosh when moved), and
         // the random swirls as much as Swirls when moved asks.
         i.move_slosh = 1.0;
-        i.move_swirls = p.move_swirls.max(0.0);
+        i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
         i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // A typed character: a push at the caret, as a finger's.
         i.finger_x = f32::NAN;
