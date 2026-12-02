@@ -4,13 +4,13 @@ oryx for windows
 ## Build
 
 You need [Rust](https://rustup.rs/) and the Visual Studio C++ build tools.
-Agents build it with the shared pipeline (`.agents/agent-build pc`, see
-`AGENTS.md`): it runs the tests, builds the committed branch in the `build/src`
-worktree and puts the newest `oryx-win.exe` in `build\` (ignored by git),
-keeping the last 4 builds in `build\builds\<version>-<commit>\`. The repo's own
-steps are in `.agents/hooks/` (`quick-test`, `build`, `full-check`). When the
-PC is offline, the `fallback.yml` workflow builds the exe on GitHub and saves
-it on the run.
+Agents build it with the shared pipeline (`.agents/agent-build`, see
+`AGENTS.md`), on the PC: it runs the tests, builds the committed branch and puts
+the newest `oryx-win.exe` in `build\` (ignored by git), keeping the last 4
+builds in `build\builds\<version>-<commit>\`. The repo's own steps are in
+`.agents/hooks/` (`quick-test`, `build`, `full-check`). When the PC is offline
+the build waits for it; the `fallback.yml` workflow builds on GitHub only when
+Olex asks for CI.
 
 ## Install and updates
 
