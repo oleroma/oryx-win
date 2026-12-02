@@ -705,12 +705,12 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: look.half };
             let on_card = super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place);
             let picture = match (on_card, &liquid.maps) {
-                (Some(card), Some(maps)) if mean_alpha(&card) < EMPTY_ALPHA => {
-                    // The card drew the liquid (nearly) empty: draws it on the processor too, to
-                    // tell a card fault from empty maps, and logs it.
+                (Some(card), Some(maps)) if mean_alpha(&card) < EMPTY_ALPHA || check_due() => {
+                    // Now and then, and whenever the card drew the liquid (nearly) empty, it is
+                    // drawn on the processor too: a card that drew it wrong (its colour gone, say)
+                    // is logged, made anew, and the processor's picture shown instead.
                     let cpu = oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place);
-                    empty_goo(&card, &cpu, &made.0, maps, place, liquid.step);
-                    if mean_alpha(&cpu) >= EMPTY_ALPHA {
+                    if check_goo(&card, &cpu, &made.0, maps, place, liquid.step) {
                         super::gpu_goo::forget();
                         cpu
                     } else {
@@ -734,54 +734,116 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
 /// lighting is never that clear.
 const EMPTY_ALPHA: f32 = 6.0;
 
-/// How many empty goo pictures are logged in a run, so a stuck one doesn't flood the log.
-static EMPTY_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// How often the card's goo picture is checked against the processor's.
+const CHECK_EVERY: Duration = Duration::from_secs(2);
 
-fn mean_alpha(p: &Picture) -> f32 {
-    let n = (p.width as usize * p.height as usize).max(1);
-    p.bgra.iter().skip(3).step_by(4).map(|&a| a as f32).sum::<f32>() / n as f32
+/// How far apart (0 to 255, mean alpha or mean colour) the card's and the processor's pictures
+/// of the same maps may be: past it the card drew it wrong.
+const CHECK_APART: f32 = 12.0;
+
+/// How many goo checks are logged in a run (all wrong ones up to this, and an all-well one
+/// every [`CHECK_EVERY`] times ten), so a stuck one doesn't flood the log.
+static CHECKS_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    static LAST_CHECK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Logs a goo picture the card drew empty, with the processor's of the same maps; the first
-/// one in a run also writes the maps and constants to `logs\goo-empty.txt`.
-fn empty_goo(
+/// Whether the next goo picture is due a check.
+fn check_due() -> bool {
+    LAST_CHECK.with(|last| {
+        let now = Instant::now();
+        let due = last.get().is_none_or(|t| now.duration_since(t) >= CHECK_EVERY);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
+}
+
+fn mean_alpha(p: &Picture) -> f32 {
+    means(p)[3]
+}
+
+/// A picture's mean blue, green, red and alpha, 0 to 255.
+fn means(p: &Picture) -> [f32; 4] {
+    let n = (p.width as usize * p.height as usize).max(1) as f32;
+    let mut sum = [0.0f32; 4];
+    for px in p.bgra.chunks_exact(4) {
+        for c in 0..4 {
+            sum[c] += px[c] as f32;
+        }
+    }
+    sum.map(|v| v / n)
+}
+
+/// Checks the card's goo picture against the processor's of the same maps, and logs it: true when
+/// the card's is wrong (empty, or its colour or alpha far from the processor's) and the processor's
+/// isn't empty, so it should be shown instead. The first wrong one in a run also writes the maps
+/// and constants to `logs\goo-empty.txt`.
+fn check_goo(
     card: &Picture,
     cpu: &Picture,
     field: &[f32],
     maps: &oryx_win::liquid::Maps,
     place: oryx_win::gel_shader::Place,
     step: u64,
-) {
-    let n = EMPTY_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if n >= 20 {
-        return;
+) -> bool {
+    let (a, b) = (means(card), means(cpu));
+    let apart = (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0f32, f32::max);
+    let wrong = (a[3] < EMPTY_ALPHA || apart > CHECK_APART) && b[3] >= EMPTY_ALPHA;
+    let checks = CHECKS.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    if !wrong && checks % 10 != 1 {
+        return false;
+    }
+    let n = CHECKS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 60 {
+        return wrong;
     }
     let (lo, hi) = field.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let avg = |v: &[u32], sh: u32| v.iter().map(|x| ((x >> sh) & 255) as f32).sum::<f32>() / v.len().max(1) as f32;
     let numbers = oryx_win::gel_shader::uniforms(maps, &maps.gel, place, (card.width, card.height));
     let finite = numbers.iter().flatten().all(|v| v.is_finite());
-    log::warn!(
-        "goo: drawn empty on the card ({}x{}, step {step}, alpha {:.1}); on the processor alpha {:.1}; \
-         maps {}x{} flow {:.0}/{:.0} height {:.0} glints {}x{}; field {lo:.1}..{hi:.1}; constants finite {finite}",
+    let text = format!(
+        "goo check {}: {}x{}, step {step}; card bgra {:.0} {:.0} {:.0} {:.0}, processor {:.0} {:.0} {:.0} {:.0}; \
+         maps {}x{} ({} {} {} {} long) flow {:.0}/{:.0} height {:.0} ink alpha {:.0} glints {}x{}; \
+         field {lo:.1}..{hi:.1}; constants finite {finite}",
+        if wrong { "WRONG on the card, drawn on the processor" } else { "ok" },
         card.width,
         card.height,
-        mean_alpha(card),
-        mean_alpha(cpu),
+        a[0], a[1], a[2], a[3],
+        b[0], b[1], b[2], b[3],
         maps.cols,
         maps.rows,
+        maps.liquid.len(),
+        maps.ink.len(),
+        maps.height.len(),
+        maps.glints.len(),
         avg(&maps.liquid, 16),
         avg(&maps.liquid, 8),
         avg(&maps.height, 0),
+        avg(&maps.ink, 24),
         maps.glint_cols,
         maps.glint_rows,
     );
-    if n == 0 {
-        let text = format!("place {place:?}\nconstants {numbers:?}\n{maps:#?}\n");
-        let path = super::paths::log_dir().join("goo-empty.txt");
-        if let Err(err) = std::fs::write(&path, text) {
-            log::warn!("goo: couldn't write {}: {err}", path.display());
+    if wrong {
+        log::warn!("{text}");
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let dump = format!("place {place:?}\nconstants {numbers:?}\n{maps:#?}\n");
+            let path = super::paths::log_dir().join("goo-empty.txt");
+            if let Err(err) = std::fs::write(&path, dump) {
+                log::warn!("goo: couldn't write {}: {err}", path.display());
+            }
         }
+    } else {
+        log::info!("{text}");
     }
+    wrong
 }
 
 /// The shadow a shape casts outward onto what's around it, over the whole of its parent:
