@@ -96,6 +96,11 @@ pub struct FluidLook {
     pub flow_glow: bool,
     pub flow_clear: bool,
     pub cloud: f32,
+    /// How softly what the shader is handed eases into its limits, 0..1 (`jm::soft_limit`): the
+    /// flow's speed, the surface's dimples and tilt, and the liquid's depth. 0 cuts each off (the
+    /// dot's look, its reference traces): fast swirls pressed against a limit show flat patches
+    /// with hard edges. 1 bends them in from half the limit, so fast swirls stay smooth.
+    pub soft_edges: f32,
 }
 
 impl Default for FluidLook {
@@ -123,6 +128,7 @@ impl Default for FluidLook {
             flow_glow: false,
             flow_clear: false,
             cloud: 0.0,
+            soft_edges: 0.0,
         }
     }
 }
@@ -185,6 +191,17 @@ pub struct FluidInput {
     /// The most cells a [`Domain`]'s grid has: up to this many its cells are as fine as `cells`
     /// makes the dot's, a bigger shape gets coarser ones (oryx-win's Most cells).
     pub most_cells: i32,
+    /// How a [`Domain`]'s liquid feels its box speed up and slow down (`tick_ax`, `tick_ay`), each
+    /// 0 none and 1 all. `move_swirls`: every dot-sized tile of it gets the dot's own push and
+    /// random eddies (`tiles`): swirls everywhere that rush the same way. `move_slosh`: real
+    /// sloshing. The liquid is pushed back against the box's speeding up, all of it alike, as the
+    /// water in a carried tray is: its walls stop it, so it piles up against the back wall (with
+    /// Compressibility) and rolls back as a wave, and swirls start where it shears past the walls.
+    pub move_swirls: f32,
+    pub move_slosh: f32,
+    /// One burst of [`FluidInput::move_swirls`]' random eddies this step, all through a
+    /// [`Domain`]'s liquid, toward a random way, this strong (1 as a hard jolt of the box); 0 none.
+    pub swirl_burst: f32,
 }
 
 impl Default for FluidInput {
@@ -228,6 +245,9 @@ impl Default for FluidInput {
             shift_x: 0.0,
             shift_y: 0.0,
             most_cells: 40_000,
+            move_swirls: 1.0,
+            move_slosh: 0.0,
+            swirl_burst: 0.0,
         }
     }
 }
@@ -356,6 +376,8 @@ pub struct FluidCore {
     last_vx: f32,
     last_vy: f32,
     time: f32,
+    /// Seconds since the shape last changed (how fast its walls moved).
+    since_fit: f32,
     calm_loss: f32,
     drift: Drift,
     flow_acc: f32,
@@ -516,6 +538,7 @@ impl FluidCore {
             last_vx: 0.0,
             last_vy: 0.0,
             time: 0.0,
+            since_fit: 0.0,
             calm_loss: 0.0,
             drift: Drift {
                 size: Self::WALL,
@@ -584,7 +607,7 @@ impl FluidCore {
     /// Fits the grid to `d`: cells as big as the dot's at rest (fewer when that would be more than
     /// the grid holds), reaching a little past the shape. The fields are carried over unless the
     /// grid was just made afresh.
-    fn fit(&mut self, d: &std::sync::Arc<Domain>, most_cells: i32, shift: (f32, f32)) {
+    fn fit(&mut self, d: &std::sync::Arc<Domain>, most_cells: i32, shift: (f32, f32), slosh: f32) {
         let old = (self.g.rx, self.g.ry, self.g.h, self.g.w, self.g.wy);
         let was = self.domain.as_ref().map(|o| (o.half_x, o.half_y));
         let carry = !self.resized && self.domain.is_some();
@@ -649,16 +672,17 @@ impl FluidCore {
                 }
             }
             if let Some(was) = was {
-                self.walls_moved(was, (d.half_x, d.half_y), shift);
+                self.walls_moved(was, (d.half_x, d.half_y), shift, slosh);
             }
         }
+        self.since_fit = 0.0;
     }
 
     /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
     /// moved by `shift`: each wall that moved in pushes the liquid by it as it goes, one that moved
     /// out draws it after it (the cells within a radius of it, fading inward), as oryx-win's own
     /// liquid did.
-    fn walls_moved(&mut self, was: (f32, f32), now: (f32, f32), shift: (f32, f32)) {
+    fn walls_moved(&mut self, was: (f32, f32), now: (f32, f32), shift: (f32, f32), slosh: f32) {
         let moved_in = [
             (shift.0 - now.0) + was.0,
             was.0 - (shift.0 + now.0),
@@ -677,9 +701,15 @@ impl FluidCore {
                     continue;
                 }
                 let fade = |d: f32| jm::exp(-jm::max(d, 0.0) / Self::WALL);
-                self.liquid.u[k] += Self::WALL_PUSH
+                // Sloshing: a wall moving in pushes the liquid in its way as fast as it goes (a
+                // piston: the liquid piles up ahead of it and runs off as a wave), one moving out
+                // draws it after it; the wall's speed is how far it went since the shape last
+                // changed. Without, a set push for each move.
+                let s = jm::min(slosh, 1.0);
+                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, 1.0 / 240.0, 0.1);
+                self.liquid.u[k] += push
                     * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
-                self.liquid.v[k] += Self::WALL_PUSH
+                self.liquid.v[k] += push
                     * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
             }
         }
@@ -830,6 +860,7 @@ impl FluidCore {
             self.domain = None;
             self.resize(i.cells);
         }
+        self.since_fit += i.dt;
         if let Some(d) = &i.domain {
             if !self
                 .domain
@@ -837,7 +868,7 @@ impl FluidCore {
                 .is_some_and(|had| std::sync::Arc::ptr_eq(had, d))
                 || self.most != i.most_cells
             {
-                self.fit(d, i.most_cells, (i.shift_x, i.shift_y));
+                self.fit(d, i.most_cells, (i.shift_x, i.shift_y), i.move_slosh);
             }
             let len = self.g.w * self.g.wy;
             for map in [&mut o.height, &mut o.liquid, &mut o.ink] {
@@ -931,6 +962,17 @@ impl FluidCore {
                 for t in lo..hi {
                     let acc_x = i.tick_ax[t as usize] / rr;
                     let acc_y = i.tick_ay[t as usize] / rr;
+                    if i.move_slosh > 0.0 && self.domain.is_some() {
+                        // Sloshing: the whole liquid lags the box (radii a second squared
+                        // against its speeding up), added to the flow over the step like any push.
+                        let (sx, sy) = (-acc_x * i.move_slosh, -acc_y * i.move_slosh);
+                        for k in 0..ww {
+                            if !self.g.solid[k] {
+                                self.liquid.u0[k] += sx;
+                                self.liquid.v0[k] += sy;
+                            }
+                        }
+                    }
                     let al = jm::hypot(acc_x, acc_y);
                     if al <= 1.0 {
                         continue;
@@ -942,7 +984,9 @@ impl FluidCore {
                         // A shape wider than the dot: the push is felt all through it, a dot's
                         // worth of liquid at a time (the dot's own push and eddies, tile by tile),
                         // not only round its middle.
-                        self.carry_tiles(&d, dx, dy, k, al, churn);
+                        if i.move_swirls > 0.0 {
+                            self.carry_tiles(&d, dx, dy, k * i.move_swirls, al, churn);
+                        }
                         continue;
                     }
                     self.splat(
@@ -967,6 +1011,15 @@ impl FluidCore {
                         let ek = k * 0.8 * churn * turn * (0.5 + self.random.next_float());
                         self.vortex(ex, ey, es, ek);
                     }
+                }
+            }
+            if s == 0 && i.swirl_burst > 0.0 && m.slosh > 0.0 {
+                if let Some(d) = self.domain.clone() {
+                    let churn = (1.0 - Self::EDDY_TURN)
+                        + Self::EDDY_TURN * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
+                    let a = self.random.next_float() * 2.0 * PI_F;
+                    let k = 600.0 * m.slosh * 0.06 * (Self::TICK / dt) * i.swirl_burst;
+                    self.carry_tiles(&d, jm::cos(a), jm::sin(a), k, 600.0, churn);
                 }
             }
             let fx = i.finger_x;
@@ -1042,7 +1095,7 @@ impl FluidCore {
             o.ink_unrest = 0.0;
         }
         if f.reads() || f.brightness > 0.0 || f.flow_glow || f.flow_clear {
-            self.flow_picture(if sheds { f.cloud } else { 0.0 }, o);
+            self.flow_picture(if sheds { f.cloud } else { 0.0 }, f.soft_edges, o);
         }
         if f.surface_from_liquid > 0.0 || f.see_through > 0.0 || f.depth_glow {
             self.height(dt, &f, o);
@@ -1439,7 +1492,7 @@ impl FluidCore {
         }
     }
 
-    fn flow_picture(&mut self, cloud: f32, o: &mut FluidOutput) {
+    fn flow_picture(&mut self, cloud: f32, soft: f32, o: &mut FluidOutput) {
         let glow = cloud > 0.0;
         if glow {
             self.shed_light(2 + jm::round(4.0 * (1.0 - coerce(cloud, 0.0, 1.0))));
@@ -1451,6 +1504,7 @@ impl FluidCore {
             &self.ink.dye_near,
             if glow { Some(&self.shed) } else { None },
             Self::VEL,
+            soft,
             &mut o.liquid,
         );
         o.liquid_drawn = true;
@@ -1458,6 +1512,7 @@ impl FluidCore {
 
     fn height(&mut self, dt: f32, f: &FluidLook, o: &mut FluidOutput) {
         let lift = f.surface_from_liquid > 0.0;
+        let soft = f.soft_edges;
         let (nx, ny, w, wy) = (self.g.nx, self.g.ny, self.g.w, self.g.wy);
         // A shape's surface reads the flow over the dot's own cell spacing whatever its grid's
         // cells are, so a finer or coarser grid (Liquid detail, the governor) gives the same
@@ -1487,9 +1542,9 @@ impl FluidCore {
                         - (at(u, i, j, 0.0, 1.0) - at(u, i, j, 0.0, -1.0)))
                         / h2
                 };
-                let swirl = -jm::min(cu.abs() / 12.0, 1.0) * 0.5;
+                let swirl = -jm::soft_limit(cu.abs() / 12.0, 1.0, soft) * 0.5;
                 let sp2 = u[c] * u[c] + v[c] * v[c];
-                let fast = -jm::min(sp2 / 4.0, 1.0) * 0.2;
+                let fast = -jm::soft_limit(sp2 / 4.0, 1.0, soft) * 0.2;
                 self.depth.h_target[c] = (self.depth.dep[c] - 1.0) * 0.6 + swirl + fast;
             }
         }
@@ -1544,11 +1599,20 @@ impl FluidCore {
                         hy = (at(hgt, i, j, 0.0, 1.0) - at(hgt, i, j, 0.0, -1.0)) * k;
                     }
                 }
+                if soft > 0.0 {
+                    // The tilt eases into the map's steepest along its own way.
+                    let m = jm::hypot(hx, hy) * e;
+                    if m > 0.0 {
+                        let keep = jm::soft_limit(m, 127.0, soft) / m;
+                        hx *= keep;
+                        hy *= keep;
+                    }
+                }
                 let r = coerce_i((128.0 + hx * e) as i32, 1, 255);
                 let g = coerce_i((128.0 + hy * e) as i32, 1, 255);
                 let open = inner && !self.g.solid[c];
                 let thick = if open {
-                    coerce(0.5 + (self.depth.dep[c] - 1.0) * 0.8, 0.0, 1.0)
+                    0.5 + jm::soft_limit((self.depth.dep[c] - 1.0) * 0.8, 0.5, soft)
                 } else {
                     0.0
                 };
