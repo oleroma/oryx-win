@@ -134,7 +134,7 @@ impl Default for Physics {
             saver_fps: 0.0,
             saver_detail: 0.0,
             saver_rate: 0.0,
-            full_detail: 600.0,
+            full_detail: 200.0,
             twinkle: 1.0,
             glint: 0.0,
             ink_pour: 1.0,
