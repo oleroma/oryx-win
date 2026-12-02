@@ -88,6 +88,10 @@ mod tests {
     /// quarter of a second apart, the tab's spring following as the launcher drives it: after
     /// each, the tab drawn must have come to rest on the chosen pill.
     fn follow(widths: &[f32], room: f32, presses: usize, forward: bool) {
+        follow_at(widths, room, presses, forward, 60)
+    }
+
+    fn follow_at(widths: &[f32], room: f32, presses: usize, forward: bool, gap: usize) {
         let body = Body::default();
         let mut spring = TabSpring::default();
         let (mut view, mut tab_was) = (0.0, None);
@@ -107,7 +111,7 @@ mod tests {
             let l = lay_now(at, &mut view, &mut tab_was);
             let pill = (l.x, l.x + widths[at]);
             spring.aim(Some(pill), true, true, l.slid);
-            for f in 0..60 {
+            for f in 0..gap {
                 // The frames after: no switch, the row where it is.
                 if f > 0 {
                     let l = lay_now(at, &mut view, &mut tab_was);
@@ -115,7 +119,12 @@ mod tests {
                 }
                 spring.step(1.0 / 120.0, &body, -35.0, 1.0);
             }
+            if gap < 60 && press + 1 < presses {
+                continue;
+            }
             for _ in 0..240 {
+                let l = lay_now(at, &mut view, &mut tab_was);
+                spring.aim(Some((l.x, l.x + widths[at])), false, true, l.slid);
                 spring.step(1.0 / 120.0, &body, -35.0, 1.0);
             }
             let drawn = spring.drawn(&body, 36.0, 20.0, (-1e4, 1e4)).unwrap();
@@ -142,5 +151,28 @@ mod tests {
     #[test]
     fn the_tab_lands_on_its_pill_in_a_narrow_panel() {
         follow(&[100.0, 80.0, 120.0, 90.0, 110.0], 300.0, 12, true);
+    }
+
+    #[test]
+    fn the_tab_lands_round_any_row_at_any_speed_either_way() {
+        let mut failed = Vec::new();
+        let rows: [&[f32]; 4] = [
+            &[100.0, 80.0, 120.0],
+            &[100.0, 80.0, 120.0, 90.0, 110.0],
+            &[100.0, 80.0, 120.0, 90.0, 110.0, 95.0, 105.0, 85.0, 130.0, 70.0],
+            &[90.0; 7],
+        ];
+        for row in rows {
+            for room in [250.0, 300.0, 450.0, 600.0, 900.0, 2400.0] {
+                for gap in [6, 12, 24, 60] {
+                    for fwd in [true, false] {
+                        if std::panic::catch_unwind(|| follow_at(row, room, 15, fwd, gap)).is_err() {
+                            failed.push((row.len(), room, gap, fwd));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
     }
 }
