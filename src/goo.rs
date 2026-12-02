@@ -62,6 +62,8 @@ pub struct Physics {
     pub shallow_soft: f32,
     pub shallow_rise: f32,
     pub shallow_blend: f32,
+    /// How far each letter's shallow reaches past its body, DIPs (below 0 inside it).
+    pub shallow_size: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -121,6 +123,7 @@ impl Default for Physics {
             shallow_soft: 0.3,
             shallow_rise: 0.15,
             shallow_blend: 4.0,
+            shallow_size: 0.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -299,7 +302,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 41] = [
+pub const KNOBS: [Knob; 42] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -659,6 +662,20 @@ pub const KNOBS: [Knob; 41] = [
         exact: false,
         get: |p| p.shallow_blend,
         set: |p, v| p.shallow_blend = v,
+    },
+    Knob {
+        key: "gooShallowSize",
+        group: "Shallows",
+        title: "Shallow size",
+        description: "How big each letter's shallow is round it: 0 its own shape, more grows it out from the \
+                      letter (and close ones merge, as Shallow blend says), less shrinks it to the letter's middle.",
+        min: -6.0,
+        max: 20.0,
+        unit: " DIP",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_size,
+        set: |p, v| p.shallow_size = v,
     },
     Knob {
         key: "gooSparkles",

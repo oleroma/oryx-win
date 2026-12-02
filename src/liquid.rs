@@ -192,8 +192,26 @@ impl EngineGoo {
         }
         let r = self.radius();
         let (mx, my) = (self.size.0 / 2.0, self.size.1 / 2.0);
-        let shapes = self
+        // Each grown (or shrunk) round its middle by Shallow size: a rounded box grown by g is
+        // the box g bigger each way with its corners g rounder, exactly.
+        let grow = self.physics.shallow_size;
+        let marks: Vec<crate::shallows::Mark> = self
             .marks
+            .iter()
+            .filter_map(|m| {
+                let (cx, cy) = ((m.left + m.right) / 2.0, (m.top + m.bottom) / 2.0);
+                let hx = (m.right - m.left) / 2.0 + grow;
+                let hy = (m.bottom - m.top) / 2.0 + grow;
+                (hx > 0.25 && hy > 0.25).then(|| crate::shallows::Mark {
+                    left: cx - hx,
+                    top: cy - hy,
+                    right: cx + hx,
+                    bottom: cy + hy,
+                    round: (m.round + grow).clamp(0.0, hx.min(hy)),
+                })
+            })
+            .collect();
+        let shapes = marks
             .iter()
             .filter(|m| m.right > m.left && m.bottom > m.top)
             .map(|m| Placed {
@@ -213,7 +231,7 @@ impl EngineGoo {
         let p = &self.physics;
         let amount = if p.shallow < 1.0 { 1.6 * (1.0 - p.shallow.clamp(0.15, 1.0)) } else { 0.0 };
         self.shoal = Some(Arc::new(crate::shallows::Shoal {
-            marks: self.marks.clone(),
+            marks,
             blend: p.shallow_blend.max(0.0),
             soft: p.shallow_soft.clamp(0.0, 1.0) * engine::fluid::shallows::SOFT_R * r,
             amount,
@@ -266,7 +284,8 @@ impl EngineGoo {
         let regrid = physics.ripple != self.physics.ripple;
         let reblend = physics.shallow_blend != self.physics.shallow_blend
             || physics.shallow != self.physics.shallow
-            || physics.shallow_soft != self.physics.shallow_soft;
+            || physics.shallow_soft != self.physics.shallow_soft
+            || physics.shallow_size != self.physics.shallow_size;
         self.physics = physics;
         if regrid {
             self.remake_domain();
