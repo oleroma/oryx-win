@@ -45,6 +45,9 @@ const SHEAR: f32 = 20.0;
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
     core: FluidCore,
+    /// The last few steps, for a log when the dye goes empty (see `trace_ink`).
+    ink_trace: std::collections::VecDeque<InkTrace>,
+    ink_lost_logged: u32,
     input: FluidInput,
     out: FluidOutput,
     slosh: Slosh,
@@ -85,6 +88,8 @@ impl Default for EngineGoo {
     fn default() -> Self {
         EngineGoo {
             core: FluidCore::new(),
+            ink_trace: std::collections::VecDeque::new(),
+            ink_lost_logged: 0,
             input: FluidInput { fresh: true, ..FluidInput::default() },
             out: FluidOutput::default(),
             slosh: Slosh::new(11),
@@ -512,7 +517,9 @@ impl EngineGoo {
             cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
+        let before = InkTrace::of(&self.input, &self.out, self.size, self.steps);
         self.core.step(&self.input, &mut self.out);
+        self.trace_ink(before);
         // The engine took the new shape, and where it moved, with this step.
         self.input.shift_x = 0.0;
         self.input.shift_y = 0.0;
@@ -527,6 +534,28 @@ impl EngineGoo {
             kinetic: o.kinetic / (size * size),
         };
         self.steps += 1;
+    }
+
+    /// Diagnostic: when the dye map goes from coloured to empty in one step, logs that step and
+    /// the few before it (what the engine was given and what it had), so the cause can be found.
+    fn trace_ink(&mut self, mut now: InkTrace) {
+        now.ink_after = ink_alpha(&self.out);
+        now.cells_after = (self.out.cells_x, self.out.cells_y);
+        now.kinetic = self.out.kinetic;
+        let lost = now.ink_before > 20.0 && now.ink_after < 2.0;
+        self.ink_trace.push_back(now);
+        if self.ink_trace.len() > 12 {
+            self.ink_trace.pop_front();
+        }
+        if lost && self.ink_lost_logged < 3 {
+            self.ink_lost_logged += 1;
+            let steps: Vec<String> = self.ink_trace.iter().map(|t| format!("{t:?}")).collect();
+            let text = format!("goo: the dye went from coloured to empty in one step; last steps:\n  {}", steps.join("\n  "));
+            #[cfg(windows)]
+            log::warn!("{text}");
+            #[cfg(not(windows))]
+            eprintln!("{text}");
+        }
     }
 
     /// The liquid as the frame draws it, made anew after each step.
@@ -713,6 +742,56 @@ pub struct SurfaceState {
     pub clock: f32,
     pub turn: [f32; 4],
     pub waves: [f32; 4],
+}
+
+/// One liquid step as [`EngineGoo::trace_ink`] keeps it.
+#[derive(Clone, Debug, Default)]
+struct InkTrace {
+    step: u64,
+    dt: f32,
+    cells: i32,
+    most_cells: i32,
+    fresh: bool,
+    forget: bool,
+    shift: (f32, f32),
+    size: (f32, f32),
+    r: f32,
+    cells_before: (i32, i32),
+    cells_after: (i32, i32),
+    ink_before: f32,
+    ink_after: f32,
+    kinetic: f32,
+    floor: bool,
+}
+
+impl InkTrace {
+    fn of(i: &FluidInput, o: &FluidOutput, size: (f32, f32), step: u64) -> Self {
+        InkTrace {
+            step,
+            dt: i.dt,
+            cells: i.cells,
+            most_cells: i.most_cells,
+            fresh: i.fresh,
+            forget: i.forget,
+            shift: (i.shift_x, i.shift_y),
+            size,
+            r: i.r,
+            cells_before: (o.cells_x, o.cells_y),
+            ink_before: ink_alpha(o),
+            floor: i.floor.is_some(),
+            ..InkTrace::default()
+        }
+    }
+}
+
+/// The dye map's mean alpha (0 to 255) over its cells, as the engine drew it last.
+fn ink_alpha(o: &FluidOutput) -> f32 {
+    if !o.ink_drawn {
+        return -1.0;
+    }
+    let n = ((o.cells_x.max(1) + 2) * (o.cells_y.max(1) + 2)) as usize;
+    let n = n.min(o.ink.len());
+    o.ink[..n].iter().map(|&c| ((c as u32) >> 24) as f32).sum::<f32>() / n.max(1) as f32
 }
 
 /// The engine's maps, as swipely's goo shader reads them: the flow, the dye (premultiplied) and
