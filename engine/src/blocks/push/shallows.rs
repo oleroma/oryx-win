@@ -1,0 +1,400 @@
+//! 🟥 Shallows: places where the floor rises under the liquid, as a sandbar does, so the water
+//! over them is thin. The app draws what lies on the liquid (letters, icons, labels) into a
+//! [`Floor`]: how much of each spot is covered, 0 to 1. Under it the floor rises to hold the
+//! water at the depth asked for; the water it lifts runs off its top and piles round it (the total
+//! is kept), and settles. A letter that appears pushes the water out of its place, so typing stirs
+//! the liquid by itself. Thin water rubs on the floor (Drag), so the flow slows over the shallows
+//! and curls round them.
+//!
+//! The water's depth is [`Depth`]'s: it needs Compressibility above 0 to move.
+
+use crate::blocks::field::{Depth, Liquid};
+use crate::blocks::grid::Grid;
+use crate::jm::{self, coerce};
+
+/// The thinnest the liquid gets ([`pile::heap`](super::pile::heap) keeps depth above it).
+pub const THINNEST: f32 = 0.15;
+/// How fast thin water rubs to a stop, a second, at Drag 1 over water a full depth thin
+/// (thinner water rubs harder, as one over its depth).
+pub const DRAG_RATE: f32 = 4.0;
+/// How far Softness 1 blurs a shallow's edge, radii.
+pub const SOFT_R: f32 = 0.2;
+/// How long the floor takes to rise at Rise time 0, seconds: a step or two, never a jump.
+pub const RISE_MIN_S: f32 = 0.01;
+
+/// What lies on the liquid, as the app draws it: `cols` × `rows` spots of cover (0 open, 1 fully
+/// covered), the first spot's corner at (`x0`, `y0`) radii from the shape's middle, each spot
+/// `step` radii wide, rows downward.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Floor {
+    pub x0: f32,
+    pub y0: f32,
+    pub step: f32,
+    pub cols: usize,
+    pub rows: usize,
+    pub cover: Vec<f32>,
+}
+
+impl Floor {
+    /// Nothing covered.
+    pub fn empty() -> Floor {
+        Floor {
+            x0: 0.0,
+            y0: 0.0,
+            step: 1.0,
+            cols: 0,
+            rows: 0,
+            cover: Vec::new(),
+        }
+    }
+
+    /// The cover's sum over spots `[c0, c1) × [r0, r1)` from the running sums `sat`.
+    fn sum(&self, sat: &[f32], c0: usize, r0: usize, c1: usize, r1: usize) -> f32 {
+        let w = self.cols + 1;
+        sat[r1 * w + c1] - sat[r0 * w + c1] - sat[r1 * w + c0] + sat[r0 * w + c0]
+    }
+
+    /// Running sums of the cover, one row and column of zeros first.
+    fn running(&self) -> Vec<f32> {
+        let w = self.cols + 1;
+        let mut sat = vec![0f32; w * (self.rows + 1)];
+        for r in 0..self.rows {
+            let mut row = 0f32;
+            for c in 0..self.cols {
+                row += coerce(self.cover[r * self.cols + c], 0.0, 1.0);
+                sat[(r + 1) * w + c + 1] = sat[r * w + c + 1] + row;
+            }
+        }
+        sat
+    }
+
+    /// The mean cover over the box `half` radii each way round (`x`, `y`), radii.
+    fn mean(&self, sat: &[f32], x: f32, y: f32, half: f32) -> f32 {
+        if self.cols == 0 || self.rows == 0 {
+            return 0.0;
+        }
+        let s = self.step.max(1e-6);
+        let span = |lo: f32, hi: f32, o: f32, n: usize| {
+            let a = coerce(((lo - o) / s).floor(), 0.0, n as f32) as usize;
+            let b = coerce(((hi - o) / s).ceil(), 0.0, n as f32) as usize;
+            (a, b)
+        };
+        let (c0, c1) = span(x - half, x + half, self.x0, self.cols);
+        let (r0, r1) = span(y - half, y + half, self.y0, self.rows);
+        if c1 <= c0 || r1 <= r0 {
+            return 0.0;
+        }
+        // The spots the box touches, out of all the spots it would hold (those past the
+        // floor's edge are open).
+        let whole = jm::max((2.0 * half / s) * (2.0 * half / s), 1.0);
+        coerce(self.sum(sat, c0, r0, c1, r1) / whole, 0.0, 1.0)
+    }
+}
+
+/// The Shallows block's own state: the cover each cell is heading for and has now.
+#[derive(Clone, Debug, Default)]
+pub struct Shallows {
+    /// The cover each cell is heading for, and what it has risen to.
+    pub target: Vec<f32>,
+    pub now: Vec<f32>,
+    /// The floor and grid the target was made for, and the softness.
+    floor: Option<std::sync::Arc<Floor>>,
+    made: (usize, usize, u32, u32, u32, u32),
+    /// Whether anything is covered now or heading to be.
+    pub on: bool,
+}
+
+impl Shallows {
+    /// Makes the target from `floor` on grid `g` when either changed (`soft` 0..1), and lets
+    /// the floor rise toward it, `rise` seconds to get most of the way.
+    pub fn rise(
+        &mut self,
+        g: &Grid,
+        floor: Option<&std::sync::Arc<Floor>>,
+        soft: f32,
+        rise: f32,
+        dt: f32,
+    ) {
+        let len = g.w * g.wy;
+        let key = (
+            g.w,
+            g.wy,
+            g.h.to_bits(),
+            g.rx.to_bits(),
+            g.ry.to_bits(),
+            coerce(soft, 0.0, 1.0).to_bits(),
+        );
+        let same_floor = match (&self.floor, floor) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let regrid = self.now.len() != len || self.made.0 != g.w || self.made.1 != g.wy;
+        if !same_floor || key != self.made || self.target.len() != len {
+            self.floor = floor.cloned();
+            self.made = key;
+            self.target.clear();
+            self.target.resize(len, 0.0);
+            if let Some(fl) = floor {
+                let sat = fl.running();
+                let half = 0.5 * g.h + coerce(soft, 0.0, 1.0) * SOFT_R;
+                for j in 1..=g.ny {
+                    for i in 1..=g.nx {
+                        let q = j * g.w + i;
+                        if !g.solid[q] {
+                            self.target[q] = fl.mean(&sat, g.at(i), g.at_y(j), half);
+                        }
+                    }
+                }
+            }
+        }
+        if regrid {
+            // A new grid starts with its floor already risen: only what's put on the liquid
+            // afterwards pushes it.
+            self.now.clear();
+            self.now.extend_from_slice(&self.target);
+        }
+        let k = 1.0 - jm::exp(-dt / jm::max(rise, RISE_MIN_S));
+        let mut on = false;
+        for q in 0..len {
+            let n = self.now[q] + (self.target[q] - self.now[q]) * k;
+            self.now[q] = if g.solid[q] { 0.0 } else { n };
+            on |= self.now[q] > 1e-4 || self.target[q] > 1e-4;
+        }
+        self.on = on;
+    }
+
+    /// How deep the water is let be at cell `q` with `level` the depth asked for (1 off).
+    #[inline]
+    fn cap(&self, q: usize, level: f32) -> f32 {
+        let lv = coerce(level, THINNEST, 1.0);
+        1.0 - self.now[q] * (1.0 - lv)
+    }
+
+    /// Pushes the flow off the raised floor, down its slope, as hard as Pile's Weigh pushes it down
+    /// the water's own slope (`c0` Compressibility): the water's top seeks level over the floor.
+    pub fn lift(&self, g: &Grid, l: &mut Liquid, d: &Depth, level: f32, dt: f32, c0: f32) {
+        if !self.on || level >= 1.0 {
+            return;
+        }
+        let c = 1.5 - coerce(c0, 0.0, 1.0);
+        let k = dt / (2.0 * g.h);
+        let most = 0.25 * g.h * g.h / (dt * dt);
+        let w = g.w;
+        let bed = |q: usize| 1.0 - self.cap(q, level);
+        for j in 1..=g.ny {
+            for i in 1..=g.nx {
+                let q = j * w + i;
+                if g.solid[q] {
+                    continue;
+                }
+                let b0 = bed(q);
+                let xp = if g.solid[q + 1] { b0 } else { bed(q + 1) };
+                let xm = if g.solid[q - 1] { b0 } else { bed(q - 1) };
+                let yp = if g.solid[q + w] { b0 } else { bed(q + w) };
+                let ym = if g.solid[q - w] { b0 } else { bed(q - w) };
+                if xp == xm && yp == ym {
+                    continue;
+                }
+                let h0 = d.dep[q];
+                let stiff = jm::min(
+                    super::pile::GRAVITY * c * (1.0 + 3.0 * (h0 - 1.0) * (h0 - 1.0)),
+                    most,
+                ) * k;
+                l.u[q] -= (xp - xm) * stiff;
+                l.v[q] -= (yp - ym) * stiff;
+            }
+        }
+    }
+
+    /// Thin water rubs on the floor: slows the flow over the shallows, harder the thinner it is
+    /// (`drag` 0..1).
+    pub fn drag(&self, g: &Grid, l: &mut Liquid, d: &Depth, drag: f32, dt: f32) {
+        if !self.on || drag <= 0.0 {
+            return;
+        }
+        for q in 0..g.w * g.wy {
+            let c = self.now[q];
+            if c <= 1e-4 || g.solid[q] {
+                continue;
+            }
+            let rate = DRAG_RATE * drag * c / jm::max(d.dep[q], THINNEST);
+            let keep = jm::exp(-rate * dt);
+            l.u[q] *= keep;
+            l.v[q] *= keep;
+        }
+    }
+
+    /// Holds the water over the shallows at its depth: what's above it moves to the neighbours
+    /// on lower floor, `take` of it this step (0..1), keeping the total.
+    pub fn hold(&self, g: &Grid, d: &mut Depth, tmp: &mut [f32], level: f32, take: f32) {
+        if !self.on || level >= 1.0 || take <= 0.0 {
+            return;
+        }
+        let w = g.w;
+        let len = g.w * g.wy;
+        tmp[..len].fill(0.0);
+        for j in 1..=g.ny {
+            for i in 1..=g.nx {
+                let q = j * w + i;
+                if g.solid[q] || self.now[q] <= 1e-4 {
+                    continue;
+                }
+                let over = d.dep[q] - self.cap(q, level);
+                if over <= 0.0 {
+                    continue;
+                }
+                // Shared by how much lower each neighbour's floor is; with none lower, evenly
+                // among the open ones.
+                let mut ws = [0f32; 4];
+                let nb = [q + 1, q - 1, q + w, q - w];
+                let mut sum = 0f32;
+                for (k, &n) in nb.iter().enumerate() {
+                    if !g.solid[n] {
+                        ws[k] = jm::max(self.now[q] - self.now[n], 0.0);
+                        sum += ws[k];
+                    }
+                }
+                if sum <= 1e-6 {
+                    for (k, &n) in nb.iter().enumerate() {
+                        ws[k] = if g.solid[n] { 0.0 } else { 1.0 };
+                    }
+                    sum = ws.iter().sum();
+                }
+                if sum <= 0.0 {
+                    continue;
+                }
+                let moved = over * coerce(take, 0.0, 1.0);
+                tmp[q] -= moved;
+                for (k, &n) in nb.iter().enumerate() {
+                    tmp[n] += moved * ws[k] / sum;
+                }
+            }
+        }
+        for q in 0..len {
+            if !g.solid[q] {
+                d.dep[q] = coerce(d.dep[q] + tmp[q], THINNEST, 3.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(n: usize) -> Grid {
+        Grid::square(2.6, n, (n + 2) * (n + 2))
+    }
+
+    /// A floor with the middle square (half side `half` radii) covered.
+    fn square(half: f32) -> std::sync::Arc<Floor> {
+        let step = 0.05;
+        let n = (2.0 * 2.6 / step) as usize;
+        let mut cover = vec![0f32; n * n];
+        for r in 0..n {
+            for c in 0..n {
+                let (x, y) = (
+                    -2.6 + (c as f32 + 0.5) * step,
+                    -2.6 + (r as f32 + 0.5) * step,
+                );
+                if x.abs() < half && y.abs() < half {
+                    cover[r * n + c] = 1.0;
+                }
+            }
+        }
+        std::sync::Arc::new(Floor {
+            x0: -2.6,
+            y0: -2.6,
+            step,
+            cols: n,
+            rows: n,
+            cover,
+        })
+    }
+
+    #[test]
+    fn the_cover_is_the_share_of_each_cell_covered() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        let mid = g.ix(20, 20);
+        assert!((s.target[mid] - 1.0).abs() < 1e-4);
+        assert_eq!(s.target[g.ix(2, 2)], 0.0);
+        // A new grid starts risen.
+        assert_eq!(s.now[mid], s.target[mid]);
+    }
+
+    #[test]
+    fn the_floor_rises_in_its_rise_time() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, None, 0.0, 0.2, 0.01);
+        let floor = square(0.5);
+        let mid = g.ix(20, 20);
+        s.rise(&g, Some(&floor), 0.0, 0.2, 0.2);
+        assert!((s.now[mid] - (1.0 - (-1.0f32).exp())).abs() < 1e-3);
+    }
+
+    #[test]
+    fn holding_keeps_the_total_and_thins_the_water_over_the_floor() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        let mut d = Depth::new(g.w * g.wy);
+        let mut tmp = vec![0f32; g.w * g.wy];
+        let total = |d: &Depth| {
+            (0..g.w * g.wy)
+                .filter(|&q| !g.solid[q])
+                .map(|q| d.dep[q])
+                .sum::<f32>()
+        };
+        let was = total(&d);
+        for _ in 0..400 {
+            s.hold(&g, &mut d, &mut tmp, 0.3, 0.5);
+        }
+        assert!((total(&d) - was).abs() / was < 1e-3);
+        let mid = g.ix(20, 20);
+        assert!(d.dep[mid] < 0.31, "{}", d.dep[mid]);
+        // The water it lost piled round it.
+        assert!(d.dep[g.ix(20, 20 + 5)] > 1.0);
+    }
+
+    #[test]
+    fn lift_pushes_the_water_off_the_floor() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        let mut l = Liquid::new(g.w * g.wy);
+        let d = Depth::new(g.w * g.wy);
+        s.lift(&g, &mut l, &d, 0.0, 1.0 / 60.0, 1.0);
+        // Right of the square's right edge the flow runs right, left of its left edge left.
+        let edge = (0.5 + 2.6) / g.h + 0.5;
+        let right = g.ix(edge.round() as usize, 20);
+        let left = g.ix((g.nx as f32 + 1.0 - edge).round() as usize, 20);
+        assert!(
+            l.u[right] > 0.0 && l.u[left] < 0.0,
+            "{} {}",
+            l.u[right],
+            l.u[left]
+        );
+        // Off: nothing moves.
+        let mut l2 = Liquid::new(g.w * g.wy);
+        s.lift(&g, &mut l2, &d, 1.0, 1.0 / 60.0, 1.0);
+        assert!(l2.u.iter().all(|&u| u == 0.0));
+    }
+
+    #[test]
+    fn drag_slows_thin_water_only() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        let mut l = Liquid::new(g.w * g.wy);
+        l.u.fill(1.0);
+        let mut d = Depth::new(g.w * g.wy);
+        d.dep.fill(0.3);
+        s.drag(&g, &mut l, &d, 1.0, 0.1);
+        assert!(l.u[g.ix(20, 20)] < 0.5);
+        assert_eq!(l.u[g.ix(2, 2)], 1.0);
+    }
+}

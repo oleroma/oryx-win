@@ -19,6 +19,7 @@ use crate::blocks::grid::{self, sample, Grid};
 use crate::blocks::look::{picture, readings};
 use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
+pub use crate::blocks::push::shallows::{self, Floor, Shallows};
 use crate::blocks::push::{
     calm, carry, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };
@@ -202,6 +203,16 @@ pub struct FluidInput {
     /// One burst of [`FluidInput::move_swirls`]' random eddies this step, all through a
     /// [`Domain`]'s liquid, toward a random way, this strong (1 as a hard jolt of the box); 0 none.
     pub swirl_burst: f32,
+    /// What lies on a [`Domain`]'s liquid (letters, icons, labels: [`Floor`]); `None` nothing.
+    /// The floor rises under it so the water there is `shallow` deep (1 its usual depth, off; 0
+    /// as thin as it gets), the water it lifts piling round it. `shallow_drag` 0..1: how hard thin
+    /// water rubs on the floor; `shallow_soft` 0..1: how blurred the shallows' edges are;
+    /// `shallow_rise`: seconds the floor takes to rise. Needs `look.compress` above 0.
+    pub floor: Option<std::sync::Arc<Floor>>,
+    pub shallow: f32,
+    pub shallow_drag: f32,
+    pub shallow_soft: f32,
+    pub shallow_rise: f32,
 }
 
 impl Default for FluidInput {
@@ -248,6 +259,11 @@ impl Default for FluidInput {
             move_swirls: 1.0,
             move_slosh: 0.0,
             swirl_burst: 0.0,
+            floor: None,
+            shallow: 1.0,
+            shallow_drag: 0.5,
+            shallow_soft: 0.3,
+            shallow_rise: 0.15,
         }
     }
 }
@@ -391,6 +407,7 @@ pub struct FluidCore {
     ink: Ink,
     sparkles: Sparkles,
     dot: DotShape,
+    shallows: Shallows,
 }
 
 impl Default for FluidCore {
@@ -569,6 +586,7 @@ impl FluidCore {
             ink: Ink::new(mw),
             sparkles: Sparkles::new(Self::DOMAIN_MAXP),
             dot: DotShape::new(),
+            shallows: Shallows::default(),
         }
     }
 
@@ -1228,6 +1246,17 @@ impl FluidCore {
         let f = i.look;
         let m = f.motion;
         let ww = self.g.w * self.g.wy;
+        if i.shallow < 1.0 && (i.floor.is_some() || self.shallows.on) {
+            self.shallows.rise(
+                &self.g,
+                i.floor.as_ref(),
+                i.shallow_soft,
+                i.shallow_rise,
+                dt,
+            );
+        } else {
+            self.shallows.on = false;
+        }
         for k in 0..ww {
             self.liquid.u[k] += self.liquid.flow_u[k];
             self.liquid.v[k] += self.liquid.flow_v[k];
@@ -1274,7 +1303,17 @@ impl FluidCore {
         );
         if f.compress > 0.0 {
             self.weigh(dt, f.compress);
+            self.shallows.lift(
+                &self.g,
+                &mut self.liquid,
+                &self.depth,
+                i.shallow,
+                dt,
+                f.compress,
+            );
         }
+        self.shallows
+            .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
@@ -1321,6 +1360,9 @@ impl FluidCore {
         calm::calm(&self.g, &mut self.liquid, calm);
         if f.compress > 0.0 {
             self.pile(dt);
+            let take = 1.0 - jm::exp(-dt / jm::max(i.shallow_rise, shallows::RISE_MIN_S));
+            self.shallows
+                .hold(&self.g, &mut self.depth, &mut self.tmp, i.shallow, take);
         }
         self.top_now = top * calm;
     }
@@ -1722,6 +1764,13 @@ impl FluidCore {
 
     pub fn depth_top(&self) -> f32 {
         readings::top(&self.g, &self.depth.dep)
+    }
+
+    /// The liquid's depth at (`x`, `y`), radii from the middle (1 its usual depth).
+    pub fn depth_at(&self, x: f32, y: f32) -> f32 {
+        let gx = (x + self.g.rx) / self.g.h + 0.5;
+        let gy = (y + self.g.ry) / self.g.h + 0.5;
+        sample(&self.depth.dep, self.g.w, self.g.wy, gx, gy)
     }
 
     /// The grid's cells across.
