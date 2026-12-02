@@ -16,8 +16,10 @@ const BODY_ALPHA: f32 = 0.46;
 /// this many radii a second squared along the row, then a smaller one back as the tab lands.
 const KICK: f32 = 600.0;
 const LAND: f32 = 0.6;
-/// A typed character pushes the liquid at the caret this fast, radii a second.
-const TYPE_PUSH: f32 = 24.0;
+/// A typed character pushes the liquid at the caret this fast, radii a second, for this many steps:
+/// a short jet that rolls up into a pair of swirls.
+const TYPE_PUSH: f32 = 60.0;
+const TYPE_STEPS: usize = 4;
 /// How hard opening the launcher stirs the liquid: one burst of random swirls (a hard jolt is 1).
 const OPEN_BURST: f32 = 0.6;
 /// How fast and how much the stir an answer being written keeps up adds to the drift.
@@ -157,7 +159,9 @@ impl EngineGoo {
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
     /// there, out and up as the text goes, back in as it's taken away.
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
-        self.pushes.push((at, added));
+        for _ in 0..TYPE_STEPS {
+            self.pushes.push((at, added));
+        }
     }
 
     /// The launcher opened: one burst of random swirls all through the liquid.
