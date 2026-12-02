@@ -8,7 +8,6 @@
 //! they are plain values, and the app hands them on.
 
 use crate::body::GelBody;
-use crate::physics::GooPhysics;
 use crate::taps::SwingAhead;
 
 /// `Math.PI.toFloat()`.
@@ -528,8 +527,10 @@ impl Feedback {
         s[CORE_VEL] = rb.map_or(0.0, |b| b.swing_vel());
         s[RIM] = rb.map_or(0.0, |b| b.flat());
         s[RIM_VEL] = rb.map_or(0.0, |b| b.flat_vel());
-        s[HZ] = b.map_or(GooPhysics::HZ, |b| b.rim_hz());
-        s[SETTLE_MS] = b.map_or(GooPhysics::SETTLE_MS, |b| b.settle_ms());
+        s[HZ] = b.map_or(crate::tune::get(crate::tune::K::RING_HZ), |b| b.rim_hz());
+        s[SETTLE_MS] = b.map_or(crate::tune::get(crate::tune::K::SETTLE_MS), |b| {
+            b.settle_ms()
+        });
         s[KICKS] = (b.map_or(0, |b| b.kicks()) & 0xFFFF) as f32;
         s[WAY] = b.map_or(0.0, |b| b.way());
         s[GAIN] = b.map_or(0.0, |b| b.gain());
@@ -551,7 +552,7 @@ impl Feedback {
         };
         s[FINGER] = self.finger.speed();
         s[DOT_X] = if self.dot_x.is_nan() { 0.0 } else { self.dot_x };
-        s[CORE_HZ] = b.map_or(GooPhysics::HZ, |b| b.hz());
+        s[CORE_HZ] = b.map_or(crate::tune::get(crate::tune::K::RING_HZ), |b| b.hz());
         s[EDDIES] = if eddies.is_nan() {
             0.0
         } else {

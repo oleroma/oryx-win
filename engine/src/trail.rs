@@ -222,23 +222,24 @@ impl GooTrail {
             if lobes >= 3 {
                 let c = cos(3.0 * angle);
                 let s = sin(3.0 * angle);
-                self.pushed[GelBody::RIM3] =
-                    k * (push[0] * c + push[1] * s) / (gain * GooPhysics::RIM3_K);
-                self.pushed[GelBody::RIM3 + 1] =
-                    k * (-push[0] * s + push[1] * c) / (gain * GooPhysics::RIM3_K);
+                self.pushed[GelBody::RIM3] = k * (push[0] * c + push[1] * s)
+                    / (gain * crate::tune::get(crate::tune::K::RIM3_K));
+                self.pushed[GelBody::RIM3 + 1] = k * (-push[0] * s + push[1] * c)
+                    / (gain * crate::tune::get(crate::tune::K::RIM3_K));
             }
             if lobes >= 4 {
                 let c = cos(4.0 * angle);
                 let s = sin(4.0 * angle);
-                self.pushed[GelBody::RIM4] =
-                    k * (push[2] * c + push[3] * s) / (gain * GooPhysics::RIM4_K);
-                self.pushed[GelBody::RIM4 + 1] =
-                    k * (-push[2] * s + push[3] * c) / (gain * GooPhysics::RIM4_K);
+                self.pushed[GelBody::RIM4] = k * (push[2] * c + push[3] * s)
+                    / (gain * crate::tune::get(crate::tune::K::RIM4_K));
+                self.pushed[GelBody::RIM4 + 1] = k * (-push[2] * s + push[3] * c)
+                    / (gain * crate::tune::get(crate::tune::K::RIM4_K));
             }
         }
         let breath = physics.squash * physics.breath;
         if breath > 0.02 {
-            self.pushed[GelBody::BREATH] = k * push[4] / (breath * GooPhysics::BREATH_K);
+            self.pushed[GelBody::BREATH] =
+                k * push[4] / (breath * crate::tune::get(crate::tune::K::BREATH_K));
         }
         // Drawn out along its path is flat the other way.
         if physics.squash > 0.02 {
@@ -357,16 +358,18 @@ impl GooTrail {
         if lobes > 0.0 {
             let r = &self.body.rim;
             let lim = |x: f32| GelBody::limit(x, Self::RIM_KNEE, Self::RIM_TOP);
-            self.rim3x = lobes * GooPhysics::RIM3_K * lim(r[GelBody::RIM3]);
-            self.rim3y = lobes * GooPhysics::RIM3_K * lim(r[GelBody::RIM3 + 1]);
-            self.rim4x = lobes * GooPhysics::RIM4_K * lim(r[GelBody::RIM4]);
-            self.rim4y = lobes * GooPhysics::RIM4_K * lim(r[GelBody::RIM4 + 1]);
+            self.rim3x = lobes * crate::tune::get(crate::tune::K::RIM3_K) * lim(r[GelBody::RIM3]);
+            self.rim3y =
+                lobes * crate::tune::get(crate::tune::K::RIM3_K) * lim(r[GelBody::RIM3 + 1]);
+            self.rim4x = lobes * crate::tune::get(crate::tune::K::RIM4_K) * lim(r[GelBody::RIM4]);
+            self.rim4y =
+                lobes * crate::tune::get(crate::tune::K::RIM4_K) * lim(r[GelBody::RIM4 + 1]);
         }
         if breathes {
             self.bounce = 1.0
                 + physics.squash
                     * physics.breath
-                    * GooPhysics::BREATH_K
+                    * crate::tune::get(crate::tune::K::BREATH_K)
                     * GelBody::limit(
                         self.body.rim[GelBody::BREATH],
                         Self::RIM_KNEE,

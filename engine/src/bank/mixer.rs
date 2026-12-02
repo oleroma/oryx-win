@@ -570,7 +570,9 @@ impl BankMixer {
             }
         };
         let env = self.bank.sounds[i].env;
-        let level = s.level.clamp(0, 100) as f32 / 100.0 * SynthMixer::GOO_LEVEL * self.volume;
+        let level = s.level.clamp(0, 100) as f32 / 100.0
+            * crate::tune::get(crate::tune::K::GOO_LEVEL)
+            * self.volume;
         let mut p = Patch {
             source: i as i32,
             delay_ms: delay_ms.max(0.0),
@@ -870,7 +872,9 @@ impl BankMixer {
             if !s.on || s.is_click() || !s.strike.contains(&trigger::BUBBLE) {
                 continue;
             }
-            if self.random() >= SynthMixer::BUBBLES_HZ * e * self.block as f32 / SR as f32 {
+            if self.random()
+                >= crate::tune::get(crate::tune::K::BUBBLES_HZ) * e * self.block as f32 / SR as f32
+            {
                 continue;
             }
             let size = self.random() * (0.5 + 0.5 * e);
@@ -915,7 +919,8 @@ impl BankMixer {
     }
 
     fn lean(&mut self) {
-        let to = self.side * jm::coerce(self.stereo, 0.0, 1.0) * SynthMixer::SWAY;
+        let to =
+            self.side * jm::coerce(self.stereo, 0.0, 1.0) * crate::tune::get(crate::tune::K::SWAY);
         let from = self.sway_last;
         if to == 0.0 && from == 0.0 {
             return;

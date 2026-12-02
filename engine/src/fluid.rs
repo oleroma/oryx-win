@@ -568,7 +568,7 @@ impl FluidCore {
             calm_loss: 0.0,
             drift: Drift {
                 size: Self::WALL,
-                strength: Self::JIGGLE / Self::SLOSH_DRIFT,
+                strength: crate::tune::get(crate::tune::K::JIGGLE) / Self::SLOSH_DRIFT,
                 ref_step: Self::FLOW_S,
                 jiggles: 0,
                 seeds: Vec::new(),
@@ -753,8 +753,8 @@ impl FluidCore {
                 // At most one flow step's worth: the flow carries a push on only that often, so
                 // fits coming faster must not stack their pushes.
                 let s = coerce(slosh, 0.0, 1.0);
-                let push =
-                    Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
+                let push = crate::tune::get(crate::tune::K::WALL_PUSH) * (1.0 - s)
+                    + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
                 self.liquid.u[k] +=
                     push * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
                 self.liquid.v[k] +=
@@ -1005,8 +1005,8 @@ impl FluidCore {
             self.liquid.v0.fill(0.0);
             if m.slosh > 0.0 {
                 let share = Self::TICK / dt;
-                let churn = (1.0 - Self::EDDY_TURN)
-                    + Self::EDDY_TURN * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
+                let eddy = crate::tune::get(crate::tune::K::EDDY_TURN);
+                let churn = (1.0 - eddy) + eddy * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
                 // The liquid's mean flow, for how fast sloshing has it running.
                 let lag = if i.move_slosh > 0.0 && self.domain.is_some() && hi > lo {
                     self.mean_flow()
@@ -1295,9 +1295,9 @@ impl FluidCore {
         }
         let turb = jm::max(m.turbulence, 0.0);
         self.confine(
-            Self::SWIRL_KEEP + turb * 2.5,
+            crate::tune::get(crate::tune::K::SWIRL_KEEP) + turb * 2.5,
             jm::min(
-                Self::SWIRL_SHARE + Self::SWIRL_MORE * turb,
+                crate::tune::get(crate::tune::K::SWIRL_SHARE) + Self::SWIRL_MORE * turb,
                 Self::SWIRL_MOST,
             ),
             dt,
@@ -1318,7 +1318,8 @@ impl FluidCore {
         }
         self.grip(
             dt,
-            Self::WALL_GRIP * (1.0 - Self::WALL_SLIP * coerce(m.slosh, 0.0, 1.0)),
+            crate::tune::get(crate::tune::K::WALL_GRIP)
+                * (1.0 - crate::tune::get(crate::tune::K::WALL_SLIP) * coerce(m.slosh, 0.0, 1.0)),
         );
         if f.compress > 0.0 {
             self.weigh(dt, f.compress);
@@ -1338,7 +1339,9 @@ impl FluidCore {
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
-            self.damp(Self::SQUEEZE_DAMP * coerce(f.compress, 0.0, 1.0));
+            self.damp(
+                crate::tune::get(crate::tune::K::SQUEEZE_DAMP) * coerce(f.compress, 0.0, 1.0),
+            );
         }
         self.shallows
             .block(&self.g, &mut self.liquid, i.shallow, dt);
@@ -1927,8 +1930,11 @@ impl FluidCore {
                 self.ink.ink_far = -1.0;
             }
             let d = dt / self.g.h;
-            let blur =
-                Self::DIFFUSION * f.ink_diffusion * f.ink_diffusion * dt / (self.g.h * self.g.h);
+            let blur = crate::tune::get(crate::tune::K::DIFFUSION)
+                * f.ink_diffusion
+                * f.ink_diffusion
+                * dt
+                / (self.g.h * self.g.h);
             for c in 0..4 {
                 let mut src = std::mem::take(&mut self.ink.dye[c]);
                 let mut old = std::mem::take(&mut self.ink.ink_old);
@@ -2162,7 +2168,8 @@ impl FluidCore {
                 + self.sparkles.grate[k]
                     * dt
                     * 1.5
-                    * (gs / (gs + Self::TUMBLE_REST) + jm::min(gs / Self::TUMBLE, 1.0)))
+                    * (gs / (gs + Self::TUMBLE_REST)
+                        + jm::min(gs / crate::tune::get(crate::tune::K::TUMBLE), 1.0)))
                 % Self::TWO_PI;
             if self.dot.part_move(
                 self.domain.as_deref(),
@@ -2247,7 +2254,8 @@ impl FluidCore {
     fn flash(&mut self, k: usize, b: f32, twk: f32, o: &mut FluidOutput) {
         let was = self.sparkles.gb[k];
         self.sparkles.gb[k] = b;
-        if was > 1.0 || was >= Self::GLINT_B || b < Self::GLINT_B || twk <= 0.0 {
+        let flash_at = crate::tune::get(crate::tune::K::GLINT_B);
+        if was > 1.0 || was >= flash_at || b < flash_at || twk <= 0.0 {
             return;
         }
         if o.glint_n >= Self::GLINT_EV {
