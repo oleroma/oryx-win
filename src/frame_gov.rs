@@ -58,8 +58,6 @@ pub struct FrameGov {
     base: Base,
     /// When the last animated frame was, ms on the caller's clock.
     last_ms: Option<f64>,
-    /// The liquid's area (DIPs²) when the governor's brake went on.
-    braked_at: Option<f32>,
     pub recorder: Recorder,
 }
 
@@ -72,7 +70,6 @@ impl FrameGov {
             screen_hz,
             base,
             last_ms: None,
-            braked_at: None,
             recorder: Recorder::default(),
         }
     }
@@ -86,27 +83,6 @@ impl FrameGov {
         }
         (self.power, self.mode, self.screen_hz, self.base) = (power, mode, screen_hz, base);
         self.gov.set(mode, screen_hz, base);
-    }
-
-    /// The liquid is `area` DIPs² now. The brake (the grid one level coarser) stays on only while
-    /// the liquid is about as big as when it went on: once it's a fifth smaller, the governor
-    /// starts afresh at the full grid, so a moment at a huge size doesn't leave it coarse.
-    /// True when the brake came off just now.
-    pub fn sized(&mut self, area: f32) -> bool {
-        if !area.is_finite() {
-            return false;
-        }
-        let braked = self.gov.plan().liquid_cells < self.base.liquid_cells;
-        match self.braked_at {
-            None if braked => self.braked_at = Some(area),
-            Some(at) if area < at * 0.8 => {
-                self.gov = Governor::new(self.mode, self.screen_hz, self.base);
-                self.braked_at = None;
-                return true;
-            }
-            _ => {}
-        }
-        false
     }
 
     /// What to spend on frames now.

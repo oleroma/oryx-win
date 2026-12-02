@@ -1741,7 +1741,9 @@ impl Launcher {
         let plan = self.frame_gov.plan();
         physics.fps = plan.fps as f32;
         physics.rate = plan.liquid_hz as f32;
-        physics.detail = plan.liquid_cells as f32;
+        // The grid stays at the level picked for this PC: a busy PC slows the frame rate only, it
+        // never makes the liquid coarser (Olex: no busy-PC brake).
+        physics.detail = cells as f32;
         physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
         self.tab_spring.set_rim_lobes(plan.rim_lobes);
         physics
@@ -4176,9 +4178,6 @@ impl Launcher {
                 let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
-                if self.frame_gov.sized((r - l) * (b - t)) {
-                    log::info!("governor: the liquid shrank back, brake off");
-                }
                 // What lies on the liquid: the water under it runs shallow (Shallows).
                 let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
                 self.goo.marks(marks);
