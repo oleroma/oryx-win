@@ -155,7 +155,9 @@ mod tests {
     #[test]
     fn seeds_wander_all_over_the_box_and_stay_in_it() {
         let (hx, hy) = (8.0, 1.0);
-        let mut seeds: Vec<[f32; 4]> = (0..16).map(|n| [-7.5 + n as f32, 0.0, n as f32, 1.0]).collect();
+        let mut seeds: Vec<[f32; 4]> = (0..16)
+            .map(|n| [-7.5 + n as f32, 0.0, n as f32, 1.0])
+            .collect();
         let start = seeds.clone();
         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
         let mut flips = 0;
@@ -172,7 +174,11 @@ mod tests {
             hi = hi.max(seeds[0][0]);
         }
         // In 20 s each seed has gone a long way from where it began, and they turn now and then.
-        let moved = seeds.iter().zip(&start).filter(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 0.5).count();
+        let moved = seeds
+            .iter()
+            .zip(&start)
+            .filter(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 0.5)
+            .count();
         assert!(moved >= 12, "{moved}");
         assert!(hi - lo > 3.0, "{lo} {hi}");
         assert!(flips > 16 * 20 / 8 && flips < 16 * 20, "{flips}");

@@ -11,6 +11,12 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// `%APPDATA%\Oryx\tune.json`: live tuning of the engine's hidden numbers (engine `tune`), read
+/// while Oryx runs. The engine writes the list of every knob next to it, as `tune-knobs.json`.
+pub fn tune_file() -> PathBuf {
+    config_dir().join("tune.json")
+}
+
 /// `%LOCALAPPDATA%\Oryx\logs`: logs stay on this PC.
 pub fn log_dir() -> PathBuf {
     local_dir().join("logs")

@@ -69,7 +69,8 @@ pub fn uniforms(maps: &Maps, gel: &Gel, place: Place, size: (u32, u32)) -> Unifo
         st.waves,
         [cx, cy, maps.radius * s, 1.0],
         // The maps read smooth (the look's mapSmooth): no crease at a cell's edge.
-        [look.brightness, look.size, 0.0, 1.0],
+        // z: Shallows to the pixel (the look's shoal), 0 off.
+        [look.brightness, look.size, maps.shoal.as_ref().map_or(0.0, |s| s.amount), 1.0],
         [maps.reach.0, maps.reach.1, maps.cells.0, maps.cells.1],
         [maps.glint_cols as f32, maps.glint_rows as f32, maps.glint_cell, 0.0],
         [
@@ -146,6 +147,8 @@ struct Shader<'a> {
     liq_map: Map<'a>,
     ink_map: Map<'a>,
     hgt_map: Map<'a>,
+    /// Shallows' cover at each pixel (crate::shallows::Shoal::pixels), if any.
+    shoal: Option<std::sync::Arc<Vec<f32>>>,
 }
 
 /// The goo on the processor: as `win/goo.hlsl` draws it on the card. `field` is the frame's distance
@@ -164,6 +167,10 @@ pub fn draw(field: &[f32], width: u32, height: u32, maps: &Maps, place: Place) -
         liq_map: map(&maps.liquid, cols, rows, STILL),
         ink_map: map(&maps.ink, cols, rows, 0),
         hgt_map: map(&maps.height, cols, rows, STILL),
+        shoal: maps
+            .shoal
+            .as_ref()
+            .map(|s| crate::shallows::pixels(s, width, height, (place.bounds.0, place.bounds.1), place.scale)),
     };
     use rayon::prelude::*;
     picture.bgra.par_chunks_mut(w * 4).enumerate().with_min_len(4).for_each(|(y, row)| {
@@ -341,6 +348,25 @@ impl Goo for Shader<'_> {
             self.field_at(p + v2(0.0, e)),
             self.field_at(p - v2(0.0, e)),
         )
+    }
+    fn shoal(&self) -> f32 {
+        self.u[15][2]
+    }
+    fn shoalAt(&self, p: V2) -> f32 {
+        let Some(c) = self.shoal.as_deref() else { return 0.0 };
+        let (sw, shh) = (self.u[19][2], self.u[19][3]);
+        let (w, h) = (sw as usize, shh as usize);
+        if c.len() < w * h || w == 0 || h == 0 {
+            return 0.0;
+        }
+        let q = v2((p.x - 0.5).clamp(0.0, sw - 1.0), (p.y - 0.5).clamp(0.0, shh - 1.0));
+        let (x0, y0) = (q.x.floor() as usize, q.y.floor() as usize);
+        let (tx, ty) = (q.x - x0 as f32, q.y - y0 as f32);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+        let a = mix(c[y0 * w + x0], c[y0 * w + x1], tx);
+        let b = mix(c[y1 * w + x0], c[y1 * w + x1], tx);
+        mix(a, b, ty)
     }
     fn mapsOn(&self) -> bool {
         self.u[14][3] > 0.5

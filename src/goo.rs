@@ -55,11 +55,15 @@ pub struct Physics {
     /// Shallows: how deep the water is held under the letters typed and the chosen tab's icon
     /// and label, 1 off (as deep as anywhere) to 0 (as thin as it gets); how hard thin water rubs
     /// on the floor, 0 to 1; how blurred the shallows' edges are, 0 to 1; and how long a letter
-    /// takes to push the water out, seconds.
+    /// takes to push the water out, seconds; how far apart shapes still melt into one shallow,
+    /// DIPs (a smooth min; 0 each its own).
     pub shallow: f32,
     pub shallow_drag: f32,
     pub shallow_soft: f32,
     pub shallow_rise: f32,
+    pub shallow_blend: f32,
+    /// How far each letter's shallow reaches past its body, DIPs (below 0 inside it).
+    pub shallow_size: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -79,9 +83,9 @@ pub struct Physics {
     pub saver_fps: f32,
     pub saver_detail: f32,
     pub saver_rate: f32,
-    /// The most cells the liquid has: a frame bigger than Liquid detail fits in them gets
-    /// coarser cells.
-    pub most_cells: f32,
+    /// How big a frame keeps full Liquid detail: the area of a square this many DIPs across.
+    /// A bigger frame gets coarser cells, so it costs no more.
+    pub full_detail: f32,
     /// How far the liquid tumbles each flake from lying flat, 0 to 1, and how bright it glints
     /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
     pub twinkle: f32,
@@ -118,6 +122,8 @@ impl Default for Physics {
             shallow_drag: 0.5,
             shallow_soft: 0.3,
             shallow_rise: 0.15,
+            shallow_blend: 4.0,
+            shallow_size: 0.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -128,7 +134,7 @@ impl Default for Physics {
             saver_fps: 0.0,
             saver_detail: 0.0,
             saver_rate: 0.0,
-            most_cells: 40_000.0,
+            full_detail: 200.0,
             twinkle: 1.0,
             glint: 0.0,
             ink_pour: 1.0,
@@ -296,7 +302,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 40] = [
+pub const KNOBS: [Knob; 42] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -644,6 +650,34 @@ pub const KNOBS: [Knob; 40] = [
         set: |p, v| p.shallow_rise = v / 1000.0,
     },
     Knob {
+        key: "gooShallowBlend",
+        group: "Shallows",
+        title: "Shallow blend",
+        description: "How close letters must be to melt into one shallow, as drops merge: 0 keeps every letter its \
+                      own island, more joins whole words into soft shapes.",
+        min: 0.0,
+        max: 20.0,
+        unit: " DIP",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_blend,
+        set: |p, v| p.shallow_blend = v,
+    },
+    Knob {
+        key: "gooShallowSize",
+        group: "Shallows",
+        title: "Shallow size",
+        description: "How big each letter's shallow is round it: 0 its own shape, more grows it out from the \
+                      letter (and close ones merge, as Shallow blend says), less shrinks it to the letter's middle.",
+        min: -6.0,
+        max: 20.0,
+        unit: " DIP",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_size,
+        set: |p, v| p.shallow_size = v,
+    },
+    Knob {
         key: "gooSparkles",
         group: "Sparkles and ink",
         title: "Sparkles",
@@ -835,18 +869,19 @@ pub const KNOBS: [Knob; 40] = [
         set: |p, v| p.saver_rate = snap_default(v, 30.0),
     },
     Knob {
-        key: "gooMostCells",
+        key: "gooFullDetailUpTo",
         group: "Performance",
-        title: "Most cells",
-        description: "The most cells the liquid steps. Up to this many, it's as fine as Liquid detail says; a \
-                      bigger frame gets coarser cells. More is smoother and costs the processor about as much more.",
-        min: 10_000.0,
-        max: 200_000.0,
-        unit: " cells",
+        title: "Full detail up to",
+        description: "How big the liquid gets at full Liquid detail: a frame up to the area of a square this many \
+                      DIPs across keeps its cells; past it, the cells grow with the frame, so a bigger window costs \
+                      no more. More is finer on big windows and costs the processor about as much more as the area.",
+        min: 100.0,
+        max: 3000.0,
+        unit: " DIPs",
         show: None,
         exact: false,
-        get: |p| p.most_cells,
-        set: |p, v| p.most_cells = (v / 1000.0).round() * 1000.0,
+        get: |p| p.full_detail,
+        set: |p, v| p.full_detail = (v / 10.0).round() * 10.0,
     },
 ];
 /// How quickly a push's slip passes, in seconds.
@@ -1158,11 +1193,11 @@ impl Goo {
     /// sloshes it against the move; a resize stirs it.
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells as fine as Liquid detail says while the frame fits in Most cells; a
+        // Square cells as fine as Liquid detail says while the frame fits in Full detail up to; a
         // bigger frame gets coarser ones, so the grid never holds more.
         let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(0.5);
         let area = (width * height).max(1.0);
-        let cell = fine * (area / (fine * fine * self.physics.most_cells.max(1000.0))).sqrt().max(1.0);
+        let cell = fine * (area.sqrt() / self.physics.full_detail.max(10.0)).max(1.0);
         let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
         let n = w * h;
         self.half_cells = (half / cell).max(1.0);

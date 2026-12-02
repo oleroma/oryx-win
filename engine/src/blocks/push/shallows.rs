@@ -10,6 +10,7 @@
 
 use crate::blocks::field::{Depth, Liquid};
 use crate::blocks::grid::Grid;
+use crate::blocks::shape::Shape;
 use crate::jm::{self, coerce};
 
 /// The thinnest the liquid gets ([`pile::heap`](super::pile::heap) keeps depth above it).
@@ -94,6 +95,60 @@ impl Floor {
     }
 }
 
+/// What lies on the liquid as shapes (a fast SDF), in place of a drawn [`Floor`]: each [`Shape`]
+/// centred at (`x`, `y`) radii from the shape's middle. Each cell reads its cover straight from
+/// the distance to the nearest shape, so the edges are exact at any grid size and there's no
+/// image to draw.
+/// The shapes join with a smooth min `blend` radii round (0 a hard min): close ones melt into
+/// one shallow, as drops do.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    pub shapes: Vec<Placed>,
+    pub blend: f32,
+}
+
+/// A [`Shape`] centred at (`x`, `y`), radii.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub x: f32,
+    pub y: f32,
+    pub shape: Shape,
+}
+
+impl Marks {
+    /// The signed distance to the shapes at (`x`, `y`), radii (below 0 inside), joined by a
+    /// smooth min `blend` round, looking only `reach` radii out (further is `reach`).
+    pub fn sd(&self, x: f32, y: f32, reach: f32) -> f32 {
+        let k = jm::max(self.blend, 0.0);
+        let mut d = reach + k;
+        for p in &self.shapes {
+            let (hx, hy) = p.shape.half();
+            if (x - p.x).abs() > hx + d + k || (y - p.y).abs() > hy + d + k {
+                continue;
+            }
+            d = smooth_min(d, p.shape.sd(x - p.x, y - p.y), k);
+        }
+        jm::min(d, reach)
+    }
+
+    /// How much of a cell `size` radii across at (`x`, `y`) is covered, 0 to 1, its edge smoothed
+    /// over `soft` radii more: the shapes' area over the cell, near enough.
+    pub fn cover(&self, x: f32, y: f32, size: f32, soft: f32) -> f32 {
+        let w = jm::max(size + 2.0 * soft, 1e-4);
+        coerce(0.5 - self.sd(x, y, w) / w, 0.0, 1.0)
+    }
+}
+
+/// The smooth min of `a` and `b`, `k` round (polynomial: within `k` of each other the two
+/// blend, at most `k` / 4 under the min; 0 the plain min).
+pub fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 {
+        return jm::min(a, b);
+    }
+    let h = jm::max(k - (a - b).abs(), 0.0) / k;
+    jm::min(a, b) - h * h * k * 0.25
+}
+
 /// The Shallows block's own state: the cover each cell is heading for and has now.
 #[derive(Clone, Debug, Default)]
 pub struct Shallows {
@@ -102,6 +157,7 @@ pub struct Shallows {
     pub now: Vec<f32>,
     /// The floor and grid the target was made for, and the softness.
     floor: Option<std::sync::Arc<Floor>>,
+    marks: Option<std::sync::Arc<Marks>>,
     made: (usize, usize, u32, u32, u32, u32),
     /// Whether anything is covered now or heading to be.
     pub on: bool,
@@ -120,6 +176,20 @@ impl Shallows {
         rise: f32,
         dt: f32,
     ) {
+        self.rise_with(g, floor, None, soft, rise, dt);
+    }
+
+    /// As [`rise`](Self::rise), with `marks` (shapes) on the liquid too: a cell's cover is the
+    /// more of the floor's and the marks'.
+    pub fn rise_with(
+        &mut self,
+        g: &Grid,
+        floor: Option<&std::sync::Arc<Floor>>,
+        marks: Option<&std::sync::Arc<Marks>>,
+        soft: f32,
+        rise: f32,
+        dt: f32,
+    ) {
         let len = g.w * g.wy;
         let key = (
             g.w,
@@ -133,10 +203,15 @@ impl Shallows {
             (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
+        } && match (&self.marks, marks) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         };
         let regrid = self.now.len() != len || self.made.0 != g.w || self.made.1 != g.wy;
         if !same_floor || key != self.made || self.target.len() != len {
             self.floor = floor.cloned();
+            self.marks = marks.cloned();
             self.made = key;
             self.target.clear();
             self.target.resize(len, 0.0);
@@ -148,6 +223,18 @@ impl Shallows {
                         let q = j * g.w + i;
                         if !g.solid[q] {
                             self.target[q] = fl.mean(&sat, g.at(i), g.at_y(j), half);
+                        }
+                    }
+                }
+            }
+            if let Some(m) = marks.filter(|m| !m.shapes.is_empty()) {
+                let soft = coerce(soft, 0.0, 1.0) * SOFT_R;
+                for j in 1..=g.ny {
+                    for i in 1..=g.nx {
+                        let q = j * g.w + i;
+                        if !g.solid[q] {
+                            let c = m.cover(g.at(i), g.at_y(j), g.h, soft);
+                            self.target[q] = jm::max(self.target[q], c);
                         }
                     }
                 }
@@ -170,7 +257,11 @@ impl Shallows {
             }
         }
         self.on = lo <= hi;
-        self.rows = if self.on { (lo.saturating_sub(1).max(1), (hi + 1).min(g.ny)) } else { (1, 0) };
+        self.rows = if self.on {
+            (lo.saturating_sub(1).max(1), (hi + 1).min(g.ny))
+        } else {
+            (1, 0)
+        };
     }
 
     /// How deep the water is let be at cell `q` with `level` the depth asked for (1 off).
@@ -262,7 +353,10 @@ impl Shallows {
         }
         let w = g.w;
         let len = g.w * g.wy;
-        let (a, b) = (self.rows.0.saturating_sub(1) * w, ((self.rows.1 + 2) * w).min(len));
+        let (a, b) = (
+            self.rows.0.saturating_sub(1) * w,
+            ((self.rows.1 + 2) * w).min(len),
+        );
         tmp[a..b].fill(0.0);
         for j in self.rows.0..=self.rows.1 {
             for i in 1..=g.nx {

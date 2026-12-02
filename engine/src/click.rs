@@ -7,7 +7,7 @@
 //! gets back go to [`SynthMixer::start`](crate::sound::SynthMixer::start).
 
 use crate::physics::GooPhysics;
-use crate::sound::{fx, instrument, Patch, VOICE_LEVEL};
+use crate::sound::{fx, instrument, Patch};
 
 /// Which feedback a click is (swipely's `Haptic`, in its order).
 pub mod kind {
@@ -685,7 +685,7 @@ impl Click {
             let last = i == count - 1;
             let mut p = Patch::default();
             fill(&mut p, t, k, variant, cents);
-            p.level *= n.vol * VOICE_LEVEL * lv;
+            p.level *= n.vol * crate::tune::get(crate::tune::K::VOICE_LEVEL) * lv;
             p.pan = n.pan;
             p.sharp = (p.sharp + n.bright).clamp(0.0, 1.0);
             p.source = Patch::CLICK;
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(out[0].instrument, instrument::SOFT);
         assert_eq!(out[1].delay_ms, 1.0);
         assert!((out[1].level / out[0].level - 0.7).abs() < 1e-6);
-        assert!((out[0].level - 0.8 * VOICE_LEVEL).abs() < 1e-6);
+        assert!((out[0].level - 0.8 * crate::sound::VOICE_LEVEL).abs() < 1e-6);
     }
 
     #[test]

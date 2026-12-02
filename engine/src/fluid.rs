@@ -19,7 +19,7 @@ use crate::blocks::grid::{self, sample, Grid};
 use crate::blocks::look::{picture, readings};
 use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
-pub use crate::blocks::push::shallows::{self, Floor, Shallows};
+pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows};
 use crate::blocks::push::{
     calm, carry, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };
@@ -209,6 +209,9 @@ pub struct FluidInput {
     /// water rubs on the floor; `shallow_soft` 0..1: how blurred the shallows' edges are;
     /// `shallow_rise`: seconds the floor takes to rise. Needs `look.compress` above 0.
     pub floor: Option<std::sync::Arc<Floor>>,
+    /// What lies on the liquid as shapes (a fast SDF: exact edges at any grid size), with or in
+    /// place of `floor`.
+    pub marks: Option<std::sync::Arc<Marks>>,
     pub shallow: f32,
     pub shallow_drag: f32,
     pub shallow_soft: f32,
@@ -260,6 +263,7 @@ impl Default for FluidInput {
             move_slosh: 0.0,
             swirl_burst: 0.0,
             floor: None,
+            marks: None,
             shallow: 1.0,
             shallow_drag: 0.5,
             shallow_soft: 0.3,
@@ -568,7 +572,7 @@ impl FluidCore {
             calm_loss: 0.0,
             drift: Drift {
                 size: Self::WALL,
-                strength: Self::JIGGLE / Self::SLOSH_DRIFT,
+                strength: crate::tune::get(crate::tune::K::JIGGLE) / Self::SLOSH_DRIFT,
                 ref_step: Self::FLOW_S,
                 jiggles: 0,
                 seeds: Vec::new(),
@@ -716,7 +720,11 @@ impl FluidCore {
                 n += 1.0;
             }
         }
-        if n > 0.0 { (u / n, v / n) } else { (0.0, 0.0) }
+        if n > 0.0 {
+            (u / n, v / n)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
@@ -749,11 +757,12 @@ impl FluidCore {
                 // At most one flow step's worth: the flow carries a push on only that often, so
                 // fits coming faster must not stack their pushes.
                 let s = coerce(slosh, 0.0, 1.0);
-                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
-                self.liquid.u[k] += push
-                    * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
-                self.liquid.v[k] += push
-                    * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
+                let push = crate::tune::get(crate::tune::K::WALL_PUSH) * (1.0 - s)
+                    + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
+                self.liquid.u[k] +=
+                    push * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
+                self.liquid.v[k] +=
+                    push * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
             }
         }
     }
@@ -1000,8 +1009,8 @@ impl FluidCore {
             self.liquid.v0.fill(0.0);
             if m.slosh > 0.0 {
                 let share = Self::TICK / dt;
-                let churn = (1.0 - Self::EDDY_TURN)
-                    + Self::EDDY_TURN * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
+                let eddy = crate::tune::get(crate::tune::K::EDDY_TURN);
+                let churn = (1.0 - eddy) + eddy * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
                 // The liquid's mean flow, for how fast sloshing has it running.
                 let lag = if i.move_slosh > 0.0 && self.domain.is_some() && hi > lo {
                     self.mean_flow()
@@ -1021,13 +1030,21 @@ impl FluidCore {
                         // up, a higher most, and a faster run.
                         let ms = coerce(i.move_slosh, 0.0, Self::SLOSH_MOST_AMOUNT);
                         let al = jm::hypot(acc_x, acc_y);
-                        let felt =
-                            jm::soft_limit(al * Self::SLOSH_GAIN * ms, Self::SLOSH_MOST * jm::max(ms, 1.0), 1.0);
-                        let (dx, dy) = if al > 0.0 { (-acc_x / al, -acc_y / al) } else { (0.0, 0.0) };
+                        let felt = jm::soft_limit(
+                            al * Self::SLOSH_GAIN * ms,
+                            Self::SLOSH_MOST * jm::max(ms, 1.0),
+                            1.0,
+                        );
+                        let (dx, dy) = if al > 0.0 {
+                            (-acc_x / al, -acc_y / al)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         // And it runs only so fast against its walls: the push fades out as the
                         // liquid's mean flow that way nears SLOSH_RUN (radii a second).
                         let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
-                        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
+                        let felt =
+                            felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
                         // A tick is the box speeding up for TICK seconds (as the dot's are): its
                         // push, spread over this step.
                         let share = Self::TICK / dt;
@@ -1252,10 +1269,11 @@ impl FluidCore {
         let f = i.look;
         let m = f.motion;
         let ww = self.g.w * self.g.wy;
-        if i.shallow < 1.0 && (i.floor.is_some() || self.shallows.on) {
-            self.shallows.rise(
+        if i.shallow < 1.0 && (i.floor.is_some() || i.marks.is_some() || self.shallows.on) {
+            self.shallows.rise_with(
                 &self.g,
                 i.floor.as_ref(),
+                i.marks.as_ref(),
                 i.shallow_soft,
                 i.shallow_rise,
                 dt,
@@ -1282,9 +1300,9 @@ impl FluidCore {
         }
         let turb = jm::max(m.turbulence, 0.0);
         self.confine(
-            Self::SWIRL_KEEP + turb * 2.5,
+            crate::tune::get(crate::tune::K::SWIRL_KEEP) + turb * 2.5,
             jm::min(
-                Self::SWIRL_SHARE + Self::SWIRL_MORE * turb,
+                crate::tune::get(crate::tune::K::SWIRL_SHARE) + Self::SWIRL_MORE * turb,
                 Self::SWIRL_MOST,
             ),
             dt,
@@ -1305,7 +1323,8 @@ impl FluidCore {
         }
         self.grip(
             dt,
-            Self::WALL_GRIP * (1.0 - Self::WALL_SLIP * coerce(m.slosh, 0.0, 1.0)),
+            crate::tune::get(crate::tune::K::WALL_GRIP)
+                * (1.0 - crate::tune::get(crate::tune::K::WALL_SLIP) * coerce(m.slosh, 0.0, 1.0)),
         );
         if f.compress > 0.0 {
             self.weigh(dt, f.compress);
@@ -1320,13 +1339,17 @@ impl FluidCore {
         }
         self.shallows
             .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
-            self.damp(Self::SQUEEZE_DAMP * coerce(f.compress, 0.0, 1.0));
+            self.damp(
+                crate::tune::get(crate::tune::K::SQUEEZE_DAMP) * coerce(f.compress, 0.0, 1.0),
+            );
         }
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         let mut top = 0f32;
         let span = Self::H_REF / self.g.h;
@@ -1713,10 +1736,22 @@ impl FluidCore {
                 } else {
                     0
                 };
-                o.height[c] = if lift {
-                    argb(0xFF, r, g, b)
+                // Alpha: 1 less the cell's share of the shallows (255 with none), so the look can
+                // swap it for the app's shapes' at each pixel (`shoal`).
+                let a = if self.shallows.on && open {
+                    let cover = self.shallows.now.get(c).copied().unwrap_or(0.0);
+                    coerce_i(
+                        (255.0 - 255.0 * coerce(cover, 0.0, 1.0)).round() as i32,
+                        0,
+                        255,
+                    )
                 } else {
-                    argb(0xFF, 128, 128, b)
+                    0xFF
+                };
+                o.height[c] = if lift {
+                    argb(a, r, g, b)
+                } else {
+                    argb(a, 128, 128, b)
                 };
             }
         }
@@ -1912,8 +1947,11 @@ impl FluidCore {
                 self.ink.ink_far = -1.0;
             }
             let d = dt / self.g.h;
-            let blur =
-                Self::DIFFUSION * f.ink_diffusion * f.ink_diffusion * dt / (self.g.h * self.g.h);
+            let blur = crate::tune::get(crate::tune::K::DIFFUSION)
+                * f.ink_diffusion
+                * f.ink_diffusion
+                * dt
+                / (self.g.h * self.g.h);
             for c in 0..4 {
                 let mut src = std::mem::take(&mut self.ink.dye[c]);
                 let mut old = std::mem::take(&mut self.ink.ink_old);
@@ -2147,7 +2185,8 @@ impl FluidCore {
                 + self.sparkles.grate[k]
                     * dt
                     * 1.5
-                    * (gs / (gs + Self::TUMBLE_REST) + jm::min(gs / Self::TUMBLE, 1.0)))
+                    * (gs / (gs + Self::TUMBLE_REST)
+                        + jm::min(gs / crate::tune::get(crate::tune::K::TUMBLE), 1.0)))
                 % Self::TWO_PI;
             if self.dot.part_move(
                 self.domain.as_deref(),
@@ -2232,7 +2271,8 @@ impl FluidCore {
     fn flash(&mut self, k: usize, b: f32, twk: f32, o: &mut FluidOutput) {
         let was = self.sparkles.gb[k];
         self.sparkles.gb[k] = b;
-        if was > 1.0 || was >= Self::GLINT_B || b < Self::GLINT_B || twk <= 0.0 {
+        let flash_at = crate::tune::get(crate::tune::K::GLINT_B);
+        if was > 1.0 || was >= flash_at || b < flash_at || twk <= 0.0 {
             return;
         }
         if o.glint_n >= Self::GLINT_EV {

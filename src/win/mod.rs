@@ -75,6 +75,9 @@ pub fn run() {
     let Some(_instance) = instance::acquire(start) else { return };
     logger::init(&paths::log_dir());
     log::info!("oryx {} starting", env!("ORYX_VERSION"));
+    if start != Start::Quit && update::apply_at_start(start == Start::Show) {
+        return;
+    }
     reveal::opt_out_of_power_throttling();
     toasts::register();
 
@@ -89,6 +92,8 @@ pub fn run() {
         );
     }
     autostart::sync(config.autostart());
+    // Live tuning: the engine looks at tune.json about twice a second, so a change shows with no build.
+    engine::tune::watch(&paths::tune_file());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
     if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {

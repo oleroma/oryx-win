@@ -49,7 +49,9 @@ pub trait Goo {
     fn fxB(&self) -> f32;
     fn fxF(&self) -> V2;
     fn glowOver(&self) -> f32;
+    fn shoal(&self) -> f32 { 0.0 }
     fn mapSmooth(&self) -> f32 { 0.0 }
+    fn shoalAt(&self, p: V2) -> f32 { 0.0 }
     fn flowN2(&self, ) -> V2;
     fn reach2(&self, ) -> V2;
     fn gridAt(&self, q: V2) -> V2;
@@ -279,26 +281,32 @@ pub trait Goo {
 
     #[inline]
     fn liqSmooth(&self, mut g: V2) -> V4 {
+        let mut v: V4 = V4::make(0.0f32);
         if self.mapSmooth() < 0.5f32 {
-            return self.liqAt(g);
+            v = self.liqAt(g);
+        } else {
+            let mut t: V4 = self.smoothTaps(g);
+            let mut s: V2 = self.smoothShare(g);
+            let mut top: V4 = mix(self.liqAt(V2::make((t.z, t.y))), self.liqAt(t.xy()), s.x);
+            let mut bot: V4 = mix(self.liqAt(t.zw()), self.liqAt(V2::make((t.x, t.w))), s.x);
+            v = mix(bot, top, s.y);
         }
-        let mut t: V4 = self.smoothTaps(g);
-        let mut s: V2 = self.smoothShare(g);
-        let mut top: V4 = mix(self.liqAt(V2::make((t.z, t.y))), self.liqAt(t.xy()), s.x);
-        let mut bot: V4 = mix(self.liqAt(t.zw()), self.liqAt(V2::make((t.x, t.w))), s.x);
-        return mix(bot, top, s.y);
+        return v;
     }
 
     #[inline]
     fn hgtSmooth(&self, mut g: V2) -> V4 {
+        let mut v: V4 = V4::make(0.0f32);
         if self.mapSmooth() < 0.5f32 {
-            return self.hgtAt(g);
+            v = self.hgtAt(g);
+        } else {
+            let mut t: V4 = self.smoothTaps(g);
+            let mut s: V2 = self.smoothShare(g);
+            let mut top: V4 = mix(self.hgtAt(V2::make((t.z, t.y))), self.hgtAt(t.xy()), s.x);
+            let mut bot: V4 = mix(self.hgtAt(t.zw()), self.hgtAt(V2::make((t.x, t.w))), s.x);
+            v = mix(bot, top, s.y);
         }
-        let mut t: V4 = self.smoothTaps(g);
-        let mut s: V2 = self.smoothShare(g);
-        let mut top: V4 = mix(self.hgtAt(V2::make((t.z, t.y))), self.hgtAt(t.xy()), s.x);
-        let mut bot: V4 = mix(self.hgtAt(t.zw()), self.hgtAt(V2::make((t.x, t.w))), s.x);
-        return mix(bot, top, s.y);
+        return v;
     }
 
     #[inline]
@@ -752,14 +760,18 @@ pub trait Goo {
                         kr = (kr * s0 + hq * self.hgtK().x / (1.0f32 + kh * kh)) / ss;
                     }
                 }
+                let mut bd: f32 = 2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32);
+                if self.shoal() > 0.0f32 {
+                    bd = bd - self.shoal() * (self.shoalAt(p) - (1.0f32 - hm.w)) * inside;
+                }
                 if self.hgtK().y > 0.0f32 && inside > 0.0f32 {
                     let mut w: f32 = self.hgtK().y * inside;
-                    dep = mix(1.0f32, max(2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32), 0.04f32), w);
+                    dep = mix(1.0f32, max(bd, 0.04f32), w);
                     ca = V4::make((ca.xyz(), ca.w * (1.0f32 - 0.2f32 * w)));
                     cf = V4::make((cf.xyz(), cf.w * (1.0f32 - 0.2f32 * w)));
                 }
                 if self.lqG().x > 0.0f32 {
-                    gdep = mix(1.0f32, max(2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32), 0.04f32), inside);
+                    gdep = mix(1.0f32, max(bd, 0.04f32), inside);
                 }
                 let mut fGlow: bool = self.lqG().x > 0.0f32 && self.lqG().w > 0.0f32;
                 if (fGlow || self.thk().y != 0.0f32) && ow > 0.0f32 {

@@ -46,6 +46,8 @@
 // @host uniform float fxB         Finger dim
 // @host uniform float2 fxF        the finger, px
 // @host uniform float glowOver    1: the skin's glow is drawn by another pass
+// @host optional uniform float shoal       Shallows to the pixel: how much thinner (in the map's depth, 2 · thickness) water fully over a shape is; 0 off (an app may leave it out)
+// @host optional float shoalAt(float2 p)   Shallows' cover at p (px), 0..1, from the app's shapes, exact at every pixel; an app may leave it out (0)
 // @host optional uniform float mapSmooth   1: the flow and height maps read smooth (liqSmooth, hgtSmooth), 0: straight; an app may leave it out (0)
 // @host float2 flowN2()           the liquid's cells across (x) and down (y)
 // @host float2 reach2()           the liquid's reach each way from its middle, radii
@@ -311,21 +313,33 @@ float2 smoothShare(float2 g) {
 }
 // The flow map at g, smooth where mapSmooth asks.
 float4 liqSmooth(float2 g) {
-    if (mapSmooth < 0.5) return liqAt(g);
-    float4 t = smoothTaps(g);
-    float2 s = smoothShare(g);
-    float4 top = lerp(liqAt(float2(t.z, t.y)), liqAt(t.xy), s.x);
-    float4 bot = lerp(liqAt(t.zw), liqAt(float2(t.x, t.w)), s.x);
-    return lerp(bot, top, s.y);
+    // One return, after both ways (HLSL warns of an early one as maybe uninitialized).
+    float4 v = ((float4)(0.0));
+    if (mapSmooth < 0.5) {
+        v = liqAt(g);
+    } else {
+        float4 t = smoothTaps(g);
+        float2 s = smoothShare(g);
+        float4 top = lerp(liqAt(float2(t.z, t.y)), liqAt(t.xy), s.x);
+        float4 bot = lerp(liqAt(t.zw), liqAt(float2(t.x, t.w)), s.x);
+        v = lerp(bot, top, s.y);
+    }
+    return v;
 }
 // The height map at g, smooth where mapSmooth asks.
 float4 hgtSmooth(float2 g) {
-    if (mapSmooth < 0.5) return hgtAt(g);
-    float4 t = smoothTaps(g);
-    float2 s = smoothShare(g);
-    float4 top = lerp(hgtAt(float2(t.z, t.y)), hgtAt(t.xy), s.x);
-    float4 bot = lerp(hgtAt(t.zw), hgtAt(float2(t.x, t.w)), s.x);
-    return lerp(bot, top, s.y);
+    // One return, after both ways (HLSL warns of an early one as maybe uninitialized).
+    float4 v = ((float4)(0.0));
+    if (mapSmooth < 0.5) {
+        v = hgtAt(g);
+    } else {
+        float4 t = smoothTaps(g);
+        float2 s = smoothShare(g);
+        float4 top = lerp(hgtAt(float2(t.z, t.y)), hgtAt(t.xy), s.x);
+        float4 bot = lerp(hgtAt(t.zw), hgtAt(float2(t.x, t.w)), s.x);
+        v = lerp(bot, top, s.y);
+    }
+    return v;
 }
 
 // One cell of the dye map (its texel centre [c]) as dye: w how much there is (its optical depth
@@ -1007,6 +1021,11 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                     kr = (kr * s0 + hq * hgtK.x / (1.0 + kh * kh)) / ss;
                 }
             }
+            // The liquid's own depth, 1 even (the map's blue). With Shallows to the pixel ([shoal]), the
+            // cell's own share of the shallows (the map's alpha: 1 less it) gives way to the app's
+            // shapes' at this very pixel, so the water's edge over a letter is as sharp as the letter.
+            float bd = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+            if (shoal > 0.0) bd = bd - shoal * (shoalAt(p) - (1.0 - hm.a)) * inside;
             if (hgtK.y > 0.0 && inside > 0.0) {
                 // See-through where thin: that share of the water's thickness is the liquid's own depth, as the
                 // map holds it: 1 even, down to a film where it has run thin and up to twice where it piles up.
@@ -1014,13 +1033,13 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                 // thickness reads this one. Its dye is thinned with it (to four fifths of the body's at most),
                 // so a solid colour is water with a depth too. Only the dye: the skin's light is the lamp's, whatever is under it.
                 float w = hgtK.y * inside;
-                dep = lerp(1.0, max(2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0), 0.04), w);
+                dep = lerp(1.0, max(bd, 0.04), w);
                 ca = float4(ca.rgb, ca.a * (1.0 - 0.2 * w));
                 cf = float4(cf.rgb, cf.a * (1.0 - 0.2 * w));
             }
             // The liquid's glow comes from all the dye along the way, so it follows the liquid's own depth
             // always (brighter where Compressibility piles it up), whatever See-through where thin says of the body's cover.
-            if (lqG.x > 0.0) gdep = lerp(1.0, max(2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0), 0.04), inside);
+            if (lqG.x > 0.0) gdep = lerp(1.0, max(bd, 0.04), inside);
             // Only the liquid's own shapes ([ow]) take its flow's light and clearness; any other dot's liquid is as it is.
             // How hard it is stirred is read once for both.
             bool fGlow = lqG.x > 0.0 && lqG.w > 0.0;

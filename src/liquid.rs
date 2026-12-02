@@ -5,7 +5,8 @@
 //! engine's maps into the [`Field`] the frame draws. One radius of swipely's dot is Ripple size.
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
-use engine::fluid::{Domain, Floor, FluidCore, FluidInput, FluidOutput};
+use engine::blocks::shape::Shape;
+use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput, Marks, Placed};
 use engine::material::LiquidPhysics;
 use engine::slosh::{Grid, Slosh};
 use std::sync::Arc;
@@ -41,12 +42,12 @@ const MOST_STEPS: usize = 4;
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
 
-/// How finely what lies on the liquid is drawn for Shallows, DIPs a spot: finer than any grid.
-const FLOOR_STEP: f32 = 1.0;
-
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
     core: FluidCore,
+    /// The last few steps, for a log when the dye goes empty (see `trace_ink`).
+    ink_trace: std::collections::VecDeque<InkTrace>,
+    ink_lost_logged: u32,
     input: FluidInput,
     out: FluidOutput,
     slosh: Slosh,
@@ -61,9 +62,11 @@ pub struct EngineGoo {
     at: Option<(f32, f32)>,
     half: f32,
     domain: Option<Arc<Domain>>,
-    /// What lies on the liquid (DIPs in the box), and it drawn as the engine's floor.
+    /// What lies on the liquid (DIPs in the box), and it as the engine's shapes (radii).
     marks: Vec<crate::shallows::Mark>,
-    floor: Option<Arc<Floor>>,
+    floor: Option<Arc<Marks>>,
+    /// The same, as the look draws it to the pixel.
+    shoal: Option<Arc<crate::shallows::Shoal>>,
     /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
     /// velocity (DIPs a second).
     moved: (f32, f32),
@@ -85,6 +88,8 @@ impl Default for EngineGoo {
     fn default() -> Self {
         EngineGoo {
             core: FluidCore::new(),
+            ink_trace: std::collections::VecDeque::new(),
+            ink_lost_logged: 0,
             input: FluidInput { fresh: true, ..FluidInput::default() },
             out: FluidOutput::default(),
             slosh: Slosh::new(11),
@@ -98,6 +103,7 @@ impl Default for EngineGoo {
             domain: None,
             marks: Vec::new(),
             floor: None,
+            shoal: None,
             moved: (0.0, 0.0),
             vel: (0.0, 0.0),
             kicks: Vec::new(),
@@ -136,7 +142,8 @@ impl EngineGoo {
             // the liquid sloshes), the rest is a resize (the walls that moved push the liquid or
             // draw it after them, and it stays where it is on screen). A box that moves while its
             // size wobbles by a pixel is still a box moving.
-            let way = |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
+            let way =
+                |near: f32, far: f32| if near * far > 0.0 { near.signum() * near.abs().min(far.abs()) } else { 0.0 };
             let (l, t) = (at.0 - was.0, at.1 - was.1);
             let (rr, bb) = (l + size.0 - self.size.0, t + size.1 - self.size.1);
             let d = if resized { (way(l, rr), way(t, bb)) } else { (l, t) };
@@ -185,17 +192,54 @@ impl EngineGoo {
     fn remake_floor(&mut self) {
         if self.marks.is_empty() || self.size.0 <= 0.0 || self.size.1 <= 0.0 {
             self.floor = None;
+            self.shoal = None;
             return;
         }
         let r = self.radius();
-        let (cols, rows, cover) = crate::shallows::cover(&self.marks, self.size, FLOOR_STEP);
-        self.floor = Some(Arc::new(Floor {
-            x0: -self.size.0 / 2.0 / r,
-            y0: -self.size.1 / 2.0 / r,
-            step: FLOOR_STEP / r,
-            cols,
-            rows,
-            cover,
+        let (mx, my) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        // Each grown (or shrunk) round its middle by Shallow size: a rounded box grown by g is
+        // the box g bigger each way with its corners g rounder, exactly.
+        let grow = self.physics.shallow_size;
+        let marks: Vec<crate::shallows::Mark> = self
+            .marks
+            .iter()
+            .filter_map(|m| {
+                let (cx, cy) = ((m.left + m.right) / 2.0, (m.top + m.bottom) / 2.0);
+                let hx = (m.right - m.left) / 2.0 + grow;
+                let hy = (m.bottom - m.top) / 2.0 + grow;
+                (hx > 0.25 && hy > 0.25).then(|| crate::shallows::Mark {
+                    left: cx - hx,
+                    top: cy - hy,
+                    right: cx + hx,
+                    bottom: cy + hy,
+                    round: (m.round + grow).clamp(0.0, hx.min(hy)),
+                })
+            })
+            .collect();
+        let shapes = marks
+            .iter()
+            .filter(|m| m.right > m.left && m.bottom > m.top)
+            .map(|m| Placed {
+                x: ((m.left + m.right) / 2.0 - mx) / r,
+                y: ((m.top + m.bottom) / 2.0 - my) / r,
+                shape: Shape::Box {
+                    hx: (m.right - m.left) / 2.0 / r,
+                    hy: (m.bottom - m.top) / 2.0 / r,
+                    round: m.round / r,
+                },
+            })
+            .collect();
+        let blend = self.physics.shallow_blend.max(0.0) / r;
+        self.floor = Some(Arc::new(Marks { shapes, blend }));
+        // How much thinner the water over a mark is, in the height map's depth (2 · its
+        // thickness, which moves 0.8 for each 1 of depth): it's held at `shallow` deep there.
+        let p = &self.physics;
+        let amount = if p.shallow < 1.0 { 1.6 * (1.0 - p.shallow.clamp(0.15, 1.0)) } else { 0.0 };
+        self.shoal = Some(Arc::new(crate::shallows::Shoal {
+            marks,
+            blend: p.shallow_blend.max(0.0),
+            soft: p.shallow_soft.clamp(0.0, 1.0) * engine::fluid::shallows::SOFT_R * r,
+            amount,
         }));
     }
 
@@ -243,9 +287,15 @@ impl EngineGoo {
 
     pub fn set_physics(&mut self, physics: Physics) {
         let regrid = physics.ripple != self.physics.ripple;
+        let reblend = physics.shallow_blend != self.physics.shallow_blend
+            || physics.shallow != self.physics.shallow
+            || physics.shallow_soft != self.physics.shallow_soft
+            || physics.shallow_size != self.physics.shallow_size;
         self.physics = physics;
         if regrid {
             self.remake_domain();
+        } else if reblend {
+            self.remake_floor();
         }
     }
 
@@ -412,7 +462,9 @@ impl EngineGoo {
         i.cy = self.size.1 / 2.0;
         i.dt = dt;
         i.cells = p.detail.round() as i32;
-        i.most_cells = p.most_cells.round() as i32;
+        // Full detail up to an area in DIPs: as many of the engine's cells as fit in it.
+        let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
+        i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
         i.body_vx = vel.0;
         i.body_vy = vel.1;
         i.want_push = true;
@@ -425,7 +477,7 @@ impl EngineGoo {
         i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
         i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // Shallows: the water under the letters and the tab's icon and label held thin.
-        i.floor = self.floor.clone();
+        i.marks = self.floor.clone();
         i.shallow = p.shallow.clamp(0.0, 1.0);
         i.shallow_drag = p.shallow_drag.clamp(0.0, 1.0);
         i.shallow_soft = p.shallow_soft.clamp(0.0, 1.0);
@@ -467,7 +519,9 @@ impl EngineGoo {
             cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
+        let before = InkTrace::of(&self.input, &self.out, self.size, self.steps);
         self.core.step(&self.input, &mut self.out);
+        self.trace_ink(before);
         // The engine took the new shape, and where it moved, with this step.
         self.input.shift_x = 0.0;
         self.input.shift_y = 0.0;
@@ -482,6 +536,29 @@ impl EngineGoo {
             kinetic: o.kinetic / (size * size),
         };
         self.steps += 1;
+    }
+
+    /// Diagnostic: when the dye map goes from coloured to empty in one step, logs that step and
+    /// the few before it (what the engine was given and what it had), so the cause can be found.
+    fn trace_ink(&mut self, mut now: InkTrace) {
+        now.ink_after = ink_alpha(&self.out);
+        now.cells_after = (self.out.cells_x, self.out.cells_y);
+        now.kinetic = self.out.kinetic;
+        let lost = now.ink_before > 20.0 && now.ink_after < 2.0;
+        self.ink_trace.push_back(now);
+        if self.ink_trace.len() > 12 {
+            self.ink_trace.pop_front();
+        }
+        if lost && self.ink_lost_logged < 3 {
+            self.ink_lost_logged += 1;
+            let steps: Vec<String> = self.ink_trace.iter().map(|t| format!("{t:?}")).collect();
+            let text =
+                format!("goo: the dye went from coloured to empty in one step; last steps:\n  {}", steps.join("\n  "));
+            #[cfg(windows)]
+            log::warn!("{text}");
+            #[cfg(not(windows))]
+            eprintln!("{text}");
+        }
     }
 
     /// The liquid as the frame draws it, made anew after each step.
@@ -624,6 +701,7 @@ impl EngineGoo {
             },
             base: (BODY_DYE, BODY_ALPHA),
             gel: self.gel,
+            shoal: self.shoal.clone(),
         }
     }
 }
@@ -669,6 +747,58 @@ pub struct SurfaceState {
     pub waves: [f32; 4],
 }
 
+/// One liquid step as [`EngineGoo::trace_ink`] keeps it. Its fields are only read by printing it
+/// (Debug) into the log.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+struct InkTrace {
+    step: u64,
+    dt: f32,
+    cells: i32,
+    most_cells: i32,
+    fresh: bool,
+    forget: bool,
+    shift: (f32, f32),
+    size: (f32, f32),
+    r: f32,
+    cells_before: (i32, i32),
+    cells_after: (i32, i32),
+    ink_before: f32,
+    ink_after: f32,
+    kinetic: f32,
+    floor: bool,
+}
+
+impl InkTrace {
+    fn of(i: &FluidInput, o: &FluidOutput, size: (f32, f32), step: u64) -> Self {
+        InkTrace {
+            step,
+            dt: i.dt,
+            cells: i.cells,
+            most_cells: i.most_cells,
+            fresh: i.fresh,
+            forget: i.forget,
+            shift: (i.shift_x, i.shift_y),
+            size,
+            r: i.r,
+            cells_before: (o.cells_x, o.cells_y),
+            ink_before: ink_alpha(o),
+            floor: i.floor.is_some(),
+            ..InkTrace::default()
+        }
+    }
+}
+
+/// The dye map's mean alpha (0 to 255) over its cells, as the engine drew it last.
+fn ink_alpha(o: &FluidOutput) -> f32 {
+    if !o.ink_drawn {
+        return -1.0;
+    }
+    let n = ((o.cells_x.max(1) + 2) * (o.cells_y.max(1) + 2)) as usize;
+    let n = n.min(o.ink.len());
+    o.ink[..n].iter().map(|&c| ((c as u32) >> 24) as f32).sum::<f32>() / n.max(1) as f32
+}
+
 /// The engine's maps, as swipely's goo shader reads them: the flow, the dye (premultiplied) and
 /// the surface, `cols` by `rows` (the grid's cells and a wall each side), each argb; the
 /// sparkles' glints, `glint_cols` by `glint_rows`; an empty map isn't drawn.
@@ -695,6 +825,8 @@ pub struct Maps {
     /// The water's own dye (sRGB) and how solid it is.
     pub base: ([f32; 3], f32),
     pub gel: Gel,
+    /// What lies on the liquid, for the look to draw the shallows' edge to the pixel.
+    pub shoal: Option<Arc<crate::shallows::Shoal>>,
 }
 
 /// How the goo is lit and what its skin and water do to the light: swipely's Goo and Lamp

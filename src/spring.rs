@@ -110,7 +110,7 @@ impl Default for TabSpring {
     fn default() -> Self {
         TabSpring {
             trail: GooTrail::new(),
-            item: 0,
+            item: Self::HOME,
             pills: Vec::new(),
             clock: 1.0,
             switched: None,
@@ -124,6 +124,10 @@ impl Default for TabSpring {
 impl TabSpring {
     /// How many items' pills it keeps.
     const KEPT: usize = 6;
+    /// The item it starts at. The engine's items are never below 0 (it ignores a negative
+    /// target), so the count starts well up and steps back home whenever it rests far from it.
+    const HOME: i32 = 1000;
+    const AWAY: i32 = 800;
 
     /// The most lobes its rim rings in (the governor's plan).
     pub fn set_rim_lobes(&mut self, lobes: i32) {
@@ -176,6 +180,18 @@ impl TabSpring {
                 (p.1, p.2) = (p.1 + dl, p.2 + dr);
             }
             return;
+        }
+        if (self.item - Self::HOME).abs() > Self::AWAY && !self.moving {
+            // At rest on its pill: numbered again from home, placed there as it is.
+            let back = Self::HOME - self.item;
+            self.item = Self::HOME;
+            self.pills.retain(|p| p.0 == self.item - back);
+            for p in &mut self.pills {
+                p.0 += back;
+            }
+            self.trail.reset();
+            let now = self.now();
+            self.trail.step(self.item, now, None, f32::NAN, self.rim_lobes);
         }
         let now = self.now();
         // Switches in quick succession throw it as a fast swipe does: one item per gap.
@@ -313,6 +329,25 @@ mod tests {
                 spring.drawn(body, 36.0, 20.0, (0.0, 1000.0)).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn switches_back_past_the_first_item_still_land() {
+        let body = Body::default();
+        let mut spring = TabSpring::default();
+        spring.aim(Some((500.0, 600.0)), false, true, 0.0);
+        spring.item += 3 - TabSpring::HOME;
+        spring.pills = vec![(spring.item, 500.0, 600.0)];
+        // Back one pill at a time, resting on each: the count passes 0 and is numbered home again.
+        for k in 1..=5 {
+            let pill = (500.0 - 100.0 * k as f32, 600.0 - 100.0 * k as f32);
+            spring.aim(Some(pill), true, true, 0.0);
+            let frames = run(&mut spring, 1.5, &body);
+            assert_eq!(frames.last(), Some(&pill), "switch {k}");
+        }
+        // And forward again.
+        spring.aim(Some((100.0, 200.0)), true, true, 0.0);
+        assert_eq!(run(&mut spring, 1.5, &body).last(), Some(&(100.0, 200.0)));
     }
 
     #[test]

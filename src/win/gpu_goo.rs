@@ -105,15 +105,6 @@ pub fn draw(field: &[f32], width: u32, height: u32, liquid: &oryx_win::goo::Fiel
     })
 }
 
-/// Lets the card's state go, so the next picture makes it anew (after it drew one wrong).
-pub fn forget() {
-    GPU.with(|gpu| {
-        if gpu.borrow_mut().take().is_some() {
-            log::warn!("goo: the graphics card's state made anew");
-        }
-    });
-}
-
 impl Gpu {
     fn new() -> windows::core::Result<Self> {
         // SAFETY: plain Direct3D and DXGI calls; every pointer handed over lives through its call.
@@ -199,7 +190,11 @@ impl Gpu {
             (&maps.ink, (cols, rows), 0),
             (&maps.height, (cols, rows), STILL),
         ];
-        self.draw_with(&numbers, field, width, height, sources)
+        let shoal = maps
+            .shoal
+            .as_ref()
+            .map(|s| oryx_win::shallows::pixels(s, width, height, (place.bounds.0, place.bounds.1), place.scale));
+        self.draw_with(&numbers, field, shoal.as_deref().map(|v| v.as_slice()), width, height, sources)
     }
 
     /// Draws with these constants, field and maps (the glints, the flow, the dye and the
@@ -208,6 +203,7 @@ impl Gpu {
         &mut self,
         numbers: &Uniforms,
         field: &[f32],
+        shoal: Option<&[f32]>,
         width: u32,
         height: u32,
         sources: [(&[u32], (u32, u32), u32); 4],
@@ -217,7 +213,9 @@ impl Gpu {
         // within its size and unmapped before it's used.
         unsafe {
             write(&self.context, &self.uniforms, std::slice::from_ref(numbers))?;
-            let field_data: Vec<[f32; 2]> = (0..w * h).map(|i| [field[i], 0.0]).collect();
+            // y: Shallows' cover at the pixel (shoalAt), 0 where there's none.
+            let shoal = shoal.filter(|c| c.len() >= w * h);
+            let field_data: Vec<[f32; 2]> = (0..w * h).map(|i| [field[i], shoal.map_or(0.0, |c| c[i])]).collect();
             let field_view = fill(&self.device, &self.context, &mut self.field, &field_data)?;
             let mut views: Vec<Option<ID3D11ShaderResourceView>> = vec![Some(field_view)];
             for (slot, (data, size, none)) in self.maps.iter_mut().zip(sources) {
@@ -547,7 +545,7 @@ mod tests {
                 (&argb[1], size(&maps[1]), 0),
                 (&argb[2], size(&maps[2]), STILL),
             ];
-            let pic = gpu.draw_with(&numbers, &field, n, n, sources).expect("drawn");
+            let pic = gpu.draw_with(&numbers, &field, None, n, n, sources).expect("drawn");
             let rgba: Vec<u8> = pic.bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             std::fs::write(out.join(format!("{}.png", scene.name)), png::encode(SIZE, SIZE, &rgba)).unwrap();
         }

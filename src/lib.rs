@@ -7,6 +7,7 @@ pub mod apps;
 pub mod calc;
 pub mod config;
 pub mod deck;
+pub mod deck_row;
 pub mod drag;
 pub mod duration;
 pub mod frame_gov;
