@@ -279,26 +279,32 @@ pub trait Goo {
 
     #[inline]
     fn liqSmooth(&self, mut g: V2) -> V4 {
+        let mut v: V4 = V4::make(0.0f32);
         if self.mapSmooth() < 0.5f32 {
-            return self.liqAt(g);
+            v = self.liqAt(g);
+        } else {
+            let mut t: V4 = self.smoothTaps(g);
+            let mut s: V2 = self.smoothShare(g);
+            let mut top: V4 = mix(self.liqAt(V2::make((t.z, t.y))), self.liqAt(t.xy()), s.x);
+            let mut bot: V4 = mix(self.liqAt(t.zw()), self.liqAt(V2::make((t.x, t.w))), s.x);
+            v = mix(bot, top, s.y);
         }
-        let mut t: V4 = self.smoothTaps(g);
-        let mut s: V2 = self.smoothShare(g);
-        let mut top: V4 = mix(self.liqAt(V2::make((t.z, t.y))), self.liqAt(t.xy()), s.x);
-        let mut bot: V4 = mix(self.liqAt(t.zw()), self.liqAt(V2::make((t.x, t.w))), s.x);
-        return mix(bot, top, s.y);
+        return v;
     }
 
     #[inline]
     fn hgtSmooth(&self, mut g: V2) -> V4 {
+        let mut v: V4 = V4::make(0.0f32);
         if self.mapSmooth() < 0.5f32 {
-            return self.hgtAt(g);
+            v = self.hgtAt(g);
+        } else {
+            let mut t: V4 = self.smoothTaps(g);
+            let mut s: V2 = self.smoothShare(g);
+            let mut top: V4 = mix(self.hgtAt(V2::make((t.z, t.y))), self.hgtAt(t.xy()), s.x);
+            let mut bot: V4 = mix(self.hgtAt(t.zw()), self.hgtAt(V2::make((t.x, t.w))), s.x);
+            v = mix(bot, top, s.y);
         }
-        let mut t: V4 = self.smoothTaps(g);
-        let mut s: V2 = self.smoothShare(g);
-        let mut top: V4 = mix(self.hgtAt(V2::make((t.z, t.y))), self.hgtAt(t.xy()), s.x);
-        let mut bot: V4 = mix(self.hgtAt(t.zw()), self.hgtAt(V2::make((t.x, t.w))), s.x);
-        return mix(bot, top, s.y);
+        return v;
     }
 
     #[inline]

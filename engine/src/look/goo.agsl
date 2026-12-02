@@ -312,21 +312,33 @@ float2 smoothShare(float2 g) {
 }
 // The flow map at g, smooth where mapSmooth asks.
 float4 liqSmooth(float2 g) {
-    if (mapSmooth < 0.5) return liqAt(g);
-    float4 t = smoothTaps(g);
-    float2 s = smoothShare(g);
-    float4 top = mix(liqAt(float2(t.z, t.y)), liqAt(t.xy), s.x);
-    float4 bot = mix(liqAt(t.zw), liqAt(float2(t.x, t.w)), s.x);
-    return mix(bot, top, s.y);
+    // One return, after both ways (HLSL warns of an early one as maybe uninitialized).
+    float4 v = float4(0.0);
+    if (mapSmooth < 0.5) {
+        v = liqAt(g);
+    } else {
+        float4 t = smoothTaps(g);
+        float2 s = smoothShare(g);
+        float4 top = mix(liqAt(float2(t.z, t.y)), liqAt(t.xy), s.x);
+        float4 bot = mix(liqAt(t.zw), liqAt(float2(t.x, t.w)), s.x);
+        v = mix(bot, top, s.y);
+    }
+    return v;
 }
 // The height map at g, smooth where mapSmooth asks.
 float4 hgtSmooth(float2 g) {
-    if (mapSmooth < 0.5) return hgtAt(g);
-    float4 t = smoothTaps(g);
-    float2 s = smoothShare(g);
-    float4 top = mix(hgtAt(float2(t.z, t.y)), hgtAt(t.xy), s.x);
-    float4 bot = mix(hgtAt(t.zw), hgtAt(float2(t.x, t.w)), s.x);
-    return mix(bot, top, s.y);
+    // One return, after both ways (HLSL warns of an early one as maybe uninitialized).
+    float4 v = float4(0.0);
+    if (mapSmooth < 0.5) {
+        v = hgtAt(g);
+    } else {
+        float4 t = smoothTaps(g);
+        float2 s = smoothShare(g);
+        float4 top = mix(hgtAt(float2(t.z, t.y)), hgtAt(t.xy), s.x);
+        float4 bot = mix(hgtAt(t.zw), hgtAt(float2(t.x, t.w)), s.x);
+        v = mix(bot, top, s.y);
+    }
+    return v;
 }
 
 // One cell of the dye map (its texel centre [c]) as dye: w how much there is (its optical depth

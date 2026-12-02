@@ -108,7 +108,10 @@ impl GooPhysics {
         if self.throw_k <= 0.0 || items_per_s.is_nan() {
             return 1.0;
         }
-        1.0 + self.throw_k * ((items_per_s / Self::THROW_REF).clamp(0.0, Self::THROW_TOP) - 1.0)
+        1.0 + self.throw_k
+            * ((items_per_s / crate::tune::get(crate::tune::K::THROW_REF))
+                .clamp(0.0, crate::tune::get(crate::tune::K::THROW_TOP))
+                - 1.0)
     }
 
     /// The gel body of these settings (swipely `GooPhysics.of`). `None` when it neither swings nor squashes.
@@ -146,8 +149,9 @@ impl GooPhysics {
         if t <= 0.0 {
             return 0.0;
         }
-        let w = 2.0 * PI * Self::HZ;
-        (Self::SKIN_TOP * Self::SKIN_TOP - 1.0) / 6.0 * w * w * t / density_of(density)
+        let w = 2.0 * PI * crate::tune::get(crate::tune::K::RING_HZ);
+        (crate::tune::get(crate::tune::K::SKIN_TOP).powi(2) - 1.0) / 6.0 * w * w * t
+            / density_of(density)
     }
 
     /// Surface tension over the liquid's density, as its part of the rim's frequencies for n = 1, radians a second squared.
@@ -156,8 +160,9 @@ impl GooPhysics {
         if t <= 0.0 {
             return 0.0;
         }
-        let w = 2.0 * PI * Self::HZ;
-        (Self::TENSION_TOP * Self::TENSION_TOP - 1.0) / 6.0 * w * w * t / density_of(density)
+        let w = 2.0 * PI * crate::tune::get(crate::tune::K::RING_HZ);
+        (crate::tune::get(crate::tune::K::TENSION_TOP).powi(2) - 1.0) / 6.0 * w * w * t
+            / density_of(density)
     }
 
     /// How much sooner the rim's lobes settle in a liquid of viscosity `step` (10^(step/25) cP), per n² - 4.
@@ -168,13 +173,14 @@ impl GooPhysics {
 
     /// The ring, Hz: the root of its stiffness (%) over the mass of its liquid (density, % of water).
     pub fn hz_of(stiffness: Option<i32>, density: Option<i32>) -> f32 {
-        Self::HZ
+        crate::tune::get(crate::tune::K::RING_HZ)
             * (stiffness.unwrap_or(100).clamp(25, 400) as f32 / 100.0 / density_of(density)).sqrt()
     }
 
     /// The settling, ms, at Wobble damping `damping` %.
     pub fn settle_of(damping: Option<i32>) -> f32 {
-        Self::SETTLE_MS * 100.0 / damping.unwrap_or(100).clamp(10, 300) as f32
+        crate::tune::get(crate::tune::K::SETTLE_MS) * 100.0
+            / damping.unwrap_or(100).clamp(10, 300) as f32
     }
 }
 

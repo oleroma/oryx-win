@@ -581,7 +581,8 @@ impl Voice {
             drone: false,
             tmp: [0.0; MAX_BLOCK],
             lh: 0.0,
-            swell: 1.0 - jm::exp(-1.0 / (Self::LIQUID_SWELL_MS / 1000.0 * sr)),
+            swell: 1.0
+                - jm::exp(-1.0 / (crate::tune::get(crate::tune::K::LIQUID_SWELL_MS) / 1000.0 * sr)),
             liquid_most: (Self::LIQUID_MOST_MS / 1000.0 * sr) as i32,
         }
     }
@@ -877,7 +878,9 @@ impl Voice {
         if let Some(fo) = follower {
             if self.wobbles() {
                 let cents = jm::coerce(
-                    self.wob_depth * (self.wob_o * fo.bend + Self::VIBRATO * self.wob_s * fo.vib),
+                    self.wob_depth
+                        * (self.wob_o * fo.bend
+                            + crate::tune::get(crate::tune::K::VIBRATO) * self.wob_s * fo.vib),
                     -4_800.0,
                     4_800.0,
                 );
@@ -1123,7 +1126,7 @@ pub struct LowCut {
 
 impl Default for LowCut {
     fn default() -> Self {
-        Self::new(Self::HZ, SR as f32)
+        Self::new(crate::tune::get(crate::tune::K::LOW_CUT_HZ), SR as f32)
     }
 }
 
@@ -1598,14 +1601,25 @@ pub mod fx {
         match prm {
             param::LEVEL => {
                 p.level *= if shift {
-                    jm::coerce(1.0 + LEVEL_K * a * d, 0.1, 2.0)
+                    jm::coerce(
+                        1.0 + crate::tune::get(crate::tune::K::LEVEL_K) * a * d,
+                        0.1,
+                        2.0,
+                    )
                 } else {
                     follow(d, a, 0.0)
                 }
             }
             param::PITCH => {
-                p.hz *=
-                    pow2(((if shift { SHIFT_CENTS } else { FOLLOW_CENTS }) * a * d) as f64 / 1200.0)
+                p.hz *= pow2(
+                    ((if shift {
+                        crate::tune::get(crate::tune::K::SHIFT_CENTS)
+                    } else {
+                        crate::tune::get(crate::tune::K::FOLLOW_CENTS)
+                    }) * a
+                        * d) as f64
+                        / 1200.0,
+                )
             }
             param::BRIGHTNESS => {
                 p.sharp = jm::coerce(
@@ -1654,12 +1668,23 @@ pub mod fx {
         match prm {
             param::LEVEL => {
                 out[0] *= if shift {
-                    jm::coerce(1.0 + LEVEL_K * a * d, 0.0, 2.0)
+                    jm::coerce(
+                        1.0 + crate::tune::get(crate::tune::K::LEVEL_K) * a * d,
+                        0.0,
+                        2.0,
+                    )
                 } else {
                     follow(d, a, 0.0)
                 }
             }
-            param::PITCH => out[1] += (if shift { SHIFT_CENTS } else { FOLLOW_CENTS }) * a * d,
+            param::PITCH => {
+                out[1] += (if shift {
+                    crate::tune::get(crate::tune::K::SHIFT_CENTS)
+                } else {
+                    crate::tune::get(crate::tune::K::FOLLOW_CENTS)
+                }) * a
+                    * d
+            }
             param::BRIGHTNESS => {
                 out[2] *= if shift {
                     jm::coerce(1.0 + 0.5 * a * d, 0.25, 2.0)
@@ -1686,7 +1711,8 @@ pub fn fill_patch(p: &mut Patch, s: &Sound, r: f32) {
         0
     };
     p.hz = s.hz as f32 * pow2(note as f64 / 1200.0);
-    p.level = s.level_pct.clamp(0, 100) as f32 / 100.0 * SynthMixer::GOO_LEVEL;
+    p.level =
+        s.level_pct.clamp(0, 100) as f32 / 100.0 * crate::tune::get(crate::tune::K::GOO_LEVEL);
     p.pan = 0.0;
     p.sharp = s.sharp_pct as f32 / 100.0;
     p.ring = s.ring_level;
@@ -2217,7 +2243,9 @@ impl SynthMixer {
             if !s.on || s.trigger != trigger::BUBBLE {
                 continue;
             }
-            if self.random() >= Self::BUBBLES_HZ * e * self.block as f32 / SR as f32 {
+            if self.random()
+                >= crate::tune::get(crate::tune::K::BUBBLES_HZ) * e * self.block as f32 / SR as f32
+            {
                 continue;
             }
             let size = self.random() * (0.5 + 0.5 * e);
@@ -2350,7 +2378,8 @@ impl SynthMixer {
     }
 
     fn lean(&mut self) {
-        let to = self.side * jm::coerce(self.stereo, 0.0, 1.0) * Self::SWAY;
+        let to =
+            self.side * jm::coerce(self.stereo, 0.0, 1.0) * crate::tune::get(crate::tune::K::SWAY);
         let from = self.sway_last;
         if to == 0.0 && from == 0.0 {
             return;

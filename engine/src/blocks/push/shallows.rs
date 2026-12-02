@@ -170,7 +170,11 @@ impl Shallows {
             }
         }
         self.on = lo <= hi;
-        self.rows = if self.on { (lo.saturating_sub(1).max(1), (hi + 1).min(g.ny)) } else { (1, 0) };
+        self.rows = if self.on {
+            (lo.saturating_sub(1).max(1), (hi + 1).min(g.ny))
+        } else {
+            (1, 0)
+        };
     }
 
     /// How deep the water is let be at cell `q` with `level` the depth asked for (1 off).
@@ -262,7 +266,10 @@ impl Shallows {
         }
         let w = g.w;
         let len = g.w * g.wy;
-        let (a, b) = (self.rows.0.saturating_sub(1) * w, ((self.rows.1 + 2) * w).min(len));
+        let (a, b) = (
+            self.rows.0.saturating_sub(1) * w,
+            ((self.rows.1 + 2) * w).min(len),
+        );
         tmp[a..b].fill(0.0);
         for j in self.rows.0..=self.rows.1 {
             for i in 1..=g.nx {
