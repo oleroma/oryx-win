@@ -409,6 +409,13 @@ impl FluidCore {
     /// How hard a shape's wall moving in (or out) pushes the liquid by it: radii a second for
     /// each radius it moved (oryx-win's own liquid's `WALL_PUSH`).
     pub const WALL_PUSH: f32 = 12.0;
+    /// How much of its box's acceleration a [`Domain`]'s sloshing liquid feels, and the most it
+    /// feels (radii a second squared) however hard the box is thrown.
+    pub const SLOSH_GAIN: f32 = 0.5;
+    pub const SLOSH_MOST: f32 = 300.0;
+    /// The fastest a [`Domain`]'s sloshing runs its liquid against its walls, radii a second (the
+    /// flow map holds up to `VEL`).
+    pub const SLOSH_RUN: f32 = 5.0;
     pub const MIN_R: f32 = 2.6;
     /// The dot's own cell spacing at rest (radii): what the look's gradients are read over on any grid.
     pub const H_REF: f32 = 2.0 * Self::MIN_R / Self::CELLS as f32;
@@ -678,6 +685,19 @@ impl FluidCore {
         self.since_fit = 0.0;
     }
 
+    /// The mean flow over the open cells (its own and what is still to be added), radii a second.
+    fn mean_flow(&self) -> (f32, f32) {
+        let (mut u, mut v, mut n) = (0f32, 0f32, 0f32);
+        for k in 0..self.g.w * self.g.wy {
+            if !self.g.solid[k] {
+                u += self.liquid.u[k] + self.liquid.flow_u[k];
+                v += self.liquid.v[k] + self.liquid.flow_v[k];
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { (u / n, v / n) } else { (0.0, 0.0) }
+    }
+
     /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
     /// moved by `shift`: each wall that moved in pushes the liquid by it as it goes, one that moved
     /// out draws it after it (the cells within a radius of it, fading inward), as oryx-win's own
@@ -705,8 +725,10 @@ impl FluidCore {
                 // piston: the liquid piles up ahead of it and runs off as a wave), one moving out
                 // draws it after it; the wall's speed is how far it went since the shape last
                 // changed. Without, a set push for each move.
-                let s = jm::min(slosh, 1.0);
-                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, 1.0 / 240.0, 0.1);
+                // At most one flow step's worth: the flow carries a push on only that often, so
+                // fits coming faster must not stack their pushes.
+                let s = coerce(slosh, 0.0, 1.0);
+                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
                 self.liquid.u[k] += push
                     * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
                 self.liquid.v[k] += push
@@ -959,13 +981,33 @@ impl FluidCore {
                 let share = Self::TICK / dt;
                 let churn = (1.0 - Self::EDDY_TURN)
                     + Self::EDDY_TURN * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
+                // The liquid's mean flow, for how fast sloshing has it running.
+                let lag = if i.move_slosh > 0.0 && self.domain.is_some() && hi > lo {
+                    self.mean_flow()
+                } else {
+                    (0.0, 0.0)
+                };
                 for t in lo..hi {
                     let acc_x = i.tick_ax[t as usize] / rr;
                     let acc_y = i.tick_ay[t as usize] / rr;
                     if i.move_slosh > 0.0 && self.domain.is_some() {
                         // Sloshing: the whole liquid lags the box (radii a second squared
-                        // against its speeding up), added to the flow over the step like any push.
-                        let (sx, sy) = (-acc_x * i.move_slosh, -acc_y * i.move_slosh);
+                        // against its speeding up), added to the flow like any push.
+                        // A liquid this thin only takes so much: SLOSH_GAIN of the box's
+                        // acceleration, easing into SLOSH_MOST, so a hard drag rocks it hard but
+                        // never floods the maps.
+                        let al = jm::hypot(acc_x, acc_y);
+                        let felt = jm::soft_limit(al * Self::SLOSH_GAIN, Self::SLOSH_MOST, 1.0)
+                            * coerce(i.move_slosh, 0.0, 1.0);
+                        let (dx, dy) = if al > 0.0 { (-acc_x / al, -acc_y / al) } else { (0.0, 0.0) };
+                        // And it runs only so fast against its walls: the push fades out as the
+                        // liquid's mean flow that way nears SLOSH_RUN (radii a second).
+                        let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
+                        let felt = felt * jm::max(1.0 - run / Self::SLOSH_RUN, 0.0);
+                        // A tick is the box speeding up for TICK seconds (as the dot's are): its
+                        // push, spread over this step.
+                        let share = Self::TICK / dt;
+                        let (sx, sy) = (dx * felt * share, dy * felt * share);
                         for k in 0..ww {
                             if !self.g.solid[k] {
                                 self.liquid.u0[k] += sx;
