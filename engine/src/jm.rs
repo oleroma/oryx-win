@@ -50,6 +50,26 @@ pub fn coerce(x: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
+/// `x` held within `-lim..lim`, easing into the limit instead of stopping at it: as it is up to a knee
+/// at `lim (1 - soft / 2)`, then bending smoothly (with no corner) toward `lim`, never past it.
+/// `soft` 0 is a plain clamp, so a value pressed against the limit makes a flat patch with a hard
+/// edge; 1 starts the bend at half the limit. Anything within the knee is untouched.
+#[inline]
+pub fn soft_limit(x: f32, lim: f32, soft: f32) -> f32 {
+    if soft <= 0.0 {
+        return coerce(x, -lim, lim);
+    }
+    let knee = lim * (1.0 - 0.5 * min(soft, 1.0));
+    let a = x.abs();
+    if a <= knee {
+        return x;
+    }
+    let room = lim - knee;
+    let y = 2.0 * (a - knee) / room;
+    let bent = knee + room * (1.0 - 2.0 / (exp(y) + 1.0));
+    if x < 0.0 { -bent } else { bent }
+}
+
 /// Kotlin's `Int.coerceIn(lo, hi)`.
 #[inline]
 pub fn coerce_i(x: i32, lo: i32, hi: i32) -> i32 {

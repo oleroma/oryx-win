@@ -86,6 +86,19 @@ const PILL_LABEL_MAX: f32 = 160.0;
 const FADE_CLEAR: f32 = 3.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
+/// What the goo's grid was picked for: Liquid detail, Liquid rate, power mode, screen Hz and the
+/// frame rate set for the mode (0 its own).
+type GridKey = (i32, i32, oryx_win::frame_gov::Power, i32, i32);
+/// The Oryx pill's label: the first pill of the deck, where the text goes to Oryx's own search.
+const SEARCH_LABEL: &str = "Oryx";
+/// The Oryx pill's icon (Oryx's own, from `assets/oryx.ico`).
+const SEARCH_ICON: &[u8] = include_bytes!("../../assets/oryx-128.png");
+/// The share of the third pill past the chosen one a long row keeps in view at its right end.
+const ROW_PEEK: f32 = 0.34;
+/// A typed letter's font size, as a share of the input's line height (for Shallows).
+const INPUT_GLYPH_EM: f32 = 0.72;
+/// The most typed letters Shallows reads: beyond them a long text would only cost time.
+const SHALLOW_MOST_LETTERS: usize = 400;
 const DECK_PADDING: f32 = PILL_GAP / 2.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
@@ -385,6 +398,8 @@ pub struct Launcher {
     /// Where a long deck row is seen from, round its loop: its length along from its first
     /// item's start to the panel's left end, in DIPs.
     deck_view: std::cell::Cell<f32>,
+    /// How far the chosen pill's row slid in the last frame drawn, DIPs (right positive).
+    deck_slid: std::cell::Cell<f32>,
     /// Where the pinned items' pills other than the chosen one are, the same way.
     pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
     /// The shape the last frame was planned with, and how many times a frame came out
@@ -461,7 +476,7 @@ pub struct Launcher {
     frame_gov: oryx_win::frame_gov::FrameGov,
     /// The liquid grid picked for this PC, and the settings it was picked for (Liquid detail and
     /// rate, power mode, screen Hz).
-    goo_cells: Option<((i32, i32, oryx_win::frame_gov::Power, i32), i32)>,
+    goo_cells: Option<(GridKey, i32)>,
     power_watch: super::power::Watch,
     render_ms: f32,
     gov_clock: std::time::Instant,
@@ -658,6 +673,7 @@ impl Launcher {
             tab_at: Default::default(),
             cycled_back: false,
             deck_view: Default::default(),
+            deck_slid: Default::default(),
             pin_spots: Default::default(),
             planned: Outline::default(),
             missed: 0,
@@ -1691,17 +1707,21 @@ impl Launcher {
         // finest level at or under Liquid detail that fits the frame. The governor only ever
         // brakes it one level lower.
         // Picked again only when those settings change, not as the frame grows or shrinks.
-        let detail = physics.detail.round() as i32;
-        let rate = physics.rate.round() as i32;
-        let key = (detail, rate, power, screen_hz);
+        // Each power mode's quality: Oryx's defaults, or what Settings → Animation sets for it.
+        let (fps, detail, rate) = oryx_win::goo::quality_for(&physics, power.mode());
+        let mode = fps.map_or(power.mode(), engine::governor::Mode::Custom);
+        let detail = detail.round() as i32;
+        let rate = rate.round() as i32;
+        let key = (detail, rate, power, screen_hz, fps.unwrap_or(0));
         let cells = match self.goo_cells {
             Some((k, cells)) if k == key => cells,
             _ if self.goo.step_ms(engine::governor::CELLS[0]).is_some() => {
                 let goo = &self.goo;
-                let cells = engine::governor::pick_cells(power.mode(), screen_hz, detail, rate, |c| {
-                    goo.step_ms(c).unwrap_or(f32::MAX)
-                });
-                log::info!("Goo grid: {cells} cells (Liquid detail {detail}, {power:?}, {screen_hz} Hz)");
+                let cells =
+                    engine::governor::pick_cells(mode, screen_hz, detail, rate, |c| goo.step_ms(c).unwrap_or(f32::MAX));
+                log::info!(
+                    "Goo grid: {cells} cells (Liquid detail {detail}, rate {rate}, {power:?}, {mode:?}, {screen_hz} Hz)"
+                );
                 self.goo_cells = Some((key, cells));
                 cells
             }
@@ -1709,11 +1729,11 @@ impl Launcher {
         };
         let base = engine::governor::Base {
             liquid_cells: cells,
-            liquid_hz: physics.rate.round() as i32,
+            liquid_hz: rate,
             sparkles: 1.0,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        self.frame_gov.set(power, screen_hz, base);
+        self.frame_gov.set(power, fps, screen_hz, base);
         let plan = self.frame_gov.plan();
         physics.fps = plan.fps as f32;
         physics.rate = plan.liquid_hz as f32;
@@ -1932,6 +1952,68 @@ impl Launcher {
         }
     }
 
+    /// What lies on the liquid, for Shallows, in DIPs in the frame's box: the letters typed (as
+    /// the input lays them out) and the chosen tab's icon and label (as the deck sets them in
+    /// its pill). `from_window` and `from_tab` are where the box's top left is in the window's
+    /// and in the tab's own places. None while Shallows is off.
+    fn shallow_marks(
+        &self,
+        from_window: (f32, f32),
+        from_tab: (f32, f32),
+        window: &Window,
+        cx: &App,
+    ) -> Vec<oryx_win::shallows::Mark> {
+        use oryx_win::shallows::{Mark, glyph};
+        let mut marks = Vec::new();
+        if self.goo.physics().shallow >= 1.0 {
+            return marks;
+        }
+        let input = self.input.read(cx);
+        if let Some((_, line)) = input.cursor_layout() {
+            let size = f32::from(line) * INPUT_GLYPH_EM;
+            let text = input.value();
+            for (at, ch) in text.char_indices().take(SHALLOW_MOST_LETTERS) {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let Some(b) = input.range_to_bounds(&(at..at + ch.len_utf8())) else { continue };
+                let (left, right) = (f32::from(b.left()) - from_window.0, f32::from(b.right()) - from_window.0);
+                let middle = f32::from(b.center().y) - from_window.1;
+                marks.extend(glyph(ch, left, right, middle, size));
+            }
+        }
+        if let Some((left, right, top)) = self.tab_at.get() {
+            let label = self.chip_item().map_or(SEARCH_LABEL, |item| item.label.as_str());
+            let look = self.deck_look;
+            let middle = top + (look.cell_height() - PILL_GAP) / 2.0 - from_tab.1;
+            let icon = left + look.room - PILL_GAP / 2.0 - from_tab.0;
+            let half = look.tile / 2.0;
+            marks.push(Mark {
+                left: icon,
+                top: middle - half,
+                right: icon + look.tile,
+                bottom: middle + half,
+                round: look.tile_round(),
+            });
+            if look.labels {
+                let text = cx.text_system();
+                let font = text.resolve_font(&gpui::font(cx.theme().font_family.clone()));
+                let size = window.rem_size() * 0.875;
+                let end = right - (look.room - PILL_GAP / 2.0) - from_tab.0;
+                let mut x = icon + look.tile + look.room;
+                for ch in label.chars() {
+                    let advance = text.advance(font, size, ch).map_or(f32::from(size) * 0.55, |a| f32::from(a.width));
+                    if x + advance > end {
+                        break;
+                    }
+                    marks.extend(glyph(ch, x, x + advance, middle, f32::from(size)));
+                    x += advance;
+                }
+            }
+        }
+        marks
+    }
+
     /// The colour of the chosen item's icon, for the glow's light, so it shows on white pages
     /// too. None while there's no chip, its icon hasn't loaded, or it has no colour.
     fn chip_tint(&mut self, cx: &App) -> Option<[f32; 3]> {
@@ -1975,8 +2057,22 @@ impl Launcher {
         self.deck.items.iter().find(|item| &item.id == id)
     }
 
+    /// The Oryx pill's index among the deck's rows: one past the items. Chosen when no item is,
+    /// so the text goes to Oryx's own search.
+    fn search_index(&self) -> usize {
+        self.deck.items.len()
+    }
+
+    /// Whether the pill at deck `index` is the chosen one (the Oryx pill when no item is).
+    fn is_chosen(&self, index: usize) -> bool {
+        match self.deck.items.get(index) {
+            Some(item) => self.chip.as_ref() == Some(&item.id),
+            None => index == self.search_index() && self.chip.is_none(),
+        }
+    }
+
     fn set_chip(&mut self, chip: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if chip != self.chip && chip.is_some() {
+        if chip != self.chip {
             self.pulse_at = Some(std::time::Instant::now());
             // Switching stirs the liquid in the tab's frame and swirls it: forward one way,
             // back the other.
@@ -2021,7 +2117,12 @@ impl Launcher {
 
     /// The deck's rows that have items, as item indexes.
     fn deck_rows(&self) -> Vec<Vec<usize>> {
-        self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect()
+        let mut rows: Vec<Vec<usize>> = self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect();
+        // The Oryx pill leads the first row.
+        if let Some(first) = rows.first_mut() {
+            first.insert(0, self.search_index());
+        }
+        rows
     }
 
     /// Scrolls the chip's row so the chip is in view, as Tab moves along a long row.
@@ -2036,7 +2137,7 @@ impl Launcher {
         // The chosen item's row is put where it goes by the deck (see `render_deck`), not
         // scrolled.
         for (row, items) in rows.iter().enumerate() {
-            if items.iter().any(|&index| self.deck.items[index].id == id) {
+            if items.iter().any(|&index| self.deck.items.get(index).is_some_and(|item| item.id == id)) {
                 self.deck_scrolls[row].scroll_to_item(0);
             }
         }
@@ -2583,6 +2684,14 @@ impl Launcher {
 
     /// A click on a deck item, or Ctrl+1…9. With text typed it runs with it; with nothing typed
     /// it becomes the chip the text goes to. Items that take no text run at once.
+    /// A click on the Oryx pill: the text goes to Oryx's own search, as before any Tab.
+    fn click_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chip.is_some() {
+            self.cycled_back = true;
+            self.set_chip(None, window, cx);
+        }
+    }
+
     fn click_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.deck.items.get(index).cloned() else { return };
         let text = self.query(cx);
@@ -3328,6 +3437,8 @@ impl Launcher {
         if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
             ai::preload(ai::Setup::from(config));
         }
+        // Opening it stirs the liquid: one burst of random swirls.
+        self.goo.burst();
         self.fit(window);
         self.input.update(cx, |input, cx| input.focus(window, cx));
         if !shown.cloaked {
@@ -3563,17 +3674,19 @@ impl Launcher {
         let look = self.deck_look;
         let bare = look.tile + look.room * 2.0;
         if !look.labels {
-            return vec![bare; self.deck.items.len()];
+            return vec![bare; self.deck.items.len() + 1];
         }
         let text = cx.text_system();
         let font = text.resolve_font(&gpui::font(cx.theme().font_family.clone()));
         let size = window.rem_size() * 0.875;
+        // The items', then the Oryx pill's at its index (one past them).
         self.deck
             .items
             .iter()
-            .map(|item| {
-                let label: f32 = item
-                    .label
+            .map(|item| item.label.as_str())
+            .chain([SEARCH_LABEL])
+            .map(|label_text| {
+                let label: f32 = label_text
                     .chars()
                     .map(|ch| text.advance(font, size, ch).map_or(f32::from(size) * 0.55, |a| f32::from(a.width)))
                     .sum();
@@ -3596,28 +3709,22 @@ impl Launcher {
         // Pills further from the chosen tab fade, so the eye stays on it; at the panel's edge
         // they go on under the frame, into the shade along it, which is drawn over them.
         let width = |index: usize| widths.get(index).copied().unwrap_or(look.cell_height());
-        let chosen_width = self
-            .deck_rows()
-            .iter()
-            .flatten()
-            .find(|&&i| self.chip.as_ref() == Some(&self.deck.items[i].id))
-            .map(|&i| width(i));
+        let chosen_width = self.deck_rows().iter().flatten().find(|&&i| self.is_chosen(i)).map(|&i| width(i));
         // A row longer than the panel is a loop, seen through the panel: Tab lights the next
         // pill where it is, and only once it would go past the panel's end does the row scroll,
         // just enough to show it whole, on round past the last item to the first, as tabs do in
         // a browser. Shift+Tab the same the other way. A row that fits stays where it is.
         let room = outline.width - 2.0 - pad * 2.0;
-        let back = self.cycled_back;
-        // Room kept clear at each end, so the chosen pill doesn't sit under the row's end fade.
-        let margin = (look.cell_height() / 2.0).min(room / 4.0);
         let mut view = self.deck_view.get();
+        let view_was = view;
+        let mut slid = 0.0;
         // Each long row from the pill at the panel's left end on, and how far that pill is cut
         // off at the left.
         let rows: Vec<(Vec<usize>, f32)> = rows
             .into_iter()
             .map(|mut row| {
                 let length: f32 = row.iter().map(|&i| width(i)).sum();
-                let Some(at) = row.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id)) else {
+                let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else {
                     return (row, 0.0);
                 };
                 if length <= room + 0.5 {
@@ -3626,12 +3733,35 @@ impl Launcher {
                 let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
                 let cell = width(row[at]);
                 // Where the chosen pill is in the panel now, round the loop.
-                let x = (before - view).rem_euclid(length);
-                let (lo, hi) = (margin, room - margin);
-                if x < lo || x + cell > hi {
-                    // Past the end: scroll on just enough, forward to the right, back to the left.
-                    view = if back || (x < lo && x + length - cell > hi) { before - lo } else { before + cell - hi };
+                // (Of its places round the loop, the one nearer the panel's middle.)
+                let x = {
+                    let x = (before - view).rem_euclid(length);
+                    let mid = |x: f32| (x + cell / 2.0 - room / 2.0).abs();
+                    if mid(x - length) < mid(x) { x - length } else { x }
+                };
+                // The chosen pill keeps the 2 pills before it in view on the left, and the 2 after
+                // it and a share of the third on the right; the row slides only when it would
+                // cross one of those lines, Tab or Shift+Tab alike. Where the two overlap (a
+                // narrow panel) it stays in the middle and the row slides on every switch.
+                let n = row.len();
+                let around = |k: isize| width(row[(at as isize + k).rem_euclid(n as isize) as usize]);
+                let lo = around(-1) + around(-2);
+                let hi = room - (around(1) + around(2) + ROW_PEEK * around(3));
+                if lo + cell > hi {
+                    view = before + cell / 2.0 - room / 2.0;
+                } else if x < lo || x + cell > hi {
+                    // Just enough, whichever way round the loop is shorter.
+                    let round = |to: f32| {
+                        let d = (to - view).rem_euclid(length);
+                        if d > length / 2.0 { d - length } else { d }
+                    };
+                    let (to_lo, to_hi) = (round(before - lo), round(before + cell - hi));
+                    view += if x < lo { to_lo } else { to_hi };
                 }
+                // How far the chosen row slid this frame (DIPs, right positive), shortest way
+                // round, so the tab can move with it before it travels pill to pill.
+                let d = (view_was - view).rem_euclid(length);
+                slid = if d > length / 2.0 { d - length } else { d };
                 let view_at = view.rem_euclid(length);
                 // The pill under the panel's left end, and how much of it is cut off.
                 let mut start = 0.0;
@@ -3648,6 +3778,7 @@ impl Launcher {
             })
             .collect();
         self.deck_view.set(view);
+        self.deck_slid.set(slid);
         let place = |(row, cut): &(Vec<usize>, f32), at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
@@ -3658,7 +3789,7 @@ impl Launcher {
             (Some(-cut), 1.0 + pad + before + half - cut)
         };
         let tab_x = rows.iter().find_map(|line| {
-            let at = line.0.iter().position(|&i| self.chip.as_ref() == Some(&self.deck.items[i].id))?;
+            let at = line.0.iter().position(|&i| self.is_chosen(i))?;
             Some(place(line, at).1)
         });
         self.tab_at.set(None);
@@ -3683,7 +3814,7 @@ impl Launcher {
                 lefts.push(length);
                 length += width(index);
             }
-            let chosen_at = row.iter().position(|&index| self.chip.as_ref() == Some(&self.deck.items[index].id));
+            let chosen_at = row.iter().position(|&index| self.is_chosen(index));
             let shift = chosen_at.and_then(|at| place(&laid, at).0);
             // The chosen item's row is slid by hand, exactly to where the tab is; a scroll
             // there would clamp it at the row's ends and part the pills from the tab.
@@ -3704,15 +3835,16 @@ impl Launcher {
                 None => cells.mx_auto(),
             };
             let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
-                let item = &self.deck.items[index];
-                let chosen = self.chip.as_ref() == Some(&item.id);
+                // None for the Oryx pill.
+                let item = self.deck.items.get(index);
+                let chosen = self.is_chosen(index);
                 let cell = width(index);
                 let centre = (start + lefts[at] + cell / 2.0, middle);
                 let half = cell / 2.0 - PILL_GAP / 2.0;
                 let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                 if chosen {
                     self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
-                } else if self.pins.contains_key(&item.id) {
+                } else if item.is_some_and(|item| self.pins.contains_key(&item.id)) {
                     self.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
                 }
                 let near_tab = tab_x.map_or(1.0, |tab_x| {
@@ -3756,13 +3888,18 @@ impl Launcher {
                             .gap(px(look.room))
                             .px(px(look.room - PILL_GAP / 2.0))
                             .child(pill)
-                            .child(self.item_icon(item, look.tile, look.tile_round(), cx))
+                            .child(match item {
+                                Some(item) => self.item_icon(item, look.tile, look.tile_round(), cx),
+                                None => search_icon(look.tile),
+                            })
                             .when(labels, |this| {
-                                this.child(div().flex_1().min_w_0().text_sm().truncate().child(item.label.clone()))
+                                let label = item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone());
+                                this.child(div().flex_1().min_w_0().text_sm().truncate().child(label))
                             }),
                     )
                     .when(!labels, |cell| {
-                        let label = SharedString::from(item.label.clone());
+                        let label =
+                            SharedString::from(item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone()));
                         cell.tooltip(move |window, cx| {
                             gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                         })
@@ -3770,14 +3907,22 @@ impl Launcher {
                     .when(shown > 0.05, |cell| {
                         cell.on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| this.click_item(index, window, cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                if index == this.search_index() {
+                                    this.click_search(window, cx);
+                                } else {
+                                    this.click_item(index, window, cx);
+                                }
+                            }),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _, window, cx| {
                                 // On the chosen pill it pins it, as the chip's did; elsewhere it
                                 // edits the item.
-                                if this.chip.as_ref() == Some(&this.deck.items[index].id) {
+                                if index == this.search_index() {
+                                    // The Oryx pill isn't an item: nothing to pin or edit.
+                                } else if this.chip.as_ref() == Some(&this.deck.items[index].id) {
                                     this.toggle_chip_pin(cx);
                                 } else {
                                     this.edit_item(index, window, cx);
@@ -4007,6 +4152,7 @@ impl Launcher {
                 pill.map(|(left, right, _)| (left, right)),
                 self.goo_switch.is_some(),
                 top == self.tab_top,
+                self.deck_slid.get(),
             );
             self.tab_top = top;
             let now = std::time::Instant::now();
@@ -4057,6 +4203,9 @@ impl Launcher {
                 let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
+                // What lies on the liquid: the water under it runs shallow (Shallows).
+                let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
+                self.goo.marks(marks);
                 if !self.goo_typed.is_empty() {
                     // Where the caret is, in the frame: the input's caret is in the window's DIPs.
                     let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
@@ -4752,6 +4901,13 @@ impl Launcher {
 
 /// Room between the main panel and the answer panel under it, and the panels' corners, in DIPs.
 pub const PANEL_RADIUS: f32 = 12.0;
+/// The Oryx pill's icon, `size` DIPs square: Oryx's own, which is its own tile.
+fn search_icon(size: f32) -> gpui::AnyElement {
+    static IMAGE: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    let image = IMAGE.get_or_init(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, SEARCH_ICON.to_vec())));
+    div().size(px(size)).flex_none().child(img(image.clone()).size(px(size))).into_any_element()
+}
+
 /// How long the glow lingers once an answer is written, then fades.
 const GLOW_END: Duration = Duration::from_millis(1600);
 

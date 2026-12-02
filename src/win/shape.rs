@@ -703,20 +703,85 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
                 fields(&snapped, &placed, GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0, rounding);
             // On the graphics card where there is one, else on the processor: the same picture.
             let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: look.half };
-            let picture =
-                super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place).unwrap_or_else(|| {
-                    match &liquid.maps {
-                        Some(maps) => oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place),
-                        None => {
-                            raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
-                        }
+            let on_card = super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place);
+            let picture = match (on_card, &liquid.maps) {
+                (Some(card), Some(maps)) if mean_alpha(&card) < EMPTY_ALPHA => {
+                    // The card drew the liquid (nearly) empty: draws it on the processor too, to
+                    // tell a card fault from empty maps, and logs it.
+                    let cpu = oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place);
+                    empty_goo(&card, &cpu, &made.0, maps, place, liquid.step);
+                    if mean_alpha(&cpu) >= EMPTY_ALPHA {
+                        super::gpu_goo::forget();
+                        cpu
+                    } else {
+                        card
                     }
-                });
+                }
+                (Some(card), _) => card,
+                (None, Some(maps)) => oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place),
+                (None, None) => {
+                    raster::goo((&made.0, &made.1), snapped.width, snapped.height, &liquid, (l, t), cell, look)
+                }
+            };
             GOO_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             picture
         });
         paint_image(window, snapped.bounds, image);
     })
+}
+
+/// A goo picture whose mean alpha (0 to 255) is under this is drawn empty: the liquid with
+/// lighting is never that clear.
+const EMPTY_ALPHA: f32 = 6.0;
+
+/// How many empty goo pictures are logged in a run, so a stuck one doesn't flood the log.
+static EMPTY_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn mean_alpha(p: &Picture) -> f32 {
+    let n = (p.width as usize * p.height as usize).max(1);
+    p.bgra.iter().skip(3).step_by(4).map(|&a| a as f32).sum::<f32>() / n as f32
+}
+
+/// Logs a goo picture the card drew empty, with the processor's of the same maps; the first
+/// one in a run also writes the maps and constants to `logs\goo-empty.txt`.
+fn empty_goo(
+    card: &Picture,
+    cpu: &Picture,
+    field: &[f32],
+    maps: &oryx_win::liquid::Maps,
+    place: oryx_win::gel_shader::Place,
+    step: u64,
+) {
+    let n = EMPTY_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 20 {
+        return;
+    }
+    let (lo, hi) = field.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    let avg = |v: &[u32], sh: u32| v.iter().map(|x| ((x >> sh) & 255) as f32).sum::<f32>() / v.len().max(1) as f32;
+    let numbers = oryx_win::gel_shader::uniforms(maps, &maps.gel, place, (card.width, card.height));
+    let finite = numbers.iter().flatten().all(|v| v.is_finite());
+    log::warn!(
+        "goo: drawn empty on the card ({}x{}, step {step}, alpha {:.1}); on the processor alpha {:.1}; \
+         maps {}x{} flow {:.0}/{:.0} height {:.0} glints {}x{}; field {lo:.1}..{hi:.1}; constants finite {finite}",
+        card.width,
+        card.height,
+        mean_alpha(card),
+        mean_alpha(cpu),
+        maps.cols,
+        maps.rows,
+        avg(&maps.liquid, 16),
+        avg(&maps.liquid, 8),
+        avg(&maps.height, 0),
+        maps.glint_cols,
+        maps.glint_rows,
+    );
+    if n == 0 {
+        let text = format!("place {place:?}\nconstants {numbers:?}\n{maps:#?}\n");
+        let path = super::paths::log_dir().join("goo-empty.txt");
+        if let Err(err) = std::fs::write(&path, text) {
+            log::warn!("goo: couldn't write {}: {err}", path.display());
+        }
+    }
 }
 
 /// The shadow a shape casts outward onto what's around it, over the whole of its parent:
