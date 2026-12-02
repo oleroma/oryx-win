@@ -52,6 +52,8 @@ impl Power {
 pub struct FrameGov {
     gov: Governor,
     power: Power,
+    /// The governor's mode: the power mode's own, or a frame rate set for it (Settings).
+    mode: Mode,
     screen_hz: i32,
     base: Base,
     /// When the last animated frame was, ms on the caller's clock.
@@ -64,6 +66,7 @@ impl FrameGov {
         FrameGov {
             gov: Governor::new(power.mode(), screen_hz, base),
             power,
+            mode: power.mode(),
             screen_hz,
             base,
             last_ms: None,
@@ -72,12 +75,14 @@ impl FrameGov {
     }
 
     /// The power mode, the screen's rate or the settings changed (or not: then nothing happens).
-    pub fn set(&mut self, power: Power, screen_hz: i32, base: Base) {
-        if (power, screen_hz, base) == (self.power, self.screen_hz, self.base) {
+    /// `fps`: a frame rate set for this power mode (Settings), else None for the mode's own.
+    pub fn set(&mut self, power: Power, fps: Option<i32>, screen_hz: i32, base: Base) {
+        let mode = fps.map_or(power.mode(), Mode::Custom);
+        if (power, mode, screen_hz, base) == (self.power, self.mode, self.screen_hz, self.base) {
             return;
         }
-        (self.power, self.screen_hz, self.base) = (power, screen_hz, base);
-        self.gov.set(power.mode(), screen_hz, base);
+        (self.power, self.mode, self.screen_hz, self.base) = (power, mode, screen_hz, base);
+        self.gov.set(mode, screen_hz, base);
     }
 
     /// What to spend on frames now.

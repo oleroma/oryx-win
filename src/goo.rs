@@ -69,8 +69,16 @@ pub struct Physics {
     /// many times a second it steps (swipely's Liquid rate).
     pub detail: f32,
     pub rate: f32,
-    /// How many times a second it's drawn while it moves fast (swipely's frame cap).
+    /// How many times a second it's drawn while it moves fast (what the frame governor picks).
     pub fps: f32,
+    /// Quality per Windows power mode, 0 each for Oryx's own default. Normal (Balanced): the frame
+    /// rate it aims at (default: the screen's), with Liquid detail and Liquid rate as they are.
+    /// Battery saver (Energy saver or Best power efficiency): its frame rate (default 30), Liquid
+    /// detail and Liquid rate (default: as in normal).
+    pub normal_fps: f32,
+    pub saver_fps: f32,
+    pub saver_detail: f32,
+    pub saver_rate: f32,
     /// The most cells the liquid has: a frame bigger than Liquid detail fits in them gets
     /// coarser cells.
     pub most_cells: f32,
@@ -116,6 +124,10 @@ impl Default for Physics {
             detail: DETAIL,
             rate: 120.0,
             fps: 60.0,
+            normal_fps: 0.0,
+            saver_fps: 0.0,
+            saver_detail: 0.0,
+            saver_rate: 0.0,
             most_cells: 40_000.0,
             twinkle: 1.0,
             glint: 0.0,
@@ -223,6 +235,36 @@ fn density_text(pct: f32) -> String {
     format!("{:.2}× water", pct / 100.0)
 }
 
+/// A per-mode setting: 0 is Oryx's own default; anything else is at least `least`.
+fn snap_default(v: f32, least: f32) -> f32 {
+    let v = v.round();
+    if v < least / 2.0 { 0.0 } else { v.max(least) }
+}
+
+fn fps_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} fps") }
+}
+
+fn cells_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} cells") }
+}
+
+fn hz_or_default(v: f32) -> String {
+    if v < 0.5 { "Default".into() } else { format!("{v:.0} Hz") }
+}
+
+/// Quality for a Windows power `mode`: the frame rate aimed at (None: the mode's own), Liquid
+/// detail and Liquid rate, as `p` sets them (see [`Physics::normal_fps`]).
+pub fn quality_for(p: &Physics, mode: engine::governor::Mode) -> (Option<i32>, f32, f32) {
+    let set = |v: f32| (v >= 0.5).then_some(v.round() as i32);
+    let or = |v: f32, d: f32| if v >= 0.5 { v } else { d };
+    match mode {
+        engine::governor::Mode::Battery => (set(p.saver_fps), or(p.saver_detail, p.detail), or(p.saver_rate, p.rate)),
+        engine::governor::Mode::Normal => (set(p.normal_fps), p.detail, p.rate),
+        _ => (None, p.detail, p.rate),
+    }
+}
+
 fn flow_text(n: f32) -> String {
     let how = if n < 95.0 {
         "thins"
@@ -254,7 +296,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 37] = [
+pub const KNOBS: [Knob; 40] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -740,15 +782,57 @@ pub const KNOBS: [Knob; 37] = [
         key: "gooFps",
         group: "Performance",
         title: "Frame rate",
-        description: "How many times a second the goo is drawn while its liquid runs fast; a calm one is drawn \
-                      30 times a second.",
-        min: 30.0,
+        description: "How many times a second the goo is drawn while its liquid runs fast, in Windows' Balanced \
+                      mode. Default follows the screen (never below 60 before it lowers the liquid's detail); a \
+                      calm liquid is drawn 30 times a second.",
+        min: 0.0,
         max: 240.0,
         unit: " fps",
-        show: None,
+        show: Some(fps_or_default),
         exact: false,
-        get: |p| p.fps,
-        set: |p, v| p.fps = v.round(),
+        get: |p| p.normal_fps,
+        set: |p, v| p.normal_fps = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverFps",
+        group: "Battery saver",
+        title: "Frame rate",
+        description: "The goo's frame rate while Windows' Energy saver or Best power efficiency is on. Default is 30.",
+        min: 0.0,
+        max: 240.0,
+        unit: " fps",
+        show: Some(fps_or_default),
+        exact: false,
+        get: |p| p.saver_fps,
+        set: |p, v| p.saver_fps = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverCells",
+        group: "Battery saver",
+        title: "Liquid detail",
+        description: "Liquid detail while saving battery. Default is the same as in normal mode; the processor may \
+                      still need a coarser grid at this frame rate.",
+        min: 0.0,
+        max: 80.0,
+        unit: " cells",
+        show: Some(cells_or_default),
+        exact: false,
+        get: |p| p.saver_detail,
+        set: |p, v| p.saver_detail = snap_default(v, 24.0),
+    },
+    Knob {
+        key: "gooSaverRate",
+        group: "Battery saver",
+        title: "Liquid rate",
+        description: "How many times a second the liquid steps while saving battery. Default is the same as in \
+                      normal mode.",
+        min: 0.0,
+        max: 240.0,
+        unit: " Hz",
+        show: Some(hz_or_default),
+        exact: false,
+        get: |p| p.saver_rate,
+        set: |p, v| p.saver_rate = snap_default(v, 30.0),
     },
     Knob {
         key: "gooMostCells",

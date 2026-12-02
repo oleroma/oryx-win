@@ -1908,7 +1908,16 @@ impl SettingsWindow {
                  shallow, and each new letter pushes it aside.",
             ),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
-            ("Performance", "What the liquid may spend: how fine it is, how often it steps, and how often it's drawn."),
+            (
+                "Performance",
+                "What the liquid may spend in Windows' Balanced mode: how fine it is, how often it steps, and how \
+                 often it's drawn. Best performance uses the same detail at 120 fps.",
+            ),
+            (
+                "Battery saver",
+                "What the liquid may spend while Windows saves energy (Energy saver or Best power efficiency). \
+                 Default keeps Oryx's own choice.",
+            ),
         ];
         for (n, (group, description)) in groups.into_iter().enumerate() {
             let mut items = Vec::new();

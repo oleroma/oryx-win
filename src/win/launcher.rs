@@ -86,6 +86,9 @@ const PILL_LABEL_MAX: f32 = 160.0;
 const FADE_CLEAR: f32 = 3.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
+/// What the goo's grid was picked for: Liquid detail, Liquid rate, power mode, screen Hz and the
+/// frame rate set for the mode (0 its own).
+type GridKey = (i32, i32, oryx_win::frame_gov::Power, i32, i32);
 /// The Oryx pill's label: the first pill of the deck, where the text goes to Oryx's own search.
 const SEARCH_LABEL: &str = "Oryx";
 /// The Oryx pill's icon (Oryx's own, from `assets/oryx.ico`).
@@ -473,7 +476,7 @@ pub struct Launcher {
     frame_gov: oryx_win::frame_gov::FrameGov,
     /// The liquid grid picked for this PC, and the settings it was picked for (Liquid detail and
     /// rate, power mode, screen Hz).
-    goo_cells: Option<((i32, i32, oryx_win::frame_gov::Power, i32), i32)>,
+    goo_cells: Option<(GridKey, i32)>,
     power_watch: super::power::Watch,
     render_ms: f32,
     gov_clock: std::time::Instant,
@@ -1704,17 +1707,21 @@ impl Launcher {
         // finest level at or under Liquid detail that fits the frame. The governor only ever
         // brakes it one level lower.
         // Picked again only when those settings change, not as the frame grows or shrinks.
-        let detail = physics.detail.round() as i32;
-        let rate = physics.rate.round() as i32;
-        let key = (detail, rate, power, screen_hz);
+        // Each power mode's quality: Oryx's defaults, or what Settings → Animation sets for it.
+        let (fps, detail, rate) = oryx_win::goo::quality_for(&physics, power.mode());
+        let mode = fps.map_or(power.mode(), engine::governor::Mode::Custom);
+        let detail = detail.round() as i32;
+        let rate = rate.round() as i32;
+        let key = (detail, rate, power, screen_hz, fps.unwrap_or(0));
         let cells = match self.goo_cells {
             Some((k, cells)) if k == key => cells,
             _ if self.goo.step_ms(engine::governor::CELLS[0]).is_some() => {
                 let goo = &self.goo;
-                let cells = engine::governor::pick_cells(power.mode(), screen_hz, detail, rate, |c| {
-                    goo.step_ms(c).unwrap_or(f32::MAX)
-                });
-                log::info!("Goo grid: {cells} cells (Liquid detail {detail}, {power:?}, {screen_hz} Hz)");
+                let cells =
+                    engine::governor::pick_cells(mode, screen_hz, detail, rate, |c| goo.step_ms(c).unwrap_or(f32::MAX));
+                log::info!(
+                    "Goo grid: {cells} cells (Liquid detail {detail}, rate {rate}, {power:?}, {mode:?}, {screen_hz} Hz)"
+                );
                 self.goo_cells = Some((key, cells));
                 cells
             }
@@ -1722,11 +1729,11 @@ impl Launcher {
         };
         let base = engine::governor::Base {
             liquid_cells: cells,
-            liquid_hz: physics.rate.round() as i32,
+            liquid_hz: rate,
             sparkles: 1.0,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        self.frame_gov.set(power, screen_hz, base);
+        self.frame_gov.set(power, fps, screen_hz, base);
         let plan = self.frame_gov.plan();
         physics.fps = plan.fps as f32;
         physics.rate = plan.liquid_hz as f32;
