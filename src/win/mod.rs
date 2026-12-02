@@ -75,6 +75,9 @@ pub fn run() {
     let Some(_instance) = instance::acquire(start) else { return };
     logger::init(&paths::log_dir());
     log::info!("oryx {} starting", env!("ORYX_VERSION"));
+    if start != Start::Quit && update::apply_at_start(start == Start::Show) {
+        return;
+    }
     reveal::opt_out_of_power_throttling();
     toasts::register();
 

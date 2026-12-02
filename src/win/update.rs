@@ -60,6 +60,23 @@ pub fn start() {
         .expect("couldn't start the update thread");
 }
 
+/// At start, before anything else runs: a build left waiting (Oryx quit some other way than by
+/// an update, say from the tray) is swapped in and started now, rather than this old one going
+/// on. `show` passes the launcher on to it. Not for a build an update just started, so a
+/// failed swap can't go round and round. True when this Oryx should quit now.
+pub fn apply_at_start(show: bool) -> bool {
+    if std::env::args().any(|a| a == AFTER_ARG) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = EXE.get_or_init(|| exe);
+    if update::waiting(exe).is_none() {
+        return false;
+    }
+    log::info!("update: a new build waited at start, starting it instead");
+    apply(std::env::args().any(|a| a == SETTINGS_ARG), show || std::env::args().any(|a| a == LAUNCHER_ARG))
+}
+
 /// Swaps the waiting build in and starts it. True when it runs, and this Oryx should quit now.
 pub fn apply(reopen_settings: bool, reopen_launcher: bool) -> bool {
     let Some(exe) = EXE.get() else { return false };
