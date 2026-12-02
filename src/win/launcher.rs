@@ -86,6 +86,10 @@ const PILL_LABEL_MAX: f32 = 160.0;
 const FADE_CLEAR: f32 = 3.0;
 /// Room between neighbouring deck pills, in DIPs, half each side.
 const PILL_GAP: f32 = 4.0;
+/// A typed letter's font size, as a share of the input's line height (for Shallows).
+const INPUT_GLYPH_EM: f32 = 0.72;
+/// The most typed letters Shallows reads: beyond them a long text would only cost time.
+const SHALLOW_MOST_LETTERS: usize = 400;
 const DECK_PADDING: f32 = PILL_GAP / 2.0;
 
 /// A side button's left and top in the launcher, its width and height, and its outline from
@@ -1925,6 +1929,67 @@ impl Launcher {
             })
             .detach();
         }
+    }
+
+    /// What lies on the liquid, for Shallows, in DIPs in the frame's box: the letters typed (as
+    /// the input lays them out) and the chosen tab's icon and label (as the deck sets them in
+    /// its pill). `from_window` and `from_tab` are where the box's top left is in the window's
+    /// and in the tab's own places. None while Shallows is off.
+    fn shallow_marks(
+        &self,
+        from_window: (f32, f32),
+        from_tab: (f32, f32),
+        window: &Window,
+        cx: &App,
+    ) -> Vec<oryx_win::shallows::Mark> {
+        use oryx_win::shallows::{Mark, glyph};
+        let mut marks = Vec::new();
+        if self.goo.physics().shallow >= 1.0 {
+            return marks;
+        }
+        let input = self.input.read(cx);
+        if let Some((_, line)) = input.cursor_layout() {
+            let size = f32::from(line) * INPUT_GLYPH_EM;
+            let text = input.value();
+            for (at, ch) in text.char_indices().take(SHALLOW_MOST_LETTERS) {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let Some(b) = input.range_to_bounds(&(at..at + ch.len_utf8())) else { continue };
+                let (left, right) = (f32::from(b.left()) - from_window.0, f32::from(b.right()) - from_window.0);
+                let middle = f32::from(b.center().y) - from_window.1;
+                marks.extend(glyph(ch, left, right, middle, size));
+            }
+        }
+        if let (Some((left, right, top)), Some(item)) = (self.tab_at.get(), self.chip_item()) {
+            let look = self.deck_look;
+            let middle = top + (look.cell_height() - PILL_GAP) / 2.0 - from_tab.1;
+            let icon = left + look.room - PILL_GAP / 2.0 - from_tab.0;
+            let half = look.tile / 2.0;
+            marks.push(Mark {
+                left: icon,
+                top: middle - half,
+                right: icon + look.tile,
+                bottom: middle + half,
+                round: look.tile_round(),
+            });
+            if look.labels {
+                let text = cx.text_system();
+                let font = text.resolve_font(&gpui::font(cx.theme().font_family.clone()));
+                let size = window.rem_size() * 0.875;
+                let end = right - (look.room - PILL_GAP / 2.0) - from_tab.0;
+                let mut x = icon + look.tile + look.room;
+                for ch in item.label.chars() {
+                    let advance = text.advance(font, size, ch).map_or(f32::from(size) * 0.55, |a| f32::from(a.width));
+                    if x + advance > end {
+                        break;
+                    }
+                    marks.extend(glyph(ch, x, x + advance, middle, f32::from(size)));
+                    x += advance;
+                }
+            }
+        }
+        marks
     }
 
     /// The colour of the chosen item's icon, for the glow's light, so it shows on white pages
@@ -4054,6 +4119,9 @@ impl Launcher {
                 let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
+                // What lies on the liquid: the water under it runs shallow (Shallows).
+                let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
+                self.goo.marks(marks);
                 if !self.goo_typed.is_empty() {
                     // Where the caret is, in the frame: the input's caret is in the window's DIPs.
                     let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {

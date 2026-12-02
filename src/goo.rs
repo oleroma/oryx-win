@@ -52,6 +52,14 @@ pub struct Physics {
     pub edge_soft: f32,
     /// How hard each typed character pushes the liquid out and swirls it, 1 as made.
     pub typing: f32,
+    /// Shallows: how deep the water is held under the letters typed and the chosen tab's icon
+    /// and label, 1 off (as deep as anywhere) to 0 (as thin as it gets); how hard thin water rubs
+    /// on the floor, 0 to 1; how blurred the shallows' edges are, 0 to 1; and how long a letter
+    /// takes to push the water out, seconds.
+    pub shallow: f32,
+    pub shallow_drag: f32,
+    pub shallow_soft: f32,
+    pub shallow_rise: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -98,6 +106,10 @@ impl Default for Physics {
             move_swirls: 0.0,
             edge_soft: 1.0,
             typing: 1.0,
+            shallow: 0.4,
+            shallow_drag: 0.5,
+            shallow_soft: 0.3,
+            shallow_rise: 0.15,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -242,7 +254,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 33] = [
+pub const KNOBS: [Knob; 37] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -531,6 +543,63 @@ pub const KNOBS: [Knob; 33] = [
         exact: false,
         get: |p| p.typing * 100.0,
         set: |p, v| p.typing = v / 100.0,
+    },
+    Knob {
+        key: "gooShallow",
+        group: "Shallows",
+        title: "Shallows",
+        description: "How deep the liquid stays under the letters you type and the chosen tab's icon and label: \
+                      each pushes the liquid out from under it, so typing swirls it. 100 % is off (as deep as \
+                      anywhere), 0 % as thin as it gets (needs Compressibility).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow * 100.0,
+        set: |p, v| p.shallow = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowDrag",
+        group: "Shallows",
+        title: "Shallow drag",
+        description: "How hard thin liquid rubs on the floor under the letters: the flow slows over them and curls \
+                      round them, leaving little eddies behind (0 none).",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_drag * 100.0,
+        set: |p, v| p.shallow_drag = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowSoftness",
+        group: "Shallows",
+        title: "Shallow softness",
+        description: "How blurred the edges of the shallows are: 0 % follows the letters as sharply as the liquid's \
+                      cells can, 100 % blends them into soft patches.",
+        min: 0.0,
+        max: 100.0,
+        unit: "%",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_soft * 100.0,
+        set: |p, v| p.shallow_soft = v / 100.0,
+    },
+    Knob {
+        key: "gooShallowRise",
+        group: "Shallows",
+        title: "Shallow rise time",
+        description: "How fast a new letter pushes the liquid out from under it: short is splashy, long is gentle. \
+                      A deleted letter lets it back in as fast.",
+        min: 0.0,
+        max: 1000.0,
+        unit: " ms",
+        show: None,
+        exact: false,
+        get: |p| p.shallow_rise * 1000.0,
+        set: |p, v| p.shallow_rise = v / 1000.0,
     },
     Knob {
         key: "gooSparkles",
@@ -2314,6 +2383,7 @@ enum Ask {
     Physics(Physics),
     KeepStirred(f32),
     Burst,
+    Marks(Vec<crate::shallows::Mark>),
 }
 
 struct Inbox {
@@ -2344,6 +2414,7 @@ pub struct Runner {
     shared: Arc<Shared>,
     physics: Physics,
     sent: Option<Fitted>,
+    marks: Vec<crate::shallows::Mark>,
 }
 
 impl Default for Runner {
@@ -2360,7 +2431,7 @@ impl Default for Runner {
         let physics = goo.physics;
         let work = shared.clone();
         _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
-        Runner { shared, physics, sent: None }
+        Runner { shared, physics, sent: None, marks: Vec::new() }
     }
 }
 
@@ -2402,6 +2473,14 @@ impl Runner {
 
     pub fn typed(&self, at: (f32, f32), added: bool) {
         self.ask(Ask::Typed(at, added));
+    }
+
+    /// What lies on the liquid now (see [`crate::shallows`]); sent on only when it changed.
+    pub fn marks(&mut self, marks: Vec<crate::shallows::Mark>) {
+        if marks != self.marks {
+            self.marks = marks.clone();
+            self.ask(Ask::Marks(marks));
+        }
     }
 
     pub fn switch(&self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
@@ -2481,6 +2560,7 @@ fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Physics(physics) => goo.set_physics(physics),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
                 Ask::Burst => goo.burst(),
+                Ask::Marks(marks) => goo.set_marks(marks),
             }
         }
         if fitted && let Ok(mut c) = shared.costs.lock() {

@@ -5,7 +5,7 @@
 //! engine's maps into the [`Field`] the frame draws. One radius of swipely's dot is Ripple size.
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
-use engine::fluid::{Domain, FluidCore, FluidInput, FluidOutput};
+use engine::fluid::{Domain, Floor, FluidCore, FluidInput, FluidOutput};
 use engine::material::LiquidPhysics;
 use engine::slosh::{Grid, Slosh};
 use std::sync::Arc;
@@ -41,6 +41,9 @@ const MOST_STEPS: usize = 4;
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
 
+/// How finely what lies on the liquid is drawn for Shallows, DIPs a spot: finer than any grid.
+const FLOOR_STEP: f32 = 1.0;
+
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
     core: FluidCore,
@@ -58,6 +61,9 @@ pub struct EngineGoo {
     at: Option<(f32, f32)>,
     half: f32,
     domain: Option<Arc<Domain>>,
+    /// What lies on the liquid (DIPs in the box), and it drawn as the engine's floor.
+    marks: Vec<crate::shallows::Mark>,
+    floor: Option<Arc<Floor>>,
     /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
     /// velocity (DIPs a second).
     moved: (f32, f32),
@@ -90,6 +96,8 @@ impl Default for EngineGoo {
             at: None,
             half: 1.0,
             domain: None,
+            marks: Vec::new(),
+            floor: None,
             moved: (0.0, 0.0),
             vel: (0.0, 0.0),
             kicks: Vec::new(),
@@ -156,6 +164,33 @@ impl EngineGoo {
         let (cx, cy) = (self.size.0 / 2.0, self.size.1 / 2.0);
         let points: Vec<(f32, f32)> = self.shape.iter().map(|&(x, y)| ((x - cx) / r, (y - cy) / r)).collect();
         self.domain = Some(Arc::new(Domain::polygon(&points, SHAPE_STEP)));
+        self.remake_floor();
+    }
+
+    /// What lies on the liquid now: the letters typed, the chosen tab's icon and label (DIPs in
+    /// the box). The water under them is held shallow (Shallows).
+    pub fn set_marks(&mut self, marks: Vec<crate::shallows::Mark>) {
+        if marks != self.marks {
+            self.marks = marks;
+            self.remake_floor();
+        }
+    }
+
+    fn remake_floor(&mut self) {
+        if self.marks.is_empty() || self.size.0 <= 0.0 || self.size.1 <= 0.0 {
+            self.floor = None;
+            return;
+        }
+        let r = self.radius();
+        let (cols, rows, cover) = crate::shallows::cover(&self.marks, self.size, FLOOR_STEP);
+        self.floor = Some(Arc::new(Floor {
+            x0: -self.size.0 / 2.0 / r,
+            y0: -self.size.1 / 2.0 / r,
+            step: FLOOR_STEP / r,
+            cols,
+            rows,
+            cover,
+        }));
     }
 
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
@@ -382,6 +417,12 @@ impl EngineGoo {
         i.move_slosh = 1.0;
         i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
         i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
+        // Shallows: the water under the letters and the tab's icon and label held thin.
+        i.floor = self.floor.clone();
+        i.shallow = p.shallow.clamp(0.0, 1.0);
+        i.shallow_drag = p.shallow_drag.clamp(0.0, 1.0);
+        i.shallow_soft = p.shallow_soft.clamp(0.0, 1.0);
+        i.shallow_rise = p.shallow_rise.clamp(0.0, 2.0);
         // A typed character: a push at the caret, as a finger's.
         i.finger_x = f32::NAN;
         i.finger_y = f32::NAN;

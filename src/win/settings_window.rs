@@ -1902,6 +1902,11 @@ impl SettingsWindow {
                 "Motion",
                 "What else moves it: each switch shakes it, moving the launcher sloshes it, and typing pushes it.",
             ),
+            (
+                "Shallows",
+                "The letters you type and the chosen tab's icon and label sit on the liquid: under them it runs \
+                 shallow, and each new letter pushes it aside.",
+            ),
             ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
             ("Performance", "What the liquid may spend: how fine it is, how often it steps, and how often it's drawn."),
         ];
