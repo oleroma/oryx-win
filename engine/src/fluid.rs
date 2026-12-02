@@ -716,7 +716,11 @@ impl FluidCore {
                 n += 1.0;
             }
         }
-        if n > 0.0 { (u / n, v / n) } else { (0.0, 0.0) }
+        if n > 0.0 {
+            (u / n, v / n)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// The walls of a shape that changed from `was` (half widths, radii) to `now`, its middle
@@ -749,11 +753,12 @@ impl FluidCore {
                 // At most one flow step's worth: the flow carries a push on only that often, so
                 // fits coming faster must not stack their pushes.
                 let s = coerce(slosh, 0.0, 1.0);
-                let push = Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
-                self.liquid.u[k] += push
-                    * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
-                self.liquid.v[k] += push
-                    * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
+                let push =
+                    Self::WALL_PUSH * (1.0 - s) + s / coerce(self.since_fit, Self::FLOW_S, 0.1);
+                self.liquid.u[k] +=
+                    push * (moved_in[0] * fade(x + now.0) - moved_in[1] * fade(now.0 - x));
+                self.liquid.v[k] +=
+                    push * (moved_in[2] * fade(y + now.1) - moved_in[3] * fade(now.1 - y));
             }
         }
     }
@@ -1021,13 +1026,21 @@ impl FluidCore {
                         // up, a higher most, and a faster run.
                         let ms = coerce(i.move_slosh, 0.0, Self::SLOSH_MOST_AMOUNT);
                         let al = jm::hypot(acc_x, acc_y);
-                        let felt =
-                            jm::soft_limit(al * Self::SLOSH_GAIN * ms, Self::SLOSH_MOST * jm::max(ms, 1.0), 1.0);
-                        let (dx, dy) = if al > 0.0 { (-acc_x / al, -acc_y / al) } else { (0.0, 0.0) };
+                        let felt = jm::soft_limit(
+                            al * Self::SLOSH_GAIN * ms,
+                            Self::SLOSH_MOST * jm::max(ms, 1.0),
+                            1.0,
+                        );
+                        let (dx, dy) = if al > 0.0 {
+                            (-acc_x / al, -acc_y / al)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         // And it runs only so fast against its walls: the push fades out as the
                         // liquid's mean flow that way nears SLOSH_RUN (radii a second).
                         let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
-                        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
+                        let felt =
+                            felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
                         // A tick is the box speeding up for TICK seconds (as the dot's are): its
                         // push, spread over this step.
                         let share = Self::TICK / dt;
@@ -1320,13 +1333,15 @@ impl FluidCore {
         }
         self.shallows
             .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         self.advect(dt);
         if f.compress > 0.0 {
             self.damp(Self::SQUEEZE_DAMP * coerce(f.compress, 0.0, 1.0));
         }
-        self.shallows.block(&self.g, &mut self.liquid, i.shallow, dt);
+        self.shallows
+            .block(&self.g, &mut self.liquid, i.shallow, dt);
         self.project(&f, dt);
         let mut top = 0f32;
         let span = Self::H_REF / self.g.h;

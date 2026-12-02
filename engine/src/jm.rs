@@ -67,7 +67,11 @@ pub fn soft_limit(x: f32, lim: f32, soft: f32) -> f32 {
     let room = lim - knee;
     let y = 2.0 * (a - knee) / room;
     let bent = knee + room * (1.0 - 2.0 / (exp(y) + 1.0));
-    if x < 0.0 { -bent } else { bent }
+    if x < 0.0 {
+        -bent
+    } else {
+        bent
+    }
 }
 
 /// Kotlin's `Int.coerceIn(lo, hi)`.
