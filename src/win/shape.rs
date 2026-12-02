@@ -706,16 +706,12 @@ pub fn polygon_goo(polygon: Vec<Point>, liquid: std::sync::Arc<oryx_win::goo::Fi
             let on_card = super::gpu_goo::draw(&made.0, snapped.width, snapped.height, &liquid, place);
             let picture = match (on_card, &liquid.maps) {
                 (Some(card), Some(maps)) if mean_alpha(&card) < EMPTY_ALPHA || check_due() => {
-                    // Now and then, and whenever the card drew the liquid (nearly) empty, it is
-                    // drawn on the processor too: a card that drew it wrong (its colour gone, say)
-                    // is logged, made anew, and the processor's picture shown instead.
+                    // Diagnostic: now and then, and whenever the card drew the liquid (nearly)
+                    // empty, it is drawn on the processor too and the two are logged (the card's
+                    // is shown either way).
                     let cpu = oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place);
-                    if check_goo(&card, &cpu, &made.0, maps, place, liquid.step) {
-                        super::gpu_goo::forget();
-                        cpu
-                    } else {
-                        card
-                    }
+                    check_goo(&card, &cpu, &made.0, maps, place, liquid.step);
+                    card
                 }
                 (Some(card), _) => card,
                 (None, Some(maps)) => oryx_win::gel_shader::draw(&made.0, snapped.width, snapped.height, maps, place),
@@ -770,7 +766,7 @@ fn mean_alpha(p: &Picture) -> f32 {
 fn means(p: &Picture) -> [f32; 4] {
     let n = (p.width as usize * p.height as usize).max(1) as f32;
     let mut sum = [0.0f32; 4];
-    for px in p.bgra.chunks_exact(4) {
+    for px in p.bgra.as_chunks::<4>().0 {
         for c in 0..4 {
             sum[c] += px[c] as f32;
         }
@@ -780,7 +776,7 @@ fn means(p: &Picture) -> [f32; 4] {
 
 /// Checks the card's goo picture against the processor's of the same maps, and logs it: true when
 /// the card's is wrong (empty, or its colour or alpha far from the processor's) and the processor's
-/// isn't empty, so it should be shown instead. The first wrong one in a run also writes the maps
+/// isn't empty. The first wrong one in a run also writes the maps
 /// and constants to `logs\goo-empty.txt`.
 fn check_goo(
     card: &Picture,
@@ -812,7 +808,7 @@ fn check_goo(
         "goo check {}: {}x{}, step {step}; card bgra {:.0} {:.0} {:.0} {:.0}, processor {:.0} {:.0} {:.0} {:.0}; \
          maps {}x{} ({} {} {} {} long) flow {:.0}/{:.0} height {:.0} ink alpha {:.0} glints {}x{}; \
          field {lo:.1}..{hi:.1}; constants finite {finite}",
-        if wrong { "WRONG on the card, drawn on the processor" } else { "ok" },
+        if wrong { "WRONG on the card" } else { "ok" },
         card.width,
         card.height,
         a[0], a[1], a[2], a[3],

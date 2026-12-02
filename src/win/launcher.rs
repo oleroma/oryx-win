@@ -4176,6 +4176,9 @@ impl Launcher {
                 let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
                 let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
                 self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
+                if self.frame_gov.sized((r - l) * (b - t)) {
+                    log::info!("governor: the liquid shrank back, brake off");
+                }
                 // What lies on the liquid: the water under it runs shallow (Shallows).
                 let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
                 self.goo.marks(marks);
