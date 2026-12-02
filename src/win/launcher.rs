@@ -1755,7 +1755,12 @@ impl Launcher {
             return None;
         }
         let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
-        let text = format!("{}   {}", self.frame_gov.line(), self.frame_gov.recorder.countdown(now));
+        let mut text = format!("{}   {}", self.frame_gov.line(), self.frame_gov.recorder.countdown(now));
+        // What the last look at tune.json found, once there is a file.
+        let tune = engine::tune::status();
+        if !tune.is_empty() && !tune.contains("no file") {
+            text = format!("{text}   {tune}");
+        }
         Some(
             div()
                 .absolute()

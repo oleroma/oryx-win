@@ -89,6 +89,8 @@ pub fn run() {
         );
     }
     autostart::sync(config.autostart());
+    // Live tuning: the engine looks at tune.json about twice a second, so a change shows with no build.
+    engine::tune::watch(&paths::tune_file());
 
     let (events_tx, mut events) = futures::channel::mpsc::unbounded();
     if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
