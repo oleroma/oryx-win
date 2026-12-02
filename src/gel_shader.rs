@@ -68,7 +68,8 @@ pub fn uniforms(maps: &Maps, gel: &Gel, place: Place, size: (u32, u32)) -> Unifo
         st.turn,
         st.waves,
         [cx, cy, maps.radius * s, 1.0],
-        [look.brightness, look.size, 0.0, 0.0],
+        // The maps read smooth (the look's mapSmooth): no crease at a cell's edge.
+        [look.brightness, look.size, 0.0, 1.0],
         [maps.reach.0, maps.reach.1, maps.cells.0, maps.cells.1],
         [maps.glint_cols as f32, maps.glint_rows as f32, maps.glint_cell, 0.0],
         [
@@ -288,6 +289,9 @@ impl Goo for Shader<'_> {
     }
     fn flowS(&self) -> V3 {
         v3(self.u[15])
+    }
+    fn mapSmooth(&self) -> f32 {
+        self.u[15][3]
     }
     fn flake(&self) -> V3 {
         v3(self.u[18])
