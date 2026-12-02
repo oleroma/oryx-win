@@ -766,7 +766,7 @@ fn mean_alpha(p: &Picture) -> f32 {
 fn means(p: &Picture) -> [f32; 4] {
     let n = (p.width as usize * p.height as usize).max(1) as f32;
     let mut sum = [0.0f32; 4];
-    for px in p.bgra.chunks_exact(4) {
+    for px in p.bgra.as_chunks::<4>().0 {
         for c in 0..4 {
             sum[c] += px[c] as f32;
         }
