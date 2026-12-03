@@ -74,7 +74,7 @@ impl Default for EngineGoo {
             pushes: LinkedPushes::new(11),
             grid: Grid::default(),
             physics: Physics::default(),
-            gel: Gel::default(),
+            gel: Gel::profiled(),
             shape: Vec::new(),
             size: (0.0, 0.0),
             at: None,
@@ -777,6 +777,54 @@ impl Default for Gel {
     }
 }
 
+impl Gel {
+    /// The look as the engine's Oryx profile has it (Goo lab's Look and Lamp settings), the rest
+    /// as [`Gel::default`].
+    pub fn profiled() -> Gel {
+        let Some(vals) = engine::link::profile("oryx-win") else {
+            return Gel::default();
+        };
+        let v = |name: &str| {
+            engine::host::settings::SETTINGS
+                .iter()
+                .position(|s| s.name == name)
+                .map_or(0.0, |i| vals[i])
+        };
+        let d = Gel::default();
+        let pct = v("lamp").round() as i32;
+        Gel {
+            fullness: v("fullness"),
+            reflect: v("reflect"),
+            cloud: v("cloud"),
+            clear_thin: v("clear_thin"),
+            skin_tight: v("skin_tight"),
+            liquid_glow: v("liquid_glow"),
+            flow_clear: v("flow_clear"),
+            surface: v("surface").round() as i32,
+            surface_strength: v("surface_strength"),
+            surface_size: v("surface_size"),
+            lamp: engine::frame::lamp::Lamp::of(
+                Some(pct > 0),
+                None,
+                Some(pct),
+                Some(v("lamp_direction").round() as i32),
+                Some(v("lamp_height").round() as i32),
+                Some(v("ambient").round() as i32),
+            ),
+            glow: engine::frame::glow::InnerFx {
+                thickness: v("glow_thickness"),
+                strength: v("glow"),
+                clarity: v("glow_clarity"),
+                bloom: v("bloom"),
+                ..d.glow
+            },
+            flake_reflect: v("flake_reflect"),
+            flake_glow: v("flake_glow"),
+            ..d
+        }
+    }
+}
+
 /// The area inside `points` (shoelace), in their units squared.
 fn polygon_area(points: &[(f32, f32)]) -> f32 {
     let n = points.len();
@@ -1001,6 +1049,12 @@ mod tests {
         };
         let (left, right) = (third(0, f.width / 3), third(2 * f.width / 3, f.width));
         assert!(left > right + 0.05, "{left} {right}");
+    }
+
+    #[test]
+    fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
+        assert_eq!(Gel::profiled(), Gel::default());
+        assert_eq!(Physics::profiled(), Physics::default());
     }
 
     #[test]
