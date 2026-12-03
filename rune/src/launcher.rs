@@ -13,6 +13,7 @@ use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
+use oryx_win::sys::reveal;
 use oryx_win::sys::handoff::{self, Job, Target};
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
 use oryx_win::system::SystemAction;
@@ -37,11 +38,6 @@ pub const DECK_PADDING: f32 = PILL_GAP / 2.0;
 pub const WELL_INSET: f32 = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
 /// The widest a pill's label gets.
 pub const PILL_LABEL_MAX: f32 = 160.0;
-pub const PILL_LABEL_SIZE: f32 = 13.0;
-/// The see-through room round the panel, where nothing is drawn.
-pub const MARGIN: f32 = 16.0;
-/// The most result rows shown at once; more scroll.
-pub const MOST_ROWS: usize = 9;
 pub const SEARCH_LABEL: &str = "Oryx";
 pub const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
 const CARD_DELAY: Duration = Duration::from_millis(600);
@@ -86,16 +82,6 @@ impl DeckLook {
         (self.pill_round() - (self.room - PILL_GAP / 2.0)).clamp(0.0, self.tile / 2.0)
     }
 
-    /// A pill's width with this label.
-    pub fn pill_width(self, label: &str) -> f32 {
-        let inner = self.room - PILL_GAP / 2.0;
-        let mut w = self.tile + 2.0 * inner;
-        if self.labels {
-            let text = crate::words::text_width(label, PILL_LABEL_SIZE).min(PILL_LABEL_MAX).ceil();
-            w += text + inner.max(6.0);
-        }
-        w
-    }
 }
 
 /// One line in the results.
@@ -170,17 +156,6 @@ enum Wait {
     Meaning(String),
 }
 
-/// A pill in the deck as laid out: its item (the Oryx pill is one past the items), where it is in
-/// the window, and its row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pill {
-    pub index: usize,
-    pub left: f32,
-    pub right: f32,
-    pub top: f32,
-    pub row: usize,
-}
-
 pub struct State {
     pub me: Option<AppHandle<State>>,
     pub hwnd: isize,
@@ -220,14 +195,34 @@ pub struct State {
     /// Whether Windows is in dark mode, read as the launcher shows.
     pub system_dark: bool,
     /// From the window's making until it's readied out of sight.
-    booting: Option<Instant>,
+    pub booting: Option<Instant>,
     /// Where each deck row is seen from (how far it's slid left), and the chosen pill's row's
     /// slide since the last frame.
-    pub deck_view: Vec<f32>,
-    slid: f32,
+    pub deck_view: f32,
+    pub deck_tab_x: Option<f32>,
+    pub slid: f32,
     /// The panel as laid out now: its width and the deck's pills.
     pub panel_width: f32,
-    pub pills: Vec<Pill>,
+    /// Where everything is this frame, and the pictures it's drawn with.
+    pub geo: crate::view::Geo,
+    pub pics: crate::chrome::Pictures,
+    /// The window's top, the launcher's top in it (DIPs down the work area), the window's height
+    /// and the tallest the launcher may be there.
+    pub frame: f32,
+    pub frame_top: f32,
+    pub window_h: f32,
+    pub max_height: f32,
+    /// The answer's height as dragged (0: as tall as its text), the input row's beside a popup.
+    pub answer_size: f32,
+    pub split: f32,
+    /// What's being dragged, what's under the mouse, the corners' radius as dragged.
+    pub grip: Option<crate::view::Grip>,
+    pub over: Option<crate::view::Over>,
+    pub rounding: Option<f32>,
+    pub input_capped: bool,
+    /// When the window's cut, loose while the shapes change, is tightened.
+    pub tighten_at: Option<Instant>,
+    pub page_placed: Option<[f32; 7]>,
     /// Whether the window is out: on screen, or being readied to come.
     pub out: bool,
     /// When the hotkey asked for it, until its first frame lands; when it was hidden, until
@@ -241,8 +236,6 @@ pub struct State {
     fonts: bool,
     pub tray: Option<rune::Tray>,
     pub scale: f32,
-    /// Where the page view goes, in the window's points.
-    pub page_rect: Option<[f32; 4]>,
 }
 
 /// Rgba pixels from Oryx's cached icon (bgra).
@@ -326,10 +319,24 @@ impl State {
             icon_tints: icons.iter().map(|(id, icon)| (id.clone(), tint_of_icon(icon))).collect(),
             system_dark: crate::window::system_dark(),
             booting: None,
-            deck_view: Vec::new(),
+            deck_view: 0.0,
+            deck_tab_x: None,
             slid: 0.0,
             panel_width: store.config.panel_width(),
-            pills: Vec::new(),
+            geo: Default::default(),
+            pics: Default::default(),
+            frame: 0.0,
+            frame_top: 0.0,
+            window_h: 600.0,
+            max_height: 600.0,
+            answer_size: store.config.answer_height() as f32,
+            split: 0.0,
+            grip: None,
+            over: None,
+            rounding: None,
+            input_capped: false,
+            tighten_at: None,
+            page_placed: None,
             out: false,
             opened: None,
             parked: None,
@@ -340,7 +347,6 @@ impl State {
             fonts: false,
             tray: None,
             scale: 1.0,
-            page_rect: None,
             store,
             query,
         };
@@ -349,7 +355,7 @@ impl State {
         s
     }
 
-    fn hwnd(&self) -> HWND {
+    pub fn hwnd(&self) -> HWND {
         HWND(self.hwnd as _)
     }
 
@@ -380,12 +386,16 @@ impl State {
         self.opened = Some(Instant::now());
         self.parked = None;
         self.system_dark = crate::window::system_dark();
-        if self.booting.take().is_some() {
+        // On another display than it was readied on, it goes there now.
+        if self.booting.take().is_some()
+            || (self.store.config.show_on() != "main" && reveal::cursor_on_other_monitor(self.hwnd()))
+        {
             self.place_window();
         }
         if self.store.reload_if_changed() {
             self.look = DeckLook::from(&self.store.config);
-            self.panel_width = self.store.config.panel_width();
+            self.answer_size = self.store.config.answer_height() as f32;
+            self.place_window();
             let settings = catalog::settings_entries(self.store.config.shortcuts());
             if settings.len() != self.catalog.settings.len() {
                 let apps = std::mem::take(&mut self.catalog.apps);
@@ -449,6 +459,13 @@ impl State {
         self.apply_pending(tx);
         self.refresh();
         self.glow = GlowState::new();
+        self.grip = None;
+        self.over = None;
+        self.rounding = None;
+        self.split = 0.0;
+        self.answer_size = self.store.config.answer_height() as f32;
+        // Readied where it opens next, out of sight.
+        self.place_window();
         self.parked = Some(Instant::now());
         tx.request_poll();
     }
@@ -571,6 +588,7 @@ impl State {
         self.booting = None;
         crate::window::go(self.hwnd);
         self.place_window();
+        self.lay_out();
         // Its first frame drawn now, out of sight, for the hotkey.
         self.out = true;
         self.parked = Some(Instant::now());
@@ -578,18 +596,42 @@ impl State {
         tx.request_poll();
     }
 
-    /// The launcher's place: near the top of the main screen, in the middle.
-    fn place_window(&self) {
-        if let Some(me) = &self.me {
-            me.place(
-                rune::DisplayTarget::Primary,
-                rune::OverlayPlacement::Edge {
-                    edge: rune::ScreenEdge::Top,
-                    margin: 160.0,
-                    align: rune::Align::Center,
-                    inset: 0.0,
-                },
-            );
+    /// The launcher's place, as the GPUI Oryx's: on the display Settings → Look names, near its
+    /// top and in its middle, or as far from there as it was dragged. The window is held tall
+    /// round it, from as high as it may rise to as low as it may reach, so it never moves or
+    /// resizes while open; the launcher is drawn inside it and the window is cut to its shapes.
+    pub fn place_window(&mut self) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let config = &self.store.config;
+        reveal::set_gaps(config);
+        reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
+        let at = reveal::Place {
+            on: reveal::Screen::named(config.show_on()),
+            shift: config.side_shift(),
+            drop: config.top_shift(),
+            width: config.panel_width(),
+            zone: config.push_zone() as f32 / 100.0,
+        };
+        self.panel_width = config.panel_width().max(reveal::WIDTH_MIN);
+        let height = self.desired_height();
+        let (max_height, spot) = reveal::place_and_show(self.hwnd(), height, at);
+        self.max_height = max_height;
+        if let Some((window, top)) = spot {
+            self.frame = window;
+            self.frame_top = top;
+        }
+        if let Some(spot) = reveal::spot(self.hwnd()) {
+            self.window_h = {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                // SAFETY: reads the window's own rectangle.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd(), &mut rect);
+                }
+                (rect.bottom - rect.top) as f32 / spot.scale
+            };
+            self.scale = spot.scale;
         }
     }
 
@@ -1422,7 +1464,7 @@ impl State {
     }
 
     /// Ctrl+Return: the answer page, with this answer or the question asked there.
-    fn open_answers(&mut self, tx: &mut Tx) {
+    pub fn open_answers_now(&mut self, tx: &mut Tx) {
         let query = self.text();
         if let Some(reply) = &self.reply
             && reply.question == query
@@ -1476,7 +1518,7 @@ impl State {
         self.answer = None;
         self.status = None;
         self.page = Some((url.clone(), typed));
-        self.page_rect = None;
+        self.page_placed = None;
         let unplaced = page::Bounds {
             x: 0.0,
             y: 0.0,
@@ -1488,7 +1530,7 @@ impl State {
             shape_height: 0.0,
             holes: [[0.0; 7]; 2],
         };
-        let back = crate::view::Palette::of(self).panel;
+        let back = crate::view::Palette::of(self).background;
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(back.r), to(back.g), to(back.b), 255);
         page::set_edge_colour(background);
@@ -1510,27 +1552,7 @@ impl State {
         if self.page.take().is_some() {
             page::close();
         }
-        self.page_rect = None;
-    }
-
-    /// The page's panel was laid out at `rect` (points in the window): the page view goes there.
-    pub fn place_page(&mut self, rect: [f32; 4]) {
-        if self.page.is_none() || self.page_rect == Some(rect) {
-            return;
-        }
-        self.page_rect = Some(rect);
-        let s = self.scale;
-        page::place(page::Bounds {
-            x: rect[0] * s,
-            y: rect[1] * s,
-            width: rect[2] * s,
-            height: rect[3] * s,
-            radii: [0.0, 0.0, 12.0 * s, 12.0 * s],
-            smoothing: 0.0,
-            shape_top: 0.0,
-            shape_height: 0.0,
-            holes: [[0.0; 7]; 2],
-        });
+        self.page_placed = None;
     }
 
     // ---- keys ------------------------------------------------------------------------------------
@@ -1542,7 +1564,7 @@ impl State {
             Key::Tab => self.cycle(!ev.mods.shift, tx),
             Key::Up if !self.rows.is_empty() => self.move_selection(-1, tx),
             Key::Down if !self.rows.is_empty() => self.move_selection(1, tx),
-            Key::Enter if ev.mods.ctrl => self.open_answers(tx),
+            Key::Enter if ev.mods.ctrl => self.open_answers_now(tx),
             Key::Enter if !ev.mods.shift => self.submit(tx),
             Key::Backspace if self.chip.is_some() && self.query.text.is_empty() => {
                 self.cycled_back = true;
@@ -1624,7 +1646,13 @@ impl State {
     }
 
     /// Hands the goo's painter where everything is now.
-    pub fn publish(&mut self, well: [f32; 4], pill: Option<(f32, f32, f32)>, palette: &crate::view::Palette) {
+    pub fn publish(
+        &mut self,
+        well: [f32; 4],
+        pill: Option<(f32, f32, f32)>,
+        rim: crate::frame::Rim,
+        palette: &crate::view::Palette,
+    ) {
         let tint = self.chip.clone().and_then(|id| self.tint_of(&id));
         let config = &self.store.config;
         let glow = self.glow_now();
@@ -1634,43 +1662,32 @@ impl State {
         self.glow.tint = tint;
         let mut look = self.shared.look.lock().unwrap();
         look.well = well;
-        look.radius = (config.panel_radius() - WELL_INSET).clamp(2.0, self.look.pill_round());
+        look.radius = (self.corner_radius() - WELL_INSET).clamp(2.0, self.look.pill_round());
         look.pill = pill;
         look.pill_height = self.look.pill_height();
         look.round = self.look.pill_round();
         look.fillet = self.look.pill_round() + PILL_GAP;
-        look.text_from = crate::words::PAD;
-        look.text_size = crate::words::SIZE;
-        look.slid = std::mem::take(&mut self.slid);
-        look.back = [palette.well.r, palette.well.g, palette.well.b];
+        look.text_from = self.geo.row_pad.0 - WELL_INSET;
+        look.text_size = crate::view::INPUT_SIZE;
+        look.slid += std::mem::take(&mut self.slid);
+        look.back = [palette.background.r, palette.background.g, palette.background.b];
+        look.rim = rim;
         look.physics = config.goo_physics();
         look.glow = self.glow;
-    }
-
-    /// Where the chosen pill's row is seen from: slid so the chosen pill shows whole.
-    pub fn deck_slide(&mut self, row: usize, chosen: Option<(f32, f32)>, length: f32, room: f32) -> f32 {
-        if self.deck_view.len() <= row {
-            self.deck_view.resize(row + 1, 0.0);
-        }
-        let was = self.deck_view[row];
-        let mut view = if length <= room { 0.0 } else { was.clamp(0.0, length - room) };
-        if let Some((l, r)) = chosen {
-            if l - view < 0.0 {
-                view = l;
-            } else if r - view > room {
-                view = r - room;
-            }
-        }
-        self.deck_view[row] = view;
-        if chosen.is_some() {
-            self.slid += was - view;
-        }
-        view
     }
 
     /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.boot(tx);
+        if let Some(at) = self.tighten_at {
+            let now = Instant::now();
+            if now >= at {
+                self.tighten_at = None;
+                reveal::tighten(self.hwnd());
+            } else {
+                tx.wake_after(at - now);
+            }
+        }
         if !self.fonts {
             self.fonts = true;
             let families = tx.add_font(crate::words::FONT);

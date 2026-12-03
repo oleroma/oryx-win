@@ -64,6 +64,11 @@ struct Frame {
     tabR: vec4f,      // its top corners' radius, the curves' radius, flush left (1), flush right (1)
     glow: array<vec4f, 12>, // per layer: colour (straight alpha), then spread, blur, offset x, y
     glowN: vec4f,     // how many layers
+    line: vec4f,      // the frame's border colour (straight alpha)
+    shade: vec4f,     // the deck's shade into it: from y, how deep (px), how strong; the border's width (px)
+    outer: vec4f,     // the tab's shadow on the pills beside it: above y, how strong, how deep (px)
+    clip: vec4f,      // the panel's box (left, top, right, bottom, px), which the tab's shadow stays in
+    clipR: vec4f,     // the panel's corners' radius (px)
 };
 @group(0) @binding(8) var<uniform> F: Frame;
 
@@ -143,13 +148,32 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         o = look(p, vec4f(0.0), da, D.accent, D.skin.z, 1.0, D.skin.y, D.skin.x, D.glowCol, ce, half, half, 1.0, ac, max(D.skin.w, 0.001), D.dot.xy, false);
     }
     // The look's colour is premultiplied. Inside the shape it lies over the box's own plate
-    // (`back`); outside it, only the edge's glow shows, over nothing: the window is see-through.
-    let plate = clamp(ac, 0.0, 1.0) * (1.0 - clamp(o.a, 0.0, 1.0));
-    var c = vec4f(o.rgb + D.back.rgb * plate, clamp(o.a, 0.0, 1.0) + plate);
+    // (`back`) with its border just inside its edge and the deck's shade falling into it from
+    // its top, as the GPUI Oryx's well; outside it, only the edge's glow and the tab's shadow on
+    // the pills beside it show, over nothing: the window is see-through.
+    let cov = clamp(ac, 0.0, 1.0);
+    let inner = clamp(0.5 - (da + F.shade.w), 0.0, 1.0);
+    let ring = select(0.0, clamp(1.0 - inner / max(cov, 1e-4), 0.0, 1.0), cov > 0.0) * F.line.a;
+    let into = (p.y - F.shade.x) / max(F.shade.y, 1e-4);
+    let below = clamp(p.y + 0.5 - F.shade.x, 0.0, 1.0);
+    let dark = F.shade.z * pow(1.0 - clamp(into, 0.0, 1.0), 2.0) * below * step(into, 1.0);
+    let plateCol = mix(D.back.rgb, F.line.rgb, ring) * (1.0 - clamp(dark, 0.0, 1.0));
+    let plate = cov * (1.0 - clamp(o.a, 0.0, 1.0));
+    var c = vec4f(o.rgb + plateCol * plate, clamp(o.a, 0.0, 1.0) + plate);
     // The rim's light, inside the frame only.
     if (F.glowN.x > 0.5 && ac > 0.0) {
         let lit = rimGlow(p, vec4f(0.0));
         c = vec4f(c.rgb * (1.0 - lit.a * ac) + lit.rgb * ac, c.a);
+    }
+    // The tab's shadow, outside the frame above the well's top, darkest at its edge and falling
+    // off as the square of the way out; only inside the panel's own shape.
+    if (F.outer.y > 0.0 && F.outer.z > 0.0 && da > 0.0 && da < F.outer.z) {
+        let pc = 0.5 * (F.clip.xy + F.clip.zw);
+        let ph = 0.5 * (F.clip.zw - F.clip.xy);
+        let inside = clamp(0.5 - roundBox(p, pc, ph, F.clipR.x), 0.0, 1.0);
+        let above = clamp(F.outer.x - (p.y - 0.5), 0.0, 1.0);
+        let a = F.outer.y * pow(1.0 - da / F.outer.z, 2.0) * (1.0 - cov) * above * inside;
+        c = vec4f(c.rgb, c.a + a * (1.0 - c.a));
     }
     return c;
 }

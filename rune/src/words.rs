@@ -6,9 +6,10 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
 pub const FONT: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
 
-/// Points from the well's left end to the text, as the input field sits in it.
+/// Points from the well's left end to the text, and its size, for the tests.
+#[cfg(test)]
 pub const PAD: f32 = 20.0;
-/// The text's size, points.
+#[cfg(test)]
 pub const SIZE: f32 = 20.0;
 
 fn width<F: Font>(font: &impl ScaleFont<F>, text: &str) -> f32 {

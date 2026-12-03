@@ -53,6 +53,8 @@ pub struct Look {
     /// The goo's settings (Settings → Animation): the tab's body follows them.
     pub physics: oryx_win::goo::Physics,
     pub glow: GlowState,
+    /// The border, the shade and the tab's shadow round the frame.
+    pub rim: crate::frame::Rim,
 }
 
 impl Default for Look {
@@ -71,6 +73,7 @@ impl Default for Look {
             back: [0.11, 0.11, 0.12],
             physics: oryx_win::goo::Physics::profiled(),
             glow: GlowState::new(),
+            rim: Default::default(),
         }
     }
 }

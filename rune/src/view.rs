@@ -1,36 +1,104 @@
-//! How the launcher looks: the panel with the deck above the input and the popup below it, as
-//! the GPUI Oryx lays them out. Where the deck's pills and the input's well go is worked out in
-//! `State::lay_out` (each frame), so the goo's tab knows where the chosen pill is; the view
-//! draws from that.
+//! How the launcher looks: the GPUI Oryx's launcher (`src/win/launcher.rs`, `render_launcher`),
+//! copied part for part. The window is held tall around the launcher, which is drawn inside it
+//! at `State::frame_top`: the move handle and its plate above the panel; the panel, one shape
+//! with the popup under it, its deck's strip with the pills, the input's frame (the goo, its tab
+//! up to the chosen pill), the results and the status; the answer panel with its handle and
+//! plate; the esc and open buttons at the input's ends; the grips along the sides, on the split
+//! and on the corners. Everything is placed by the numbers `State::lay_out` works out each frame
+//! (`Geo`), from the same shapes (`oryx_win::shape`) and pictures (`oryx_win::raster`, through
+//! `chrome.rs`) the GPUI Oryx draws with. The window is cut to the shapes (`reveal::clip`), so
+//! the room around them lets the mouse through.
 
 use rune::{
-    Color, Cx, El, KeyEvent, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input,
+    Color, Cursor, Cx, Drag, El, Icon, KeyEvent, Phase, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el,
+    icon, row, text, text_input,
 };
 use rune_kit::Kit;
 use rune_kit::markdown::Markdown;
 
-use oryx_win::sys::{handoff, launch};
+use oryx_win::shape::{self, Point};
+use oryx_win::sys::reveal;
+use oryx_win::sys::{handoff, launch, page};
 
+use crate::chrome;
 use crate::launcher::{
-    DECK_PADDING, ICON, INPUT_HEIGHT, LIST_PADDING, MARGIN, MOST_ROWS, PILL_GAP, PILL_LABEL_MAX, PILL_LABEL_SIZE, Pill,
-    ROW_HEIGHT, Row, SEARCH_LABEL, STATUS_HEIGHT, State, WELL_INSET,
+    DECK_PADDING, ICON, INPUT_HEIGHT, LIST_PADDING, PILL_GAP, PILL_LABEL_MAX, ROW_HEIGHT, Row, SEARCH_LABEL,
+    STATUS_HEIGHT, State, WELL_INSET,
 };
 
-/// The launcher's colours, from Settings → Look's theme (or Windows' when it follows Windows).
+/// The handle under the answer that drags its height, as tall as the room over the panel.
+pub const HANDLE_HEIGHT: f32 = reveal::MARGIN_TOP;
+/// The least room an answer takes.
+pub const ANSWER_MIN: f32 = 90.0;
+/// Room between the page view and its panel's edge: its border.
+const PAGE_INSET: f32 = 1.0;
+/// The room between the input's frame and a popup under it: the split's bar with room round it.
+pub const SPLIT_ROOM: f32 = 16.0;
+const SPLIT_GRIP_WIDTH: f32 = 96.0;
+const SPLIT_GRIP_HEIGHT: f32 = 12.0;
+/// How wide a handle's plate is.
+const PLATE_WIDTH: f32 = 96.0;
+/// How wide the grip along each side of the panel is, half outside it.
+const SIDE_GRIP: f32 = 6.0;
+/// The corners' grips, and the bar drawn along each corner's curve.
+const CORNER_GRIP: f32 = 26.0;
+const CORNER_MARK_INSET: f32 = 5.0;
+const CORNER_MARK_LENGTH: f32 = 18.0;
+const CORNER_MARK_WIDTH: f32 = 4.0;
+/// Room above and below the prompt's line in the input row.
+const INPUT_PAD: f32 = 4.0;
+/// Room at the input row's ends, and the least room between a round corner's curve and the text.
+const ROW_END_PAD: f32 = 12.0;
+const ROW_CLEAR: f32 = 6.0;
+/// How deep the deck's shade over the prompt's top is, at least.
+const INPUT_SHADE: f32 = 14.0;
+/// The deepest the chosen tab's shadow on its neighbours reaches.
+const TAB_SHADOW_MAX: f32 = 12.0;
+/// How much dimmer each pill further from the chosen tab is, and the dimmest they get.
+const PILL_FADE_STEP: f32 = 0.18;
+const PILL_FADE_LEAST: f32 = 0.3;
+/// How far in the deck's row fades from each end, in pill heights.
+const ROW_FADE: f32 = 3.0;
+/// How far inside where the row's end fades start its pills are cut.
+const FADE_CLEAR: f32 = 3.0;
+/// The share of the third pill past the chosen one a long row keeps in view at its right end.
+const ROW_PEEK: f32 = 0.34;
+/// The least room a side button's label is centred in.
+const END_LABEL_MIN: f32 = 28.0;
+/// The panels' corners when reset.
+pub const PANEL_RADIUS: f32 = 12.0;
+/// The room the answer card's passages take, and its answer.
+const CARD_SOURCES_HEIGHT: f32 = 132.0;
+const CARD_ANSWER_HEIGHT: f32 = 60.0;
+
+/// The launcher's colours: gpui-component's default theme, as the GPUI Oryx has them.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
-    pub panel: Color,
-    pub well: Color,
+    pub background: Color,
     pub border: Color,
-    pub text: Color,
+    pub secondary: Color,
+    pub secondary_hover: Color,
     pub muted: Color,
-    pub faint: Color,
-    pub pill: Color,
     pub accent: Color,
     pub accent_text: Color,
+    pub text: Color,
+    pub primary: Color,
+    pub primary_text: Color,
     pub danger: Color,
 }
+
+const fn hex(rgb: u32) -> Color {
+    Color {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (rgb & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+const CLEAR: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 
 impl Palette {
     pub fn of(s: &State) -> Palette {
@@ -43,92 +111,620 @@ impl Palette {
     }
 
     pub fn new(dark: bool) -> Palette {
-        let k = Kit::neutral(dark);
-        let c = &k.c;
-        Palette {
-            dark,
-            panel: c.bg_base,
-            well: c.bg_base,
-            border: c.border_muted,
-            text: c.text_base,
-            muted: c.text_muted,
-            faint: c.text_faint,
-            pill: c.layer_02,
-            accent: if dark { rgb(0.18, 0.42, 0.85) } else { rgb(0.22, 0.48, 0.95) },
-            accent_text: Color::WHITE,
-            danger: if dark { rgb(1.0, 0.45, 0.42) } else { rgb(0.78, 0.12, 0.1) },
+        if dark {
+            Palette {
+                dark,
+                background: hex(0x0a0a0a),
+                border: hex(0x262626),
+                secondary: hex(0x262626),
+                secondary_hover: hex(0x292929),
+                muted: hex(0xa3a3a3),
+                accent: hex(0x262626),
+                accent_text: hex(0xfafafa),
+                text: hex(0xfafafa),
+                primary: hex(0xfafafa),
+                primary_text: hex(0x171717),
+                danger: hex(0xff7369),
+            }
+        } else {
+            Palette {
+                dark,
+                background: hex(0xffffff),
+                border: hex(0xe5e5e5),
+                secondary: hex(0xe5e5e5),
+                secondary_hover: hex(0xe5e5e5),
+                muted: hex(0x737373),
+                accent: hex(0xf5f5f5),
+                accent_text: hex(0x171717),
+                text: hex(0x0a0a0a),
+                primary: hex(0x171717),
+                primary_text: hex(0xfafafa),
+                danger: hex(0xc81e19),
+            }
         }
+    }
+
+    /// The deck's strip, darker than the frame standing out of it.
+    pub fn strip(&self) -> Color {
+        let b = self.background;
+        let f = |v: f32| if self.dark { v * 0.5 } else { (v - 0.07).max(0.0) };
+        Color { r: f(b.r), g: f(b.g), b: f(b.b), a: 1.0 }
     }
 }
 
-const fn rgb(r: f32, g: f32, b: f32) -> Color {
-    Color { r, g, b, a: 1.0 }
+/// Text sizes: the prompt's (`text_lg`), the rows' (the default), a pill's label and the status
+/// (`text_sm`).
+pub const INPUT_SIZE: f32 = 18.0;
+const BODY: TextStyle = TextStyle::new(16.0, 400.0);
+const SMALL: TextStyle = TextStyle::new(14.0, 400.0);
+const TINY: TextStyle = TextStyle::new(12.0, 400.0);
+
+/// What's being dragged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Grip {
+    /// The handle over the panel: the cursor and the window's left and the launcher's top
+    /// where it started.
+    Move { from: (f32, f32), left: f32, top: f32 },
+    /// A side: the cursor's x, the panel's width and the window's middle where it started.
+    Side { from: f32, width: f32, middle: f32, side: f32 },
+    /// A corner: where the cursor started, the radius then and which way is in.
+    Corner { from: (f32, f32), radius: f32, inward: (f32, f32) },
+    /// The answer's handle: the cursor's y and the answer's height where it started.
+    Answer { from: f32, height: f32 },
+    /// The split: the cursor's y, the input row's and the popup's heights where it started.
+    Split { from: f32, room: f32, popup: f32 },
 }
 
-const INPUT: TextStyle = TextStyle::new(crate::words::SIZE, 500.0);
-const ROW_TEXT: TextStyle = TextStyle::new(14.0, 400.0);
-const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
-const PILL_TEXT: TextStyle = TextStyle::new(PILL_LABEL_SIZE, 500.0);
-const CARD_SOURCES_HEIGHT: f32 = 132.0;
-const REPLY_HEIGHT: f32 = 320.0;
-const CARD_TEXT_HEIGHT: f32 = 160.0;
+/// What the mouse is over, for what lights up under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Move,
+    Answer,
+    Split,
+    Esc,
+    Open,
+    Corner(usize),
+}
+
+/// A deck pill as laid out, in the window's points.
+#[derive(Clone, Debug, Default)]
+pub struct Pill {
+    pub index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub chosen: bool,
+    pub shown: f32,
+    /// Where this copy of it starts in its row, round the loop, for the tab to go to it.
+    pub copy_x: Option<f32>,
+}
+
+/// A side button: its box and outline in the window.
+#[derive(Clone, Debug, Default)]
+pub struct Side {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub outline: Vec<Point>,
+    pub round: f32,
+}
+
+/// Where everything is this frame, in the window's points.
+#[derive(Clone, Debug, Default)]
+pub struct Geo {
+    pub scale: f32,
+    /// The launcher's top in the window.
+    pub root: f32,
+    /// The panel's left, top and width; its height and the popup's (0 for none); the answer's
+    /// with its handle; the launcher's whole height.
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub panel: f32,
+    pub popup: f32,
+    pub answer: f32,
+    pub desired: f32,
+    pub radius: f32,
+    pub smoothing: f32,
+    pub radii: [f32; 4],
+    /// The whole shape, panel and popup, in the window.
+    pub shape: Vec<Point>,
+    pub deck: f32,
+    pub split: bool,
+    /// In the panel: the input row's top and bottom, the frame's top and bottom.
+    pub body_top: f32,
+    pub input_bottom: f32,
+    pub lift: f32,
+    pub row_pad: (f32, f32),
+    pub pills: Vec<Pill>,
+    /// The chosen pill's box (left, right, top), in the window.
+    pub tab: Option<(f32, f32, f32)>,
+    /// Where the pills are cut, and the end fades (left, top, width, height).
+    pub cut: (f32, f32),
+    pub fades: [Option<(f32, f32, f32, f32)>; 2],
+    /// The corners' bars and grips.
+    pub marks: [Vec<Point>; 4],
+    pub grips: Vec<((f32, f32), usize)>,
+    pub esc: Option<Side>,
+    pub open: Option<Side>,
+    /// The results' top and height.
+    pub list: (f32, f32),
+    pub match_round: f32,
+}
+
+impl Geo {
+    fn height(&self) -> f32 {
+        if self.popup > 0.0 { self.panel + self.popup } else { self.panel }
+    }
+}
+
+/// About how tall `text` shows in the answer: lines wrapped at the panel's width.
+fn text_height(text: &str) -> f32 {
+    const PER_LINE: usize = 84;
+    const LINE: f32 = 21.0;
+    let lines: f32 = text
+        .lines()
+        .map(|line| {
+            let chars = line.trim().chars().count();
+            if chars == 0 { 0.5 } else { chars.div_ceil(PER_LINE) as f32 }
+        })
+        .sum();
+    lines * LINE + 16.0
+}
+
+/// The polygon of `shape` from `start` and `segments`, `per` points a curve, moved by `by`.
+fn placed(width: f32, height: f32, radii: [f32; 4], smoothing: f32, per: usize, by: (f32, f32)) -> Vec<Point> {
+    let (start, segments) = shape::outline_corners(width, height, radii, smoothing);
+    shape::points(start, &segments, per).into_iter().map(|(x, y)| (x + by.0, y + by.1)).collect()
+}
 
 impl State {
-    /// How tall the deck is: its rows of pills with room round them; none with no deck.
+    /// How round the panels' corners are now: as a corner is being dragged, or as set.
+    pub fn corner_radius(&self) -> f32 {
+        let config = &self.store.config;
+        match self.rounding {
+            Some(now) => now,
+            None if config.bevel_corners() => config.panel_radius(),
+            None => self.look.pill_round() + WELL_INSET,
+        }
+    }
+
+    /// The deck's height above the input, with its padding; nothing without a deck.
     pub fn deck_height(&self) -> f32 {
-        let rows = self.deck_rows().len();
         if self.deck.items.is_empty() {
             return 0.0;
         }
-        rows as f32 * self.look.cell_height() + DECK_PADDING
+        self.deck_rows().len() as f32 * self.look.cell_height() + DECK_PADDING * 2.0
     }
 
-    /// Lays the deck out (the chosen pill's row last, next to the input; a row too long slid so
-    /// the chosen pill shows), and hands the goo where the well and the tab go.
-    pub fn lay_out(&mut self) {
+    /// The answer card's height now; nothing until it has something to show.
+    pub fn card_height(&self) -> f32 {
+        if !self.card_shows() {
+            return 0.0;
+        }
+        let Some(card) = &self.card else { return 0.0 };
+        let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
+        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+            text_height(&card.text).max(CARD_ANSWER_HEIGHT)
+        } else {
+            0.0
+        };
+        if sources + answer == 0.0 { 0.0 } else { sources + answer + STATUS_HEIGHT + LIST_PADDING }
+    }
+
+    /// Whether a popup shows under the panel, or is about to: an answer, a page, or the card.
+    pub fn popup_open(&self) -> bool {
+        self.page.is_some() || self.reply.is_some() || self.card_height() > 0.0
+    }
+
+    /// The input row's height: one line, or the room the split gives it beside a popup.
+    fn input_row(&self) -> f32 {
+        if self.split > 0.0 { self.split.max(INPUT_HEIGHT) } else { INPUT_HEIGHT }
+    }
+
+    /// The main panel's height: the deck, the input and the results.
+    pub fn panel_height(&self) -> f32 {
+        let mut height = self.input_row();
+        let lines = if self.reply.is_some() || self.page.is_some() {
+            0
+        } else if self.hint.is_some() {
+            1
+        } else {
+            self.rows.len()
+        };
+        if lines > 0 {
+            height += lines as f32 * ROW_HEIGHT + LIST_PADDING * 2.0;
+        }
+        height += self.deck_height();
+        if self.status.is_some() {
+            height += STATUS_HEIGHT;
+        }
+        height
+    }
+
+    /// The answer's height with its handle; nothing without one.
+    pub fn answer_height(&self) -> f32 {
+        let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height()).max(ANSWER_MIN);
+        let natural = if self.page.is_some() {
+            room
+        } else {
+            match &self.reply {
+                Some(reply) if !reply.text.is_empty() || reply.error.is_some() => {
+                    let text = reply.error.as_deref().unwrap_or(&reply.text);
+                    let sources = reply.sources.as_ref().map_or(0, |s| s.len()) as f32;
+                    let sources = if reply.done && sources > 0.0 { 30.0 + sources * 22.0 } else { 0.0 };
+                    text_height(text) + sources + 24.0 + STATUS_HEIGHT
+                }
+                Some(_) => 0.0,
+                None => self.card_height(),
+            }
+        };
+        if natural <= 0.0 {
+            return 0.0;
+        }
+        let wanted = if self.answer_size > 0.0 { self.answer_size } else { natural };
+        wanted.clamp(ANSWER_MIN, room) + HANDLE_HEIGHT
+    }
+
+    /// The height the launcher wants for what it shows now.
+    pub fn desired_height(&self) -> f32 {
+        (reveal::MARGIN_TOP + self.panel_height() + self.answer_height() + reveal::MARGIN_BOTTOM).min(self.max_height)
+    }
+
+    /// A deck item's pill width: the icon, and its label as wide as its text up to a limit.
+    fn pill_width(&self, index: usize) -> f32 {
         let look = self.look;
-        let width = self.panel_width;
-        let deck = !self.deck.items.is_empty();
-        let mut rows = self.deck_rows();
-        if !deck {
-            rows.clear();
+        let bare = look.tile + look.room * 2.0;
+        if !look.labels {
+            return bare;
         }
-        if let Some(at) = rows.iter().position(|row| row.iter().any(|&i| self.is_chosen(i))) {
-            let chosen = rows.remove(at);
-            rows.push(chosen);
+        let label = crate::words::text_width(&self.pill_label(index), SMALL.size).ceil().min(PILL_LABEL_MAX);
+        look.room * 2.0 + look.tile + label + PILL_GAP / 2.0 + look.pill_round()
+    }
+
+    /// Lays the launcher out for this frame (see `Geo`), hands the goo its frame and the window
+    /// its cut, and puts the page view in its place.
+    pub fn lay_out(&mut self) {
+        let config = self.store.config.clone();
+        reveal::set_gaps(&config);
+        reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
+        let look = self.look;
+        let scale = self.scale.max(0.5);
+        let margin = reveal::margin();
+        let spot = (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten();
+        let window_w = spot.map_or(self.panel_width + margin * 2.0, |spot| spot.width);
+        let width = (window_w - margin * 2.0).max(1.0);
+        // The split: beside a popup the input row has room under it for the split's bar.
+        if self.popup_open() {
+            if self.split <= 0.0 {
+                self.split = INPUT_HEIGHT + SPLIT_ROOM;
+            }
+        } else if !matches!(self.grip, Some(Grip::Split { .. })) {
+            self.split = 0.0;
         }
-        let room = width - 2.0 * DECK_PADDING;
+        let split = self.split > 0.0;
+        let deck = self.deck_height();
+        let room = self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM;
+        let whole = self.panel_height().min(room);
+        let answer = self.answer_height();
+        let desired = self.desired_height();
+        let popup = if answer > 0.0 {
+            (desired - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - whole - HANDLE_HEIGHT).max(0.0)
+        } else {
+            0.0
+        };
+        let root = self.frame_top - self.frame;
+        let (left, top) = (margin, root + reveal::MARGIN_TOP);
+        let radius = self.corner_radius();
+        let smoothing = config.panel_smoothing();
+        let popup_open = self.popup_open();
+        let height = if popup > 0.0 { whole + popup } else { whole };
+        let round = radius.min(width.min(height) / 2.0).max(0.0);
+        let radii = if popup > 0.0 || !popup_open { [radius; 4] } else { [radius, radius, 0.0, 0.0] };
+        let local = placed(width, height, radii, smoothing, 24, (0.0, 0.0));
+        let shape: Vec<Point> = local.iter().map(|&(x, y)| (x + left, y + top)).collect();
+        let input_row = self.input_row();
+        // Where the side buttons go: one input row tall, ending where the input's frame does.
+        let button_top = deck + input_row - INPUT_HEIGHT - if split { SPLIT_ROOM - 1.0 } else { WELL_INSET };
+        let row_pad = (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(l, r), i| {
+            let y = button_top + INPUT_HEIGHT * i as f32 / 8.0;
+            match shape::span_at(&local, y) {
+                Some((a, b)) => (l.max(a + ROW_CLEAR), r.max(width - b + ROW_CLEAR)),
+                None => (l, r),
+            }
+        });
+        let body_top = 1.0 + deck;
+        let input_bottom = body_top + input_row;
+        let well_top = if deck > 0.0 { body_top + PILL_GAP / 2.0 - DECK_PADDING } else { body_top + WELL_INSET };
+        let well_bottom = input_bottom - if split { SPLIT_ROOM } else { WELL_INSET + 1.0 };
+        let lift = ((body_top + WELL_INSET - well_top + if split { 0.0 } else { 1.0 }) / 2.0).floor().clamp(0.0, INPUT_PAD);
+        // How far the shape's sides are in between two heights in the panel, inside its border.
+        let inside = |from: f32, to: f32| {
+            let (l, r) = (0..=8).fold((0.0f32, width), |(l, r), i| {
+                match shape::span_at(&local, from + (to - from) * i as f32 / 8.0) {
+                    Some((a, b)) => (l.max(a), r.min(b)),
+                    None => (l, r),
+                }
+            });
+            (l + 1.0, r - 1.0)
+        };
+
+        // The deck: the chosen pill's row a loop, slid just enough to keep it in view.
+        let rows = if self.deck.items.is_empty() { Vec::new() } else { self.deck_rows() };
+        let pad = DECK_PADDING;
+        let cell = look.cell_height();
+        let deck_room = width - 2.0 - pad * 2.0;
+        let widths: Vec<f32> = (0..=self.deck.items.len()).map(|i| self.pill_width(i)).collect();
+        let w_of = |i: usize| widths.get(i).copied().unwrap_or(cell);
+        let chosen_width = rows.iter().flatten().find(|&&i| self.is_chosen(i)).map(|&i| w_of(i));
+        let mut view = self.deck_view;
+        let tab_was = self.deck_tab_x;
+        let mut tab_now = None;
+        let mut slid = 0.0;
+        let laid: Vec<(Vec<usize>, f32, Option<usize>)> = rows
+            .into_iter()
+            .map(|row| {
+                let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else { return (row, 0.0, None) };
+                let ws: Vec<f32> = row.iter().map(|&i| w_of(i)).collect();
+                let Some(l) = oryx_win::deck_row::lay(&ws, at, view, tab_was, deck_room, ROW_PEEK) else {
+                    return (row, 0.0, None);
+                };
+                view = l.view;
+                slid = l.slid;
+                tab_now = Some(l.x);
+                (l.pills.iter().map(|&k| row[k]).collect(), l.cut, l.chosen)
+            })
+            .collect();
+        self.deck_view = view;
+        self.deck_tab_x = tab_now;
+        self.slid += slid;
+        let place = |(row, cut, chosen): &(Vec<usize>, f32, Option<usize>), at: usize| -> (Option<f32>, f32) {
+            let length: f32 = row.iter().map(|&i| w_of(i)).sum();
+            let before: f32 = row[..at].iter().map(|&i| w_of(i)).sum();
+            let half = w_of(row[at]) / 2.0;
+            if chosen.is_none() && length <= deck_room + 0.5 {
+                return (None, 1.0 + pad + ((deck_room - length) / 2.0).max(0.0) + before + half);
+            }
+            (Some(-cut), 1.0 + pad + before + half - cut)
+        };
+        let tab_x = laid.iter().find_map(|line| Some(place(line, line.2?).1));
+        let pills_top = 1.0 + pad + PILL_GAP / 2.0;
+        let deck_inside = inside(pills_top, pills_top + laid.len() as f32 * cell - PILL_GAP);
+        let cut = (deck_inside.0 + FADE_CLEAR, deck_inside.1 - FADE_CLEAR);
         let mut pills = Vec::new();
         let mut tab = None;
-        for (r, items) in rows.iter().enumerate() {
-            let top = DECK_PADDING + r as f32 * look.cell_height() + PILL_GAP / 2.0;
-            let mut x = PILL_GAP / 2.0;
-            let mut placed = Vec::new();
-            let mut chosen = None;
-            for &index in items {
-                let w = look.pill_width(&self.pill_label(index));
-                if self.is_chosen(index) {
-                    chosen = Some((x, x + w));
-                }
-                placed.push((index, x, x + w));
-                x += w + PILL_GAP;
+        for (row_index, line) in laid.iter().enumerate() {
+            let (row, _, chosen_at) = line;
+            let mut lefts = Vec::with_capacity(row.len());
+            let mut length = 0.0;
+            for &index in row {
+                lefts.push(length);
+                length += w_of(index);
             }
-            let length = x - PILL_GAP / 2.0;
-            let view = self.deck_slide(r, chosen, length, room);
-            for (index, l, rr) in placed {
-                let (left, right) = (DECK_PADDING + l - view, DECK_PADDING + rr - view);
-                pills.push(Pill { index, left, right, top, row: r });
-                if self.is_chosen(index) {
-                    tab = Some((left, right, top));
+            let shift = chosen_at.and_then(|at| place(line, at).0);
+            let start = match shift {
+                Some(shift) => 1.0 + pad + shift,
+                None => 1.0 + pad + ((deck_room - length) / 2.0).max(0.0),
+            };
+            let middle = 1.0 + pad + (row_index as f32 + 0.5) * cell;
+            for (at, &index) in row.iter().enumerate() {
+                let chosen = *chosen_at == Some(at);
+                let w = w_of(index);
+                let centre = start + lefts[at] + w / 2.0;
+                let half = w / 2.0 - PILL_GAP / 2.0;
+                let ptop = middle - cell / 2.0 + PILL_GAP / 2.0;
+                if chosen {
+                    tab = Some((left + centre - half, left + centre + half, top + ptop));
+                }
+                let near_tab = tab_x.map_or(1.0, |tab_x| {
+                    let away = match chosen_at {
+                        Some(c) => (at.abs_diff(*c).max(1) - 1) as f32,
+                        None => ((centre - tab_x).abs() / cell).round().max(1.0) - 1.0,
+                    };
+                    (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
+                });
+                pills.push(Pill {
+                    index,
+                    x: left + centre - half,
+                    y: top + ptop,
+                    w: half * 2.0,
+                    h: cell - PILL_GAP,
+                    chosen,
+                    shown: if chosen { 1.0 } else { near_tab },
+                    copy_x: chosen_at.is_some().then_some(start - 1.0 - pad + lefts[at]),
+                });
+            }
+        }
+        // The row fades away into the strip at each end, where the frame ends.
+        let fades = if laid.is_empty() {
+            [None, None]
+        } else {
+            let (ftop, fh) = (top + 1.0 + pad + PILL_GAP / 2.0, deck - (pad + PILL_GAP / 2.0) * 2.0);
+            let (fl, fr) = (deck_inside.0, width - deck_inside.1);
+            let room_left = match tab_x {
+                Some(tab_x) => (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0),
+                None => f32::MAX,
+            };
+            let lw = (cell * ROW_FADE).min(room_left - fl).max(0.0);
+            let rw = cell * ROW_FADE;
+            [
+                (lw > 0.0).then_some((left + 1.0 + fl, ftop, lw, fh)),
+                Some((left + 1.0 + width - 2.0 - fr - rw, ftop, rw, fh)),
+            ]
+        };
+
+        // The corners' bars and grips: only corners rounded by hand have them.
+        let bevel = config.bevel_corners();
+        let bars = if bevel {
+            shape::corner_marks(&local, width, height, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+        } else {
+            Default::default()
+        };
+        let mut grips: Vec<((f32, f32), usize)> = Vec::new();
+        if bevel {
+            for (corner, bar) in bars.iter().enumerate() {
+                if bar.len() < 2 {
+                    let point = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)][corner];
+                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                    grips.push((
+                        (point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0),
+                        corner,
+                    ));
+                    continue;
+                }
+                for &point in bar {
+                    let far = grips.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
+                        ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
+                    });
+                    if far || Some(&point) == bar.last() {
+                        grips.push((point, corner));
+                    }
                 }
             }
         }
-        self.pills = pills;
-        let deck_h = self.deck_height();
-        let top = if deck { deck_h } else { WELL_INSET };
-        let well = [WELL_INSET, top, width - WELL_INSET, deck_h + INPUT_HEIGHT - WELL_INSET];
+        let marks = bars.map(|bar| bar.into_iter().map(|(x, y)| (x + left, y + top)).collect::<Vec<_>>());
+        let grips = grips.into_iter().map(|((x, y), c)| ((x + left, y + top), c)).collect();
+
+        // The esc and open buttons at the input row's ends.
+        let stick = config.esc_stick_out().min(margin - reveal::button_gap());
+        let side_round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+        let outline = (width, height, round, smoothing);
+        let piece = |right: bool| {
+            side_piece(outline, button_top, right, stick, side_round, config.corner_smoothing()).map(
+                |(l, t, w, h, polygon)| Side {
+                    left: left + l,
+                    top: top + t,
+                    width: w,
+                    height: h,
+                    outline: polygon.into_iter().map(|(x, y)| (x + left + l, y + top + t)).collect(),
+                    round: side_round,
+                },
+            )
+        };
+        let esc = (config.stay_open() == "always").then(|| piece(false)).flatten();
+        let open = (config.open_button() && popup_open).then(|| piece(true)).flatten();
+
+        let status = if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
+        let list = (top + input_bottom, (whole - 1.0 - status - input_bottom).max(0.0));
+        let geo = Geo {
+            scale,
+            root,
+            left,
+            top,
+            width,
+            panel: whole,
+            popup,
+            answer,
+            desired,
+            radius,
+            smoothing,
+            radii,
+            shape,
+            deck,
+            split,
+            body_top,
+            input_bottom,
+            lift,
+            row_pad,
+            pills,
+            tab,
+            cut: (left + cut.0, left + cut.1),
+            fades,
+            marks,
+            grips,
+            esc,
+            open,
+            list,
+            match_round: (radius - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0),
+        };
         let palette = Palette::of(self);
-        self.publish(well, tab, &palette);
+        let well = [left + WELL_INSET, top + well_top, left + width - WELL_INSET, top + well_bottom];
+        let rim = crate::frame::Rim {
+            line: [palette.border.r, palette.border.g, palette.border.b, 1.0],
+            shade: (
+                top + body_top,
+                config.edge_shadow_depth().max(INPUT_SHADE),
+                if self.input_capped { 1.0 } else { 0.4 },
+            ),
+            outer: if geo.tab.is_some() {
+                (top + well_top, config.edge_shadow().max(0.2), config.edge_shadow_depth().min(TAB_SHADOW_MAX))
+            } else {
+                (0.0, 0.0, 0.0)
+            },
+            panel: [left, top, left + width, top + height],
+            panel_radius: round,
+        };
+        let tab_pill = geo.tab;
+        self.geo = geo;
+        self.publish(well, tab_pill, rim, &palette);
+        self.clip();
+        self.place_page_view();
+    }
+
+    /// Cuts the window to the panels' shapes, keeping the side buttons and the launcher's box.
+    fn clip(&mut self) {
+        if self.hwnd == 0 || self.booting.is_some() {
+            return;
+        }
+        let g = &self.geo;
+        let mut parts = vec![reveal::Clipped {
+            left: g.left,
+            top: g.top,
+            width: g.width,
+            height: g.panel,
+            outline: shape::band(&g.shape, g.top, g.top + g.panel),
+        }];
+        if g.popup > 0.0 {
+            let from = g.top + g.panel;
+            parts.push(reveal::Clipped {
+                left: g.left,
+                top: from,
+                width: g.width,
+                height: g.popup,
+                outline: shape::band(&g.shape, from, g.top + g.height()),
+            });
+        }
+        let keep: Vec<Vec<Point>> = g.esc.iter().chain(&g.open).map(|side| side.outline.clone()).collect();
+        let span = (g.root, g.root + g.desired);
+        if reveal::clip(self.hwnd(), &parts, &keep, span) {
+            self.tighten_at = Some(std::time::Instant::now() + reveal::CLIP_SETTLE + std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The page view goes exactly where the answer panel's inside is.
+    fn place_page_view(&mut self) {
+        if self.page.is_none() {
+            return;
+        }
+        let g = &self.geo;
+        let s = g.scale;
+        let (x, y, w, h) = (g.left + 1.0, g.top + g.panel, g.width - 2.0, (g.popup - 1.0).max(1.0));
+        let bars = [&g.marks[3], &g.marks[2]].map(|bar| match bar.as_slice() {
+            [first, .., last] => {
+                let to = |p: Point| ((p.0 - x) * s, (p.1 - y) * s);
+                let (a, b, c) = (to(*first), to(bar[bar.len() / 2]), to(*last));
+                [a.0, a.1, b.0, b.1, c.0, c.1, CORNER_MARK_WIDTH / 2.0 * s]
+            }
+            _ => [0.0; 7],
+        });
+        let bounds = page::Bounds {
+            x: x * s,
+            y: y * s,
+            width: w * s,
+            height: h * s,
+            radii: g.radii.map(|r| (r - PAGE_INSET).max(0.0) * s),
+            smoothing: g.smoothing,
+            shape_top: (g.panel - PAGE_INSET) * s,
+            shape_height: (g.height() - PAGE_INSET * 2.0) * s,
+            holes: bars,
+        };
+        let key = [x, y, w, h, g.radius, g.smoothing, g.panel];
+        if self.page_placed != Some(key) {
+            self.page_placed = Some(key);
+            page::place(bounds);
+        }
     }
 
     pub fn pill_label(&self, index: usize) -> String {
@@ -137,119 +733,306 @@ impl State {
             None => SEARCH_LABEL.to_string(),
         }
     }
+}
 
-    /// A deck item's picture: its app's icon, or its site's.
-    fn pill_icon(&self, index: usize) -> Option<&rune::Pixels> {
-        let item = self.deck.items.get(index)?;
-        if let Some(icon) = oryx_win::deck::icon_app(item).and_then(|app| self.icons.get(app)) {
-            return Some(icon);
+/// A side button's place and shape: esc and open are the two ends of one pill as tall as the
+/// input's first line and wider than the panel, with the panel's shape, grown by the gap, cut out
+/// of it. Its left and top in the panel, its size, and its outline from its own top left.
+fn side_piece(
+    (w, h, r, outline_smoothing): (f32, f32, f32, f32),
+    top: f32,
+    right: bool,
+    stick: f32,
+    round: f32,
+    smoothing: f32,
+) -> Option<(f32, f32, f32, f32, Vec<Point>)> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let gap = reveal::button_gap();
+    let tall = INPUT_HEIGHT;
+    let (start, segments) = shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline_smoothing);
+    let grown: Vec<Point> = shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
+    let (from, to) = (0..=8)
+        .filter_map(|i| shape::span_at(&grown, top + tall * i as f32 / 8.0))
+        .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
+        .unwrap_or((-gap, w + gap));
+    let (start, segments) = shape::outline(to - from + stick * 2.0, tall, round, smoothing);
+    let pill: Vec<Point> =
+        shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x + from - stick, y + top)).collect();
+    let (mut outer, mut inner) = (Vec::new(), Vec::new());
+    let steps = (tall * 4.0).ceil() as usize;
+    for step in 0..=steps {
+        let y = top + tall * step as f32 / steps as f32;
+        let Some((pill_left, pill_right)) = shape::span_at(&pill, y) else { continue };
+        let Some((cut_left, cut_right)) = shape::span_at(&grown, y) else { continue };
+        let (a, b) = if right { (cut_right, pill_right) } else { (pill_left, cut_left) };
+        if b - a > 0.5 {
+            if right {
+                inner.push((a, y));
+                outer.push((b, y));
+            } else {
+                outer.push((a, y));
+                inner.push((b, y));
+            }
         }
-        let host = oryx_win::deck::site_host(item)
-            .or_else(|| oryx_win::sys::ai::ask_badge(item, &self.store.config).map(|(h, _)| h.to_string()))?;
-        self.site_icons.get(&host)
+    }
+    if outer.len() < 2 {
+        return None;
+    }
+    let mut polygon = outer;
+    polygon.extend(inner.into_iter().rev());
+    let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+    let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
+    Some((left, top, right_edge - left, tall, polygon))
+}
+
+// ---- icons -------------------------------------------------------------------------------------
+
+/// Lucide's log-out, as the GPUI Oryx's esc button has it.
+static LOG_OUT: Icon = Icon {
+    name: "oryx-log-out",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></g>"#,
+};
+/// Lucide's external-link, for opening the page in the browser.
+static EXTERNAL_LINK: Icon = Icon {
+    name: "oryx-external-link",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
+};
+/// Lucide's maximize, for opening the answer in the answer window.
+static MAXIMIZE: Icon = Icon {
+    name: "oryx-maximize",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></g>"#,
+};
+
+/// Oryx's own icon, for the Oryx pill.
+fn search_icon() -> &'static rune::Pixels {
+    static ICON: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        crate::launcher::png_pixels(include_bytes!("../../assets/oryx-128.png"))
+            .map(|(pixels, _)| pixels)
+            .unwrap_or_default()
+    })
+}
+
+// ---- the parts -----------------------------------------------------------------------------------
+
+/// What an element under the mouse lights: `over` while the pointer is in it.
+fn hover(e: El, over: Over) -> El {
+    e.on_hover_change(move |s: &mut State, inside: bool, _: &mut Tx| {
+        if inside {
+            s.over = Some(over);
+        } else if s.over == Some(over) {
+            s.over = None;
+        }
+    })
+}
+
+/// A handle's bar, 48 by 4, lighter while its handle is under the mouse.
+fn bar(x: f32, y: f32, lit: bool, p: &Palette) -> El {
+    el().absolute(x, y).size(48.0, 4.0).radius(2.0).fill(if lit { p.muted } else { p.border })
+}
+
+/// A handle's plate: a half pill `radii`, `PLATE_WIDTH` wide, its flat side toward the panel.
+fn plate(s: &State, p: &Palette, at: (f32, f32), radii: [f32; 4]) -> Vec<El> {
+    let config = &s.store.config;
+    if !config.handle_plates() {
+        return Vec::new();
+    }
+    let h = reveal::MARGIN_TOP - reveal::handle_gap();
+    let radii = radii.map(|r| r.min(config.side_button_radius()));
+    chrome::surface(
+        &s.pics,
+        (at.0, at.1, PLATE_WIDTH, h),
+        (radii, config.corner_smoothing()),
+        (p.background, Some(p.border)),
+        s.geo.scale,
+        (0.0, 0.0),
+    )
+}
+
+/// The handle over the panel: dragging it moves the launcher; a double click puts it back.
+fn move_handle(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
+    let lit = s.over == Some(Over::Move) || matches!(s.grip, Some(Grip::Move { .. }));
+    let middle = g.left + g.width / 2.0;
+    if s.store.config.handle_plates() {
+        let h = reveal::MARGIN_TOP - reveal::handle_gap();
+        out.extend(plate(s, p, (middle - PLATE_WIDTH / 2.0, g.root), [f32::MAX, f32::MAX, 0.0, 0.0]));
+        out.push(bar(middle - 24.0, g.root + (h - 4.0) / 2.0, lit, p));
+    } else {
+        out.push(bar(middle - 24.0, g.root + (reveal::MARGIN_TOP - 4.0) / 2.0, lit, p));
+    }
+    let grip = el()
+        .key("move-handle")
+        .absolute(g.left, g.root)
+        .size(g.width, reveal::MARGIN_TOP)
+        .cursor(Cursor::Grab)
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| s.drag_move(d, tx));
+    out.push(hover(grip, Over::Move));
+}
+
+/// The deck's pills, but the chosen one: filled, faded further from the tab, cut short of the
+/// panel's curve.
+fn deck_pills(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
+    if g.pills.is_empty() {
+        return;
+    }
+    let (cl, cr) = g.cut;
+    let (ct, ch) = (g.top + 1.0, g.deck);
+    let mut holder = el().absolute(cl, ct).size((cr - cl).max(0.0), ch).clip_rounded(0.0);
+    for pill in g.pills.iter().filter(|pill| !pill.chosen) {
+        for image in chrome::surface(
+            &s.pics,
+            (pill.x, pill.y, pill.w, pill.h),
+            ([s.look.pill_round(); 4], s.store.config.tile_smoothing()),
+            (p.secondary, None),
+            g.scale,
+            (cl, ct),
+        ) {
+            holder = holder.child(image.opacity(pill.shown));
+        }
+        holder = holder.child(pill_face(s, p, pill, (cl, ct)).opacity(pill.shown));
+    }
+    out.push(holder);
+    for (fade, from_left) in g.fades.iter().zip([true, false]) {
+        if let Some(bounds) = fade
+            && let Some(e) = chrome::fade(&s.pics, *bounds, p.strip(), from_left, g.scale)
+        {
+            out.push(e);
+        }
     }
 }
 
-/// A round tile with a letter or sign, for what has no picture.
-fn glyph(sign: String, size: f32, round: f32, p: &Palette) -> El {
-    el().size(size, size)
-        .radius(round)
-        .fill(p.pill)
-        .center()
-        .child(text(sign).font(TextStyle::new(size * 0.5, 600.0)).color(p.muted))
-}
-
-fn picture(pixels: &rune::Pixels, size: f32) -> El {
-    el().size(size, size).pixels_fit(pixels, SurfaceFit::Fit)
-}
-
-fn deck(s: &State, p: &Palette) -> Vec<El> {
+/// A pill's face: its icon and its label, clicked to choose it; placed in a parent at `origin`.
+fn pill_face(s: &State, p: &Palette, pill: &Pill, origin: (f32, f32)) -> El {
     let look = s.look;
-    let mut out = Vec::new();
-    for pill in &s.pills {
-        let index = pill.index;
-        let chosen = s.is_chosen(index);
-        let inner = look.room - PILL_GAP / 2.0;
-        let icon = if index == s.search_index() {
-            glyph("O".into(), look.tile, look.tile_round(), p)
-        } else {
-            match s.pill_icon(index) {
-                Some(pixels) => picture(pixels, look.tile),
-                None => {
-                    let label = s.pill_label(index);
-                    let sign =
-                        s.deck.items.get(index).map(oryx_win::deck::glyph).filter(|g| !g.is_empty()).unwrap_or_else(
-                            || label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                        );
-                    glyph(sign, look.tile, look.tile_round(), p)
-                }
-            }
-        };
-        let mut body = row().h(look.pill_height()).px(inner).py(0.0).gap(inner.max(6.0)).items_center().child(icon);
-        if look.labels {
-            body = body.child(
-                text(s.pill_label(index))
-                    .font(PILL_TEXT)
-                    .color(if chosen { p.text } else { p.muted })
-                    .truncate()
-                    .max_w(PILL_LABEL_MAX),
-            );
-        }
-        let mut pill_el = el()
-            .key(format!("pill/{index}"))
-            .absolute(pill.left, pill.top)
-            .size(pill.right - pill.left, look.pill_height())
-            .radius(look.pill_round())
-            .child(body)
+    let index = pill.index;
+    let icon = if index == s.search_index() {
+        el().size(look.tile, look.tile).pixels_fit(search_icon(), SurfaceFit::Fit)
+    } else {
+        item_icon(s, p, index)
+    };
+    let mut body = row()
+        .absolute(pill.x - origin.0, pill.y - origin.1)
+        .size(pill.w, pill.h)
+        .px(look.room - PILL_GAP / 2.0)
+        .py(0.0)
+        .gap(look.room)
+        .items_center()
+        .child(icon);
+    if look.labels {
+        body = body.child(text(s.pill_label(index)).font(SMALL).color(p.text).truncate().grow(1.0));
+    } else {
+        body = body.help(s.pill_label(index));
+    }
+    if pill.shown > 0.05 {
+        let copy_x = pill.copy_x;
+        body = body
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                if copy_x.is_some() {
+                    s.deck_tab_x = copy_x;
+                }
                 if index == s.search_index() {
                     s.click_search();
                 } else {
                     s.click_item(index, tx);
                 }
+            })
+            .on_secondary_press(move |s: &mut State, _: PointerPress, _: &mut Tx| {
+                if index != s.search_index() {
+                    crate::settings::open();
+                }
             });
-        if !chosen {
-            pill_el = pill_el.fill(p.pill).opacity(0.85);
-        }
-        out.push(pill_el);
     }
-    out
+    body
 }
 
-fn input(s: &State, p: &Palette, deck_h: f32) -> El {
-    let well_w = s.panel_width - 2.0 * WELL_INSET;
+/// A deck item's icon on its rounded tile: the app's, the site's, or its glyph; an Ask item's
+/// model version on a badge.
+fn item_icon(s: &State, p: &Palette, index: usize) -> El {
+    let look = s.look;
+    let size = look.tile;
+    let Some(item) = s.deck.items.get(index) else { return el().size(size, size) };
+    let config = &s.store.config;
+    let app = oryx_win::deck::icon_app(item).and_then(|app| s.icons.get(app));
+    let site = oryx_win::deck::site_host(item).and_then(|host| s.site_icons.get(&host));
+    let badge = oryx_win::sys::ai::ask_badge(item, config);
+    let ask = badge.as_ref().and_then(|(host, _)| s.site_icons.get(*host));
+    let mut tile = el().size(size, size).radius(look.tile_round()).fill(p.border).center();
+    tile = if let Some(pixels) = app {
+        tile.child(el().size(size * 0.7, size * 0.7).pixels_fit(pixels, SurfaceFit::Fit))
+    } else if let Some(pixels) = site.or(ask) {
+        tile.child(el().size(size * 0.6, size * 0.6).pixels_fit(pixels, SurfaceFit::Fit))
+    } else {
+        tile.child(text(oryx_win::deck::glyph(item)).font(TextStyle::new(size * 0.5, 400.0)).color(p.text))
+    };
+    match badge {
+        Some((_, version)) if !version.is_empty() => {
+            let lh = (size * 0.4).max(10.0);
+            el().size(size, size).child(tile).child(
+                el().absolute(size - 14.0, size - lh + 3.0)
+                    .px(3.0)
+                    .py(0.0)
+                    .radius(4.0)
+                    .fill(p.primary)
+                    .child(
+                        text(version.to_string())
+                            .font(TextStyle::new((size * 0.3).max(8.0), 400.0).lh(lh))
+                            .color(p.primary_text),
+                    ),
+            )
+        }
+        _ => tile,
+    }
+}
+
+/// The input's line: the prompt, and the answer as you type after its text or at its end.
+fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
     let line = 28.0;
-    let field = text_input(&s.query, INPUT.lh(line))
+    let x = g.left + g.row_pad.0;
+    let w = (g.width - g.row_pad.0 - g.row_pad.1).max(10.0);
+    let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
+    let style = TextStyle::new(INPUT_SIZE, 500.0).lh(line);
+    let field = text_input(&s.query, style)
         .key("query")
         .label("Search")
         .single_line()
-        .w(well_w - 2.0 * crate::words::PAD)
+        .w(w)
         .color(p.text)
-        .placeholder(s.placeholder(), p.faint)
+        .placeholder(s.placeholder(), p.muted)
         .on_edit(|s: &mut State| &mut s.query)
         .on_input_change(|s: &mut State, _| s.typed())
         .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.key(ev, tx));
-    let mut parts = vec![field.absolute(WELL_INSET + crate::words::PAD, deck_h + (INPUT_HEIGHT - line) / 2.0)];
+    out.push(field.absolute(x, middle - line / 2.0));
     if let Some(answer) = &s.answer {
-        let typed = crate::words::text_width(&s.query.text, crate::words::SIZE);
-        let x = WELL_INSET + crate::words::PAD + typed + 4.0;
         let label = format!(" = {answer}");
-        let room = s.panel_width - WELL_INSET - crate::words::PAD - x;
-        let width = crate::words::text_width(&label, crate::words::SIZE);
-        let x = if width <= room { x } else { s.panel_width - WELL_INSET - crate::words::PAD - width };
-        parts.push(text(label).font(INPUT.lh(line)).color(p.muted).absolute(x, deck_h + (INPUT_HEIGHT - line) / 2.0));
+        let typed = crate::words::text_width(&s.query.text, INPUT_SIZE);
+        let width = crate::words::text_width(&label, INPUT_SIZE);
+        let after = x + typed;
+        let at = if after + width + 24.0 < x + w { after } else { x + w - width };
+        out.push(text(label).font(style).color(p.muted).absolute(at, middle - line / 2.0));
     }
-    parts.into_iter().fold(el(), |e, c| e.child(c))
 }
 
-fn result_rows(s: &State, p: &Palette) -> Option<El> {
-    if s.rows.is_empty() {
-        return None;
+/// The results, under the input: rows that open on a click and pin on a right click.
+fn results(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
+    if s.rows.is_empty() || s.reply.is_some() || s.page.is_some() {
+        return;
     }
+    let (x, w) = (g.left + 1.0, g.width - 2.0);
+    out.push(el().absolute(x, g.list.0).size(w, 1.0).fill(p.border));
     let pins = s.store.config.pins();
     let query = s.text();
     let on = s.highlighted();
-    let mut list = col().w_full().gap(0.0);
+    let mut list = col().w(w - LIST_PADDING * 2.0);
     for (n, kind) in s.rows.iter().copied().enumerate() {
         let (image, sign, label, pinned) = match kind {
             Row::Entry(index) | Row::Meaning(index) => {
@@ -269,8 +1052,8 @@ fn result_rows(s: &State, p: &Palette) -> Option<El> {
         let lit = on == Some(n);
         let fg = if lit { p.accent_text } else { p.text };
         let icon = match image {
-            Some(pixels) => picture(pixels, ICON),
-            None => glyph(sign, ICON, 6.0, p),
+            Some(pixels) => el().size(ICON, ICON).pixels_fit(pixels, SurfaceFit::Fit),
+            None => el().size(ICON, ICON).radius(6.0).fill(p.border).center().child(text(sign).font(BODY).color(fg)),
         };
         let mut line = row()
             .key(format!("row/{n}"))
@@ -280,41 +1063,65 @@ fn result_rows(s: &State, p: &Palette) -> Option<El> {
             .py(0.0)
             .gap(12.0)
             .items_center()
-            .radius(8.0)
+            .radius(g.match_round)
             .child(icon)
-            .child(text(label).font(ROW_TEXT).color(fg).truncate().grow(1.0));
+            .child(text(label).font(BODY).color(fg).truncate().grow(1.0));
         if matches!(kind, Row::Meaning(_)) {
-            line = line.child(text("by meaning").font(SMALL).color(fg).opacity(0.6));
+            line = line.child(text("by meaning").font(TINY).color(fg).opacity(0.6));
         }
         if pinned {
-            line = line.child(text("📌").font(SMALL).opacity(0.7));
+            line = line.child(text("📌").font(TINY).opacity(0.7));
         }
         if lit {
             line = line.fill(p.accent);
         }
-        let line = line
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_row(n, tx))
-            .on_secondary_press(move |s: &mut State, _: PointerPress, _: &mut Tx| s.toggle_pin_row(n));
-        list = list.child(line);
+        list = list.child(
+            line.on_press_tx(move |s: &mut State, tx: &mut Tx| s.open_row(n, tx))
+                .on_secondary_press(move |s: &mut State, _: PointerPress, _: &mut Tx| s.toggle_pin_row(n)),
+        );
     }
-    let most = MOST_ROWS as f32 * ROW_HEIGHT;
-    Some(
+    let inner = (g.list.1 - 1.0 - LIST_PADDING * 2.0).max(0.0);
+    out.push(
         col()
             .key("rows")
-            .w_full()
-            .padding(LIST_PADDING)
-            .child(col().w_full().max_h(most).scroll(ScrollSpec::default()).child(list)),
-    )
+            .absolute(x + LIST_PADDING, g.list.0 + 1.0 + LIST_PADDING)
+            .size(w - LIST_PADDING * 2.0, inner)
+            .scroll(ScrollSpec::default())
+            .child(list),
+    );
 }
 
-fn footer(words: String, p: &Palette) -> El {
-    row()
-        .w_full()
-        .h(STATUS_HEIGHT)
-        .px(12.0)
-        .py(0.0)
-        .items_center()
-        .child(text(words).font(SMALL).color(p.muted).truncate())
+/// The hint where there are no results, and the status line at the panel's bottom.
+fn notes(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
+    let (x, w) = (g.left + 1.0, g.width - 2.0);
+    if let Some(hint) = &s.hint
+        && s.rows.is_empty()
+        && s.reply.is_none()
+        && s.page.is_none()
+    {
+        out.push(el().absolute(x, g.list.0).size(w, 1.0).fill(p.border));
+        out.push(
+            row()
+                .absolute(x, g.list.0 + 1.0)
+                .size(w, ROW_HEIGHT + LIST_PADDING * 2.0 - 1.0)
+                .px(16.0)
+                .py(0.0)
+                .items_center()
+                .child(text(hint.clone()).font(BODY).color(p.muted).truncate()),
+        );
+    }
+    if let Some((status, _)) = &s.status {
+        out.push(
+            row()
+                .absolute(x, g.top + g.panel - 1.0 - STATUS_HEIGHT)
+                .size(w, STATUS_HEIGHT)
+                .px(16.0)
+                .py(0.0)
+                .items_center()
+                .child(text(status.clone()).font(SMALL).color(p.muted).truncate()),
+        );
+    }
 }
 
 fn markdown(k: &Kit, source: String, streaming: bool) -> El {
@@ -339,12 +1146,25 @@ fn markdown(k: &Kit, source: String, streaming: bool) -> El {
         .build(k)
 }
 
-fn card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
-    if !s.card_shows() {
-        return None;
-    }
+fn dots() -> String {
+    let n = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) / 400) % 3;
+    ".".repeat(n as usize + 1)
+}
+
+fn footer(words: String, p: &Palette) -> El {
+    row()
+        .w_full()
+        .h(STATUS_HEIGHT)
+        .px(16.0)
+        .py(0.0)
+        .items_center()
+        .child(text(words).font(SMALL).color(p.muted).truncate())
+}
+
+/// The answer card: the passages found, and the answer from them as it's written.
+fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
     let card = s.card.as_ref()?;
-    let mut out = col().key("card").w_full().padding(LIST_PADDING);
+    let mut out = col().key("card").w_full().h(height).padding(LIST_PADDING);
     if !card.passages.is_empty() {
         let mut list = col().w_full();
         for (n, passage) in card.passages.iter().enumerate() {
@@ -361,10 +1181,10 @@ fn card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                     .child(
                         row()
                             .gap(8.0)
-                            .child(text(passage.title.clone()).font(ROW_TEXT).color(p.text).truncate().grow(1.0))
-                            .child(text(passage.book.clone()).font(SMALL).color(p.muted)),
+                            .child(text(passage.title.clone()).font(SMALL).color(p.text).truncate().grow(1.0))
+                            .child(text(passage.book.clone()).font(TINY).color(p.muted)),
                     )
-                    .child(text(snippet).font(SMALL).color(p.muted).truncate())
+                    .child(text(snippet).font(TINY).color(p.muted).truncate())
                     .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                         if local.is_empty() {
                             s.open_url(url.clone(), tx);
@@ -375,23 +1195,16 @@ fn card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                     .on_secondary_press(move |s: &mut State, _: PointerPress, tx: &mut Tx| s.open_url(web.clone(), tx)),
             );
         }
-        out = out.child(col().w_full().max_h(CARD_SOURCES_HEIGHT).scroll(ScrollSpec::default()).child(list));
+        out = out.child(col().w_full().h(CARD_SOURCES_HEIGHT).scroll(ScrollSpec::default()).child(list));
     }
     if card.busy || card.answering || !card.text.is_empty() {
         let body = if card.text.is_empty() {
-            text(dots()).font(ROW_TEXT).color(p.muted)
+            text(dots()).font(BODY).color(p.muted)
         } else {
             markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.done_at.is_none())
         };
         out = out.child(
-            col()
-                .w_full()
-                .max_h(CARD_TEXT_HEIGHT)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .px(8.0)
-                .py(4.0)
-                .border(1.0, p.border)
-                .child(body),
+            col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(8.0).py(4.0).child(body),
         );
     }
     let words = if card.passages.is_empty() {
@@ -402,17 +1215,13 @@ fn card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
     Some(out.child(footer(words.into(), p)))
 }
 
-fn dots() -> String {
-    let n = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) / 400) % 3;
-    ".".repeat(n as usize + 1)
-}
-
-fn reply(s: &State, p: &Palette, k: &Kit) -> Option<El> {
+/// The answer from an Ask item, as it's written, with where it's from.
+fn reply(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
     let reply = s.reply.as_ref()?;
     let body = if let Some(error) = &reply.error {
-        text(error.clone()).font(ROW_TEXT).color(p.danger).wrap()
+        text(error.clone()).font(BODY).color(p.danger).wrap()
     } else if reply.text.is_empty() {
-        text(reply.waiting.clone().unwrap_or_else(dots)).font(ROW_TEXT).color(p.muted)
+        text(reply.waiting.clone().unwrap_or_else(dots)).font(BODY).color(p.muted)
     } else {
         let passages = reply.sources.as_deref().unwrap_or_default();
         let mut source = oryx_win::kiwix::link_citations(&reply.text, passages);
@@ -450,10 +1259,11 @@ fn reply(s: &State, p: &Palette, k: &Kit) -> Option<El> {
         col()
             .key("reply")
             .w_full()
+            .h(height)
             .child(
                 col()
                     .w_full()
-                    .max_h(REPLY_HEIGHT)
+                    .grow(1.0)
                     .scroll(ScrollSpec { stick_bottom: true })
                     .px(16.0)
                     .py(12.0)
@@ -464,54 +1274,193 @@ fn reply(s: &State, p: &Palette, k: &Kit) -> Option<El> {
     )
 }
 
-/// The page view's place: an empty panel the WebView2 page is laid over.
-fn page_room(s: &State) -> Option<El> {
-    s.page.as_ref()?;
-    let height = (s.store.config.answer_height() as f32).max(240.0);
-    Some(el().key("page").w_full().h(height).on_layout(|s: &mut State, rect: [f32; 4]| s.place_page(rect)))
+/// The answer panel under the main one, one shape with it, and its handle under it.
+fn answer_panel(s: &State, p: &Palette, k: &Kit, out: &mut Vec<El>) {
+    let g = &s.geo;
+    if g.answer <= 0.0 || g.popup <= 0.0 {
+        return;
+    }
+    let from = g.top + g.panel;
+    let bounds = (g.left, from, g.width, g.popup);
+    // The launcher draws over the page view's window, so its panel stays see-through there.
+    let fill = if s.page.is_some() { CLEAR } else { p.background };
+    out.extend(chrome::panel(&s.pics, bounds, &g.shape, fill, Some(p.border), g.scale));
+    let inner = (g.left + 1.0, from, g.width - 2.0, (g.popup - 1.0).max(0.0));
+    let content = if s.page.is_some() {
+        None
+    } else if s.reply.is_some() {
+        reply(s, p, k, inner.3)
+    } else {
+        card(s, p, k, inner.3)
+    };
+    if let Some(content) = content {
+        out.push(el().absolute(inner.0, inner.1).size(inner.2, inner.3).clip_rounded(0.0).child(content));
+    }
+    let config = &s.store.config;
+    out.extend(chrome::shade(
+        &s.pics,
+        bounds,
+        &g.shape,
+        (config.edge_shadow(), config.edge_shadow_depth()),
+        BLACK,
+        g.scale,
+    ));
+    out.extend(chrome::panel(&s.pics, bounds, &g.shape, CLEAR, Some(p.border), g.scale));
+    // Dragging the handle under it sets its height; a double click fits it to the text again.
+    let top = from + g.popup;
+    let middle = g.left + g.width / 2.0;
+    let lit = s.over == Some(Over::Answer) || matches!(s.grip, Some(Grip::Answer { .. }));
+    if config.handle_plates() {
+        let h = reveal::MARGIN_TOP - reveal::handle_gap();
+        let plate_top = top + HANDLE_HEIGHT - h;
+        out.extend(plate(s, p, (middle - PLATE_WIDTH / 2.0, plate_top), [0.0, 0.0, f32::MAX, f32::MAX]));
+        out.push(bar(middle - 24.0, plate_top + (h - 4.0) / 2.0, lit, p));
+    } else {
+        out.push(bar(middle - 24.0, top + (HANDLE_HEIGHT - 4.0) / 2.0, lit, p));
+    }
+    let grip = el()
+        .key("answer-handle")
+        .absolute(g.left, top)
+        .size(g.width, HANDLE_HEIGHT)
+        .cursor(Cursor::ResizeNs)
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| s.drag_answer(d, tx));
+    out.push(hover(grip, Over::Answer));
+}
+
+/// A side button: the esc button closes as Esc does, the open button opens the page in the
+/// browser or the answer in the answer window.
+fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out: &mut Vec<El>) {
+    let over = if right { Over::Open } else { Over::Esc };
+    let fill = if s.over == Some(over) { p.secondary_hover } else { p.background };
+    let g = &s.geo;
+    out.extend(chrome::panel(
+        &s.pics,
+        (side.left, side.top, side.width, side.height),
+        &side.outline,
+        fill,
+        Some(p.border),
+        g.scale,
+    ));
+    let span = (side.round * 2.0).max(END_LABEL_MIN);
+    let x = if right { side.left + side.width - span } else { side.left };
+    let (glyph, tip) = match (right, s.page.is_some()) {
+        (false, _) => (&LOG_OUT, "Close (Esc)"),
+        (true, true) => (&EXTERNAL_LINK, "Open in the browser"),
+        (true, false) => (&MAXIMIZE, "Open in the answer window"),
+    };
+    out.push(
+        el().absolute(x, side.top).size(span, side.height).center().child(icon(glyph, 14.0).color(p.muted)),
+    );
+    let button = el()
+        .key(if right { "open-button" } else { "esc-button" })
+        .absolute(side.left, side.top)
+        .size(side.width, side.height)
+        .cursor(Cursor::Pointer)
+        .help(tip)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            if !right {
+                s.dismiss(tx);
+            } else if s.page.is_some() {
+                s.submit(tx);
+            } else {
+                s.open_answers_now(tx);
+            }
+        });
+    out.push(hover(button, over));
+}
+
+/// The grips: along the sides, on the split, and the corners' bars and grips.
+fn grips(s: &State, p: &Palette, out: &mut Vec<El>) {
+    let g = &s.geo;
+    let height = g.height();
+    for side in [-1.0f32, 1.0] {
+        let x = if side < 0.0 { g.left - SIDE_GRIP / 2.0 } else { g.left + g.width - SIDE_GRIP / 2.0 };
+        out.push(
+            el().key(if side < 0.0 { "side-left" } else { "side-right" })
+                .absolute(x, g.top)
+                .size(SIDE_GRIP, height)
+                .cursor(Cursor::ResizeEw)
+                .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| s.drag_side(side, d, tx)),
+        );
+    }
+    if g.split && g.popup > 0.0 {
+        let middle = (g.left + g.width / 2.0, g.top + g.panel - SPLIT_ROOM / 2.0);
+        let lit = s.over == Some(Over::Split) || matches!(s.grip, Some(Grip::Split { .. }));
+        out.push(bar(middle.0 - 24.0, middle.1 - 2.0, lit, p));
+        let grip = el()
+            .key("split-handle")
+            .absolute(middle.0 - SPLIT_GRIP_WIDTH / 2.0, middle.1 - SPLIT_GRIP_HEIGHT / 2.0)
+            .size(SPLIT_GRIP_WIDTH, SPLIT_GRIP_HEIGHT)
+            .cursor(Cursor::ResizeNs)
+            .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| s.drag_split(d, tx));
+        out.push(hover(grip, Over::Split));
+    }
+    let lines: Vec<(Vec<Point>, Color)> = g
+        .marks
+        .iter()
+        .enumerate()
+        .filter(|(_, mark)| mark.len() >= 2)
+        .map(|(corner, mark)| {
+            let on = s.rounding.is_some() || s.over == Some(Over::Corner(corner));
+            (mark.clone(), if on { p.muted } else { p.border })
+        })
+        .collect();
+    out.extend(chrome::lines(&s.pics, &lines, CORNER_MARK_WIDTH, g.scale));
+    for (n, &(at, corner)) in g.grips.iter().enumerate() {
+        let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+        let grip = el()
+            .key(format!("corner/{n}"))
+            .absolute(at.0 - CORNER_GRIP / 2.0, at.1 - CORNER_GRIP / 2.0)
+            .size(CORNER_GRIP, CORNER_GRIP)
+            .cursor(Cursor::Grab)
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| s.drag_corner(inward, d, tx));
+        out.push(hover(grip, Over::Corner(corner)));
+    }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let _ = cx;
     let p = Palette::of(s);
     let k = Kit::neutral(p.dark);
-    let _ = cx;
-    let width = s.panel_width;
-    let deck_h = s.deck_height();
-    let radius = s.store.config.panel_radius();
-    let top_h = deck_h + INPUT_HEIGHT;
-    let mut panel = col()
-        .key("panel")
-        .w(width)
-        .fill(p.panel)
-        .radius(radius)
-        .border(1.0, p.border)
-        .clip_rounded(radius)
-        // The goo: the input's well and the tab up to the chosen pill, drawn by the graphics card.
-        .child(el().key("goo").effect(crate::gfx::SLOT).absolute(0.0, 0.0).size(width, top_h));
-    for pill in deck(s, &p) {
-        panel = panel.child(pill);
+    let g = &s.geo;
+    let config = &s.store.config;
+    let mut out: Vec<El> = Vec::new();
+    move_handle(s, &p, &mut out);
+    let bounds = (g.left, g.top, g.width, g.panel);
+    // The panel: the deck's strip, under the input the frame's colour for the results.
+    out.extend(chrome::panel(&s.pics, bounds, &g.shape, p.strip(), Some(p.border), g.scale));
+    let below = shape::band(&g.shape, g.top + g.input_bottom, g.top + g.height());
+    out.extend(chrome::panel(&s.pics, bounds, &below, p.background, Some(p.border), g.scale));
+    deck_pills(s, &p, &mut out);
+    // The input's frame with the chosen pill's tab, filled with the goo, drawn by the graphics
+    // card; its border, the deck's shade into it and the tab's shadow on the pills beside it too.
+    out.push(el().key("goo").effect(crate::gfx::SLOT).absolute(g.left, g.top).size(g.width, g.input_bottom));
+    if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
+        out.push(pill_face(s, &p, pill, (0.0, 0.0)));
     }
-    panel = panel.child(input(s, &p, deck_h)).child(el().w_full().h(top_h));
-    let popup: Vec<El> = [
-        page_room(s),
-        reply(s, &p, &k),
-        if s.page.is_none() && s.reply.is_none() { result_rows(s, &p) } else { None },
-        if s.page.is_none() { card(s, &p, &k) } else { None },
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !popup.is_empty() {
-        panel = panel.child(el().w_full().h(1.0).fill(p.border));
+    input(s, &p, &mut out);
+    results(s, &p, &mut out);
+    notes(s, &p, &mut out);
+    // The shade inside the panel's edge, and its border again over what's in it.
+    out.extend(chrome::shade(
+        &s.pics,
+        bounds,
+        &g.shape,
+        (config.edge_shadow(), config.edge_shadow_depth()),
+        BLACK,
+        g.scale,
+    ));
+    out.extend(chrome::panel(&s.pics, bounds, &g.shape, CLEAR, Some(p.border), g.scale));
+    answer_panel(s, &p, &k, &mut out);
+    if let Some(side) = &g.open {
+        side_button(s, &p, side, true, &mut out);
     }
-    for part in popup {
-        panel = panel.child(part);
+    if let Some(side) = &g.esc {
+        side_button(s, &p, side, false, &mut out);
     }
-    let note = s.status.as_ref().map(|(t, _)| t.clone()).or_else(|| s.hint.clone());
-    if let Some(note) = note {
-        panel = panel.child(footer(note, &p));
-    }
-    el().padding(MARGIN).child(panel)
+    grips(s, &p, &mut out);
+    s.pics.end_frame();
+    out.into_iter().fold(el().w_full().h_full(), |root, child| root.child(child))
 }
 
 impl State {
@@ -519,5 +1468,198 @@ impl State {
     pub fn open_url(&mut self, url: String, tx: &mut Tx) {
         handoff::run(handoff::Job::Open(url), windows::Win32::Foundation::HWND(self.hwnd as _));
         self.hide(tx);
+    }
+
+    // ---- drags -----------------------------------------------------------------------------------
+
+    fn spot(&self) -> Option<reveal::Spot> {
+        (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten()
+    }
+
+    /// The handle over the panel: the launcher follows the cursor; a double click puts it back.
+    fn drag_move(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let Some(spot) = self.spot() else { return };
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.grip = None;
+                self.store.update(|config| {
+                    config.set_side_shift(0.0);
+                    config.set_top_shift(0.0);
+                });
+                self.place_window();
+            }
+            Phase::Down => {
+                self.grip = Some(Grip::Move {
+                    from: (spot.cursor_x, spot.cursor),
+                    left: spot.left,
+                    top: self.frame_top,
+                })
+            }
+            Phase::Move => {
+                if let Some(Grip::Move { from, left, top }) = self.grip {
+                    let x = oryx_win::drag::keep_in(left + spot.cursor_x - from.0, spot.width, spot.work_width, 0.0);
+                    reveal::set_left(self.hwnd(), x);
+                    // Up and down it moves inside the window held round it.
+                    let high = self.frame;
+                    let low = self.frame + (self.window_h - self.desired_height()).max(0.0);
+                    self.frame_top = (top + spot.cursor - from.1).clamp(high, low);
+                }
+            }
+            Phase::Up => {
+                if self.grip.take().is_some() {
+                    let middle = spot.middle();
+                    let home = spot.home_top();
+                    let (left, top) = (spot.left, self.frame_top);
+                    self.store.update(|config| {
+                        config.set_side_shift(left - middle);
+                        config.set_top_shift(top - home);
+                    });
+                }
+            }
+        }
+        tx.request_poll();
+    }
+
+    /// A side: the launcher widens or narrows about its middle; a double click puts the width back.
+    fn drag_side(&mut self, side: f32, d: &mut Drag, tx: &mut Tx) {
+        let Some(spot) = self.spot() else { return };
+        let margin = reveal::margin();
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.grip = None;
+                self.store.update(|config| config.set_number("panelWidth", reveal::WIDTH as u64));
+                self.set_width(reveal::WIDTH, spot.left + spot.width / 2.0);
+            }
+            Phase::Down => {
+                self.grip = Some(Grip::Side {
+                    from: spot.cursor_x,
+                    width: spot.width - margin * 2.0,
+                    middle: spot.left + spot.width / 2.0,
+                    side,
+                })
+            }
+            Phase::Move => {
+                if let Some(Grip::Side { from, width, middle, side }) = self.grip {
+                    let most = (spot.work_width - margin * 2.0).max(reveal::WIDTH_MIN);
+                    let width = (width + (spot.cursor_x - from) * side * 2.0).clamp(reveal::WIDTH_MIN, most);
+                    self.set_width(width, middle);
+                }
+            }
+            Phase::Up => {
+                if self.grip.take().is_some() {
+                    let width = self.panel_width.round() as u64;
+                    self.store.update(|config| config.set_number("panelWidth", width));
+                }
+            }
+        }
+        tx.request_poll();
+    }
+
+    /// The panel `width` wide about `middle` (DIPs across the work area).
+    fn set_width(&mut self, width: f32, middle: f32) {
+        let Some(spot) = self.spot() else { return };
+        let whole = width + reveal::margin() * 2.0;
+        let left = oryx_win::drag::keep_in(middle - whole / 2.0, whole, spot.work_width, 0.0);
+        self.panel_width = width;
+        reveal::set_left_and_width(self.hwnd(), left, whole);
+    }
+
+    /// A corner: toward the panel's middle rounds every corner more, outward less; a double click
+    /// puts the corners back.
+    fn drag_corner(&mut self, inward: (f32, f32), d: &mut Drag, tx: &mut Tx) {
+        let Some(spot) = self.spot() else { return };
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.grip = None;
+                self.rounding = None;
+                self.store.update(|config| config.set_number("panelRadius", PANEL_RADIUS as u64));
+            }
+            Phase::Down => {
+                let radius = self.corner_radius();
+                self.grip = Some(Grip::Corner { from: (spot.cursor_x, spot.cursor), radius, inward });
+                self.rounding = Some(radius);
+            }
+            Phase::Move => {
+                if let Some(Grip::Corner { from, radius, inward }) = self.grip {
+                    let toward = (spot.cursor_x - from.0) * inward.0 + (spot.cursor - from.1) * inward.1;
+                    let g = &self.geo;
+                    let pill = g.width.min(g.height()) / 2.0;
+                    let least = oryx_win::config::PANEL_RADIUS_MIN as f32;
+                    let most = if pill > 0.0 { pill } else { spot.work_height.min(spot.work_width) / 2.0 }.max(least);
+                    self.rounding = Some((radius + toward / 2.0).clamp(least, most));
+                }
+            }
+            Phase::Up => {
+                self.grip = None;
+                self.over = None;
+                if let Some(now) = self.rounding.take() {
+                    self.store.update(|config| config.set_number("panelRadius", now.round() as u64));
+                }
+            }
+        }
+        tx.request_poll();
+    }
+
+    /// The answer's handle: its bottom follows the cursor; a double click fits it to the text.
+    fn drag_answer(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let Some(spot) = self.spot() else { return };
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.grip = None;
+                self.answer_size = 0.0;
+                self.store.update(|config| config.set_number("answerHeight", 0));
+            }
+            Phase::Down => {
+                self.grip = Some(Grip::Answer { from: spot.cursor, height: self.answer_height() - HANDLE_HEIGHT });
+            }
+            Phase::Move => {
+                if let Some(Grip::Answer { from, height }) = self.grip {
+                    let room = (self.max_height
+                        - reveal::MARGIN_TOP
+                        - reveal::MARGIN_BOTTOM
+                        - self.panel_height())
+                    .max(ANSWER_MIN);
+                    self.answer_size = (height + spot.cursor - from).clamp(ANSWER_MIN, room);
+                }
+            }
+            Phase::Up => {
+                if self.grip.take().is_some() {
+                    let size = self.answer_size.round() as u64;
+                    self.store.update(|config| config.set_number("answerHeight", size));
+                }
+            }
+        }
+        tx.request_poll();
+    }
+
+    /// The split between the input and the popup: one takes the room the other gives up; a double
+    /// click gives the input its one line again.
+    fn drag_split(&mut self, d: &mut Drag, tx: &mut Tx) {
+        let Some(spot) = self.spot() else { return };
+        let least = INPUT_HEIGHT + SPLIT_ROOM;
+        match d.phase {
+            Phase::Down if d.clicks >= 2 => {
+                self.grip = None;
+                let popup = self.answer_height() - HANDLE_HEIGHT;
+                let most = (self.split + popup - ANSWER_MIN).max(least);
+                let room = least.min(most);
+                self.answer_size = (popup - (room - self.split)).max(ANSWER_MIN);
+                self.split = room;
+            }
+            Phase::Down => {
+                let popup = self.answer_height() - HANDLE_HEIGHT;
+                self.grip = Some(Grip::Split { from: spot.cursor, room: self.input_row(), popup });
+            }
+            Phase::Move => {
+                if let Some(Grip::Split { from, room, popup }) = self.grip {
+                    let most = (room + popup - ANSWER_MIN).max(least);
+                    let now = (room + spot.cursor - from).clamp(least, most);
+                    self.split = now;
+                    self.answer_size = (popup - (now - room)).max(ANSWER_MIN);
+                }
+            }
+            Phase::Up => self.grip = None,
+        }
+        tx.request_poll();
     }
 }

@@ -247,6 +247,46 @@ pub fn glow_uniforms(layers: &[Layer], scale: f32) -> [f32; LAYERS * 8 + 4] {
     out
 }
 
+/// What the frame takes from the panel round it, in points from the picture's top left: its
+/// border's colour (straight alpha), the deck's shade into it (from where, how deep, how strong),
+/// the tab's shadow on the pills beside it (above where, how strong, how deep), and the panel's
+/// box and corners, which that shadow stays inside.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rim {
+    pub line: [f32; 4],
+    pub shade: (f32, f32, f32),
+    pub outer: (f32, f32, f32),
+    pub panel: [f32; 4],
+    pub panel_radius: f32,
+}
+
+/// The floats `Rim::uniforms` makes.
+pub const RIM_FLOATS: usize = 5 * 4;
+
+impl Rim {
+    /// The shader's numbers, `scale` device pixels a point, the picture's top left at `origin`.
+    pub fn uniforms(&self, origin: (f32, f32), scale: f32) -> [f32; RIM_FLOATS] {
+        let y = |v: f32| (v - origin.1) * scale;
+        let x = |v: f32| (v - origin.0) * scale;
+        let hair = hairline(scale);
+        let [l, t, r, b] = self.panel;
+        let mut out = [0.0; RIM_FLOATS];
+        out[..4].copy_from_slice(&self.line);
+        out[4..8].copy_from_slice(&[y(self.shade.0), self.shade.1 * scale, self.shade.2, hair]);
+        out[8..12].copy_from_slice(&[y(self.outer.0), self.outer.1, self.outer.2 * scale, 1.0]);
+        out[12..16].copy_from_slice(&[x(l), y(t), x(r), y(b)]);
+        out[16] = self.panel_radius * scale;
+        out
+    }
+}
+
+/// A line one point wide in whole device pixels, at least one: 1.5 rounds down, as GPUI rounds
+/// borders.
+pub fn hairline(scale: f32) -> f32 {
+    let pixels = if (scale.fract() - 0.5).abs() < 1e-4 { scale.floor() } else { scale.round() };
+    pixels.max(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

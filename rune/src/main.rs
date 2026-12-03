@@ -23,6 +23,8 @@ mod words;
 #[cfg(windows)]
 mod answers;
 #[cfg(windows)]
+mod chrome;
+#[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
 mod settings;
@@ -42,7 +44,8 @@ mod app {
     use oryx_win::sys::{ai, kiwix, logger};
     use rune::{App, AppHandle, AppSpec, Tx, WindowOptions, WindowsWindowOptions};
 
-    use crate::launcher::{MARGIN, State};
+    use crate::launcher::State;
+    use oryx_win::sys::reveal;
     use crate::{gfx, goo, gpu, log};
 
     const HOTKEY: &str = "ctrl+alt+space";
@@ -126,8 +129,8 @@ mod app {
         let _ = SCANNER.set(Scanner::start(scans_tx));
 
         let state = State::new(shared.clone(), cached, icons);
-        let width = state.panel_width + 2.0 * MARGIN;
-        let mut spec = AppSpec::new("Oryx (Rune)", (width, 200.0), || unreachable!(), crate::view::view);
+        let width = state.panel_width + 2.0 * reveal::margin();
+        let mut spec = AppSpec::new("Oryx (Rune)", (width, 400.0), || unreachable!(), crate::view::view);
         spec.poll = Some(poll);
         let app = App::new(spec);
         let me = app.handle();
@@ -151,7 +154,6 @@ mod app {
             })
             .window_options(options)
             .windows_window(WindowsWindowOptions::default().tool_window(true))
-            .fit_content_height()
             .keep_running()
             .global_shortcut(HOTKEY, |s, tx| s.toggle(tx))
             .on_focus(|s, focused, tx| {

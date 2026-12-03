@@ -69,7 +69,7 @@ struct Card {
 const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// The frame's block in the shader: the frame, then the glow's layers and their count.
-const FRAME_FLOATS: usize = frame::FLOATS + frame::LAYERS * 8 + 4;
+const FRAME_FLOATS: usize = frame::FLOATS + frame::LAYERS * 8 + 4 + frame::RIM_FLOATS;
 
 fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None }
@@ -429,7 +429,13 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let (pw, ph) = ((sw.ceil() as u32).max(1), (sh.ceil() as u32).max(1));
         let origin = (sx / scale, sy / scale);
         let t0 = Instant::now();
-        let look = shared.look.lock().unwrap().clone();
+        // The row's slide is taken once: the next frame's is only what slid after this one.
+        let look = {
+            let mut look = shared.look.lock().unwrap();
+            let now = look.clone();
+            look.slid = 0.0;
+            now
+        };
         let stirs = std::mem::take(&mut *shared.stirs.lock().unwrap());
         let dt = (f.dt as f32).clamp(0.0, 0.1);
         let switched = stirs.iter().any(|s| matches!(s, Stir::Switched(..)));
@@ -495,6 +501,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let mut frame_u = Vec::with_capacity(FRAME_FLOATS);
         frame_u.extend_from_slice(&fr.uniforms(origin, scale));
         frame_u.extend_from_slice(&frame::glow_uniforms(&look.glow.layers(Instant::now()), scale));
+        frame_u.extend_from_slice(&look.rim.uniforms(origin, scale));
         card.picture(device, pw, ph);
         queue.write_buffer(&card.look_buf, 0, bytemuck::cast_slice(&self.uniforms[..look_floats]));
         queue.write_buffer(&card.dot_buf, 0, bytemuck::cast_slice(&self.uniforms[look_floats..]));
