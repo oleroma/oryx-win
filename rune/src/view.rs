@@ -1516,7 +1516,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     grips(s, &p, &mut out);
     s.pics.end_frame();
-    out.into_iter().fold(el().w_full().h_full(), |root, child| root.child(child))
+    // Everything lands in the frame it changes in, as in the GPUI Oryx: Rune would otherwise fade
+    // what comes and goes and slide what moves, and the panel's parts, matched by their place in
+    // this list, would cross-fade into each other when the results come or go.
+    out.into_iter().fold(el().w_full().h_full().instant_changes(), |root, child| root.child(child))
 }
 
 impl State {
