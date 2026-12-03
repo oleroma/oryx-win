@@ -424,6 +424,9 @@ impl FluidCore {
     pub const CELLS: usize = grid::CELLS;
     pub const MIN_N: usize = 16;
     pub const MAX_N: usize = 80;
+    /// The most cells across the dot's span a shape's grid takes (40 a ripple): a shape's
+    /// fields grow to its grid, so it isn't held to the dot's own [`MAX_N`](Self::MAX_N).
+    pub const MAX_N_SHAPE: usize = 208;
     pub const MAX_W: usize = Self::MAX_N + 2;
     pub const PARTS: usize = dot_shape::PARTS;
     pub const WALL: f32 = 1.0;
@@ -597,8 +600,13 @@ impl FluidCore {
         }
     }
 
-    fn resize(&mut self, n: i32) {
-        self.g.n = coerce_i(n, Self::MIN_N as i32, Self::MAX_N as i32) as usize;
+    fn resize(&mut self, n: i32, shape: bool) {
+        let most = if shape {
+            Self::MAX_N_SHAPE
+        } else {
+            Self::MAX_N
+        };
+        self.g.n = coerce_i(n, Self::MIN_N as i32, most as i32) as usize;
         self.g.nx = self.g.n;
         self.g.ny = self.g.n;
         self.g.w = self.g.n + 2;
@@ -646,37 +654,18 @@ impl FluidCore {
         self.domain = Some(d.clone());
         self.most = most_cells;
         let most = jm::max(most_cells as f32, (Self::MIN_N * Self::MIN_N) as f32);
-        // A shape's cells come in fixed levels, each twice the last's area (√2 the size, every
-        // other level exactly twice it) round the dot's own (40 across it): 80, 56, 40, 28 …
-        // It takes the finest level no finer than Liquid detail asks that keeps under Most cells,
-        // so it is only ever on one of a few grids, each tuned like the dot's.
-        let level_h = |k: i32| {
-            let two = if k >= 0 {
-                (1u32 << (k / 2)) as f32
-            } else {
-                1.0 / (1u32 << ((-k + 1) / 2)) as f32
-            };
-            let odd = if k.rem_euclid(2) == 1 {
-                std::f32::consts::SQRT_2
-            } else {
-                1.0
-            };
-            Self::H_REF * two * odd
-        };
-        let want = 2.0 * Self::MIN_R / self.g.n as f32;
-        let mut level = -8;
-        while level < 20 && level_h(level) < want * 0.999 {
-            level += 1;
-        }
-        let (mut h, mut nx, mut ny);
+        // A shape's cells are as fine as Liquid detail asks (the dot's own at the same detail,
+        // any size: the grid is the one scale), and coarser, a little at a time, only as far as
+        // keeps under Most cells.
+        let mut h = 2.0 * Self::MIN_R / self.g.n as f32;
+        let (mut nx, mut ny);
         loop {
-            h = level_h(level);
             nx = (((2.0 * (d.half_x + 2.0 * h)) / h).ceil() as usize).max(4);
             ny = (((2.0 * (d.half_y + 2.0 * h)) / h).ceil() as usize).max(4);
-            if ((nx + 2) * (ny + 2)) as f32 <= most || level >= 20 {
+            if ((nx + 2) * (ny + 2)) as f32 <= most || h > 1e3 {
                 break;
             }
-            level += 1;
+            h *= 1.01;
         }
         self.g.h = h;
         self.g.nx = nx;
@@ -910,7 +899,7 @@ impl FluidCore {
         let dot_was = self.domain.is_none();
         if i.cells != self.g.n as i32 || dot_was != i.domain.is_none() {
             self.domain = None;
-            self.resize(i.cells);
+            self.resize(i.cells, i.domain.is_some());
         }
         self.since_fit += i.dt;
         if let Some(d) = &i.domain {
@@ -1269,6 +1258,7 @@ impl FluidCore {
         let f = i.look;
         let m = f.motion;
         let ww = self.g.w * self.g.wy;
+        self.shallows.level = i.shallow;
         if i.shallow < 1.0 && (i.floor.is_some() || i.marks.is_some() || self.shallows.on) {
             self.shallows.rise_with(
                 &self.g,
@@ -2188,6 +2178,10 @@ impl FluidCore {
                     * (gs / (gs + Self::TUMBLE_REST)
                         + jm::min(gs / crate::tune::get(crate::tune::K::TUMBLE), 1.0)))
                 % Self::TWO_PI;
+            // The shallows' thin water turns it as a wall does (only with letters on the liquid).
+            (nx, ny) =
+                self.shallows
+                    .keep_out(&self.g, self.sparkles.gx[k], self.sparkles.gy[k], nx, ny);
             if self.dot.part_move(
                 self.domain.as_deref(),
                 self.sparkles.gx[k],
@@ -2356,6 +2350,7 @@ impl FluidCore {
             &mut self.liquid.flow_u,
             &mut self.liquid.flow_v,
             &mut self.depth.dep,
+            &mut self.depth.dep_was,
             &mut self.depth.hgt,
         ] {
             fields.push(std::mem::take(f));
@@ -2377,6 +2372,7 @@ impl FluidCore {
             &mut self.liquid.flow_u,
             &mut self.liquid.flow_v,
             &mut self.depth.dep,
+            &mut self.depth.dep_was,
             &mut self.depth.hgt,
         ] {
             *f = it.next().unwrap();
