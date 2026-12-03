@@ -8,7 +8,10 @@ use windows::Win32::System::Registry::{
 use windows::core::w;
 
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE: windows::core::PCWSTR = w!("Oryx");
+/// This Oryx's entry under the `Run` key.
+fn value() -> windows::core::HSTRING {
+    windows::core::HSTRING::from(super::identity().run_value)
+}
 
 /// The command Windows runs at login: this exe, started hidden.
 fn command() -> Option<String> {
@@ -37,7 +40,7 @@ fn current() -> Option<String> {
         RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_KEY,
-            VALUE,
+            &value(),
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr().cast()),
@@ -55,7 +58,7 @@ fn enable() -> windows::core::Result<()> {
     let key = open()?;
     let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
     let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
-    let result = unsafe { RegSetValueExW(key, VALUE, None, REG_SZ, Some(bytes)).ok() };
+    let result = unsafe { RegSetValueExW(key, &value(), None, REG_SZ, Some(bytes)).ok() };
     unsafe { _ = RegCloseKey(key) };
     if result.is_ok() {
         log::info!("autostart: on, {command}");
@@ -68,7 +71,7 @@ fn disable() -> windows::core::Result<()> {
         return Ok(());
     }
     let key = open()?;
-    let result = unsafe { RegDeleteValueW(key, VALUE) };
+    let result = unsafe { RegDeleteValueW(key, &value()) };
     unsafe { _ = RegCloseKey(key) };
     if result == ERROR_FILE_NOT_FOUND {
         return Ok(());

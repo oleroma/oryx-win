@@ -255,7 +255,7 @@ pub struct State {
     /// When the hotkey asked for it, until its first frame lands; when it was hidden, until
     /// its fresh frame for the next time is drawn.
     opened: Option<Instant>,
-    parked: Option<Instant>,
+    pub parked: Option<Instant>,
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
@@ -268,7 +268,6 @@ pub struct State {
     typed_len: usize,
     last_frame: Option<Instant>,
     fonts: bool,
-    pub tray: Option<rune::Tray>,
     /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth, and the
     /// liquid's churn holds it on; and when its clock started.
     sound: oryx_win::sound::Sound,
@@ -404,7 +403,6 @@ impl State {
             typed_len: 0,
             last_frame: None,
             fonts: false,
-            tray: None,
             sound: oryx_win::sound::Sound::new(oryx_win::sys::audio::start()),
             sound_epoch: Instant::now(),
             scale: 1.0,
@@ -486,6 +484,8 @@ impl State {
         }
         self.out = true;
         self.shared.showing.store(true, Ordering::Relaxed);
+        // Esc pressed in another app while it shows closes it, when Settings → Look says so.
+        oryx_win::sys::shell::launcher_shown(self.store.config.esc_anywhere());
         self.shared.stir(Stir::Burst);
         self.query.focused = true;
         if self.hwnd != 0 {
@@ -508,6 +508,7 @@ impl State {
         } else if let Some(me) = &self.me {
             me.hide();
         }
+        oryx_win::sys::shell::launcher_shown(false);
         if self.pinned {
             // Pinned: everything stays as it is for the next show; the text is kept for a restart.
             self.save_pin();

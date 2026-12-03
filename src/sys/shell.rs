@@ -50,7 +50,10 @@ pub enum ShellEvent {
     Quit,
 }
 
-pub const CLASS_NAME: PCWSTR = w!("OryxWin.Shell");
+/// The shell window's class: the GPUI Oryx's `OryxWin.Shell`, or this Oryx's own.
+pub fn class_name() -> windows::core::HSTRING {
+    windows::core::HSTRING::from(super::identity().shell_class)
+}
 /// Sent by a second instance: show the launcher.
 pub const WM_APP_SHOW: u32 = WM_APP + 1;
 /// Sent by `oryx-win --quit`.
@@ -150,7 +153,7 @@ pub fn send(event: ShellEvent) {
 
 /// A Windows notification from any thread, for results that arrive after the launcher hid.
 pub fn toast(text: &str) {
-    notify_titled("Oryx", text, false);
+    notify_titled(super::identity().name, text, false);
 }
 
 pub fn notify_titled(title: &str, text: &str, warning: bool) {
@@ -307,12 +310,14 @@ impl Shell {
 fn run(hotkey: Hotkey, ready: std::sync::mpsc::Sender<isize>) {
     // The share dialog is a WinRT object, so this thread needs COM.
     super::scan::init_com();
+    let class_name = class_name();
+    let title = windows::core::HSTRING::from(super::identity().name);
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
-            lpszClassName: CLASS_NAME,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         RegisterClassW(&class);
@@ -321,8 +326,8 @@ fn run(hotkey: Hotkey, ready: std::sync::mpsc::Sender<isize>) {
         // TaskbarCreated broadcast, which says to re-add the tray icon after Explorer restarts.
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            CLASS_NAME,
-            w!("Oryx"),
+            &class_name,
+            &title,
             WS_POPUP,
             0,
             0,
@@ -387,7 +392,7 @@ fn add_tray_icon(hwnd: HWND) {
         .map(|handle| HICON(handle.0))
         .unwrap_or_default()
     };
-    copy_wide(&mut data.szTip, "Oryx");
+    copy_wide(&mut data.szTip, super::identity().name);
     unsafe {
         if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             log::warn!("tray: couldn't add the icon");

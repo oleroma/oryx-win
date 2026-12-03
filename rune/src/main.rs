@@ -3,8 +3,10 @@
 //! The same launcher as the GPUI Oryx's, on Oryx's own library: search, the deck, answers as
 //! you type, Ask items, the page popup, the answer page and Settings, with the input's goo, its
 //! tab to the chosen pill and its glow drawn by the graphics card inside Rune's frame. It opens
-//! on its own hotkey (Ctrl+Alt+Space) and shares the GPUI Oryx's settings and caches; the tray,
-//! the hotkey, remaps and toasts stay the GPUI Oryx's.
+//! on its own hotkey (Ctrl+Alt+Space) and shares the GPUI Oryx's settings and caches. It runs
+//! the GPUI Oryx's shell under its own name (tray, hotkey, Esc in other apps, one instance, start
+//! at login); key remaps and Space taps are its own only while the GPUI Oryx isn't running, so
+//! they never fire twice.
 //!
 //! `%LOCALAPPDATA%\Oryx (Rune)\oryx-rune.log` keeps the timings (how soon the launcher shows
 //! after the hotkey, the first start) and which graphics chip draws.
@@ -44,8 +46,11 @@ mod app {
     use std::sync::OnceLock;
     use std::time::Instant;
 
+    use oryx_win::hotkey::Hotkey;
     use oryx_win::sys::catalog::{self, Scanner};
-    use oryx_win::sys::{ai, kiwix, logger};
+    use oryx_win::sys::instance::{self, Start};
+    use oryx_win::sys::shell::{Shell, ShellEvent};
+    use oryx_win::sys::{ai, autostart, kiwix, logger, open_app, remapper};
     use rune::{App, AppHandle, AppSpec, Tx, WindowOptions, WindowsWindowOptions};
 
     use crate::launcher::State;
@@ -85,49 +90,153 @@ mod app {
         s.poll(tx) | moved
     }
 
-    /// Oryx's teal dot for the tray (32 × 32).
-    fn tray_icon() -> rune::TrayIcon {
-        let n = 32u32;
-        let mut px = vec![0u8; (n * n * 4) as usize];
-        for y in 0..n {
-            for x in 0..n {
-                let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
-                let a = (14.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-                let i = ((y * n + x) * 4) as usize;
-                px[i..i + 4].copy_from_slice(&[40, 200, 190, (a * 255.0) as u8]);
-            }
-        }
-        rune::TrayIcon::rgba(n, n, px)
+    /// Oryx (Rune) apart from the GPUI Oryx: its own shell window, lock and login entry.
+    const IDENTITY: oryx_win::sys::Identity = oryx_win::sys::Identity {
+        name: "Oryx (Rune)",
+        shell_class: "OryxRune.Shell",
+        instance: "Local\\OryxRune.Instance",
+        run_value: "Oryx (Rune)",
+    };
+
+    fn hotkey() -> Hotkey {
+        Hotkey::parse(HOTKEY).expect("the hotkey reads")
     }
 
-    fn tray(me: &AppHandle<State>) {
-        let menu = vec![
-            rune::TrayItem::action("open", "Open Oryx (Rune)"),
-            rune::TrayItem::action("settings", "Settings"),
-            rune::TrayItem::action("answers", "Answers"),
-            rune::TrayItem::action("rescan", "Rescan apps"),
-            rune::TrayItem::action("quit", "Quit Oryx (Rune)"),
-        ];
-        let handle = me.clone();
-        let tray = rune::Tray::new(
-            rune::TraySpec::new("oryx-rune", "Oryx (Rune)", tray_icon()).menu(menu),
-            move |ev| match ev {
-                rune::TrayEvent::Menu(id) => match id.as_str() {
-                    "open" => handle.update(|s, tx| s.show(tx)),
-                    "settings" => handle.update(|s, _| crate::settings::open(None, s.settings_icons())),
-                    "answers" => handle.update(|_, _| crate::answers::open(None)),
-                    "rescan" => rescan(),
-                    "quit" => handle.quit(),
-                    _ => {}
-                },
-                rune::TrayEvent::Activate { .. } => handle.update(|s, tx| s.show(tx)),
-                _ => {}
-            },
-        );
-        match tray {
-            Ok(t) => me.update(move |s, _| s.tray = Some(t)),
-            Err(e) => log::line(&format!("tray: failed: {e:?}")),
+    /// What the shell hears (the hotkey, the tray, Esc in other apps, a remap, a second start),
+    /// done in the launcher, as the GPUI Oryx's event loop does.
+    fn follow_shell(me: AppHandle<State>, shell: Shell, events: futures::channel::mpsc::UnboundedReceiver<ShellEvent>) {
+        std::thread::spawn(move || {
+            // The hotkey's last press: presses that follow within the taps' gap are taps toward
+            // the taps shortcut, so they don't hide the launcher again.
+            let mut last_toggle: Option<Instant> = None;
+            for event in futures::executor::block_on_stream(events) {
+                if let ShellEvent::Toggle(heard) = event {
+                    let config = crate::store::Store::load().config;
+                    let taps = config.space_taps() != "off" && keys_ours();
+                    let tapping = taps
+                        && last_toggle.is_some_and(|last| {
+                            heard.duration_since(last).as_millis() <= u128::from(config.space_tap_gap())
+                        });
+                    last_toggle = Some(heard);
+                    if tapping {
+                        continue;
+                    }
+                }
+                match event {
+                    ShellEvent::Toggle(_) => me.update(|s, tx| s.toggle(tx)),
+                    ShellEvent::Show(_) => me.update(|s, tx| {
+                        if !s.out || s.parked.is_some() {
+                            s.show(tx);
+                        }
+                    }),
+                    ShellEvent::Escape => me.update(|s, tx| s.dismiss(tx)),
+                    ShellEvent::SpaceTaps => me.update(|s, tx| {
+                        s.hide(tx);
+                        if s.store.config.space_taps() != "off" {
+                            crate::settings::open(None, s.settings_icons());
+                        }
+                    }),
+                    ShellEvent::OpenSettings => me.update(|s, _| crate::settings::open(None, s.settings_icons())),
+                    ShellEvent::TrayDoubleClick => me.update(|s, tx| {
+                        if s.store.config.tray_double_click() == "launcher" {
+                            s.show(tx);
+                        } else {
+                            crate::settings::open(None, s.settings_icons());
+                        }
+                    }),
+                    ShellEvent::Rescan => rescan(),
+                    ShellEvent::UnloadModels => {
+                        ai::unload_now(ai::Setup::from(&crate::store::Store::load().config));
+                    }
+                    ShellEvent::StopServer => {
+                        ai::stop_now(ai::Setup::from(&crate::store::Store::load().config), true);
+                    }
+                    ShellEvent::SetAutostart(on) => me.update(move |s, _| {
+                        s.store.update(|config| config.set_autostart(on));
+                        autostart::sync(on);
+                        shell.set_autostart_checked(on);
+                    }),
+                    ShellEvent::HotkeyTaken(hotkey) => {
+                        shell.notify(
+                            &format!("{hotkey} is taken"),
+                            "Another app uses Oryx (Rune)'s hotkey, so it opens from the tray for now.",
+                            true,
+                        );
+                    }
+                    ShellEvent::OpenApp(entry) => me.update(move |s, _| open_apps(s, &entry)),
+                    // Oryx (Rune) is installed by the PC's builds, not by the updater, and its
+                    // settings record no shortcuts.
+                    ShellEvent::Update | ShellEvent::Recorded(_) => {}
+                    ShellEvent::Quit => {
+                        crate::log::line("quitting");
+                        shell.remove_icon();
+                        me.quit();
+                    }
+                }
+            }
+        });
+    }
+
+    /// A remap's apps, opened as the GPUI Oryx opens them.
+    fn open_apps(s: &State, entry: &oryx_win::remap::RemapEntry) {
+        for app in &entry.apps {
+            let known = s.catalog.apps.iter().find(|a| &a.id == app).map(|a| (a.open.clone(), a.exe.clone()));
+            let (target, exe) = match known {
+                Some(found) => found,
+                // A program added by its file.
+                None if std::path::Path::new(app).exists() => {
+                    (app.clone(), app.to_lowercase().ends_with(".exe").then(|| app.clone()))
+                }
+                None => {
+                    ::log::warn!("remapper: no app {app} to open");
+                    continue;
+                }
+            };
+            open_app::open(open_app::Request {
+                target,
+                exe,
+                background: entry.background,
+                if_running: entry.if_running,
+                ask_restart: entry.ask_restart,
+            });
         }
+    }
+
+    /// Whether the key remaps and Space taps are Oryx (Rune)'s now: only while the GPUI Oryx
+    /// isn't running, so they never fire twice.
+    fn keys_ours() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let gpui = windows::core::HSTRING::from(oryx_win::sys::GPUI.shell_class);
+        unsafe { FindWindowW(&gpui, None) }.is_err()
+    }
+
+    /// Takes the remaps and Space taps up when the GPUI Oryx quits, and gives them back when it
+    /// starts; follows changes to them in the settings too. Looks every couple of seconds.
+    fn follow_keys() {
+        remapper::start(Vec::new());
+        std::thread::spawn(|| {
+            let mut was: Option<(bool, Vec<oryx_win::remap::RemapEntry>, u32, u32)> = None;
+            loop {
+                let ours = keys_ours();
+                let config = crate::store::Store::load().config;
+                let taps = if config.space_taps() == "off" { 0 } else { config.space_tap_count() };
+                let now = (ours, config.active_remaps(), taps, config.space_tap_gap());
+                if was.as_ref() != Some(&now) {
+                    let (ours, remaps, taps, gap) = now.clone();
+                    if was.as_ref().is_none_or(|was| was.0 != ours) {
+                        crate::log::line(if ours {
+                            "keys: remaps and Space taps are Oryx (Rune)'s"
+                        } else {
+                            "keys: the GPUI Oryx runs, so it keeps the remaps and Space taps"
+                        });
+                    }
+                    remapper::set(if ours { remaps } else { Vec::new() });
+                    remapper::set_taps(if ours { taps } else { 0 }, gap, hotkey());
+                    was = Some(now);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
     }
 
     pub fn run() {
@@ -136,6 +245,16 @@ mod app {
             catalog::scan_process();
             return;
         }
+        oryx_win::sys::set_identity(IDENTITY);
+        let start = if std::env::args().any(|arg| arg == "--quit") {
+            Start::Quit
+        } else if std::env::args().any(|arg| arg == "--hidden") {
+            Start::Hidden
+        } else {
+            Start::Show
+        };
+        // One Oryx (Rune) at a time: a second start shows the running one's launcher.
+        let Some(_instance) = instance::acquire(start) else { return };
         let chip = gpu::follow_windows();
         let started = Instant::now();
         logger::init(&crate::log::dir());
@@ -144,6 +263,16 @@ mod app {
         log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
         gfx::warm();
         rune::set_app_icon_resource(1);
+
+        let config = crate::store::Store::load().config;
+        autostart::sync(config.autostart());
+        let (events_tx, events) = futures::channel::mpsc::unbounded();
+        if start == Start::Show {
+            let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
+        }
+        let shell = Shell::start(events_tx, hotkey(), config.autostart());
+        let events = std::sync::Mutex::new(Some(events));
+        follow_keys();
 
         let (cached, icons) = catalog::load_cached();
         let (scans_tx, scans) = futures::channel::mpsc::unbounded();
@@ -177,7 +306,6 @@ mod app {
             .window_options(options)
             .windows_window(WindowsWindowOptions::default().tool_window(true))
             .keep_running()
-            .global_shortcut(HOTKEY, |s, tx| s.toggle(tx))
             .on_focus(|s, focused, tx| {
                 // The page takes the focus when clicked; the launcher stays while it's open.
                 if !focused && s.page.is_none() {
@@ -201,7 +329,9 @@ mod app {
             .on_ready({
                 let me = me.clone();
                 move |_| {
-                    tray(&me);
+                    if let Some(events) = events.lock().unwrap().take() {
+                        follow_shell(me.clone(), shell, events);
+                    }
                     // The scanner's findings, handed to the launcher as they come.
                     let scans_me = me.clone();
                     let Some(scans) = scans.lock().unwrap().take() else { return };
@@ -210,7 +340,18 @@ mod app {
                             scans_me.update(move |s, tx| s.scanned(result, tx));
                         }
                     });
-                    let config = crate::store::Store::load().config;
+                    // Downloads stopped by the last restart go on.
+                    let mut store = crate::store::Store::load();
+                    let orphans = kiwix::orphans(&kiwix::sources_dir(&store.config), &store.config.sources());
+                    if !orphans.is_empty() {
+                        crate::log::line(&format!("kiwix: {} unfinished downloads back on the list", orphans.len()));
+                        store.update(|config| {
+                            let mut list = config.sources();
+                            list.extend(orphans);
+                            config.set_sources(&list);
+                        });
+                    }
+                    let config = store.config;
                     kiwix::resume_downloads(&config.sources());
                     ai::watch_games(ai::Setup::from(&config));
                     if config.ai_load() == "start" {

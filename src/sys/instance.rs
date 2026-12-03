@@ -1,12 +1,11 @@
 //! One Oryx at a time. A second start hands over to the running one and exits.
 
-use super::shell::{CLASS_NAME, WM_APP_QUIT, WM_APP_SHOW};
+use super::shell::{WM_APP_QUIT, WM_APP_SHOW, class_name};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
 };
-use windows::core::w;
 
 /// Held for the life of the process.
 pub struct Instance(#[allow(dead_code)] HANDLE);
@@ -24,7 +23,8 @@ pub enum Start {
 
 /// Becomes the one instance, or hands `start` to the running one and returns None.
 pub fn acquire(start: Start) -> Option<Instance> {
-    let mutex = unsafe { CreateMutexW(None, false, w!("Local\\OryxWin.Instance")) }.ok()?;
+    let name = windows::core::HSTRING::from(super::identity().instance);
+    let mutex = unsafe { CreateMutexW(None, false, &name) }.ok()?;
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if !already && start != Start::Quit {
         return Some(Instance(mutex));
@@ -33,7 +33,7 @@ pub fn acquire(start: Start) -> Option<Instance> {
     if !already {
         return None;
     }
-    let Ok(hwnd) = (unsafe { FindWindowW(CLASS_NAME, None) }) else {
+    let Ok(hwnd) = (unsafe { FindWindowW(&class_name(), None) }) else {
         log::warn!("instance: another Oryx holds the lock but has no window yet");
         return None;
     };
