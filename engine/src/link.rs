@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The engine release this crate is: `engine/VERSION` (a test keeps them the same).
-pub const VERSION: &str = "0.15.0";
+pub const VERSION: &str = "0.16.0";
 
 /// The table an engine file gives. `call` returns 0 when it worked; its output stays valid until
 /// the next call on the same object.
@@ -231,6 +231,14 @@ fn serve(o: &mut Obj, verb: &str, input: &[u8]) -> Result<(), String> {
             })?;
             if !path.is_empty() {
                 crate::tune::watch(std::path::Path::new(&path));
+            }
+            Ok(())
+        }
+        (Kind::Tools, "profile") => {
+            let app = String::from_utf8_lossy(input);
+            let vals = crate::host::profile::values(&app).ok_or("no such app")?;
+            for (d, v) in crate::host::settings::SETTINGS.iter().zip(vals) {
+                o.out.f("", d.name, v);
             }
             Ok(())
         }
@@ -1158,4 +1166,35 @@ pub fn look_hlsl() -> String {
         }
     }
     crate::look::HLSL.to_string()
+}
+
+/// `app`'s profile ([`crate::host::profile::values`]) as the engine in use has it: a newer engine
+/// file brings newer defaults with no app build. Settings this engine has and the file's lacks
+/// keep this one's.
+pub fn profile(app: &str) -> Option<Vec<f32>> {
+    let mut vals = crate::host::profile::values(app)?;
+    let (_, link) = current();
+    if let Some(l) = link {
+        let got = l.make("tools").and_then(|mut t| {
+            let mut got = Vec::new();
+            pack::read(t.call("profile", app.as_bytes())?, |n, v| {
+                if let Some(x) = v.f32() {
+                    got.push((n.to_string(), x));
+                }
+            })?;
+            Ok(got)
+        });
+        // An older engine file has no profiles: this engine's stand.
+        if let Ok(got) = got {
+            for (n, x) in got {
+                if let Some(k) = crate::host::settings::SETTINGS
+                    .iter()
+                    .position(|s| s.name == n)
+                {
+                    vals[k] = x;
+                }
+            }
+        }
+    }
+    Some(vals)
 }
