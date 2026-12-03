@@ -8,11 +8,21 @@
 # entry. A running one is closed so its exe can be replaced (it has no updater yet); Olex starts
 # the new one himself (agents never start apps on the PC). The Windows SDK's DXC shader compiler
 # goes beside it when the PC has one.
-# Usage: install <version>-<commit> <path to oryx-win.exe> [<path to oryx-rune.exe>]
+# Usage: install <version>-<commit> <build file>... (oryx-win.exe, and oryx-rune.exe when built),
+# each picked by its name, in any order.
 set -euo pipefail
 build_id="$1"
-exe="$2"
-rune_exe="${3:-}"
+shift
+exe=""
+rune_exe=""
+for file in "$@"; do
+  case "$(basename "$file")" in
+    oryx-win.exe) exe="$file" ;;
+    oryx-rune.exe) rune_exe="$file" ;;
+    *) echo "install: unknown build file $file" >&2; exit 1 ;;
+  esac
+done
+[ -n "$exe" ] || { echo "install: no oryx-win.exe among the build files" >&2; exit 1; }
 [ "${OS:-}" = Windows_NT ] && [ -n "${LOCALAPPDATA:-}" ] ||
   { echo "note: Not installed: not on Windows."; exit 0; }
 dest="$(cygpath -u "$LOCALAPPDATA")/Programs/Oryx"
