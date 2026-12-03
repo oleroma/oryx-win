@@ -18,6 +18,8 @@ pub enum Glow {
     Writing,
     Ending(Instant),
     Chosen,
+    /// A pinned item, chosen: its neon burns on, softer than while an answer is written.
+    Pinned,
     Pulse(Instant),
 }
 
@@ -28,6 +30,8 @@ const PULSE: Duration = Duration::from_millis(650);
 const SHIFT: Duration = Duration::from_millis(450);
 const WORKING_GLOW: f32 = 0.8;
 const CHOSEN_GLOW: f32 = 0.6;
+/// How bright a pinned item's own glow in the frame is, while it's chosen.
+const PIN_GLOW: f32 = 0.7;
 
 /// What the glow shows now and what it showed before, and since when, with its look.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +109,7 @@ fn glow_layers(
         Glow::Waiting => light(Light::Writing, WORKING_GLOW),
         Glow::Writing => light(Light::Writing, 1.0),
         Glow::Chosen => light(Light::Waiting(None), CHOSEN_GLOW),
+        Glow::Pinned => light(Light::Writing, PIN_GLOW),
         Glow::Ending(at) => light(Light::Writing, fading(since(at) / GLOW_END.as_secs_f32())),
         Glow::Pulse(at) => {
             let t = (since(at) / PULSE.as_secs_f32()).clamp(0.0, 1.0);

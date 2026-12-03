@@ -121,6 +121,14 @@ pub enum CardEvent {
     Done,
 }
 
+/// What a pinned item keeps while another item has the chip: its text, its finished answer,
+/// and its page, kept loaded out of sight.
+pub struct Pin {
+    text: String,
+    reply: Option<Reply>,
+    page: Option<(String, String)>,
+}
+
 /// An Ask item's answer, shown instead of the results while its item stays chosen.
 pub struct Reply {
     pub question: String,
@@ -179,6 +187,13 @@ pub struct State {
     pub deck: Deck,
     pub look: DeckLook,
     pub chip: Option<String>,
+    /// The chip is pinned (right-click its pill): hiding keeps it, its text, and its page or
+    /// answer, and Esc only hides.
+    pub pinned: bool,
+    /// Every pinned item, by id, with what it keeps while another has the chip.
+    pub pins: HashMap<String, Pin>,
+    /// The pinned chip from the settings has been put back since Oryx started.
+    pin_restored: bool,
     cycled_back: bool,
     pub reply: Option<Reply>,
     pub card: Option<Card>,
@@ -223,6 +238,15 @@ pub struct State {
     pub over: Option<crate::view::Over>,
     pub rounding: Option<f32>,
     pub input_capped: bool,
+    /// The prompt's lines, as `oryx_win::prompt::Rows` follows them: how much taller than one
+    /// line the input row is, how far the launcher rose for them, how far the deck still lags
+    /// below where a new line put it (and since when it slides up), and what the text wanted
+    /// last frame.
+    pub input_extra: f32,
+    pub input_raised: f32,
+    pub input_lag: f32,
+    pub lag_from: Option<(f32, Instant)>,
+    pub input_wanted: f32,
     /// When the window's cut, loose while the shapes change, is tightened.
     pub tighten_at: Option<Instant>,
     pub page_placed: Option<[f32; 7]>,
@@ -327,6 +351,9 @@ impl State {
             deck: Deck::default(),
             look,
             chip: None,
+            pinned: false,
+            pins: HashMap::new(),
+            pin_restored: false,
             cycled_back: false,
             reply: None,
             card: None,
@@ -358,6 +385,11 @@ impl State {
             over: None,
             rounding: None,
             input_capped: false,
+            input_extra: 0.0,
+            input_raised: 0.0,
+            input_lag: 0.0,
+            lag_from: None,
+            input_wanted: 0.0,
             tighten_at: None,
             page_placed: None,
             out: false,
@@ -433,6 +465,7 @@ impl State {
             self.load_deck();
             self.refresh();
         }
+        self.restore_pin(tx);
         let config = &self.store.config;
         if config.currency_conversion() {
             rates::refresh_if_stale();
@@ -475,6 +508,15 @@ impl State {
         } else if let Some(me) = &self.me {
             me.hide();
         }
+        if self.pinned {
+            // Pinned: everything stays as it is for the next show; the text is kept for a restart.
+            self.save_pin();
+            self.grip = None;
+            self.over = None;
+            self.parked = Some(Instant::now());
+            tx.request_poll();
+            return;
+        }
         self.set_text("");
         self.pics.clear();
         self.typed_len = 0;
@@ -493,6 +535,8 @@ impl State {
         self.over = None;
         self.rounding = None;
         self.split = 0.0;
+        (self.input_extra, self.input_raised, self.input_lag, self.lag_from, self.input_wanted) =
+            (0.0, 0.0, 0.0, None, 0.0);
         self.answer_size = self.store.config.answer_height() as f32;
         // Readied where it opens next, out of sight.
         self.place_window();
@@ -502,6 +546,10 @@ impl State {
 
     /// Esc: the popup closes first (a page, a card, an answer), then the launcher hides.
     pub fn dismiss(&mut self, tx: &mut Tx) {
+        // A pinned chip keeps its page or answer: Esc only hides the launcher.
+        if self.pinned {
+            return self.hide(tx);
+        }
         let page = self.page.is_some();
         self.close_page();
         let card = self.card.take().inspect(|card| self.card_dismissed = Some(card.query.clone())).is_some();
@@ -1220,7 +1268,11 @@ impl State {
     // ---- the deck --------------------------------------------------------------------------------
 
     pub fn set_chip(&mut self, chip: Option<String>) {
-        if chip != self.chip {
+        let changed = chip != self.chip;
+        if changed && self.pinned {
+            self.stash_pin();
+        }
+        if changed {
             self.pulse_at = Some(Instant::now());
             let tint = chip.as_ref().and_then(|id| self.tint_of(id));
             self.shared.stir(Stir::Switched(!self.cycled_back, tint));
@@ -1241,8 +1293,111 @@ impl State {
             }
         }
         self.chip = chip;
+        self.pinned = self.chip.as_ref().is_some_and(|id| self.pins.contains_key(id));
+        if changed && self.pinned {
+            self.unstash_pin();
+        }
         self.query.focused = true;
         self.refresh();
+    }
+
+    /// Pins the chip, or unpins it (a right-click on its pill). Unpinned, what it kept goes
+    /// once another item takes the chip, as for any item.
+    pub fn toggle_chip_pin(&mut self) {
+        let Some(id) = self.chip.clone() else { return };
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.pins.insert(id, Pin { text: String::new(), reply: None, page: None });
+        } else {
+            self.pins.remove(&id);
+            page::unload(&id);
+        }
+        self.save_pin();
+    }
+
+    /// Puts what the pinned chip shows aside as another item takes the chip: its text, its
+    /// answer if finished, and its page, kept loaded out of sight. The input starts empty for
+    /// the next item.
+    fn stash_pin(&mut self) {
+        let Some(id) = self.chip.clone() else { return };
+        let text = self.query.text.clone();
+        // An answer still coming is asked again on the way back.
+        let reply = self.reply.take().filter(|reply| reply.done);
+        let page = self.page.take();
+        if page.is_some() {
+            self.page_placed = None;
+            page::park(&id);
+        }
+        self.pins.insert(id, Pin { text, reply, page });
+        self.set_text("");
+        self.typed_len = 0;
+        self.save_pin();
+    }
+
+    /// Brings back what a pinned item kept, now it has the chip again.
+    fn unstash_pin(&mut self) {
+        let Some(id) = self.chip.clone() else { return };
+        let Some(pin) = self.pins.get_mut(&id) else { return };
+        let (text, reply, kept) = (pin.text.clone(), pin.reply.take(), pin.page.take());
+        if reply.is_some() {
+            self.reply = reply;
+        }
+        if let Some(kept) = kept {
+            self.close_page();
+            self.reply = None;
+            self.page = Some(kept);
+            self.page_placed = None;
+            page::unpark(&id, self.page_events());
+        }
+        self.set_text(&text);
+        self.typed_len = text.chars().count();
+    }
+
+    /// Keeps the pinned items and their text in the settings, and which one has the chip.
+    fn save_pin(&mut self) {
+        let text = self.query.text.clone();
+        let mut pins: Vec<(String, String)> = self
+            .pins
+            .iter()
+            .map(|(id, pin)| {
+                let text = if self.chip.as_ref() == Some(id) { text.clone() } else { pin.text.clone() };
+                (id.clone(), text)
+            })
+            .collect();
+        pins.sort();
+        let shown = self.chip.clone().filter(|_| self.pinned).map(|id| (id, text));
+        let config = &self.store.config;
+        if config.pinned_chips() != pins || config.pinned_chip() != shown {
+            self.store.update(|config| {
+                config.set_pinned_chips(&pins);
+                config.set_pinned_chip(shown.as_ref().map(|(id, text)| (id.as_str(), text.as_str())));
+            });
+        }
+    }
+
+    /// After a restart, puts the pinned items back with their text, and the one that had the
+    /// chip back in it, showing its page or answer again.
+    fn restore_pin(&mut self, tx: &mut Tx) {
+        if !self.loaded || std::mem::replace(&mut self.pin_restored, true) {
+            return;
+        }
+        let config = &self.store.config;
+        let mut pins = config.pinned_chips();
+        let shown = config.pinned_chip();
+        // Pinned before items had pins of their own.
+        if let Some(shown) = shown.clone().filter(|shown| !pins.iter().any(|(id, _)| *id == shown.0)) {
+            pins.push(shown);
+        }
+        for (id, text) in pins {
+            if self.deck.items.iter().any(|item| item.id == id) {
+                self.pins.insert(id, Pin { text, reply: None, page: None });
+            }
+        }
+        if let Some((id, _)) = shown.filter(|(id, _)| self.pins.contains_key(id)) {
+            self.set_chip(Some(id));
+            self.preview_chip(tx);
+        }
+        self.save_pin();
     }
 
     /// The Oryx pill clicked: the text goes to Oryx's own search again.
@@ -1597,8 +1752,13 @@ impl State {
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(back.r), to(back.g), to(back.b), 255);
         page::set_edge_colour(background);
+        page::show(self.hwnd, &url, local, unplaced, background, self.page_events());
+    }
+
+    /// What the page view tells the launcher.
+    fn page_events(&self) -> impl Fn(page::PageEvent) + 'static {
         let me = self.me.clone();
-        page::show(self.hwnd, &url, local, unplaced, background, move |event| {
+        move |event| {
             let Some(me) = &me else { return };
             me.update(move |s, tx| match event {
                 page::PageEvent::Open(url) | page::PageEvent::Failed(url) => s.handoff(Job::Open(url), tx),
@@ -1608,7 +1768,7 @@ impl State {
                     s.query.focused = true;
                 }
             });
-        });
+        }
     }
 
     pub fn close_page(&mut self) {
@@ -1684,6 +1844,10 @@ impl State {
             && at.elapsed() < Duration::from_millis(650)
         {
             return Glow::Pulse(at);
+        }
+        // A pinned item glows all the time it's chosen.
+        if self.pinned {
+            return Glow::Pinned;
         }
         if self.chip.is_some() && config.glow_style().brightness > 0.0 {
             return Glow::Chosen;
@@ -1850,6 +2014,11 @@ impl State {
             self.parked = None;
             self.shared.showing.store(false, Ordering::Relaxed);
             self.gov.pause();
+        }
+        // The deck still sliding up to a new line of the prompt.
+        if self.lag_from.is_some() {
+            tx.request_poll();
+            changed = true;
         }
         if !self.shared.showing.load(Ordering::Relaxed) {
             return changed;

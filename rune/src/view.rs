@@ -159,6 +159,14 @@ pub const INPUT_SIZE: f32 = 18.0;
 /// `INPUT_GLYPH_EM`); at most how many letters lie on it.
 const INPUT_LINE: f32 = 28.0;
 const INPUT_GLYPH_EM: f32 = 0.72;
+/// A wrapping prompt: at most how many lines it follows, how long the deck slides up to a new
+/// line, in seconds, and the input row's sizes (`oryx_win::prompt`).
+const INPUT_LINES: usize = 60;
+const INPUT_SLIDE: f32 = 0.32;
+const PROMPT: oryx_win::prompt::Sizes =
+    oryx_win::prompt::Sizes { one: INPUT_HEIGHT, line: INPUT_LINE, split_room: SPLIT_ROOM };
+/// The prompt's text style.
+const INPUT_STYLE: TextStyle = TextStyle::new(INPUT_SIZE, 500.0).lh(INPUT_LINE);
 const SHALLOW_MOST_LETTERS: usize = 400;
 const BODY: TextStyle = TextStyle::new(16.0, 400.0);
 const SMALL: TextStyle = TextStyle::new(14.0, 400.0);
@@ -242,6 +250,8 @@ pub struct Geo {
     pub body_top: f32,
     pub input_bottom: f32,
     pub lift: f32,
+    /// How much taller than one line the prompt's field shows, for its lines past the first.
+    pub field_extra: f32,
     pub row_pad: (f32, f32),
     pub pills: Vec<Pill>,
     /// The chosen pill's box (left, right, top), in the window.
@@ -324,9 +334,100 @@ impl State {
         self.page.is_some() || self.reply.is_some() || self.card_height() > 0.0
     }
 
-    /// The input row's height: one line, or the room the split gives it beside a popup.
+    /// The input row's height: the prompt's lines, or the room the split gives it beside a
+    /// popup.
     fn input_row(&self) -> f32 {
-        if self.split > 0.0 { self.split.max(INPUT_HEIGHT) } else { INPUT_HEIGHT }
+        self.prompt_rows().row(PROMPT)
+    }
+
+    fn prompt_rows(&self) -> oryx_win::prompt::Rows {
+        oryx_win::prompt::Rows {
+            extra: self.input_extra,
+            split: self.split,
+            raised: self.input_raised,
+            lag: self.input_lag,
+        }
+    }
+
+    /// The prompt's lines as wrapped in its field: each one's text, at most `INPUT_LINES`.
+    fn prompt_lines(&self, width: f32) -> Vec<std::ops::Range<usize>> {
+        let text = &self.query.text;
+        let mut lines: Vec<_> =
+            rune::text::measure_lines(text, INPUT_STYLE, Some(width)).into_iter().map(|(r, _)| r).collect();
+        // A line break at the end starts a line with nothing on it yet.
+        if text.ends_with('\n') && lines.last().is_none_or(|r| r.start < text.len()) {
+            lines.push(text.len()..text.len());
+        }
+        if lines.is_empty() {
+            lines.push(0..0);
+        }
+        let skip = lines.len().saturating_sub(INPUT_LINES);
+        lines.drain(..skip);
+        lines
+    }
+
+    /// The prompt field's width, as last laid out.
+    fn field_width(&self) -> f32 {
+        (self.geo.width - self.geo.row_pad.0 - self.geo.row_pad.1).max(10.0)
+    }
+
+    /// How much taller than one line's the prompt's lines want the input row.
+    fn prompt_wanted(&self) -> f32 {
+        if !self.store.config.wrap_prompts() || self.query.text.is_empty() || self.geo.width <= 0.0 {
+            return 0.0;
+        }
+        (self.prompt_lines(self.field_width()).len() - 1) as f32 * INPUT_LINE
+    }
+
+    /// Gives the input row the room the prompt's text wants in the frame about to be drawn, as
+    /// the GPUI Oryx's `follow_prompt`, so the line being typed stays where it is: the
+    /// launcher's top goes up by a new line's height and the deck lags as much, sliding up from
+    /// where it was, up to the push zone's line near the screen's top; past it the row holds and
+    /// the earlier lines go on up under the deck. Beside a popup the row grows the same way and
+    /// the popup keeps its size.
+    fn follow_prompt(&mut self) {
+        use oryx_win::prompt::Rows;
+        if let Some((from, since)) = self.lag_from {
+            self.input_lag = Rows::slide(from, since.elapsed().as_secs_f32(), INPUT_SLIDE);
+            if self.input_lag <= 0.0 {
+                self.lag_from = None;
+            }
+        }
+        let mut rows = self.prompt_rows();
+        let splitting = matches!(self.grip, Some(Grip::Split { .. }));
+        if self.popup_open() {
+            rows.open_split(PROMPT);
+        } else if !splitting {
+            rows.close_split(PROMPT);
+        }
+        let wanted = self.prompt_wanted();
+        let grew = wanted > self.input_wanted + 0.5;
+        self.input_wanted = wanted;
+        let grow = wanted - rows.room(PROMPT);
+        if !self.out || self.grip.is_some() || (rows.split > 0.0 && !grew) || grow.abs() <= 0.5 {
+            self.input_capped = grow > 0.5;
+        } else {
+            let spot = (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten();
+            let zone = spot.map(|spot| spot.work_height * self.store.config.push_zone() as f32 / 100.0);
+            // Up to the push zone's line, and never past the window's own top.
+            let above = zone.map_or(0.0, |zone| {
+                (self.frame_top - (zone - reveal::MARGIN_TOP)).min(self.frame_top - self.frame).max(0.0)
+            });
+            let lag = rows.lag;
+            let followed = rows.follow(wanted, above, PROMPT);
+            self.input_capped = followed.capped;
+            if followed.up != 0.0 {
+                self.frame_top -= followed.up;
+                if let (Some(spot), Some(zone)) = (spot, zone) {
+                    self.max_height = reveal::max_height_for(self.frame_top, spot.work_height, zone);
+                }
+            }
+            if rows.lag != lag {
+                self.lag_from = (rows.lag > 0.0).then(|| (rows.lag, std::time::Instant::now()));
+            }
+        }
+        (self.input_extra, self.split, self.input_raised, self.input_lag) =
+            (rows.extra, rows.split, rows.raised, rows.lag);
     }
 
     /// The main panel's height: the deck, the input and the results.
@@ -401,27 +502,25 @@ impl State {
         let spot = (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten();
         let window_w = spot.map_or(self.panel_width + margin * 2.0, |spot| spot.width);
         let width = (window_w - margin * 2.0).max(1.0);
-        // The split: beside a popup the input row has room under it for the split's bar.
-        if self.popup_open() {
-            if self.split <= 0.0 {
-                self.split = INPUT_HEIGHT + SPLIT_ROOM;
-            }
-        } else if !matches!(self.grip, Some(Grip::Split { .. })) {
-            self.split = 0.0;
-        }
+        // The prompt's lines, and beside a popup the split's room under them for its bar.
+        self.follow_prompt();
         let split = self.split > 0.0;
+        // While the deck slides up to a new line it's drawn that much lower, the input row as
+        // much shorter, so the line being typed stays put.
+        let lag = self.input_lag;
         let deck = self.deck_height();
         let room = self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM;
-        let whole = self.panel_height().min(room);
+        let full = self.panel_height().min(room);
         let answer = self.answer_height();
         let desired = self.desired_height();
         let popup = if answer > 0.0 {
-            (desired - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - whole - HANDLE_HEIGHT).max(0.0)
+            (desired - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - full - HANDLE_HEIGHT).max(0.0)
         } else {
             0.0
         };
+        let whole = (full - lag).max(1.0);
         let root = self.frame_top - self.frame;
-        let (left, top) = (margin, root + reveal::MARGIN_TOP);
+        let (left, top) = (margin, root + reveal::MARGIN_TOP + lag);
         let radius = self.corner_radius();
         let smoothing = config.panel_smoothing();
         let popup_open = self.popup_open();
@@ -430,7 +529,8 @@ impl State {
         let radii = if popup > 0.0 || !popup_open { [radius; 4] } else { [radius, radius, 0.0, 0.0] };
         let local = placed(width, height, radii, smoothing, 24, (0.0, 0.0));
         let shape: Vec<Point> = local.iter().map(|&(x, y)| (x + left, y + top)).collect();
-        let input_row = self.input_row();
+        let input_row = self.input_row() - lag;
+        let field_extra = (input_row - INPUT_HEIGHT - if split { SPLIT_ROOM } else { 0.0 }).max(0.0);
         // Where the side buttons go: one input row tall, ending where the input's frame does.
         let button_top = deck + input_row - INPUT_HEIGHT - if split { SPLIT_ROOM - 1.0 } else { WELL_INSET };
         let row_pad = (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(l, r), i| {
@@ -633,6 +733,7 @@ impl State {
             body_top,
             input_bottom,
             lift,
+            field_extra,
             row_pad,
             pills,
             tab,
@@ -747,17 +848,34 @@ impl State {
         use oryx_win::shallows::{Mark, glyph};
         let g = &self.geo;
         let x = g.left + g.row_pad.0;
-        let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
+        // The typed line is the last, at the row's bottom; the earlier ones above it, as far
+        // as the field shows them.
+        let bottom = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift + g.field_extra;
         let text = &self.query.text;
-        let caret = (x + crate::words::text_width(text, INPUT_SIZE), middle);
+        let lines = if g.field_extra > 0.0 || text.contains('\n') {
+            self.prompt_lines(self.field_width())
+        } else {
+            vec![0..text.len()]
+        };
+        let last = lines.last().cloned().unwrap_or(0..0);
+        let caret = (x + crate::words::text_width(&text[last], INPUT_SIZE), bottom);
         let mut marks = Vec::new();
         if self.store.config.goo_physics().shallow >= 1.0 {
             return (marks, caret);
         }
         let size = INPUT_LINE * INPUT_GLYPH_EM;
-        for (ch, left, right) in crate::words::letters(text, INPUT_SIZE).into_iter().take(SHALLOW_MOST_LETTERS) {
-            if !ch.is_whitespace() {
-                marks.extend(glyph(ch, x + left, x + right, middle, size));
+        let shown = (g.field_extra / INPUT_LINE).round() as usize + 1;
+        let mut left_to_lay = SHALLOW_MOST_LETTERS;
+        for (n, range) in lines.iter().rev().take(shown).enumerate() {
+            let middle = bottom - n as f32 * INPUT_LINE;
+            for (ch, left, right) in crate::words::letters(&text[range.clone()], INPUT_SIZE) {
+                if left_to_lay == 0 {
+                    break;
+                }
+                left_to_lay -= 1;
+                if !ch.is_whitespace() {
+                    marks.extend(glyph(ch, x + left, x + right, middle, size));
+                }
             }
         }
         if let Some((left, right, top)) = g.tab {
@@ -957,6 +1075,9 @@ fn deck_pills(s: &State, p: &Palette, out: &mut Vec<El>) {
         ) {
             holder = holder.child(image.opacity(pill.shown));
         }
+        if let Some(halo) = pin_halo(s, pill, (cl, ct)) {
+            holder = holder.child(halo.opacity(pill.shown));
+        }
         holder = holder.child(pill_face(s, p, pill, (cl, ct)).opacity(pill.shown));
     }
     out.push(holder.on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)));
@@ -968,6 +1089,37 @@ fn deck_pills(s: &State, p: &Palette, out: &mut Vec<El>) {
         }
     }
 }
+
+/// Neon light inside a pinned pill that isn't chosen, where something is kept going, as the
+/// tab's own glow is: the GPUI Oryx's halo, standing still.
+fn pin_halo(s: &State, pill: &Pill, origin: (f32, f32)) -> Option<El> {
+    let item = s.deck.items.get(pill.index)?;
+    if !s.pins.contains_key(&item.id) {
+        return None;
+    }
+    let layers = oryx_win::glow::layers(oryx_win::glow::Light::Writing, 0.0, PIN_HALO, s.store.config.glow_style());
+    if layers.is_empty() {
+        return None;
+    }
+    let halo = layers.into_iter().fold(
+        el().absolute(pill.x - origin.0, pill.y - origin.1).size(pill.w, pill.h).radius(s.look.pill_round()),
+        |halo, layer| {
+            let [r, g, b, a] = layer.color;
+            halo.box_shadow(rune::Shadow {
+                x: layer.offset[0],
+                y: layer.offset[1],
+                blur: layer.blur,
+                spread: layer.spread,
+                color: Color { r, g, b, a },
+                inset: true,
+            })
+        },
+    );
+    Some(halo)
+}
+
+/// How bright the light inside pinned pills is.
+const PIN_HALO: f32 = 0.5;
 
 /// A pill's face: its icon and its label, clicked to choose it; placed in a parent at `origin`.
 fn pill_face(s: &State, p: &Palette, pill: &Pill, origin: (f32, f32)) -> El {
@@ -1005,7 +1157,12 @@ fn pill_face(s: &State, p: &Palette, pill: &Pill, origin: (f32, f32)) -> El {
                 }
             })
             .on_secondary_press(move |s: &mut State, _: PointerPress, _: &mut Tx| {
-                if index != s.search_index() {
+                // On the chosen pill it pins it; elsewhere it edits the item. The Oryx pill
+                // isn't an item: nothing to pin or edit.
+                if index == s.search_index() {
+                } else if s.is_chosen(index) {
+                    s.toggle_chip_pin();
+                } else {
                     let item = s.deck.items.get(index).map(|item| item.id.clone());
                     crate::settings::open(item, s.settings_icons());
                 }
@@ -1034,7 +1191,7 @@ fn item_icon(s: &State, p: &Palette, index: usize) -> El {
     } else {
         tile.child(text(oryx_win::deck::glyph(item)).font(TextStyle::new(size * 0.5, 400.0)).color(p.text))
     };
-    match badge {
+    let icon = match badge {
         Some((_, version)) if !version.is_empty() => {
             let lh = (size * 0.4).max(10.0);
             el().size(size, size).child(tile).child(
@@ -1046,7 +1203,21 @@ fn item_icon(s: &State, p: &Palette, index: usize) -> El {
             )
         }
         _ => tile,
+    };
+    if !s.pins.contains_key(&item.id) {
+        return icon;
     }
+    // A pin on its top-right corner: a pinned item, kept as it was left.
+    let pin = (size * 0.42).max(12.0);
+    el().size(size, size).child(icon).child(
+        el().absolute(size - pin * 0.7, -pin * 0.3)
+            .size(pin, pin)
+            .radius(pin / 2.0)
+            .fill(p.background)
+            .border(1.0, p.border)
+            .center()
+            .child(text("📌").font(TextStyle::new(pin * 0.62, 400.0).lh(pin))),
+    )
 }
 
 /// The input's line: the prompt, and the answer as you type after its text or at its end.
@@ -1056,19 +1227,23 @@ fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
     let x = g.left + g.row_pad.0;
     let w = (g.width - g.row_pad.0 - g.row_pad.1).max(10.0);
     let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
-    let style = TextStyle::new(INPUT_SIZE, 500.0).lh(line);
+    let style = INPUT_STYLE;
+    // Lines past the first go on down from the first's place: the row grew upward for them.
     let field = text_input(&s.query, style)
         .key("query")
         .label("Search")
-        .single_line()
         .w(w)
+        .h(line + g.field_extra)
         .color(p.text)
         .placeholder(s.placeholder(), p.muted)
         .on_edit(|s: &mut State| &mut s.query)
         .on_input_change(|s: &mut State, _| s.typed())
         .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.key(ev, tx));
     out.push(field.absolute(x, middle - line / 2.0));
-    if let Some(answer) = &s.answer {
+    if let Some(answer) = &s.answer
+        && g.field_extra <= 0.0
+        && !s.query.text.contains('\n')
+    {
         let label = format!(" = {answer}");
         let typed = crate::words::text_width(&s.query.text, INPUT_SIZE);
         let width = crate::words::text_width(&label, INPUT_SIZE);
