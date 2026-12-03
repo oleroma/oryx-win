@@ -1,0 +1,56 @@
+[package]
+name = "oryx-rune"
+version = "0.1.0"
+edition = "2024"
+description = "Oryx (Rune): Oryx's launcher on Rune, beside the GPUI Oryx while it grows"
+license = "UNLICENSED"
+publish = false
+
+# Its own workspace, so Rune's patched crates (below) never touch the GPUI Oryx's build.
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+ab_glyph = "0.2"
+# The shared engine's copy in ../engine (never edited here): the liquid, its host part, the look.
+engine = { path = "../engine" }
+
+[features]
+# Pictures without a screen (`--snap <png> --at <secs>`), for checks in the cloud; not in shipped builds.
+snap = ["rune/tooling"]
+
+[dev-dependencies]
+# Checks the spliced goo shader the way wgpu reads it.
+naga = { version = "30", features = ["wgsl-in"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
+# The page test: a WebView2 child window over Rune's window (as the GPUI Oryx's page popup).
+wry = { version = "=0.58.2", default-features = false }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
+
+# Rune builds against patched copies of these; a dependency's patches don't carry over, so repeat them.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 16
+incremental = true
