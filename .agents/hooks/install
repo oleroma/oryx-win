@@ -5,9 +5,10 @@
 #   it in and restarts itself within a few seconds (once the launcher and settings are closed).
 # - Oryx not running: the exe is replaced, and the new build runs the next time Oryx starts.
 # Oryx (Rune), when built, goes to %LOCALAPPDATA%\Programs\Oryx (Rune) with its own Start menu
-# entry. A running one is closed so its exe can be replaced (it has no updater yet); Olex starts
-# the new one himself (agents never start apps on the PC). The Windows SDK's DXC shader compiler
-# goes beside it when the PC has one.
+# entry. A running one is closed so its exe can be replaced (it has no updater yet), and the new
+# one started in its place (Olex, 2026-12-03: "you must restart it by yourself"); one that wasn't
+# running is left for Olex to start. The Windows SDK's DXC shader compiler goes beside it when the
+# PC has one.
 # Usage: install <version>-<commit> <build file>... (oryx-win.exe, and oryx-rune.exe when built),
 # each picked by its name, in any order.
 set -euo pipefail
@@ -79,7 +80,12 @@ rlnk="$(cygpath -w "$APPDATA")\\Microsoft\\Windows\\Start Menu\\Programs\\Oryx (
 powershell.exe -NoProfile -NonInteractive -Command "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$rlnk'); \$s.TargetPath = \$env:RUNE_EXE_W; \$s.WorkingDirectory = '$(cygpath -w "$rdest")'; \$s.Description = 'Oryx on Rune (test)'; \$s.Save()" </dev/null \
   || echo "note: Couldn't create the Oryx (Rune) Start menu shortcut."
 if [ "$was_running" = 1 ]; then
-  rnote="installed; the running one was closed, start it again from the Start menu (Oryx (Rune))"
+  # Started on its own, away from this shell, so the install ends while it runs on.
+  if powershell.exe -NoProfile -NonInteractive -Command "Start-Process -FilePath \$env:RUNE_EXE_W -WorkingDirectory '$(cygpath -w "$rdest")'" </dev/null; then
+    rnote="installed and restarted"
+  else
+    rnote="installed; the running one was closed and couldn't be started again, start it from the Start menu (Oryx (Rune))"
+  fi
 else
   rnote="installed; start it from the Start menu (Oryx (Rune))"
 fi
