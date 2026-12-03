@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/oryx-rune.rc");
     println!("cargo:rerun-if-changed=assets/oryx.ico");
+    println!("cargo:rerun-if-changed=assets/oryx-rune.manifest.xml");
     println!("cargo:rerun-if-env-changed=BUILD_NUMBER");
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let number = std::env::var("BUILD_NUMBER").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "dev".into());

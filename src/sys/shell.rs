@@ -156,7 +156,17 @@ pub fn toast(text: &str) {
 pub fn notify_titled(title: &str, text: &str, warning: bool) {
     if let Some(&hwnd) = WINDOW.get() {
         Shell { hwnd }.notify(title, text, warning);
+    } else if let Some(notify) = NOTIFIER.get() {
+        notify(title, text, warning);
     }
+}
+
+/// Where notes go in an app with no shell window of its own (Oryx (Rune) shows them as toasts).
+static NOTIFIER: OnceLock<fn(&str, &str, bool)> = OnceLock::new();
+
+/// Sends notes to `notify` when there's no shell window.
+pub fn set_notifier(notify: fn(&str, &str, bool)) {
+    let _ = NOTIFIER.set(notify);
 }
 
 /// Offers `text` to the Windows share dialog. Falls back to copying when sharing isn't there.

@@ -235,6 +235,9 @@ pub struct State {
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
+    /// When the frame record was last written, and the engine debug line as last drawn.
+    gov_written: Instant,
+    pub debug_line: Option<String>,
     /// The liquid's grid picked for this PC, and what it was picked for.
     goo_cells: Option<(GridKey, i32)>,
     /// How many letters were typed, for the liquid to feel one added or taken away.
@@ -242,7 +245,18 @@ pub struct State {
     last_frame: Option<Instant>,
     fonts: bool,
     pub tray: Option<rune::Tray>,
+    /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth, and the
+    /// liquid's churn holds it on; and when its clock started.
+    sound: oryx_win::sound::Sound,
+    sound_epoch: Instant,
     pub scale: f32,
+}
+
+impl State {
+    /// The icons Settings' deck board shows, as the launcher has them.
+    pub fn settings_icons(&self) -> crate::settings::Icons {
+        crate::settings::Icons { apps: self.icons.clone(), sites: self.site_icons.clone() }
+    }
 }
 
 /// Rgba pixels from Oryx's cached icon (bgra).
@@ -352,11 +366,15 @@ impl State {
             gov,
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
+            gov_written: Instant::now(),
+            debug_line: None,
             goo_cells: None,
             typed_len: 0,
             last_frame: None,
             fonts: false,
             tray: None,
+            sound: oryx_win::sound::Sound::new(oryx_win::sys::audio::start()),
+            sound_epoch: Instant::now(),
             scale: 1.0,
             store,
             query,
@@ -1101,16 +1119,17 @@ impl State {
     }
 
     fn handoff(&mut self, job: Job, tx: &mut Tx) {
-        // Sharing needs the GPUI Oryx's shell window; here the text is copied instead.
-        let job = match job {
+        // The share dialog belongs in front, so it opens once the launcher is gone.
+        match job {
             Job::Share(text) => {
-                self.status("Sharing comes later in Oryx (Rune): the text was copied");
-                Job::Copy(text)
+                self.hide(tx);
+                crate::notes::share(text);
             }
-            job => job,
-        };
-        handoff::run(job, self.hwnd());
-        self.hide(tx);
+            job => {
+                handoff::run(job, self.hwnd());
+                self.hide(tx);
+            }
+        }
     }
 
     fn send_to_primary(&mut self, text: String, tx: &mut Tx) {
@@ -1133,7 +1152,7 @@ impl State {
                 let Some(entry) = self.catalog.entry(index).cloned() else { return };
                 if entry.open == settings::ORYX_SETTINGS {
                     self.hide(tx);
-                    crate::settings::open();
+                    crate::settings::open(None, self.settings_icons());
                 } else if let Some(action) = SystemAction::from_open(&entry.open) {
                     handoff::run(Job::System(action), self.hwnd());
                     self.hide(tx);
@@ -1205,6 +1224,13 @@ impl State {
             self.pulse_at = Some(Instant::now());
             let tint = chip.as_ref().and_then(|id| self.tint_of(id));
             self.shared.stir(Stir::Switched(!self.cycled_back, tint));
+            // The click, on the pill's own note of the tune.
+            let count = self.deck.items.len();
+            let index = chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
+            let liquid = self.store.config.goo_physics();
+            let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+            let now = self.sound_epoch.elapsed().as_millis() as i64;
+            self.sound.switch(index.unwrap_or(0), count, 1.0, None, physics, now);
             let every = self.store.config.page_popup();
             let typed = !self.text().is_empty();
             let next = chip.as_ref().and_then(|id| self.deck.items.iter().find(|item| &item.id == id));
@@ -1615,7 +1641,7 @@ impl State {
             _ if ev.is_command('d') => self.toggle_deck(),
             _ if ev.is_command(',') => {
                 self.hide(tx);
-                crate::settings::open();
+                crate::settings::open(None, self.settings_icons());
             }
             _ => {
                 let digit = ('1'..='9').find(|&c| ev.is_command(c));
@@ -1796,6 +1822,9 @@ impl State {
             }
         }
         let mut changed = self.run_waits(tx);
+        if let Some([energy, fx, fy, curl, shear]) = self.shared.churn.lock().unwrap().take() {
+            self.sound.liquid(energy, (fx, fy), curl, shear);
+        }
         if let Some((_, at)) = &self.status
             && at.elapsed() >= STATUS_FOR
         {
@@ -1847,12 +1876,37 @@ impl State {
         }
         let work = *self.shared.work_ms.lock().unwrap();
         let liquid = self.shared.goo.lock().unwrap().take_work_ms();
-        self.gov.frame(self.gov_clock.elapsed().as_secs_f64() * 1000.0, work, liquid);
+        let clock = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        self.gov.frame(clock, work, liquid);
         self.last_frame = Some(now);
+        // The frame record, kept always, written once a second.
+        if self.gov_written.elapsed() >= Duration::from_secs(1)
+            && let Some(csv) = self.gov.recorder.take_csv()
+        {
+            self.gov_written = Instant::now();
+            std::thread::spawn(move || {
+                let path = oryx_win::sys::paths::engine_frames();
+                if let Some(dir) = path.parent() {
+                    _ = std::fs::create_dir_all(dir);
+                }
+                _ = std::fs::write(path, csv);
+            });
+        }
+        // The engine's debug line (Settings → Animation → Debug), as the GPUI Oryx has it.
+        let line = self.store.config.engine_debug().then(|| {
+            let mut line = format!("{}   {}", self.gov.line(), self.gov.recorder.countdown(clock));
+            let tune = engine::tune::status();
+            if !tune.is_empty() && !tune.contains("no file") {
+                line = format!("{line}   {tune}");
+            }
+            format!("{line}   {}", engine::link::status())
+        });
+        let debug_changed = line != self.debug_line;
+        self.debug_line = line;
         tx.wake_after(step);
         // The waiting dots step every 400 ms.
         let dots = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() / 400);
-        changed | (std::mem::replace(&mut self.dots_at, dots) != dots)
+        changed | debug_changed | (std::mem::replace(&mut self.dots_at, dots) != dots)
     }
 }
 

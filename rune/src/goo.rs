@@ -97,6 +97,9 @@ pub struct Shared {
     pub work_ms: Mutex<f32>,
     /// How long apart the governor wants frames.
     pub step: Mutex<std::time::Duration>,
+    /// How the liquid churns as last drawn (energy, flow across and down, curl, shear), for its
+    /// sound; taken by the launcher.
+    pub churn: Mutex<Option<[f32; 5]>>,
 }
 
 impl Shared {
@@ -118,6 +121,7 @@ pub fn shared() -> Arc<Shared> {
                 drawn: Mutex::new(None),
                 work_ms: Mutex::new(0.0),
                 step: Mutex::new(std::time::Duration::from_millis(16)),
+                churn: Mutex::new(None),
             })
         })
         .clone()

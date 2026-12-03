@@ -706,6 +706,8 @@ impl GooPaint {
         if secs > self.shown_secs || regrid || self.shown.maps.is_none() {
             self.shown = newest;
             self.shown_secs = secs;
+            // The sound follows how the liquid churns (a click held on by its eddies).
+            *self.shared.churn.lock().unwrap() = Some(self.shown.churn);
         }
         Some(well.into_iter().map(|(x, y)| (x + pl, y + pt)).collect())
     }

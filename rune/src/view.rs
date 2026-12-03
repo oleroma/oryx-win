@@ -1006,7 +1006,8 @@ fn pill_face(s: &State, p: &Palette, pill: &Pill, origin: (f32, f32)) -> El {
             })
             .on_secondary_press(move |s: &mut State, _: PointerPress, _: &mut Tx| {
                 if index != s.search_index() {
-                    crate::settings::open();
+                    let item = s.deck.items.get(index).map(|item| item.id.clone());
+                    crate::settings::open(item, s.settings_icons());
                 }
             });
     }
@@ -1020,7 +1021,8 @@ fn item_icon(s: &State, p: &Palette, index: usize) -> El {
     let size = look.tile;
     let Some(item) = s.deck.items.get(index) else { return el().size(size, size) };
     let config = &s.store.config;
-    let app = oryx_win::deck::icon_app(item).and_then(|app| s.icons.get(app));
+    let file = oryx_win::deck::icon_file(item).and_then(crate::file_icon::get);
+    let app = file.as_ref().or_else(|| oryx_win::deck::icon_app(item).and_then(|app| s.icons.get(app)));
     let site = oryx_win::deck::site_host(item).and_then(|host| s.site_icons.get(&host));
     let badge = oryx_win::sys::ai::ask_badge(item, config);
     let ask = badge.as_ref().and_then(|(host, _)| s.site_icons.get(*host));
@@ -1166,6 +1168,9 @@ fn notes(s: &State, p: &Palette, out: &mut Vec<El>) {
                 .items_center()
                 .child(text(hint.clone()).font(BODY).color(p.muted).truncate()),
         );
+    }
+    if let Some(line) = &s.debug_line {
+        out.push(text(line.clone()).font(TINY).color(p.muted).absolute(g.left + 14.0, g.top + 2.0));
     }
     if let Some((status, _)) = &s.status {
         out.push(

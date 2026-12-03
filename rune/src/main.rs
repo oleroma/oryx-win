@@ -25,7 +25,11 @@ mod answers;
 #[cfg(windows)]
 mod chrome;
 #[cfg(windows)]
+mod file_icon;
+#[cfg(windows)]
 mod launcher;
+#[cfg(windows)]
+mod notes;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -51,6 +55,19 @@ mod app {
     const HOTKEY: &str = "ctrl+alt+space";
 
     static SCANNER: OnceLock<Scanner> = OnceLock::new();
+
+    /// Opens a file or folder as Explorer would, off the UI thread.
+    pub fn open_path(path: &std::path::Path) {
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::HSTRING;
+            unsafe {
+                ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL)
+            };
+        });
+    }
 
     /// Looks for new apps now.
     pub fn rescan() {
@@ -97,7 +114,7 @@ mod app {
             move |ev| match ev {
                 rune::TrayEvent::Menu(id) => match id.as_str() {
                     "open" => handle.update(|s, tx| s.show(tx)),
-                    "settings" => handle.update(|_, _| crate::settings::open()),
+                    "settings" => handle.update(|s, _| crate::settings::open(None, s.settings_icons())),
                     "answers" => handle.update(|_, _| crate::answers::open(None)),
                     "rescan" => rescan(),
                     "quit" => handle.quit(),
@@ -122,6 +139,7 @@ mod app {
         let chip = gpu::follow_windows();
         let started = Instant::now();
         logger::init(&crate::log::dir());
+        crate::notes::start();
         let shared = goo::shared();
         log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
         gfx::warm();
@@ -206,7 +224,7 @@ mod app {
 }
 
 #[cfg(windows)]
-pub use app::rescan;
+pub use app::{open_path, rescan};
 
 fn main() {
     #[cfg(windows)]
