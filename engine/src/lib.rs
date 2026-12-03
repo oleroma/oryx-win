@@ -9,6 +9,7 @@ pub mod feedback;
 pub mod fluid;
 pub mod frame;
 pub mod governor;
+pub mod host;
 pub mod jm;
 pub mod link;
 pub mod look;

@@ -300,6 +300,10 @@ fields!(LiquidPhysics {
 
 fields!(Grid { b on, f flow_x, f flow_y, f spin, f kinetic });
 
+fields!(crate::pushes::Feel { f r, f carry, f move_swirls, f typing, f stirred });
+
+fields!(crate::pushes::Finger { f x, f y, f vx, f vy });
+
 // What the app reads of the surface liquid after a step (its own state stays in the engine).
 fields!(Slosh {
     f energy, f drift_x, f drift_y, f drift_way, f clock, f slip_x, f slip_y, f vel_x, f vel_y,

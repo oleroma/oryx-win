@@ -17,13 +17,14 @@
 use crate::fluid::{FluidCore, FluidInput, FluidOutput, SurfaceMotion};
 use crate::material::LiquidPhysics;
 use crate::pack::{self, fields, Fields, Pack, Val};
+use crate::pushes::{Body, Feel, Finger, Pushes};
 use crate::slosh::{Grid, Slosh};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The engine release this crate is: `engine/VERSION` (a test keeps them the same).
-pub const VERSION: &str = "0.14.0";
+pub const VERSION: &str = "0.15.0";
 
 /// The table an engine file gives. `call` returns 0 when it worked; its output stays valid until
 /// the next call on the same object.
@@ -53,6 +54,8 @@ enum Kind {
         output: Box<FluidOutput>,
     },
     Slosh(Option<Box<Slosh>>),
+    /// What moves the liquid from outside and its surface liquid ([`LinkedPushes`]).
+    Surface(Box<Pushes>, Option<Box<Slosh>>),
     Tools,
 }
 
@@ -91,6 +94,7 @@ unsafe extern "C" fn obj_make(kind: *const u8, kind_len: usize) -> *mut c_void {
             output: Box::new(FluidOutput::default()),
         },
         b"slosh" => Kind::Slosh(None),
+        b"surface" => Kind::Surface(Box::default(), None),
         b"tools" => Kind::Tools,
         _ => return std::ptr::null_mut(),
     };
@@ -198,6 +202,19 @@ fn serve(o: &mut Obj, verb: &str, input: &[u8]) -> Result<(), String> {
             let s = s.get_or_insert_with(|| Box::new(Slosh::new(seed)));
             a.run(s);
             s.put(&mut o.out, "");
+            Ok(())
+        }
+        (Kind::Surface(pushes, slosh), "step") => {
+            let mut a = SurfaceStep::default();
+            pack::read(input, |n, v| a.take(n, &v))?;
+            let slosh = slosh.get_or_insert_with(|| Box::new(Slosh::new(a.seed)));
+            let mut i = FluidInput::default();
+            a.run(pushes, slosh, &mut i);
+            put_pushed(&i, &mut o.out);
+            o.out.f("", "drift", a.motion.drift);
+            o.out.fs("", "lag", &[pushes.lag().0, pushes.lag().1]);
+            o.out.i("", "switches", pushes.switches);
+            slosh.put(&mut o.out, "slosh.");
             Ok(())
         }
         (Kind::Tools, "info") => {
@@ -399,6 +416,169 @@ fields!(SloshStep {
     f body_vx, f body_vy, f finger_vx, f finger_vy, l switches, f dt_ms, b with_noise, b has_grid,
     f flat, f angle,
 } nested { motion, grid });
+
+/// What waits to push the liquid, given at its next step ([`LinkedPushes`]).
+#[derive(Clone, Debug, Default)]
+struct Events {
+    moved: (f32, f32),
+    /// Each kick: its way (x, y) and strength.
+    kicks: Vec<f32>,
+    /// Each character: where (x, y), added (1) or taken away (0), and the rate.
+    typed: Vec<f32>,
+    burst: bool,
+}
+
+impl Events {
+    fn give(&self, p: &mut Pushes) {
+        if self.moved != (0.0, 0.0) {
+            p.moved(self.moved.0, self.moved.1);
+        }
+        for k in self.kicks.as_chunks::<3>().0 {
+            p.kick((k[0], k[1]), k[2]);
+        }
+        for t in self.typed.as_chunks::<4>().0 {
+            p.typed((t[0], t[1]), t[2] > 0.5, t[3]);
+        }
+        if self.burst {
+            p.burst();
+        }
+    }
+}
+
+/// One call of [`Pushes::step`] with what waited for it, by name.
+#[derive(Clone, Debug, Default)]
+struct SurfaceStep {
+    seed: i64,
+    events: Events,
+    dt: f32,
+    cx: f32,
+    cy: f32,
+    feel: Feel,
+    finger: Option<Finger>,
+    body: Option<(f32, f32)>,
+    ticks: Vec<(f32, f32)>,
+    motion: SurfaceMotion,
+    grid: Grid,
+}
+
+impl SurfaceStep {
+    fn put(&self, p: &mut Pack) {
+        p.i("", "seed", self.seed);
+        let e = &self.events;
+        p.fs("", "moved", &[e.moved.0, e.moved.1]);
+        p.fs("", "kicks", &e.kicks);
+        p.fs("", "typed", &e.typed);
+        p.b("", "burst", e.burst);
+        p.f("", "dt", self.dt);
+        p.f("", "cx", self.cx);
+        p.f("", "cy", self.cy);
+        self.feel.put(p, "feel.");
+        if let Some(f) = &self.finger {
+            f.put(p, "finger.");
+        }
+        if let Some((vx, vy)) = self.body {
+            p.fs("", "body", &[vx, vy]);
+            let t: Vec<f32> = self.ticks.iter().flat_map(|&(x, y)| [x, y]).collect();
+            p.fs("", "ticks", &t);
+        }
+        self.motion.put(p, "motion.");
+        self.grid.put(p, "grid.");
+    }
+
+    fn take(&mut self, n: &str, v: &Val) {
+        let fs = || v.f32s().collect::<Vec<f32>>();
+        match n {
+            "seed" => self.seed = v.i64().unwrap_or(11),
+            "moved" => {
+                let m = fs();
+                if m.len() == 2 {
+                    self.events.moved = (m[0], m[1]);
+                }
+            }
+            "kicks" => self.events.kicks = fs(),
+            "typed" => self.events.typed = fs(),
+            "burst" => self.events.burst = v.bool().unwrap_or(false),
+            "dt" => self.dt = v.f32().unwrap_or(0.0),
+            "cx" => self.cx = v.f32().unwrap_or(0.0),
+            "cy" => self.cy = v.f32().unwrap_or(0.0),
+            "body" => {
+                let b = fs();
+                if b.len() == 2 {
+                    self.body = Some((b[0], b[1]));
+                }
+            }
+            "ticks" => {
+                self.ticks = fs()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|t| (t[0], t[1]))
+                    .collect();
+            }
+            _ => {
+                if let Some(rest) = n.strip_prefix("feel.") {
+                    self.feel.take(rest, v);
+                } else if let Some(rest) = n.strip_prefix("finger.") {
+                    self.finger
+                        .get_or_insert_with(Finger::default)
+                        .take(rest, v);
+                } else if let Some(rest) = n.strip_prefix("motion.") {
+                    self.motion.take(rest, v);
+                } else if let Some(rest) = n.strip_prefix("grid.") {
+                    self.grid.take(rest, v);
+                }
+            }
+        }
+    }
+
+    /// Gives the events, then steps (`i`'s cx and cy set from the call).
+    fn run(&mut self, p: &mut Pushes, slosh: &mut Slosh, i: &mut FluidInput) {
+        self.events.give(p);
+        i.cx = self.cx;
+        i.cy = self.cy;
+        let body = self.body.map(|(vx, vy)| Body {
+            vx,
+            vy,
+            ticks: &self.ticks,
+        });
+        p.step(
+            self.dt,
+            &self.feel,
+            body,
+            self.finger,
+            &mut self.motion,
+            slosh,
+            &self.grid,
+            i,
+        );
+    }
+}
+
+/// What [`Pushes::step`] sets in the liquid's input, packed as "i." names.
+fn put_pushed(i: &FluidInput, p: &mut Pack) {
+    let pre = "i.";
+    p.fs(pre, "tick_ax", &i.tick_ax);
+    p.fs(pre, "tick_ay", &i.tick_ay);
+    p.i(pre, "tick_n", i.tick_n as i64);
+    for (n, v) in [
+        ("body_vx", i.body_vx),
+        ("body_vy", i.body_vy),
+        ("finger_x", i.finger_x),
+        ("finger_y", i.finger_y),
+        ("finger_vx", i.finger_vx),
+        ("finger_vy", i.finger_vy),
+        ("drift_x", i.drift_x),
+        ("drift_y", i.drift_y),
+        ("drift_way", i.drift_way),
+        ("dt", i.dt),
+        ("move_slosh", i.move_slosh),
+        ("move_swirls", i.move_swirls),
+        ("swirl_burst", i.swirl_burst),
+    ] {
+        p.f(pre, n, v);
+    }
+    p.b(pre, "want_push", i.want_push);
+}
 
 // ---------------------------------------------------------------------------------------------
 // The app's side.
@@ -783,6 +963,175 @@ impl LinkedSlosh {
 }
 
 impl std::ops::Deref for LinkedSlosh {
+    type Target = Slosh;
+    fn deref(&self) -> &Slosh {
+        &self.now
+    }
+}
+
+/// What moves the liquid from outside ([`Pushes`]) with its surface liquid ([`Slosh`]), built in
+/// or in the installed engine file, so a new engine file changes how drags, switches and typing
+/// push the liquid with no app build. The app tells it what happens as it happens; each step
+/// hands it all over. Read the surface liquid's state through `Deref` as a [`Slosh`].
+pub struct LinkedPushes {
+    seed: i64,
+    generation: u32,
+    remote: Option<Remote>,
+    local: Pushes,
+    /// The built-in surface liquid, or the file's state as last read.
+    now: Slosh,
+    events: Events,
+    /// The file's felt-place lag and switch count as last read.
+    lag: (f32, f32),
+    switches: i64,
+}
+
+impl LinkedPushes {
+    pub fn new(seed: i64) -> LinkedPushes {
+        LinkedPushes {
+            seed,
+            generation: u32::MAX,
+            remote: None,
+            local: Pushes::default(),
+            now: Slosh::new(seed),
+            events: Events::default(),
+            lag: (0.0, 0.0),
+            switches: 0,
+        }
+    }
+
+    fn follow(&mut self) {
+        let (generation, link) = current();
+        if generation == self.generation {
+            return;
+        }
+        let first = self.generation == u32::MAX;
+        self.generation = generation;
+        self.remote = link.and_then(|l| l.make("surface").map_err(|e| failed(&e)).ok());
+        if !first {
+            self.local = Pushes::default();
+            self.now = Slosh::new(self.seed);
+            self.lag = (0.0, 0.0);
+            self.switches = 0;
+        }
+    }
+
+    /// [`Pushes::moved`].
+    pub fn moved(&mut self, dx: f32, dy: f32) {
+        self.events.moved = (self.events.moved.0 + dx, self.events.moved.1 + dy);
+    }
+
+    /// [`Pushes::lag`], counting what moved since the last step.
+    pub fn lag(&self) -> (f32, f32) {
+        let l = if self.remote.is_some() {
+            self.lag
+        } else {
+            self.local.lag()
+        };
+        (l.0 + self.events.moved.0, l.1 + self.events.moved.1)
+    }
+
+    /// [`Pushes::switched`].
+    pub fn switched(&mut self, forward: bool, strength: f32) {
+        self.kick((if forward { 1.0 } else { -1.0 }, 0.0), strength);
+    }
+
+    /// [`Pushes::kick`].
+    pub fn kick(&mut self, way: (f32, f32), strength: f32) {
+        self.events.kicks.extend([way.0, way.1, strength]);
+    }
+
+    /// [`Pushes::typed`].
+    pub fn typed(&mut self, at: (f32, f32), added: bool, rate: f32) {
+        self.events
+            .typed
+            .extend([at.0, at.1, if added { 1.0 } else { 0.0 }, rate]);
+    }
+
+    /// [`Pushes::burst`].
+    pub fn burst(&mut self) {
+        self.events.burst = true;
+    }
+
+    /// Tab switches and kicks so far ([`Pushes::switches`]), counting those since the last step.
+    pub fn switches(&self) -> i64 {
+        let queued = (self.events.kicks.len() / 3) as i64;
+        queued
+            + if self.remote.is_some() {
+                self.switches
+            } else {
+                self.local.switches
+            }
+    }
+
+    /// One step ([`Pushes::step`]): what happened since the last one, then the step. `i.cx` and
+    /// `i.cy` must be set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        dt: f32,
+        feel: &Feel,
+        body: Option<Body>,
+        finger: Option<Finger>,
+        motion: &mut SurfaceMotion,
+        grid: &Grid,
+        i: &mut FluidInput,
+    ) {
+        self.follow();
+        let events = std::mem::take(&mut self.events);
+        if let Some(r) = &mut self.remote {
+            let a = SurfaceStep {
+                seed: self.seed,
+                events: events.clone(),
+                dt,
+                cx: i.cx,
+                cy: i.cy,
+                feel: *feel,
+                finger,
+                body: body.map(|b| (b.vx, b.vy)),
+                ticks: body.map_or(Vec::new(), |b| b.ticks.to_vec()),
+                motion: *motion,
+                grid: *grid,
+            };
+            let mut p = Pack::new();
+            a.put(&mut p);
+            let (now, lag, switches) = (&mut self.now, &mut self.lag, &mut self.switches);
+            let got = r.call("step", p.bytes()).and_then(|b| {
+                pack::read(b, |n, v| {
+                    if let Some(rest) = n.strip_prefix("i.") {
+                        i.take(rest, &v);
+                    } else if let Some(rest) = n.strip_prefix("slosh.") {
+                        now.take(rest, &v);
+                    } else {
+                        match n {
+                            "drift" => motion.drift = v.f32().unwrap_or(motion.drift),
+                            "lag" => {
+                                let l: Vec<f32> = v.f32s().collect();
+                                if l.len() == 2 {
+                                    *lag = (l[0], l[1]);
+                                }
+                            }
+                            "switches" => *switches = v.i64().unwrap_or(*switches),
+                            _ => {}
+                        }
+                    }
+                })
+            });
+            match got {
+                Ok(()) => return,
+                Err(e) => {
+                    failed(&e);
+                    self.follow();
+                }
+            }
+        }
+        events.give(&mut self.local);
+        self.local
+            .step(dt, feel, body, finger, motion, &mut self.now, grid, i);
+    }
+}
+
+impl std::ops::Deref for LinkedPushes {
     type Target = Slosh;
     fn deref(&self) -> &Slosh {
         &self.now
