@@ -59,9 +59,13 @@ mod app {
         }
     }
 
+    /// Each frame: the layout caught up with what changed, then the launcher's own ticks. The view
+    /// is built again only when something it shows changed; the goo moves on in the compositor.
     fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+        let was = s.geo.clone();
         s.lay_out();
-        s.poll(tx)
+        let moved = s.geo != was;
+        s.poll(tx) | moved
     }
 
     /// Oryx's teal dot for the tray (32 × 32).

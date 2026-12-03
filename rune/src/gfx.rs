@@ -17,6 +17,9 @@ use rune::compose::{Compositor, Frame};
 use crate::frame::{self, Frame as Shell};
 use crate::goo::{Shared, Stir};
 
+/// How early a frame may come before its step is up: a display's frame early rather than one late.
+const SLACK: std::time::Duration = std::time::Duration::from_millis(4);
+
 /// The effect slot's mark.
 pub const SLOT: u32 = 7;
 
@@ -358,6 +361,17 @@ pub fn warm() {
     });
 }
 
+/// The dot's block (host.wgsl's `Dot`) made for a box whose half is `was` (device px), set to a
+/// dome over `half` instead: the well's thickness, as the GPUI Oryx's goo rises over, while the
+/// liquid fills the box with the tab (its half the box's). The skin's shell keeps its share.
+fn patch_half(dot: &mut [f32], was: f32, half: f32) {
+    if dot.len() < 32 || was <= 0.0 {
+        return;
+    }
+    dot[17] *= half / was;
+    dot[30] = half;
+}
+
 /// Moves the liquid on, draws it, and paints it at the slot; Rune draws everything else.
 pub struct GooPaint {
     shared: Arc<Shared>,
@@ -442,8 +456,12 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let tab = self.tab(&look, switched, dt);
         let fr = Shell { well: look.well, radius: look.radius, tab, round: look.round, fillet: look.fillet };
         let (cx, cy, hx, hy) = fr.middle();
-        // The liquid's shape is the well's box, in the picture's points.
-        let shape = engine::host::Shape { cx: cx - origin.0, cy: cy - origin.1, hx, hy, rc: fr.corner() };
+        // The liquid fills the frame's box, the tab's height and all, as the GPUI Oryx's does,
+        // in the picture's points; its dome rises over the well's thickness (`patch_half`).
+        let [_, well_top, _, well_bottom] = look.well;
+        let top = fr.tab().map_or(well_top, |(_, _, t, ..)| t.min(well_top));
+        let (bcy, bhy) = ((top + well_bottom) / 2.0, (well_bottom - top) / 2.0);
+        let shape = engine::host::Shape { cx: cx - origin.0, cy: bcy - origin.1, hx, hy: bhy, rc: fr.corner() };
         let mut goo = shared.goo.lock().unwrap();
         goo.host.dpr = scale;
         goo.host.back = look.back;
@@ -453,9 +471,10 @@ impl<St: 'static> Compositor<St> for GooPaint {
             goo.host.moved(cx - x, cy - y);
         }
         self.was = Some((cx, cy));
-        let well_px = ((2.0 * hx * scale).ceil() as u32, (2.0 * hy * scale).ceil() as u32);
+        let well_px = ((2.0 * hx * scale).ceil() as u32, (2.0 * bhy * scale).ceil() as u32);
         if self.words.as_ref().is_none_or(|(t, d, w)| *t != look.text || *d != scale.to_bits() || *w != well_px) {
-            let (w, h, cover) = crate::words::cover(&look.text, (hx, hy), scale, look.text_from, look.text_size);
+            let (w, h, cover) =
+                crate::words::cover(&look.text, (hx, bhy), scale, (look.text_from, cy - top), look.text_size);
             goo.host.set_text(w, h, &cover);
             self.words = Some((look.text.clone(), scale.to_bits(), well_px));
         }
@@ -463,13 +482,13 @@ impl<St: 'static> Compositor<St> for GooPaint {
             match stir {
                 Stir::Typed(added) => {
                     let x = crate::words::caret(&look.text, hx, look.text_from, look.text_size);
-                    goo.host.typed((x, 0.0), added);
+                    goo.host.typed((x, cy - bcy), added);
                 }
                 Stir::Burst => goo.host.burst(),
                 Stir::Switched(forward, tint) => {
                     goo.host.switched(forward);
-                    if let (Some(c), Some((l, r, _))) = (tint, look.pill) {
-                        let at = ((l + r) / 2.0 - cx, -hy);
+                    if let (Some(c), Some((l, r, t))) = (tint, look.pill) {
+                        let at = ((l + r) / 2.0 - cx, t + look.pill_height / 2.0 - bcy);
                         goo.host.pour(&shape, at, engine::host::argb(c, 1.0));
                     }
                 }
@@ -483,6 +502,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let at = Shown { x: shape.cx, y: shape.cy, pointer: None };
         goo.host.uniforms(&self.names, &shape, &at, &mut self.uniforms);
         let look_floats = self.names.len() * 4;
+        patch_half(&mut self.uniforms[look_floats..], shape.half() * scale, hx.min(hy) * scale);
         let (device, queue) = (f.device, f.queue);
         if self.card.as_ref().is_none_or(|c| c.device != *device) {
             let warm = WARM.lock().unwrap().take().filter(|c| c.device == *device);
@@ -500,7 +520,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         drop(goo);
         let mut frame_u = Vec::with_capacity(FRAME_FLOATS);
         frame_u.extend_from_slice(&fr.uniforms(origin, scale));
-        frame_u.extend_from_slice(&frame::glow_uniforms(&look.glow.layers(Instant::now()), scale));
+        frame_u.extend_from_slice(&frame::glow_uniforms(&look.glow.layers(Instant::now()), scale, look.glow.style.flicker));
         frame_u.extend_from_slice(&look.rim.uniforms(origin, scale));
         card.picture(device, pw, ph);
         queue.write_buffer(&card.look_buf, 0, bytemuck::cast_slice(&self.uniforms[..look_floats]));
@@ -557,8 +577,13 @@ impl<St: 'static> Compositor<St> for GooPaint {
     }
 
     fn animating(&self) -> bool {
-        // Rune draws a frame when the launcher asks (its poll, at the governor's rate), never on
-        // its own: the frame rate stays where the governor puts it.
-        false
+        // While the launcher shows, a frame is drawn each governor's step, the view built again
+        // only when it changed: the goo moves on here. Between steps the window rests; the
+        // launcher's poll wakes it for the next.
+        if !self.shared.showing.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let step = *self.shared.step.lock().unwrap();
+        self.shared.drawn.lock().unwrap().is_none_or(|d| d.elapsed() + SLACK >= step)
     }
 }

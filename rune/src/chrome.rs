@@ -14,38 +14,74 @@ use oryx_win::shape::Point;
 use oryx_win::tiles;
 use rune::{Color, El, Pixels, el};
 
-/// Pictures drawn lately, by what they show.
+/// Pictures drawn lately, by what they show, with their size in bytes.
 #[derive(Default)]
 pub struct Pictures {
-    kept: RefCell<HashMap<u64, (Pixels, u64)>>,
+    kept: RefCell<HashMap<u64, (Pixels, u64, usize)>>,
+    bytes: Cell<usize>,
     frame: Cell<u64>,
 }
 
 /// How many frames a picture not drawn is kept for.
 const KEEP_FRAMES: u64 = 240;
 
+/// How many bytes of pictures are kept at most: past it, the ones not drawn this frame go, the
+/// longest unused first. The tab moves every frame and the tiles round it with it, so without a
+/// bound these would pile up (each tile up to 256 KB, on the processor and on the card).
+const KEEP_BYTES: usize = 24 << 20;
+
 impl Pictures {
     /// The picture kept for `key`, else drawn now.
     fn get(&self, key: u64, draw: impl FnOnce() -> Picture) -> Pixels {
         let frame = self.frame.get();
         let mut kept = self.kept.borrow_mut();
-        if let Some((pixels, used)) = kept.get_mut(&key) {
+        if let Some((pixels, used, _)) = kept.get_mut(&key) {
             *used = frame;
             return pixels.clone();
         }
         let picture = draw();
+        let size = picture.bgra.len();
         let pixels = to_pixels(&picture);
-        kept.insert(key, (pixels.clone(), frame));
+        kept.insert(key, (pixels.clone(), frame, size));
+        self.bytes.set(self.bytes.get() + size);
         pixels
     }
 
-    /// A frame is done: pictures long unused go.
+    /// A frame is done: pictures long unused go, and any not drawn this frame while over the
+    /// budget.
     pub fn end_frame(&self) {
-        let frame = self.frame.get() + 1;
-        self.frame.set(frame);
-        if frame.is_multiple_of(60) {
-            self.kept.borrow_mut().retain(|_, (_, used)| frame - *used < KEEP_FRAMES);
+        let frame = self.frame.get();
+        self.frame.set(frame + 1);
+        let mut kept = self.kept.borrow_mut();
+        if self.bytes.get() > KEEP_BYTES {
+            let mut old: Vec<(u64, u64, usize)> =
+                kept.iter().filter(|(_, v)| v.1 < frame).map(|(k, v)| (v.1, *k, v.2)).collect();
+            old.sort_unstable();
+            for (_, key, size) in old {
+                if self.bytes.get() <= KEEP_BYTES {
+                    break;
+                }
+                kept.remove(&key);
+                self.bytes.set(self.bytes.get() - size);
+            }
         }
+        if frame.is_multiple_of(60) {
+            let mut gone = 0;
+            kept.retain(|_, (_, used, size)| {
+                let keep = frame - *used < KEEP_FRAMES;
+                if !keep {
+                    gone += *size;
+                }
+                keep
+            });
+            self.bytes.set(self.bytes.get() - gone);
+        }
+    }
+
+    /// Lets every picture go (the launcher hidden).
+    pub fn clear(&self) {
+        self.kept.borrow_mut().clear();
+        self.bytes.set(0);
     }
 }
 

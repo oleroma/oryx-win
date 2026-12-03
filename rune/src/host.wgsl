@@ -63,7 +63,7 @@ struct Frame {
     tab: vec4f,       // left, right, top, on (1)
     tabR: vec4f,      // its top corners' radius, the curves' radius, flush left (1), flush right (1)
     glow: array<vec4f, 12>, // per layer: colour (straight alpha), then spread, blur, offset x, y
-    glowN: vec4f,     // how many layers
+    glowN: vec4f,     // how many layers, the flicker (0..1), the depth's rounding (px)
     line: vec4f,      // the frame's border colour (straight alpha)
     shade: vec4f,     // the deck's shade into it: from y, how deep (px), how strong; the border's width (px)
     outer: vec4f,     // the tab's shadow on the pills beside it: above y, how strong, how deep (px)
@@ -100,29 +100,63 @@ fn field(p: vec2f) -> f32 {
     }
     return d;
 }
-// The glow shining in from the rim: each layer an inset shadow, as GPUI draws Oryx's, whose light
-// fades from `spread` in over a Gaussian `blur` wide. Premultiplied, the first layer on top.
-fn erfApprox(x: f32) -> f32 {
-    let s = sign(x);
-    let a = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * a);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
-    return s * y;
+// The glow shining in from the rim, as the GPUI Oryx's frame light (`raster::glow`): each layer
+// full over its `spread` in, then fading out over its `blur` as the square of the way; the depth
+// it goes by rounded where edges meet (a crease shows as a line in the light), and burning
+// brighter and deeper where the liquid churns (Flicker). Premultiplied, the last layer on top.
+fn depthAt(p: vec2f) -> f32 { return max(-field(p), 0.0); }
+fn glowDepth(p: vec2f) -> f32 {
+    let d = depthAt(p);
+    let r = F.glowN.z;
+    if (r < 0.5) { return d; }
+    // A box blur twice over, as the GPUI Oryx rounds it: about a tent 2r each way.
+    var sum = 0.0;
+    var weights = 0.0;
+    for (var j = -2; j <= 2; j = j + 1) {
+        for (var i = -2; i <= 2; i = i + 1) {
+            let w = f32(3 - abs(i)) * f32(3 - abs(j));
+            sum = sum + w * depthAt(p + vec2f(f32(i), f32(j)) * r);
+            weights = weights + w;
+        }
+    }
+    // The blur only ever rounds a crease down.
+    return min(d, sum / weights);
 }
-fn rimGlow(p: vec2f, base: vec4f) -> vec4f {
-    var o = base;
+fn rimGlow(depth: f32, shown: f32) -> vec4f {
+    var o = vec4f(0.0);
     let n = i32(F.glowN.x);
-    for (var i = n - 1; i >= 0; i = i - 1) {
+    for (var i = 0; i < n; i = i + 1) {
         let col = F.glow[2 * i];
         let k = F.glow[2 * i + 1];
-        let depth = -field(p - k.zw);
-        let a = col.a * 0.5 * (1.0 - erfApprox((depth - k.x) / (k.y * 1.41421356)));
-        o = vec4f(col.rgb * a + o.rgb * (1.0 - a), a + o.a * (1.0 - a));
+        let spread = max(k.x, 0.0);
+        let blur = max(k.y, 1.0);
+        var fade = 1.0;
+        if (depth > spread) {
+            let t = max(1.0 - (depth - spread) / blur, 0.0);
+            fade = t * t;
+        }
+        let over = min(col.a * fade * shown, 1.0);
+        if (over > 0.0) {
+            o = vec4f(col.rgb * over + o.rgb * (1.0 - over), over + o.a * (1.0 - over));
+        }
     }
     return o;
 }
 fn accentTaps(p: vec2f, e: f32, r: f32) -> vec4f {
     return vec4f(field(p + vec2f(e, 0.0)), field(p - vec2f(e, 0.0)), field(p + vec2f(0.0, e)), field(p - vec2f(0.0, e)));
+}
+
+// How bright (around 1) and how many times as deep the rim's light is at p: where the liquid
+// flows fast, it burns brighter and reaches further in (the GPUI Oryx's `raster::Relief`), by
+// Flicker (Settings → Look).
+fn relief(p: vec2f) -> vec2f {
+    let amount = F.glowN.y;
+    if (amount <= 0.0 || !mapsOn()) { return vec2f(1.0); }
+    let q = (p - U.flowK.xy) / max(U.flowK.z, 1.0);
+    let v = (liqAt(gridAt(q)).rg * 255.0 - 128.0) / 127.0;
+    let stir = 1.5 * length(v);
+    let moving = stir / (stir + 1.0);
+    return vec2f(1.0 + amount * 2.0 * moving, clamp(1.0 + amount * 2.4 * moving, 0.25, 3.0));
 }
 
 // @look
@@ -160,10 +194,11 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let plateCol = mix(D.back.rgb, F.line.rgb, ring) * (1.0 - clamp(dark, 0.0, 1.0));
     let plate = cov * (1.0 - clamp(o.a, 0.0, 1.0));
     var c = vec4f(o.rgb + plateCol * plate, clamp(o.a, 0.0, 1.0) + plate);
-    // The rim's light, inside the frame only.
+    // The rim's light, inside the frame only, burning unevenly with the liquid under it.
     if (F.glowN.x > 0.5 && ac > 0.0) {
-        let lit = rimGlow(p, vec4f(0.0));
-        c = vec4f(c.rgb * (1.0 - lit.a * ac) + lit.rgb * ac, c.a);
+        let rel = relief(p);
+        let lit = rimGlow(glowDepth(p) / rel.y, cov * rel.x);
+        c = vec4f(c.rgb * (1.0 - lit.a) + lit.rgb, c.a);
     }
     // The tab's shadow, outside the frame above the well's top, darkest at its edge and falling
     // off as the square of the way out; only inside the panel's own shape.

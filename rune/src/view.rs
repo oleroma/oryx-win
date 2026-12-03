@@ -10,7 +10,7 @@
 //! the room around them lets the mouse through.
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Icon, KeyEvent, Phase, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el,
+    Color, Cursor, Cx, Drag, El, Icon, KeyEvent, Phase, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx, WheelEvent, col, el,
     icon, row, text, text_input,
 };
 use rune_kit::Kit;
@@ -187,7 +187,7 @@ pub enum Over {
 }
 
 /// A deck pill as laid out, in the window's points.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pill {
     pub index: usize,
     pub x: f32,
@@ -201,7 +201,7 @@ pub struct Pill {
 }
 
 /// A side button: its box and outline in the window.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Side {
     pub left: f32,
     pub top: f32,
@@ -212,7 +212,7 @@ pub struct Side {
 }
 
 /// Where everything is this frame, in the window's points.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geo {
     pub scale: f32,
     /// The launcher's top in the window.
@@ -899,7 +899,7 @@ fn deck_pills(s: &State, p: &Palette, out: &mut Vec<El>) {
         }
         holder = holder.child(pill_face(s, p, pill, (cl, ct)).opacity(pill.shown));
     }
-    out.push(holder);
+    out.push(holder.on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)));
     for (fade, from_left) in g.fades.iter().zip([true, false]) {
         if let Some(bounds) = fade
             && let Some(e) = chrome::fade(&s.pics, *bounds, p.strip(), from_left, g.scale)
@@ -1087,6 +1087,7 @@ fn results(s: &State, p: &Palette, out: &mut Vec<El>) {
             .absolute(x + LIST_PADDING, g.list.0 + 1.0 + LIST_PADDING)
             .size(w - LIST_PADDING * 2.0, inner)
             .scroll(ScrollSpec::default())
+            .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(false, e, tx))
             .child(list),
     );
 }
@@ -1436,7 +1437,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // card; its border, the deck's shade into it and the tab's shadow on the pills beside it too.
     out.push(el().key("goo").effect(crate::gfx::SLOT).absolute(g.left, g.top).size(g.width, g.input_bottom));
     if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
-        out.push(pill_face(s, &p, pill, (0.0, 0.0)));
+        out.push(
+            pill_face(s, &p, pill, (0.0, 0.0)).on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)),
+        );
     }
     input(s, &p, &mut out);
     results(s, &p, &mut out);

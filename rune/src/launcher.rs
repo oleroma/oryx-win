@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
@@ -201,6 +201,10 @@ pub struct State {
     pub deck_view: f32,
     pub deck_tab_x: Option<f32>,
     pub slid: f32,
+    /// The wheel's movement counted out into item steps.
+    wheel_steps: oryx_win::wheel::Steps,
+    /// Which 400 ms step the waiting dots were last drawn at.
+    dots_at: u128,
     /// The panel as laid out now: its width and the deck's pills.
     pub panel_width: f32,
     /// Where everything is this frame, and the pictures it's drawn with.
@@ -322,6 +326,8 @@ impl State {
             deck_view: 0.0,
             deck_tab_x: None,
             slid: 0.0,
+            wheel_steps: Default::default(),
+            dots_at: 0,
             panel_width: store.config.panel_width(),
             geo: Default::default(),
             pics: Default::default(),
@@ -447,6 +453,7 @@ impl State {
             me.hide();
         }
         self.set_text("");
+        self.pics.clear();
         self.shared.look.lock().unwrap().text.clear();
         self.chip = None;
         self.reply = None;
@@ -1004,6 +1011,36 @@ impl State {
     pub fn highlighted(&self) -> Option<usize> {
         self.selected
             .or_else(|| (matches!(self.rows.first(), Some(Row::Entry(_))) && !self.text().is_empty()).then_some(0))
+    }
+
+    /// A wheel turn over the deck (`deck`) or the results, while the wheel steps through items
+    /// (Settings → Look), as the GPUI Oryx's: turning it towards you moves on an item, the deck as
+    /// Tab does, the results as the arrow keys do. A notched wheel moves an item a notch; a free
+    /// wheel or a touchpad, one each 40 points. Not taken otherwise, so the results scroll.
+    pub fn wheel(&mut self, deck: bool, e: rune::WheelEvent, tx: &mut Tx) -> bool {
+        if !self.store.config.wheel_steps() || e.touch {
+            return false;
+        }
+        let delta = if e.dy != 0.0 { e.dy } else { e.dx };
+        let steps = if e.notch || !e.precise {
+            if delta == 0.0 { 0 } else { -delta.signum() as i32 }
+        } else {
+            self.wheel_steps.take(-delta, 40.0)
+        };
+        if steps == 0 {
+            return true;
+        }
+        if deck {
+            if self.deck.items.is_empty() {
+                return false;
+            }
+            for _ in 0..steps.unsigned_abs().min(20) {
+                self.cycle(steps > 0, tx);
+            }
+        } else {
+            self.move_selection(steps as isize, tx);
+        }
+        true
     }
 
     fn move_selection(&mut self, by: isize, tx: &mut Tx) {
@@ -1739,6 +1776,7 @@ impl State {
         self.gov.set(power, fps, hz, base);
         let plan_fps = self.gov.plan().fps.max(24) as f32;
         let step = Duration::from_secs_f32(1.0 / plan_fps);
+        *self.shared.step.lock().unwrap() = step;
         let now = Instant::now();
         if let Some(last) = self.last_frame
             && now.duration_since(last) < step
@@ -1750,7 +1788,9 @@ impl State {
         self.gov.frame(self.gov_clock.elapsed().as_secs_f64() * 1000.0, work, work);
         self.last_frame = Some(now);
         tx.wake_after(step);
-        true
+        // The waiting dots step every 400 ms.
+        let dots = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() / 400);
+        changed | (std::mem::replace(&mut self.dots_at, dots) != dots)
     }
 }
 

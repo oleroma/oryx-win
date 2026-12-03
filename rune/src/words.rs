@@ -31,15 +31,15 @@ fn font() -> FontRef<'static> {
 }
 
 /// The cover picture, `w` × `h`, for `text` in a box `2 hx` × `2 hy` points at `dpr` device pixels
-/// a point.
-pub fn cover(text: &str, (hx, hy): (f32, f32), dpr: f32, pad: f32, size: f32) -> (u32, u32, Vec<u8>) {
+/// a point, `pad` points in from its left on the line `middle` points down from its top.
+pub fn cover(text: &str, (hx, hy): (f32, f32), dpr: f32, (pad, middle): (f32, f32), size: f32) -> (u32, u32, Vec<u8>) {
     let font = font();
     let w = (2.0 * hx * dpr).ceil().max(1.0) as u32;
     let h = (2.0 * hy * dpr).ceil().max(1.0) as u32;
     let mut out = vec![0u8; (w * h) as usize];
     let px = size * dpr;
     let f = font.as_scaled(PxScale::from(px));
-    let base = h as f32 / 2.0 + (f.ascent() + f.descent()) / 2.0;
+    let base = middle * dpr + (f.ascent() + f.descent()) / 2.0;
     let mut x = pad * dpr;
     let mut last = None;
     for c in text.chars() {
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn the_cover_holds_the_letters_after_the_pad() {
-        let (w, h, c) = cover("oryx", (340.0, 28.0), 1.0, PAD, SIZE);
+        let (w, h, c) = cover("oryx", (340.0, 28.0), 1.0, (PAD, 28.0), SIZE);
         assert_eq!((w, h), (680, 56));
         let col = |x: u32| (0..h).map(|y| c[(y * w + x) as usize] as u32).sum::<u32>();
         assert_eq!((0..PAD as u32 - 2).map(col).sum::<u32>(), 0, "nothing before the pad");

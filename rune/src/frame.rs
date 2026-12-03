@@ -229,23 +229,25 @@ fn glow_layers(
 }
 
 /// The layers as the shader takes them: per layer its colour (straight alpha), then how far in it
-/// starts to fade, how soft it is and its offset, in device pixels; at most `LAYERS`, the rest
-/// clear. The last float of the block counts them.
-pub fn glow_uniforms(layers: &[Layer], scale: f32) -> [f32; LAYERS * 8 + 4] {
+/// is full and how far past that it fades out, in device pixels; at most `LAYERS`, the rest clear.
+/// The last four floats: how many, how much the light flickers with the liquid (0 to 1), and how
+/// far its depth is rounded where edges meet (px), as the GPUI Oryx's frame light. Its layers'
+/// offsets are left out there too.
+pub fn glow_uniforms(layers: &[Layer], scale: f32, flicker: f32) -> [f32; LAYERS * 8 + 4] {
     let mut out = [0.0; LAYERS * 8 + 4];
     let n = layers.len().min(LAYERS);
     for (i, l) in layers.iter().take(n).enumerate() {
         out[i * 8..i * 8 + 4].copy_from_slice(&l.color);
-        out[i * 8 + 4..i * 8 + 8].copy_from_slice(&[
-            l.spread * scale,
-            l.blur.max(0.01) * scale,
-            l.offset[0] * scale,
-            l.offset[1] * scale,
-        ]);
+        out[i * 8 + 4..i * 8 + 6].copy_from_slice(&[l.spread * scale, l.blur * scale]);
     }
     out[LAYERS * 8] = n as f32;
+    out[LAYERS * 8 + 1] = flicker.clamp(0.0, 1.0);
+    out[LAYERS * 8 + 2] = (GLOW_ROUNDING * scale).round();
     out
 }
+
+/// How far the glow's depth is rounded where edges meet, in points (the GPUI Oryx's).
+const GLOW_ROUNDING: f32 = 6.0;
 
 /// What the frame takes from the panel round it, in points from the picture's top left: its
 /// border's colour (straight alpha), the deck's shade into it (from where, how deep, how strong),
@@ -340,7 +342,7 @@ mod tests {
         assert!(g.lit());
         let later = Instant::now() + Duration::from_secs(1);
         assert!(!g.layers(later).is_empty());
-        let u = glow_uniforms(&g.layers(later), 2.0);
+        let u = glow_uniforms(&g.layers(later), 2.0, 0.4);
         assert!(u[LAYERS * 8] >= 1.0);
     }
 }

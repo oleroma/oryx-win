@@ -89,6 +89,8 @@ pub struct Shared {
     /// When the painter last drew a frame, and how long its work took (ms).
     pub drawn: Mutex<Option<Instant>>,
     pub work_ms: Mutex<f32>,
+    /// How long apart the governor wants frames.
+    pub step: Mutex<std::time::Duration>,
 }
 
 impl Shared {
@@ -116,6 +118,7 @@ pub fn shared() -> Arc<Shared> {
                 gpu: Mutex::new(None),
                 drawn: Mutex::new(None),
                 work_ms: Mutex::new(0.0),
+                step: Mutex::new(std::time::Duration::from_millis(16)),
             })
         })
         .clone()
