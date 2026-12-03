@@ -73,4 +73,4 @@ if [ "$was_running" = 1 ]; then
 else
   rnote="installed; start it from the Start menu (Oryx (Rune))"
 fi
-echo "note: Oryx (Rune) $build_id $rnote. Hotkey Alt+Shift+Space. Path: $LOCALAPPDATA\\Programs\\Oryx (Rune)."
+echo "note: Oryx (Rune) $build_id $rnote. Hotkey Ctrl+Alt+Space. Path: $LOCALAPPDATA\\Programs\\Oryx (Rune)."

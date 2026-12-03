@@ -1,10 +1,10 @@
 //! The goo's sound out of the speakers: a thread that plays the engine's synth
-//! (`oryx_win::sound::Synth`) through WASAPI, as swipely's `LiveSynth` plays it through an
+//! (`crate::sound::Synth`) through WASAPI, as swipely's `LiveSynth` plays it through an
 //! AudioTrack. Shared mode, event-driven, 32-bit float stereo at the synth's 48 kHz (Windows
 //! converts it to the device's own format), 4 ms blocks into a buffer of about 16 ms. The stream
 //! opens on the first sound and shuts after two seconds of quiet, so the card sleeps between.
 
-use oryx_win::sound::{BLOCK, Cmd, RATE, Synth};
+use crate::sound::{BLOCK, Cmd, RATE, Synth};
 use std::sync::mpsc::{Sender, channel};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{

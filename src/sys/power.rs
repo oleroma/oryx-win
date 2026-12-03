@@ -1,7 +1,7 @@
 //! What the frame-time governor follows on Windows: the power mode (Settings → System → Power) and
 //! the refresh rate of the screen the launcher is on. Read at most once a second.
 
-use oryx_win::frame_gov::Power;
+use crate::frame_gov::Power;
 use windows::Win32::Foundation::HWND;
 
 /// The power mode and screen rate, re-read when a second has passed.

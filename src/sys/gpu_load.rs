@@ -2,7 +2,7 @@
 //! counters (what Task Manager shows per app). A game loads the card's 3D engines whether it
 //! runs full screen or in a window, so this tells better than looking at the window in front.
 
-use oryx_win::ai;
+use crate::ai;
 use std::sync::Mutex;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Performance::{

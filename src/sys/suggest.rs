@@ -11,8 +11,8 @@ const MAX: usize = 8;
 pub fn fetch(text: &str) -> Vec<String> {
     let path = format!(
         "/complete/search?client=firefox&ie=utf-8&oe=utf-8&hl={}&q={}",
-        oryx_win::deck::encode(&language()),
-        oryx_win::deck::encode(text)
+        crate::deck::encode(&language()),
+        crate::deck::encode(text)
     );
     let Some(body) = get("suggestqueries.google.com", &path) else { return Vec::new() };
     // The "firefox" client answers with plain JSON: ["text", ["suggestion", ...]].
@@ -51,7 +51,7 @@ pub fn site_icon(host: &str) -> Option<Vec<u8>> {
 }
 
 /// A GET over HTTPS through the system's proxy settings; the body when the answer is 200.
-pub(super) fn get(host: &str, path: &str) -> Option<Vec<u8>> {
+pub fn get(host: &str, path: &str) -> Option<Vec<u8>> {
     struct Handle(*mut core::ffi::c_void);
     impl Drop for Handle {
         fn drop(&mut self) {

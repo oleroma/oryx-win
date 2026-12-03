@@ -5,8 +5,8 @@
 use super::ai::unpack;
 use super::http::{self, QUICK, SLOW};
 use super::paths;
-use oryx_win::ai::{Endpoint, split_url};
-use oryx_win::kiwix::{self, Book, Passage, Source};
+use crate::ai::{Endpoint, split_url};
+use crate::kiwix::{self, Book, Passage, Source};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -87,7 +87,7 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// The folder books download to.
-pub fn sources_dir(config: &oryx_win::config::Config) -> PathBuf {
+pub fn sources_dir(config: &crate::config::Config) -> PathBuf {
     config.sources_dir().map(PathBuf::from).unwrap_or_else(default_dir)
 }
 

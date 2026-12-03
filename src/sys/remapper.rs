@@ -11,10 +11,10 @@
 //! itself) falls back to the hook.
 //!
 //! The same hook counts rapid taps of the launcher hotkey, a shortcut of their own (see
-//! `oryx_win::taps`); it's on while that shortcut is.
+//! `crate::taps`); it's on while that shortcut is.
 
 use super::shell::{self, ShellEvent};
-use oryx_win::remap::{Action, Engine, Out, RemapEntry, Signal, Verdict};
+use crate::remap::{Action, Engine, Out, RemapEntry, Signal, Verdict};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -60,7 +60,7 @@ struct State {
     /// Each key's scan code, and whether it's an extended key, for the keys sent.
     scan: [(u16, bool); 256],
     record_timer: usize,
-    taps: oryx_win::taps::Taps,
+    taps: crate::taps::Taps,
 }
 
 thread_local! {
@@ -71,7 +71,7 @@ thread_local! {
         hook: None,
         scan: [(0, false); 256],
         record_timer: 0,
-        taps: oryx_win::taps::Taps::default(),
+        taps: crate::taps::Taps::default(),
     });
 }
 
@@ -98,7 +98,7 @@ pub fn set(entries: Vec<RemapEntry>) {
 /// Sets the shortcut of rapid taps of the hotkey's key with its modifiers held: `needed` taps
 /// (0 turns it off), each within `gap` milliseconds of the last. It arrives as
 /// `ShellEvent::SpaceTaps`.
-pub fn set_taps(needed: u32, gap: u32, hotkey: oryx_win::hotkey::Hotkey) {
+pub fn set_taps(needed: u32, gap: u32, hotkey: crate::hotkey::Hotkey) {
     let mods =
         u32::from(hotkey.alt) | u32::from(hotkey.ctrl) << 1 | u32::from(hotkey.shift) << 2 | u32::from(hotkey.win) << 3;
     TAPS_KEY.store(u32::from(hotkey.vk), Ordering::Release);
@@ -164,7 +164,7 @@ fn swap_table() {
         for id in state.hotkeys.drain(..) {
             unsafe { _ = UnregisterHotKey(None, id) };
         }
-        let mut table = oryx_win::remap::table(&entries);
+        let mut table = crate::remap::table(&entries);
         // App remaps become Windows hotkeys where Windows allows; the rest stay with the hook.
         table.retain(|remap| {
             let Action::Open(index) = remap.action else { return true };

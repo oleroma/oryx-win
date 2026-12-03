@@ -321,7 +321,7 @@ pub fn set_width(width: f32, below: f32) {
     }
     WIDTH.with(|w| w.set((width, below)));
     let now = MOBILE.with(Cell::get);
-    if oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now) != now {
+    if crate::agent::wants_mobile(width, below, AGENT_SLACK, now) != now {
         let host = host();
         // SAFETY: a timer on Oryx's own hidden window; set again, it starts over.
         unsafe {
@@ -354,7 +354,7 @@ fn set_agent(view: &WebView) {
             Some(agent)
         });
         let Some(desktop) = desktop else { return };
-        let agent = if mobile { oryx_win::agent::mobile(&desktop) } else { desktop };
+        let agent = if mobile { crate::agent::mobile(&desktop) } else { desktop };
         if let Err(err) = settings.SetUserAgent(&HSTRING::from(agent)) {
             log::warn!("page: couldn't set the user agent: {err}");
         }
@@ -695,7 +695,7 @@ fn work() {
             Ask::Agent => {
                 let (width, below) = WIDTH.with(Cell::get);
                 let now = MOBILE.with(Cell::get);
-                let mobile = oryx_win::agent::wants_mobile(width, below, AGENT_SLACK, now);
+                let mobile = crate::agent::wants_mobile(width, below, AGENT_SLACK, now);
                 if mobile == now {
                     continue;
                 }
@@ -1267,7 +1267,7 @@ fn round(view: &WebView, bounds: Bounds) {
         // Only the bars themselves: a box round them would show the panel behind the page.
         for [x0, y0, x1, y1, x2, y2, half] in bounds.holes {
             if half > 0.0 {
-                let points: Vec<POINT> = oryx_win::shape::capsule(&[(x0, y0), (x1, y1), (x2, y2)], half)
+                let points: Vec<POINT> = crate::shape::capsule(&[(x0, y0), (x1, y1), (x2, y2)], half)
                     .into_iter()
                     .map(|(x, y)| POINT { x: x.round() as i32, y: y.round() as i32 })
                     .collect();
@@ -1286,10 +1286,10 @@ fn outline(bounds: Bounds) -> (u32, u32, Vec<(f32, f32)>) {
     let (w, h) = (bounds.width.round().max(1.0), bounds.height.round().max(1.0));
     let tall = bounds.shape_height > h + 0.5;
     let (shape_h, top) = if tall { (bounds.shape_height.round(), bounds.shape_top.round()) } else { (h, 0.0) };
-    let (start, segments) = oryx_win::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
+    let (start, segments) = crate::shape::outline_corners(w, shape_h, bounds.radii, bounds.smoothing);
     let polygon: Vec<(f32, f32)> =
-        oryx_win::shape::points(start, &segments, 24).into_iter().map(|(x, y)| (x, y - top)).collect();
-    let polygon = if tall { oryx_win::shape::band(&polygon, 0.0, h) } else { polygon };
+        crate::shape::points(start, &segments, 24).into_iter().map(|(x, y)| (x, y - top)).collect();
+    let polygon = if tall { crate::shape::band(&polygon, 0.0, h) } else { polygon };
     (w as u32, h as u32, polygon)
 }
 
@@ -1303,7 +1303,7 @@ thread_local! {
 }
 
 /// A page edge and the place and colour it was worked out for.
-type EdgeFor = (Bounds, (u8, u8, u8, u8), Rc<oryx_win::raster::Edge>);
+type EdgeFor = (Bounds, (u8, u8, u8, u8), Rc<crate::raster::Edge>);
 
 #[derive(Default)]
 struct Corners {
@@ -1320,7 +1320,7 @@ pub fn set_edge_colour(colour: (u8, u8, u8, u8)) {
     }
 }
 
-fn edge_of(bounds: Bounds) -> Rc<oryx_win::raster::Edge> {
+fn edge_of(bounds: Bounds) -> Rc<crate::raster::Edge> {
     let colour = EDGE_COLOUR.with(Cell::get);
     if let Some(edge) =
         EDGE.with(|e| e.borrow().as_ref().filter(|(b, c, _)| *b == bounds && *c == colour).map(|(_, _, e)| e.clone()))
@@ -1330,11 +1330,11 @@ fn edge_of(bounds: Bounds) -> Rc<oryx_win::raster::Edge> {
     let (w, h, polygon) = outline(bounds);
     let (r, g, b, a) = colour;
     let to = |v: u8| f32::from(v) / 255.0;
-    let edge = Rc::new(oryx_win::raster::edge(
+    let edge = Rc::new(crate::raster::edge(
         &polygon,
         w,
         h,
-        oryx_win::raster::Rgba { r: to(r), g: to(g), b: to(b), a: to(a) },
+        crate::raster::Rgba { r: to(r), g: to(g), b: to(b), a: to(a) },
     ));
     EDGE.with(|e| *e.borrow_mut() = Some((bounds, colour, edge.clone())));
     edge
@@ -1460,7 +1460,7 @@ unsafe extern "system" fn corner_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 ///
 /// # Safety
 /// `window` is one of Oryx's corner windows.
-unsafe fn draw_corner(window: HWND, x: i32, y: i32, picture: &oryx_win::raster::Picture) {
+unsafe fn draw_corner(window: HWND, x: i32, y: i32, picture: &crate::raster::Picture) {
     let (w, h) = (picture.width as i32, picture.height as i32);
     // SAFETY: a bitmap of Oryx's own, filled within its size, given to its own window.
     unsafe {

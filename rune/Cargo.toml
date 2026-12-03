@@ -16,6 +16,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 ab_glyph = "0.2"
 # The shared engine's copy in ../engine (never edited here): the liquid, its host part, the look.
 engine = { path = "../engine" }
+# Oryx's library (search, deck, answers, settings, the Windows parts that draw nothing), without GPUI.
+oryx-win = { path = "..", default-features = false }
 
 [features]
 # Pictures without a screen (`--snap <png> --at <secs>`), for checks in the cloud; not in shipped builds.

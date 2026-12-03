@@ -2,7 +2,7 @@
 //! hears from a second Oryx instance. It only forwards events; the GPUI thread acts on them.
 
 use futures::channel::mpsc::UnboundedSender;
-use oryx_win::hotkey::Hotkey;
+use crate::hotkey::Hotkey;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -46,7 +46,7 @@ pub enum ShellEvent {
     /// A shortcut pressed for the settings page; None when recording was cancelled or timed out.
     Recorded(Option<Hotkey>),
     /// A remap's shortcut was pressed: open its app.
-    OpenApp(oryx_win::remap::RemapEntry),
+    OpenApp(crate::remap::RemapEntry),
     Quit,
 }
 
@@ -245,6 +245,7 @@ pub struct Shell {
     hwnd: isize,
 }
 
+#[cfg(feature = "app")]
 impl gpui::Global for Shell {}
 
 impl Shell {

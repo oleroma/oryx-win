@@ -2,7 +2,7 @@
 //! a sound. Running ones show in the tray menu, where a click cancels them.
 
 use super::{shell, toasts};
-use oryx_win::duration::clock_text;
+use crate::duration::clock_text;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};

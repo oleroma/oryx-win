@@ -1,10 +1,10 @@
 //! Search by meaning on this PC: asks the embedding model in llama-server for vectors and
-//! keeps those of apps and Settings pages on disk. See `oryx_win::meaning`.
+//! keeps those of apps and Settings pages on disk. See `crate::meaning`.
 
 use super::ai::{self, Setup};
 use super::http::{self, SLOW};
 use super::paths;
-use oryx_win::meaning::{self, Store};
+use crate::meaning::{self, Store};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,7 +57,7 @@ fn embed(setup: &Setup, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let (status, answer) = http::post(&endpoint, &endpoint.path("/v1/embeddings"), &body, SLOW)?;
         if status != 200 {
             let message =
-                oryx_win::ai::error_message(&answer).unwrap_or_else(|| format!("the server answered {status}"));
+                crate::ai::error_message(&answer).unwrap_or_else(|| format!("the server answered {status}"));
             return Err(message);
         }
         all.extend(meaning::parse_response(&answer, batch.len()).ok_or("the embeddings don't read")?);

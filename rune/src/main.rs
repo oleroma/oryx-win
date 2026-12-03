@@ -1,6 +1,6 @@
 //! Oryx (Rune): Oryx's launcher on Rune, growing beside the GPUI Oryx so the two can be compared.
 //!
-//! Step 1 (the test build): a launcher window on its own hotkey (Alt+Shift+Space) with the input
+//! Step 1 (the test build): a launcher window on its own hotkey (Ctrl+Alt+Space) with the input
 //! box's goo, run by the engine's host part with Oryx's profile and drawn by the engine's WGSL look
 //! inside Rune's frame. It answers the questions that could stop the move to Rune:
 //! - how soon the window shows after the hotkey, and how long the first start takes;
@@ -36,7 +36,7 @@ pub const BOX: (f32, f32, f32) = (340.0, 28.0, 28.0);
 pub const GLOW: f32 = 12.0;
 /// The window: the box with its glow, the readout, and the page test below.
 const WINDOW: (f32, f32) = (2.0 * (BOX.0 + GLOW) + 16.0, 560.0);
-const HOTKEY: &str = "alt+shift+space";
+const HOTKEY: &str = "ctrl+alt+space";
 
 /// The box's shape in a picture `w` × `h` points: in its middle.
 pub fn box_shape(w: f32, h: f32) -> Shape {

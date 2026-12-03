@@ -4,9 +4,9 @@
 
 use super::reveal;
 use super::shell::toast;
-use oryx_win::deck::{Handoff, Method};
-use oryx_win::shellcmd::Shell;
-use oryx_win::system::SystemAction;
+use crate::deck::{Handoff, Method};
+use crate::shellcmd::Shell;
+use crate::system::SystemAction;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn of(app: &oryx_win::apps::AppEntry) -> Target {
+    pub fn of(app: &crate::apps::AppEntry) -> Target {
         Target { name: app.name.clone(), open: app.open.clone(), exe: app.exe.clone() }
     }
 }
@@ -156,7 +156,7 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
                             "handoff: {} to {} in {}",
                             handoff.method.name(),
                             target.name,
-                            oryx_win::latency::ms(started.elapsed())
+                            crate::latency::ms(started.elapsed())
                         );
                         return;
                     }
@@ -173,7 +173,7 @@ fn terminal(command: &str, shell: Shell) {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let arguments = shell.interactive_arguments(command);
     // Windows Terminal reads `;` as "open another tab" unless it's escaped.
-    let wt = format!("-d {} {} {}", oryx_win::deck::quote_arg(&home), shell.program(), arguments.replace(';', "\\;"));
+    let wt = format!("-d {} {} {}", crate::deck::quote_arg(&home), shell.program(), arguments.replace(';', "\\;"));
     if shell_open("wt.exe", Some(&wt)).is_ok() {
         return;
     }
@@ -357,7 +357,7 @@ pub fn amazon_domain(picked: Option<String>) -> String {
             let locale = String::from_utf16_lossy(&locale[..locale_len]);
             // "it-IT" names Italy last.
             let from_locale = locale.rsplit('-').next().unwrap_or("").to_string();
-            oryx_win::deck::amazon_domain([geo.as_str(), from_locale.as_str()])
+            crate::deck::amazon_domain([geo.as_str(), from_locale.as_str()])
         })
         .to_string()
 }

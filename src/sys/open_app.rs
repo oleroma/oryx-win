@@ -1,7 +1,7 @@
 //! Opening an app from a remap's shortcut, with the remap's choices: in front or in the
 //! background, and bringing a running copy forward, starting another, or restarting it.
 
-use oryx_win::remap::IfRunning;
+use crate::remap::IfRunning;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,

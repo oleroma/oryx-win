@@ -1,7 +1,7 @@
 //! Exchange rates for currency conversion: kept in the cache folder so conversions work offline,
 //! and fetched again in the background at most once a day, only while currency conversion is on.
 
-use oryx_win::rates::{self, Rates};
+use crate::rates::{self, Rates};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

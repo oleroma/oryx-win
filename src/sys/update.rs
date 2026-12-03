@@ -1,6 +1,6 @@
 //! Self-update: a new build waiting next to this exe as `oryx-win.exe.new` (put there by the
 //! install hook, which never stops or starts Oryx) is swapped in and started, and this Oryx
-//! quits. See `oryx_win::update` for the file side.
+//! quits. See `crate::update` for the file side.
 //!
 //! A thread looks for the file every couple of seconds and tells the app. The app waits while
 //! the launcher is open, so an update never interrupts typing; an open settings window is
@@ -10,7 +10,7 @@
 //! Oryx starts hidden with `--after <pid>` and waits for this one to quit before it takes over.
 
 use super::shell::{self, ShellEvent};
-use oryx_win::update::{self, Stamp};
+use crate::update::{self, Stamp};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};

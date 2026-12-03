@@ -4,9 +4,9 @@
 
 use super::ai::{self, Event, Request, Setup};
 use super::paths;
-use oryx_win::ai::Piece;
-use oryx_win::answers::{Conversation, History, Turn};
-use oryx_win::kiwix::Passage;
+use crate::ai::Piece;
+use crate::answers::{Conversation, History, Turn};
+use crate::kiwix::Passage;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 

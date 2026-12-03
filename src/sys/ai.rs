@@ -1,5 +1,5 @@
 //! The local model: finds or starts llama-server, keeps llama.cpp itself up to date, downloads
-//! models through the server, and streams answers. See `oryx_win::ai` for the wire format.
+//! models through the server, and streams answers. See `crate::ai` for the wire format.
 //!
 //! Oryx starts llama-server in router mode (no model named): it serves every model in the
 //! models folder at one address, loads the one a request names, and can download more. The
@@ -7,8 +7,8 @@
 
 use super::http::{self, QUICK, SLOW};
 use super::paths;
-use oryx_win::ai::{self, Endpoint, Model, Piece, Status};
-use oryx_win::config::Config;
+use crate::ai::{self, Endpoint, Model, Piece, Status};
+use crate::config::Config;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,7 +25,7 @@ pub struct Setup {
     pub run_server: bool,
     pub instruction: String,
     /// Offline sources searched before the model answers, in priority order.
-    pub sources: Vec<oryx_win::kiwix::Source>,
+    pub sources: Vec<crate::kiwix::Source>,
     /// Whether the model answers from its own knowledge when the sources don't have it.
     pub from_memory: bool,
     /// How the server Oryx starts keeps its models.
@@ -120,7 +120,7 @@ impl Keep {
         // fallback, to answer while a game has the card.
         let twins: Vec<(String, String)> = known
             .iter()
-            .filter(|m| self.busy_load > 0 && !oryx_win::meaning::is_embedder(m))
+            .filter(|m| self.busy_load > 0 && !crate::meaning::is_embedder(m))
             .filter(|m| self.place(m) == ai::Place::Card)
             .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
             .collect();
@@ -168,7 +168,7 @@ impl Setup {
 
     /// For an Ask item, or the default answers when there's none: the item's own model and its
     /// way with the sources.
-    pub fn for_item(config: &Config, item: Option<&oryx_win::deck::DeckItem>) -> Setup {
+    pub fn for_item(config: &Config, item: Option<&crate::deck::DeckItem>) -> Setup {
         let mut setup = Setup::from(config);
         let Some(item) = item else { return setup };
         if let Some(model) = item.model() {
@@ -739,7 +739,7 @@ fn unload_all(setup: &Setup) -> usize {
 fn unload_card(setup: &Setup) -> usize {
     let devices = llama_server_exe().map(|exe| devices(&exe)).unwrap_or_default();
     unload_where(setup, |id| {
-        let place = if oryx_win::meaning::is_embedder(id) {
+        let place = if crate::meaning::is_embedder(id) {
             setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(&setup.keep.gpus), &devices))
         } else {
             Some(setup.keep.runs_on(id, &devices))
@@ -836,7 +836,7 @@ pub fn unload_model(setup: Setup, id: String) {
 
 /// The model an Ask item uses in the popup: its own, else the popup's, else the answer
 /// window's, else the one the server would take.
-pub fn ask_model(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<String> {
+pub fn ask_model(item: &crate::deck::DeckItem, config: &Config) -> Option<String> {
     item.model()
         .map(String::from)
         .or_else(|| config.ai_quick_model())
@@ -847,16 +847,16 @@ pub fn ask_model(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<Str
 /// For an Ask item with the automatic icon: its model maker's website, for the icon, and the
 /// model's version for the badge on it. "✨", what the first Ask items got as their icon,
 /// counts as automatic too.
-pub fn ask_badge(item: &oryx_win::deck::DeckItem, config: &Config) -> Option<(&'static str, String)> {
-    if item.kind() != Some(oryx_win::deck::ItemKind::Ask) || !(item.icon.is_empty() || item.icon == "✨") {
+pub fn ask_badge(item: &crate::deck::DeckItem, config: &Config) -> Option<(&'static str, String)> {
+    if item.kind() != Some(crate::deck::ItemKind::Ask) || !(item.icon.is_empty() || item.icon == "✨") {
         return None;
     }
     ai::model_badge(&ask_model(item, config)?)
 }
 
 /// What an Ask item's chip says: "Ask Alibaba Qwen 3.5", its name and the model it asks.
-pub fn chip_label(item: &oryx_win::deck::DeckItem, config: &Config) -> String {
-    let title = (item.kind() == Some(oryx_win::deck::ItemKind::Ask))
+pub fn chip_label(item: &crate::deck::DeckItem, config: &Config) -> String {
+    let title = (item.kind() == Some(crate::deck::ItemKind::Ask))
         .then(|| ask_model(item, config))
         .flatten()
         .and_then(|model| ai::model_title(&model, config.ai_show_version()));
@@ -875,7 +875,7 @@ pub enum Event {
     Model(String),
     /// The passages found in the sources, numbered as the answer cites them; sent before
     /// the answer, empty when nothing fit.
-    Sources(Vec<oryx_win::kiwix::Passage>),
+    Sources(Vec<crate::kiwix::Passage>),
     Piece(Piece),
 }
 
@@ -897,7 +897,7 @@ pub fn ask(setup: &Setup, question: &str, extra: &str, stop: Arc<AtomicBool>, se
 pub struct Request {
     pub question: String,
     pub extra: String,
-    pub earlier: Vec<oryx_win::answers::Turn>,
+    pub earlier: Vec<crate::answers::Turn>,
     pub reading: super::kiwix::Reading,
     /// Answers straight away, without the model thinking first.
     pub quick: bool,
@@ -970,7 +970,7 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     let instruction =
         [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
     let instruction = instruction.join("\n\n");
-    let mut messages = oryx_win::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
+    let mut messages = crate::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
     if !setup.from_memory && super::kiwix::usable(&setup.sources).is_empty() {
         send(Event::Sources(Vec::new()));
         send(Event::Piece(Piece::Text(
@@ -997,7 +997,7 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
             return Ok(());
         }
         if !passages.is_empty() {
-            messages = oryx_win::answers::follow_up_messages(
+            messages = crate::answers::follow_up_messages(
                 &instruction,
                 &request.earlier,
                 question,

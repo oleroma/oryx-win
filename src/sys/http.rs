@@ -1,7 +1,7 @@
 //! HTTP for the model server and downloads: any port, plain or secure, with the body read as
 //! it arrives. Blocks, so call it off the UI thread.
 
-use oryx_win::ai::Endpoint;
+use crate::ai::Endpoint;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR, w};
 

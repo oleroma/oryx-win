@@ -2,7 +2,7 @@
 //! user how it went. The full output goes to `commands.log` next to Oryx's log.
 
 use super::{paths, shell};
-use oryx_win::shellcmd::{self, Shell};
+use crate::shellcmd::{self, Shell};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};

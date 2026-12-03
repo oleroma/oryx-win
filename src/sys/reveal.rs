@@ -38,7 +38,7 @@ static GAPS: [std::sync::atomic::AtomicU32; 2] =
     [std::sync::atomic::AtomicU32::new(0x40c0_0000), std::sync::atomic::AtomicU32::new(0x40c0_0000)];
 
 /// Takes the gaps from the settings.
-pub fn set_gaps(config: &oryx_win::config::Config) {
+pub fn set_gaps(config: &crate::config::Config) {
     for (slot, key) in GAPS.iter().zip(["buttonGap", "handleGap"]) {
         let gap = config.gap_for(key);
         let laid = if gap <= 0.0 { -1.0f32 } else { gap };
@@ -239,7 +239,7 @@ pub fn max_height_for(top: f32, work_height: f32, zone: f32) -> f32 {
 /// The window's top kept where its panel, `panel` DIPs tall, stays at least `zone` DIPs from
 /// the work area's top and bottom.
 pub fn keep_top(top: f32, panel: f32, work_height: f32, zone: f32) -> f32 {
-    oryx_win::drag::between(top, MARGIN_TOP + panel, work_height, MARGIN_TOP - zone, -zone)
+    crate::drag::between(top, MARGIN_TOP + panel, work_height, MARGIN_TOP - zone, -zone)
 }
 
 fn monitor_at_cursor() -> Option<HMONITOR> {
@@ -503,7 +503,7 @@ pub fn place_and_show(hwnd: HWND, height: f32, at: Place) -> (f32, Option<(f32, 
     let h = (max_height_for(highest, work_h / scale, zone) * scale).round() as i32;
     // In the middle, or as far from it as it was dragged, as far as this display has room.
     let width = w as f32 / scale;
-    let left = oryx_win::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, margin());
+    let left = crate::drag::keep_in((work_w / scale - width) / 2.0 + at.shift, width, work_w / scale, margin());
     let x = work.left + (left * scale).round() as i32;
     let y = work.top + (highest * scale).round() as i32;
     unsafe {
@@ -725,7 +725,7 @@ pub fn clip(hwnd: HWND, parts: &[Clipped], keep: &[Vec<(f32, f32)>], span: (f32,
                 let (mid_x, mid_y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
                 // Just outside the drawn edge: the cut is whole pixels, so on the curve it would
                 // chop the edge's soft last pixel into steps; out here it only cuts what's clear.
-                let points = oryx_win::shape::grow(&part.outline, EDGE_ROOM)
+                let points = crate::shape::grow(&part.outline, EDGE_ROOM)
                     .iter()
                     .map(|&(x, y)| {
                         let (x, y) = (px(x) + dx, px(y) + dy);

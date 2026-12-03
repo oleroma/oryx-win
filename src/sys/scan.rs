@@ -1,8 +1,8 @@
 //! Finding apps and their icons through the shell. Everything here is slow COM work, so it runs
 //! on the scan thread, never on the UI thread.
 
-use oryx_win::apps::Found;
-use oryx_win::icons::IconPixels;
+use crate::apps::Found;
+use crate::icons::IconPixels;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{PROPERTYKEY, SIZE};
 use windows::Win32::Graphics::Gdi::{

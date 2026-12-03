@@ -3,10 +3,10 @@
 
 use super::{paths, scan};
 use futures::channel::mpsc::UnboundedSender;
-use oryx_win::apps::{AppEntry, Catalog, clean};
-use oryx_win::icons::{self, IconPixels};
-use oryx_win::latency::ms;
-use oryx_win::system::SystemAction;
+use crate::apps::{AppEntry, Catalog, clean};
+use crate::icons::{self, IconPixels};
+use crate::latency::ms;
+use crate::system::SystemAction;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ pub fn load_cached() -> (Option<Vec<AppEntry>>, HashMap<String, IconPixels>) {
 /// Play/Pause and the like) when they're on, as search entries.
 pub fn settings_entries(shortcuts: bool) -> Vec<AppEntry> {
     let build = windows_build();
-    let pages = oryx_win::settings::pages_for(build).map(|page| AppEntry {
+    let pages = crate::settings::pages_for(build).map(|page| AppEntry {
         id: format!("setting:{}", page.name),
         name: page.name.to_string(),
         open: page.open.to_string(),
