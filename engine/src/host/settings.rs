@@ -157,6 +157,22 @@ impl S {
     }
 }
 
+/// Goo lab's own controls, not the goo's: no app profile holds them.
+pub const LAB_ONLY: [&str; 7] = [
+    "shape",
+    "zoom",
+    "pool",
+    "snap_hz",
+    "snap_bounce",
+    "stream",
+    "text_size",
+];
+
+/// Whether setting `name` is one of Goo lab's own controls ([`LAB_ONLY`]).
+pub fn lab_only(name: &str) -> bool {
+    LAB_ONLY.contains(&name)
+}
+
 /// Every setting as JSON: a list of {group, name, label, default, min, max, step, about}.
 pub fn json() -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");

@@ -282,6 +282,23 @@ fn flow_text(n: f32) -> String {
     format!("n {:.2} · {how}", n / 100.0)
 }
 
+impl Physics {
+    /// The liquid's defaults as the engine's Oryx profile has them (set in Goo lab and shipped
+    /// in the engine, or in a newer engine file): each of [`KNOBS`] the profile holds, the rest
+    /// as [`Physics::default`] (Oryx's own: the gel body, frame rates, saver mode).
+    pub fn profiled() -> Physics {
+        let mut p = Physics::default();
+        if let Some(vals) = engine::link::profile("oryx-win") {
+            for knob in &KNOBS {
+                if let Some(v) = engine::host::profile::app_value("oryx-win", knob.key, &vals) {
+                    (knob.set)(&mut p, v.clamp(knob.min, knob.max));
+                }
+            }
+        }
+        p
+    }
+}
+
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
 /// range in the units shown, and how it sets the liquid's [`Physics`] (the setting is stored
 /// as a whole number in those units).
