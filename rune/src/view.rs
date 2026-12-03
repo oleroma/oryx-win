@@ -10,8 +10,8 @@
 //! the room around them lets the mouse through.
 
 use rune::{
-    Color, Cursor, Cx, Drag, El, Icon, KeyEvent, Phase, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx, WheelEvent, col, el,
-    icon, row, text, text_input,
+    Color, Cursor, Cx, Drag, El, Icon, KeyEvent, Phase, PointerPress, ScrollSpec, SurfaceFit, TextStyle, Tx,
+    WheelEvent, col, el, icon, row, text, text_input,
 };
 use rune_kit::Kit;
 use rune_kit::markdown::Markdown;
@@ -155,6 +155,11 @@ impl Palette {
 /// Text sizes: the prompt's (`text_lg`), the rows' (the default), a pill's label and the status
 /// (`text_sm`).
 pub const INPUT_SIZE: f32 = 18.0;
+/// The input's line height, and how big a letter's mark on the liquid is in it (the GPUI Oryx's
+/// `INPUT_GLYPH_EM`); at most how many letters lie on it.
+const INPUT_LINE: f32 = 28.0;
+const INPUT_GLYPH_EM: f32 = 0.72;
+const SHALLOW_MOST_LETTERS: usize = 400;
 const BODY: TextStyle = TextStyle::new(16.0, 400.0);
 const SMALL: TextStyle = TextStyle::new(14.0, 400.0);
 const TINY: TextStyle = TextStyle::new(12.0, 400.0);
@@ -439,7 +444,8 @@ impl State {
         let input_bottom = body_top + input_row;
         let well_top = if deck > 0.0 { body_top + PILL_GAP / 2.0 - DECK_PADDING } else { body_top + WELL_INSET };
         let well_bottom = input_bottom - if split { SPLIT_ROOM } else { WELL_INSET + 1.0 };
-        let lift = ((body_top + WELL_INSET - well_top + if split { 0.0 } else { 1.0 }) / 2.0).floor().clamp(0.0, INPUT_PAD);
+        let lift =
+            ((body_top + WELL_INSET - well_top + if split { 0.0 } else { 1.0 }) / 2.0).floor().clamp(0.0, INPUT_PAD);
         // How far the shape's sides are in between two heights in the panel, inside its border.
         let inside = |from: f32, to: f32| {
             let (l, r) = (0..=8).fold((0.0f32, width), |(l, r), i| {
@@ -640,7 +646,6 @@ impl State {
             match_round: (radius - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0),
         };
         let palette = Palette::of(self);
-        let well = [left + WELL_INSET, top + well_top, left + width - WELL_INSET, top + well_bottom];
         let rim = crate::frame::Rim {
             line: [palette.border.r, palette.border.g, palette.border.b, 1.0],
             shade: (
@@ -656,9 +661,16 @@ impl State {
             panel: [left, top, left + width, top + height],
             panel_radius: round,
         };
-        let tab_pill = geo.tab;
+        let chosen = geo.pills.iter().find(|p| p.chosen).map(|p| p.index);
+        let frame = crate::launcher::FrameAt {
+            panel: [left, top, width],
+            well: (well_top, well_bottom),
+            pill: geo.tab,
+            extra: input_row - INPUT_HEIGHT,
+        };
         self.geo = geo;
-        self.publish(well, tab_pill, rim, &palette);
+        let (marks, caret) = self.shallow_marks(chosen);
+        self.publish(frame, (marks, caret), rim, &palette);
         self.clip();
         self.place_page_view();
     }
@@ -689,7 +701,8 @@ impl State {
         let keep: Vec<Vec<Point>> = g.esc.iter().chain(&g.open).map(|side| side.outline.clone()).collect();
         let span = (g.root, g.root + g.desired);
         if reveal::clip(self.hwnd(), &parts, &keep, span) {
-            self.tighten_at = Some(std::time::Instant::now() + reveal::CLIP_SETTLE + std::time::Duration::from_millis(10));
+            self.tighten_at =
+                Some(std::time::Instant::now() + reveal::CLIP_SETTLE + std::time::Duration::from_millis(10));
         }
     }
 
@@ -725,6 +738,53 @@ impl State {
             self.page_placed = Some(key);
             page::place(bounds);
         }
+    }
+
+    /// What lies on the liquid, for Shallows, in window points, as the GPUI Oryx's
+    /// `shallow_marks`: the letters typed (where the input sets them) and the chosen tab's icon and
+    /// label (where its pill sets them); and where the caret is.
+    fn shallow_marks(&self, chosen: Option<usize>) -> (Vec<oryx_win::shallows::Mark>, (f32, f32)) {
+        use oryx_win::shallows::{Mark, glyph};
+        let g = &self.geo;
+        let x = g.left + g.row_pad.0;
+        let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
+        let text = &self.query.text;
+        let caret = (x + crate::words::text_width(text, INPUT_SIZE), middle);
+        let mut marks = Vec::new();
+        if self.store.config.goo_physics().shallow >= 1.0 {
+            return (marks, caret);
+        }
+        let size = INPUT_LINE * INPUT_GLYPH_EM;
+        for (ch, left, right) in crate::words::letters(text, INPUT_SIZE).into_iter().take(SHALLOW_MOST_LETTERS) {
+            if !ch.is_whitespace() {
+                marks.extend(glyph(ch, x + left, x + right, middle, size));
+            }
+        }
+        if let Some((left, right, top)) = g.tab {
+            let look = self.look;
+            let middle = top + look.pill_height() / 2.0;
+            let icon = left + look.room - PILL_GAP / 2.0;
+            let half = look.tile / 2.0;
+            marks.push(Mark {
+                left: icon,
+                top: middle - half,
+                right: icon + look.tile,
+                bottom: middle + half,
+                round: look.tile_round(),
+            });
+            if look.labels {
+                let label = chosen.map_or_else(|| SEARCH_LABEL.to_string(), |i| self.pill_label(i));
+                let end = right - (look.room - PILL_GAP / 2.0);
+                let from = icon + look.tile + look.room;
+                for (ch, l, r) in crate::words::letters(&label, SMALL.size) {
+                    if from + r > end {
+                        break;
+                    }
+                    marks.extend(glyph(ch, from + l, from + r, middle, SMALL.size));
+                }
+            }
+        }
+        (marks, caret)
     }
 
     pub fn pill_label(&self, index: usize) -> String {
@@ -976,16 +1036,11 @@ fn item_icon(s: &State, p: &Palette, index: usize) -> El {
         Some((_, version)) if !version.is_empty() => {
             let lh = (size * 0.4).max(10.0);
             el().size(size, size).child(tile).child(
-                el().absolute(size - 14.0, size - lh + 3.0)
-                    .px(3.0)
-                    .py(0.0)
-                    .radius(4.0)
-                    .fill(p.primary)
-                    .child(
-                        text(version.to_string())
-                            .font(TextStyle::new((size * 0.3).max(8.0), 400.0).lh(lh))
-                            .color(p.primary_text),
-                    ),
+                el().absolute(size - 14.0, size - lh + 3.0).px(3.0).py(0.0).radius(4.0).fill(p.primary).child(
+                    text(version.to_string())
+                        .font(TextStyle::new((size * 0.3).max(8.0), 400.0).lh(lh))
+                        .color(p.primary_text),
+                ),
             )
         }
         _ => tile,
@@ -995,7 +1050,7 @@ fn item_icon(s: &State, p: &Palette, index: usize) -> El {
 /// The input's line: the prompt, and the answer as you type after its text or at its end.
 fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
     let g = &s.geo;
-    let line = 28.0;
+    let line = INPUT_LINE;
     let x = g.left + g.row_pad.0;
     let w = (g.width - g.row_pad.0 - g.row_pad.1).max(10.0);
     let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
@@ -1204,9 +1259,7 @@ fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
         } else {
             markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.done_at.is_none())
         };
-        out = out.child(
-            col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(8.0).py(4.0).child(body),
-        );
+        out = out.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(8.0).py(4.0).child(body));
     }
     let words = if card.passages.is_empty() {
         "From the model's own knowledge, unchecked  ·  Ctrl+Return opens the answer page"
@@ -1261,15 +1314,7 @@ fn reply(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
             .key("reply")
             .w_full()
             .h(height)
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .scroll(ScrollSpec { stick_bottom: true })
-                    .px(16.0)
-                    .py(12.0)
-                    .child(body),
-            )
+            .child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(16.0).py(12.0).child(body))
             .child(el().w_full().h(1.0).fill(p.border))
             .child(footer(words.join("  ·  "), p)),
     )
@@ -1349,9 +1394,7 @@ fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out: &mut Vec<E
         (true, true) => (&EXTERNAL_LINK, "Open in the browser"),
         (true, false) => (&MAXIMIZE, "Open in the answer window"),
     };
-    out.push(
-        el().absolute(x, side.top).size(span, side.height).center().child(icon(glyph, 14.0).color(p.muted)),
-    );
+    out.push(el().absolute(x, side.top).size(span, side.height).center().child(icon(glyph, 14.0).color(p.muted)));
     let button = el()
         .key(if right { "open-button" } else { "esc-button" })
         .absolute(side.left, side.top)
@@ -1432,13 +1475,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     out.extend(chrome::panel(&s.pics, bounds, &g.shape, p.strip(), Some(p.border), g.scale));
     let below = shape::band(&g.shape, g.top + g.input_bottom, g.top + g.height());
     out.extend(chrome::panel(&s.pics, bounds, &below, p.background, Some(p.border), g.scale));
+    // The input's frame with the chosen pill's tab: its plate, the deck's shade falling into it
+    // from its top, drawn by the graphics card under the deck's pills.
+    let goo_box = |e: El| e.absolute(g.left, g.top).size(g.width, g.input_bottom);
+    out.push(goo_box(el().key("goo-plate").effect(crate::gfx::SLOT_PLATE)));
     deck_pills(s, &p, &mut out);
-    // The input's frame with the chosen pill's tab, filled with the goo, drawn by the graphics
-    // card; its border, the deck's shade into it and the tab's shadow on the pills beside it too.
-    out.push(el().key("goo").effect(crate::gfx::SLOT).absolute(g.left, g.top).size(g.width, g.input_bottom));
     if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
         out.push(
-            pill_face(s, &p, pill, (0.0, 0.0)).on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)),
+            pill_face(s, &p, pill, (0.0, 0.0))
+                .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)),
         );
     }
     input(s, &p, &mut out);
@@ -1455,6 +1500,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     ));
     out.extend(chrome::panel(&s.pics, bounds, &g.shape, CLEAR, Some(p.border), g.scale));
     answer_panel(s, &p, &k, &mut out);
+    // The goo filling the frame, lit from within along its edge, and the tab's shadow on the
+    // pills beside it: over everything in the panel, as the GPUI Oryx draws it.
+    out.push(goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO)));
     if let Some(side) = &g.open {
         side_button(s, &p, side, true, &mut out);
     }
@@ -1492,11 +1540,8 @@ impl State {
                 self.place_window();
             }
             Phase::Down => {
-                self.grip = Some(Grip::Move {
-                    from: (spot.cursor_x, spot.cursor),
-                    left: spot.left,
-                    top: self.frame_top,
-                })
+                self.grip =
+                    Some(Grip::Move { from: (spot.cursor_x, spot.cursor), left: spot.left, top: self.frame_top })
             }
             Phase::Move => {
                 if let Some(Grip::Move { from, left, top }) = self.grip {
@@ -1617,11 +1662,8 @@ impl State {
             }
             Phase::Move => {
                 if let Some(Grip::Answer { from, height }) = self.grip {
-                    let room = (self.max_height
-                        - reveal::MARGIN_TOP
-                        - reveal::MARGIN_BOTTOM
-                        - self.panel_height())
-                    .max(ANSWER_MIN);
+                    let room = (self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM - self.panel_height())
+                        .max(ANSWER_MIN);
                     self.answer_size = (height + spot.cursor - from).clamp(ANSWER_MIN, room);
                 }
             }

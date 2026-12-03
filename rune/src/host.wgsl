@@ -1,45 +1,58 @@
-// Oryx (Rune)'s own part of the goo's shader: the input's frame (the well and the chosen tab), drawn into a see-through
-// picture (copied from the modules playground's host.wgsl; only the ending differs). How the goo is lit and coloured (the look) is the engine's, made from the one source
-// both apps draw with (engine/shader/goo.look, made into WGSL as engine/rust/src/look/goo.wgsl);
-// the page puts it in at the "// @look" line. This file holds only what is the dot's own:
-//  - its distance: the frame's (`Frame`, below);
-//  - the liquid's grid (reach and cells from the engine) and its maps, read as swipely's `.eval`
-//    reads them (in their own texels, texel centres at .5);
-//  - the text's cover (Shallows to the pixel: the look's `shoalAt`);
-//  - main: one pixel, the look's colour over the page's background.
+// Oryx (Rune)'s own part of the goo's shader: the input's frame (the well and the chosen pill's tab)
+// as the GPUI Oryx draws it, pixel for pixel. How the goo is lit and coloured (the look) is the
+// engine's (engine/shader/goo.look, made into WGSL as the engine's look/goo.wgsl), put in at the
+// "// @look" line. What's the frame's own is the GPUI Oryx's `win/goo.hlsl`, and its pictures round
+// the goo (`raster::panel`, `raster::top_shade`, `raster::outer_shadow`, `raster::glow`):
+//  - the frame's distance is read from its own distance field (fieldTex.r, pixels inside its edge),
+//    worked out on the processor from its outline as the GPUI Oryx does, with Shallows' cover in g;
+//  - the liquid's maps are the engine's, as the GPUI Oryx's runner hands them;
+//  - two pictures come out: the plate (the frame's fill and border with the deck's shade over its
+//    top), drawn under the deck's pills; and the goo with its rim light and the tab's shadow on the
+//    pills beside it, drawn over everything in the panel, as the GPUI Oryx draws them.
 
-struct Dot {
-    dot: vec4f,       // the shape's middle (px), its corners' radius (px), how soft its edge is (px)
-    grid: vec4f,      // the liquid's reach each way (radii), its cells across and down
-    glint: vec4f,     // the sparkles' cells across and down, a cell's size (radii), maps on (1)
-    accent: vec4f,    // the dot's colour (rgb) and how solid its water is (a)
-    skin: vec4f,      // sa (Skin glow), ia (its shell, px), pa, k (how far shapes melt, px)
+// The frame's own numbers (the GPUI Oryx's `gel_shader::uniforms`, the frame's part).
+struct Frame {
+    spine: vec4f,     // the rectangle its round ends are drawn round (left, top, right, bottom, px)
+    dome: vec4f,      // how soft its edge is (px), how far shapes melt (px), sa (Skin glow), ia (its shell, px)
+    skin: vec4f,      // its half width (px), pa, unused, unused
+    accent: vec4f,    // the water's colour (rgb) and how solid it is (a)
     glowCol: vec4f,   // ga: the skin glow's colour
-    back: vec4f,      // the page's background (rgb)
-    box: vec4f,       // half its width and height (px), half its smaller side (px), text on (1)
+    reach: vec4f,     // the liquid's reach each way (radii), its cells across and down
+    glint: vec4f,     // the sparkles' cells across and down, a cell's size (radii)
+    light: array<vec4f, 12>, // the rim's light, per layer: colour (straight alpha), then full for, fading over (px)
+    lightN: vec4f,    // how many layers, how far in it reaches at most (px), and with the flicker (px), flicker on (1)
+    line: vec4f,      // the plate's border (straight alpha); its width (px) in the shade's w
+    fill: vec4f,      // the plate's fill (straight alpha)
+    shade: vec4f,     // the deck's shade into it: from y (px), how deep (px), how strong, the border's width (px)
+    outer: vec4f,     // the tab's shadow on the pills beside it: above y (px), how strong, how deep (px), on (1)
+    clip: vec4f,      // the panel's box (left, top, right, bottom, px), which that shadow stays in
+    clipR: vec4f,     // the panel's corners' radius (px)
 };
-@group(0) @binding(1) var<uniform> D: Dot;
+@group(0) @binding(8) var<uniform> F: Frame;
+@group(0) @binding(1) var fieldTex: texture_2d<f32>;   // r: pixels inside the edge, g: Shallows' cover
 @group(0) @binding(2) var liqMap: texture_2d<f32>;
 @group(0) @binding(3) var inkMap: texture_2d<f32>;
 @group(0) @binding(4) var hgtMap: texture_2d<f32>;
 @group(0) @binding(5) var glintMap: texture_2d<f32>;
 @group(0) @binding(6) var linearClamp: sampler;
-@group(0) @binding(7) var textMap: texture_2d<f32>;
+@group(0) @binding(7) var depthTex: texture_2d<f32>;   // r: how deep inside, creases rounded (`smooth_depths`)
+@group(0) @binding(9) var reliefTex: texture_2d<f32>;  // the light's flicker every 4 px: r bright, g deep
+@group(0) @binding(10) var topTex: texture_2d<f32>;    // per column: where the deck's shade falls from, and the shape's first row
 
 fn evalMap(m: texture_2d<f32>, g: vec2f) -> vec4f {
     let s = vec2f(textureDimensions(m));
     return textureSampleLevel(m, linearClamp, g / s, 0.0);
 }
 
-fn flowN2() -> vec2f { return D.grid.zw; }
-fn reach2() -> vec2f { return D.grid.xy; }
+fn flowN2() -> vec2f { return F.reach.zw; }
+fn reach2() -> vec2f { return F.reach.xy; }
 fn gridAt(q: vec2f) -> vec2f {
     let g = (q + reach2()) * (0.5 * flowN2() / reach2()) + 1.0;
     return clamp(g, vec2f(0.5), flowN2() + 1.5);
 }
 fn cellR() -> f32 { return 2.0 * reach2().x / max(flowN2().x, 1.0); }
-fn glintN2() -> vec2f { return D.glint.xy; }
-fn glintCell() -> f32 { return D.glint.z; }
+fn glintN2() -> vec2f { return F.glint.xy; }
+fn glintCell() -> f32 { return F.glint.z; }
 fn liqAt(g: vec2f) -> vec4f { return evalMap(liqMap, g); }
 fn hgtAt(g: vec2f) -> vec4f { return evalMap(hgtMap, g); }
 fn inkAt(g: vec2f) -> vec4f { return evalMap(inkMap, g); }
@@ -47,116 +60,116 @@ fn glintAt(c: vec2f) -> vec4f {
     let n = vec2i(textureDimensions(glintMap));
     return textureLoad(glintMap, clamp(vec2i(c), vec2i(0), n - 1), 0);
 }
-fn mapsOn() -> bool { return D.glint.w > 0.5; }
-// Shallows to the pixel: the text's cover at p, from its picture centred on the shape.
-fn shoalAt(p: vec2f) -> f32 {
-    if (D.box.w < 0.5) { return 0.0; }
-    let n = vec2f(textureDimensions(textMap));
-    return textureSampleLevel(textMap, linearClamp, (p - (D.dot.xy - 0.5 * n)) / n, 0.0).a;
+
+fn mapsOn() -> bool { return U.flowK.w > 0.5; }
+
+// The field between its pixels, as `goo.hlsl`'s fieldAt: x the distance inside, y the cover.
+fn fieldLerp(p: vec2f) -> vec2f {
+    let sz = vec2f(textureDimensions(fieldTex));
+    let c = clamp(p - 0.5, vec2f(0.0), sz - 1.0);
+    let f = floor(c);
+    let t = c - f;
+    let n = vec2i(sz) - 1;
+    let i0 = vec2i(f);
+    let i1 = min(i0 + 1, n);
+    let a = mix(textureLoad(fieldTex, i0, 0).rg, textureLoad(fieldTex, vec2i(i1.x, i0.y), 0).rg, t.x);
+    let b = mix(textureLoad(fieldTex, vec2i(i0.x, i1.y), 0).rg, textureLoad(fieldTex, i1, 0).rg, t.x);
+    return mix(a, b, t.y);
+}
+fn fieldAt(p: vec2f) -> f32 { return -fieldLerp(p).x; }
+fn shoalAt(p: vec2f) -> f32 { return fieldLerp(p).y; }
+fn accentTaps(p: vec2f, e: f32, r: f32) -> vec4f {
+    return vec4f(fieldAt(p + vec2f(e, 0.0)), fieldAt(p - vec2f(e, 0.0)), fieldAt(p + vec2f(0.0, e)), fieldAt(p - vec2f(0.0, e)));
 }
 
-// The input's frame (Oryx's own part): the well, a rounded box, with the chosen pill's tab
-// rising out of its top, joined by curves bending the other way (see `frame.rs`). Device px.
-struct Frame {
-    well: vec4f,      // left, top, right, bottom
-    wellR: vec4f,     // its corners' radius
-    tab: vec4f,       // left, right, top, on (1)
-    tabR: vec4f,      // its top corners' radius, the curves' radius, flush left (1), flush right (1)
-    glow: array<vec4f, 12>, // per layer: colour (straight alpha), then spread, blur, offset x, y
-    glowN: vec4f,     // how many layers, the flicker (0..1), the depth's rounding (px)
-    line: vec4f,      // the frame's border colour (straight alpha)
-    shade: vec4f,     // the deck's shade into it: from y, how deep (px), how strong; the border's width (px)
-    outer: vec4f,     // the tab's shadow on the pills beside it: above y, how strong, how deep (px)
-    clip: vec4f,      // the panel's box (left, top, right, bottom, px), which the tab's shadow stays in
-    clipR: vec4f,     // the panel's corners' radius (px)
-};
-@group(0) @binding(8) var<uniform> F: Frame;
+// How much of a pixel lies inside an edge whose centre is `d` pixels inside it.
+fn coverage(d: f32) -> f32 { return clamp(d + 0.5, 0.0, 1.0); }
+
+// `a` over `b`, both premultiplied.
+fn onto(a: vec4f, b: vec4f) -> vec4f { return a + b * (1.0 - a.a); }
 
 fn roundBox(p: vec2f, c: vec2f, h: vec2f, r: f32) -> f32 {
     let q = abs(p - c) - (h - r);
     return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
-fn field(p: vec2f) -> f32 {
-    let c = 0.5 * (F.well.xy + F.well.zw);
-    let h = 0.5 * (F.well.zw - F.well.xy);
-    let r = F.wellR.x;
-    var d = roundBox(p, c, h, r);
-    if (F.tab.w > 0.5) {
-        let top = F.well.y;
-        let bottom = top + r + 0.5;
-        let tc = vec2f(0.5 * (F.tab.x + F.tab.y), 0.5 * (F.tab.z + bottom));
-        let th = vec2f(0.5 * (F.tab.y - F.tab.x), 0.5 * (bottom - F.tab.z));
-        let tr = select(0.0, F.tabR.x, p.y < tc.y);
-        d = min(d, roundBox(p, tc, th, tr));
-        let f = F.tabR.y;
-        if (f > 0.0 && F.tabR.z < 0.5) {
-            let sq = roundBox(p, vec2f(F.tab.x - 0.5 * f, top - 0.5 * f), vec2f(0.5 * f), 0.0);
-            d = min(d, max(sq, f - length(p - vec2f(F.tab.x - f, top - f))));
-        }
-        if (f > 0.0 && F.tabR.w < 0.5) {
-            let sq = roundBox(p, vec2f(F.tab.y + 0.5 * f, top - 0.5 * f), vec2f(0.5 * f), 0.0);
-            d = min(d, max(sq, f - length(p - vec2f(F.tab.y + f, top - f))));
-        }
-    }
-    return d;
-}
-// The glow shining in from the rim, as the GPUI Oryx's frame light (`raster::glow`): each layer
-// full over its `spread` in, then fading out over its `blur` as the square of the way; the depth
-// it goes by rounded where edges meet (a crease shows as a line in the light), and burning
-// brighter and deeper where the liquid churns (Flicker). Premultiplied, the last layer on top.
-fn depthAt(p: vec2f) -> f32 { return max(-field(p), 0.0); }
-fn glowDepth(p: vec2f) -> f32 {
-    let d = depthAt(p);
-    let r = F.glowN.z;
-    if (r < 0.5) { return d; }
-    // A box blur twice over, as the GPUI Oryx rounds it: about a tent 2r each way.
-    var sum = 0.0;
-    var weights = 0.0;
-    for (var j = -2; j <= 2; j = j + 1) {
-        for (var i = -2; i <= 2; i = i + 1) {
-            let w = f32(3 - abs(i)) * f32(3 - abs(j));
-            sum = sum + w * depthAt(p + vec2f(f32(i), f32(j)) * r);
-            weights = weights + w;
+
+// The plate (`raster::panel`): the frame's fill with its border just inside its edge, and the
+// deck's shade falling into it over its top (`raster::top_shade`). Premultiplied.
+fn plate(px: vec2i, d: f32) -> vec4f {
+    let all = coverage(d);
+    if (all <= 0.0) { return vec4f(0.0); }
+    let bw = F.shade.w;
+    let band = all - coverage(d - bw);
+    let under = F.fill.a * all;
+    let over_ = F.line.a * band;
+    let a = over_ + under * (1.0 - over_);
+    var c = vec4f(F.line.rgb * over_ + F.fill.rgb * under * (1.0 - over_), a);
+    let top = textureLoad(topTex, vec2i(px.x, 0), 0);
+    let depth = F.shade.y;
+    let y = f32(px.y);
+    if (F.shade.z > 0.0 && depth > 0.0 && top.g >= 0.0 && y >= top.g) {
+        let into = (y + 0.5 - top.r) / depth;
+        if (into < 1.0) {
+            let below = clamp(y + 1.0 - F.shade.x, 0.0, 1.0);
+            let s = F.shade.z * pow(1.0 - max(into, 0.0), 2.0) * all * below;
+            c = onto(vec4f(0.0, 0.0, 0.0, s), c);
         }
     }
-    // The blur only ever rounds a crease down.
-    return min(d, sum / weights);
+    return c;
 }
-fn rimGlow(depth: f32, shown: f32) -> vec4f {
+
+// The tab's shadow on the pills beside it (`raster::outer_shadow`, kept inside the panel).
+fn outerShadow(p: vec2f, px: vec2i, d: f32) -> vec4f {
+    if (F.outer.w < 0.5) { return vec4f(0.0); }
+    let depth = F.outer.z;
+    let shown = (1.0 - coverage(d)) * clamp(F.outer.x - f32(px.y), 0.0, 1.0);
+    let out = max(-d, 0.0);
+    if (shown <= 0.0 || out >= depth) { return vec4f(0.0); }
+    var a = F.outer.y * pow(1.0 - out / depth, 2.0) * shown;
+    let pc = 0.5 * (F.clip.xy + F.clip.zw);
+    let ph = 0.5 * (F.clip.zw - F.clip.xy);
+    let inside = -roundBox(p, pc, ph, F.clipR.x);
+    if (inside < 0.5) { a = a * coverage(inside); }
+    return vec4f(0.0, 0.0, 0.0, a);
+}
+
+// The rim's light (`raster::glow`): each layer full over its spread, then fading out over its
+// blur as the square of the way, by the depth with its creases rounded; brighter and deeper
+// where the liquid churns, every 4 px between (`ReliefGrid`). Premultiplied, the last on top.
+fn reliefAt(px: vec2i) -> vec2f {
+    if (F.lightN.w < 0.5) { return vec2f(1.0); }
+    let g = px / 4;
+    let t = vec2f(px % vec2i(4)) / 4.0;
+    let a = mix(textureLoad(reliefTex, g, 0).rg, textureLoad(reliefTex, g + vec2i(1, 0), 0).rg, t.x);
+    let b = mix(textureLoad(reliefTex, g + vec2i(0, 1), 0).rg, textureLoad(reliefTex, g + vec2i(1, 1), 0).rg, t.x);
+    return mix(a, b, t.y);
+}
+fn rimLight(px: vec2i, d: f32) -> vec4f {
+    let n = i32(F.lightN.x);
+    if (n <= 0) { return vec4f(0.0); }
+    var shown = coverage(d);
+    var inside = textureLoad(depthTex, px, 0).r;
+    if (shown <= 0.0 || inside >= F.lightN.z + 0.5) { return vec4f(0.0); }
+    let rel = reliefAt(px);
+    shown = shown * rel.x;
+    inside = inside / rel.y;
+    if (inside >= F.lightN.y + 0.5) { return vec4f(0.0); }
     var o = vec4f(0.0);
-    let n = i32(F.glowN.x);
     for (var i = 0; i < n; i = i + 1) {
-        let col = F.glow[2 * i];
-        let k = F.glow[2 * i + 1];
+        let col = F.light[2 * i];
+        let k = F.light[2 * i + 1];
         let spread = max(k.x, 0.0);
-        let blur = max(k.y, 1.0);
         var fade = 1.0;
-        if (depth > spread) {
-            let t = max(1.0 - (depth - spread) / blur, 0.0);
+        if (inside > spread) {
+            let t = max(1.0 - (inside - spread) / max(k.y, 1.0), 0.0);
             fade = t * t;
         }
-        let over = min(col.a * fade * shown, 1.0);
-        if (over > 0.0) {
-            o = vec4f(col.rgb * over + o.rgb * (1.0 - over), over + o.a * (1.0 - over));
+        let a = min(col.a * fade * shown, 1.0);
+        if (a > 0.0) {
+            o = vec4f(col.rgb * a + o.rgb * (1.0 - a), a + o.a * (1.0 - a));
         }
     }
     return o;
-}
-fn accentTaps(p: vec2f, e: f32, r: f32) -> vec4f {
-    return vec4f(field(p + vec2f(e, 0.0)), field(p - vec2f(e, 0.0)), field(p + vec2f(0.0, e)), field(p - vec2f(0.0, e)));
-}
-
-// How bright (around 1) and how many times as deep the rim's light is at p: where the liquid
-// flows fast, it burns brighter and reaches further in (the GPUI Oryx's `raster::Relief`), by
-// Flicker (Settings → Look).
-fn relief(p: vec2f) -> vec2f {
-    let amount = F.glowN.y;
-    if (amount <= 0.0 || !mapsOn()) { return vec2f(1.0); }
-    let q = (p - U.flowK.xy) / max(U.flowK.z, 1.0);
-    let v = (liqAt(gridAt(q)).rg * 255.0 - 128.0) / 127.0;
-    let stir = 1.5 * length(v);
-    let moving = stir / (stir + 1.0);
-    return vec2f(1.0 + amount * 2.0 * moving, clamp(1.0 + amount * 2.4 * moving, 0.25, 3.0));
 }
 
 // @look
@@ -167,48 +180,31 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
 }
 
+struct Out {
+    @location(0) plate: vec4f,
+    @location(1) goo: vec4f,
+};
+
 @fragment
-fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+fn fs(@builtin(position) pos: vec4f) -> Out {
     let p = pos.xy;
-    let da = field(p);
-    let ac = cover(da, D.dot.w);
-    var o = vec4f(0.0);
-    // The look only where the shape or its edge's glow can reach (a quarter of its half past its
-    // edge); measured from the nearest point of its spine (its middle line), as Oryx's frame is.
-    let half = D.box.z;
-    if (da < 0.25 * half) {
-        let s = D.box.xy - half;
-        let ce = clamp(p, D.dot.xy - s, D.dot.xy + s);
-        o = look(p, vec4f(0.0), da, D.accent, D.skin.z, 1.0, D.skin.y, D.skin.x, D.glowCol, ce, half, half, 1.0, ac, max(D.skin.w, 0.001), D.dot.xy, false);
+    let px = vec2i(floor(p));
+    // The pixel's own distance, as the GPUI Oryx's pictures read it.
+    let d = textureLoad(fieldTex, px, 0).r;
+    var out: Out;
+    out.plate = plate(px, d);
+    // The goo, as `goo.hlsl`'s main: one pixel of the look, straight colour clamped.
+    var goo = vec4f(0.0);
+    let da = fieldAt(p);
+    {
+        let ce = clamp(p, F.spine.xy, F.spine.zw);
+        let ac = cover(da, F.dome.x);
+        let o = look(p, vec4f(0.0), da, F.accent, F.skin.y, 1.0, F.dome.w, F.dome.z, F.glowCol, ce, F.skin.x, F.skin.x, 1.0, ac, max(F.dome.y, 0.001), U.flowK.xy, false);
+        if (o.a > 0.0) {
+            let a = clamp(o.a, 0.0, 1.0);
+            goo = vec4f(clamp(o.rgb / o.a, vec3f(0.0), vec3f(1.0)) * a, a);
+        }
     }
-    // The look's colour is premultiplied. Inside the shape it lies over the box's own plate
-    // (`back`) with its border just inside its edge and the deck's shade falling into it from
-    // its top, as the GPUI Oryx's well; outside it, only the edge's glow and the tab's shadow on
-    // the pills beside it show, over nothing: the window is see-through.
-    let cov = clamp(ac, 0.0, 1.0);
-    let inner = clamp(0.5 - (da + F.shade.w), 0.0, 1.0);
-    let ring = select(0.0, clamp(1.0 - inner / max(cov, 1e-4), 0.0, 1.0), cov > 0.0) * F.line.a;
-    let into = (p.y - F.shade.x) / max(F.shade.y, 1e-4);
-    let below = clamp(p.y + 0.5 - F.shade.x, 0.0, 1.0);
-    let dark = F.shade.z * pow(1.0 - clamp(into, 0.0, 1.0), 2.0) * below * step(into, 1.0);
-    let plateCol = mix(D.back.rgb, F.line.rgb, ring) * (1.0 - clamp(dark, 0.0, 1.0));
-    let plate = cov * (1.0 - clamp(o.a, 0.0, 1.0));
-    var c = vec4f(o.rgb + plateCol * plate, clamp(o.a, 0.0, 1.0) + plate);
-    // The rim's light, inside the frame only, burning unevenly with the liquid under it.
-    if (F.glowN.x > 0.5 && ac > 0.0) {
-        let rel = relief(p);
-        let lit = rimGlow(glowDepth(p) / rel.y, cov * rel.x);
-        c = vec4f(c.rgb * (1.0 - lit.a) + lit.rgb, c.a);
-    }
-    // The tab's shadow, outside the frame above the well's top, darkest at its edge and falling
-    // off as the square of the way out; only inside the panel's own shape.
-    if (F.outer.y > 0.0 && F.outer.z > 0.0 && da > 0.0 && da < F.outer.z) {
-        let pc = 0.5 * (F.clip.xy + F.clip.zw);
-        let ph = 0.5 * (F.clip.zw - F.clip.xy);
-        let inside = clamp(0.5 - roundBox(p, pc, ph, F.clipR.x), 0.0, 1.0);
-        let above = clamp(F.outer.x - (p.y - 0.5), 0.0, 1.0);
-        let a = F.outer.y * pow(1.0 - da / F.outer.z, 2.0) * (1.0 - cov) * above * inside;
-        c = vec4f(c.rgb, c.a + a * (1.0 - c.a));
-    }
-    return c;
+    out.goo = onto(rimLight(px, d), onto(goo, outerShadow(p, px, d)));
+    return out;
 }

@@ -45,8 +45,8 @@ mod app {
     use rune::{App, AppHandle, AppSpec, Tx, WindowOptions, WindowsWindowOptions};
 
     use crate::launcher::State;
-    use oryx_win::sys::reveal;
     use crate::{gfx, goo, gpu, log};
+    use oryx_win::sys::reveal;
 
     const HOTKEY: &str = "ctrl+alt+space";
 

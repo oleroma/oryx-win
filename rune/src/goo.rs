@@ -6,18 +6,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use engine::host::Host;
+use oryx_win::shallows::Mark;
 
 use crate::frame::GlowState;
-
-/// The liquid, with what the log counts.
-pub struct Liquid {
-    pub host: Host,
-    pub frames: u64,
-    pub steps: u64,
-    /// Seconds spent moving the liquid on and readying its maps.
-    pub busy: f64,
-}
 
 /// Something the liquid is still to feel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,29 +21,39 @@ pub enum Stir {
     Switched(bool, Option<[f32; 3]>),
 }
 
-/// Where things are, in the window's points, as the launcher last laid them out.
+/// Where things are, in the window's points, as the launcher last laid them out: what the GPUI
+/// Oryx's `render_launcher` works the frame out from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
-    /// The well: left, top, right, bottom; its corners' radius.
-    pub well: [f32; 4],
+    /// The panel's left, top and width.
+    pub panel: [f32; 3],
+    /// The frame's top and bottom in the panel, its corners' radius, the curves into the tab and
+    /// the tab's own round ends.
+    pub well: (f32, f32),
+    /// How far the frame's sides are set in from the panel's.
+    pub inset: f32,
     pub radius: f32,
-    /// The chosen pill: its left, right and top; and how tall pills are, how round their ends
-    /// are and how round the curves into the well. None with no deck.
+    pub fillet: f32,
+    pub round: f32,
+    /// The chosen pill: its left, right and top. None with no chip.
     pub pill: Option<(f32, f32, f32)>,
     pub pill_height: f32,
-    pub round: f32,
-    pub fillet: f32,
-    /// The text typed, and where it starts from the well's left.
-    pub text: String,
-    pub text_from: f32,
-    pub text_size: f32,
+    /// How much taller the input row is than one line.
+    pub extra: f32,
     /// How far the chosen pill's row slid since the last frame (right positive).
     pub slid: f32,
-    /// The plate under the liquid, sRGB.
-    pub back: [f32; 3],
-    /// The goo's settings (Settings → Animation): the tab's body follows them.
+    /// The window's top left on the screen, so moving it sloshes the liquid.
+    pub screen: (f32, f32),
+    /// What lies on the liquid (the letters typed, the tab's icon and label), and the caret.
+    pub marks: Vec<Mark>,
+    pub caret: (f32, f32),
+    /// The goo's settings (Settings → Animation) as the governor lets them run.
     pub physics: oryx_win::goo::Physics,
+    /// How many lobes the tab's rim wobbles in, as the governor lets it.
+    pub lobes: i32,
     pub glow: GlowState,
+    /// The frame's plate (sRGB) under the liquid.
+    pub back: [f32; 3],
     /// The border, the shade and the tab's shadow round the frame.
     pub rim: crate::frame::Rim,
 }
@@ -60,26 +61,31 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Look {
-            well: [12.0, 12.0, 692.0, 68.0],
+            panel: [16.0, 24.0, 680.0],
+            well: (12.0, 68.0),
+            inset: 4.0,
             radius: 12.0,
+            fillet: 24.0,
+            round: 20.0,
             pill: None,
             pill_height: 40.0,
-            round: 20.0,
-            fillet: 24.0,
-            text: String::new(),
-            text_from: 20.0,
-            text_size: 20.0,
+            extra: 0.0,
             slid: 0.0,
-            back: [0.11, 0.11, 0.12],
+            screen: (0.0, 0.0),
+            marks: Vec::new(),
+            caret: (0.0, 0.0),
             physics: oryx_win::goo::Physics::profiled(),
+            lobes: oryx_win::spring::RIM_LOBES,
             glow: GlowState::new(),
+            back: [0.04, 0.04, 0.04],
             rim: Default::default(),
         }
     }
 }
 
 pub struct Shared {
-    pub goo: Mutex<Liquid>,
+    /// The liquid, stepped on its own thread (the GPUI Oryx's runner, on the shared engine).
+    pub goo: Mutex<oryx_win::goo::Runner>,
     pub look: Mutex<Look>,
     pub stirs: Mutex<Vec<Stir>>,
     /// While the launcher shows (or is being readied to), frames are drawn.
@@ -103,15 +109,8 @@ pub fn shared() -> Arc<Shared> {
     static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
     SHARED
         .get_or_init(|| {
-            let mut host = Host::default();
-            // Oryx's own settings: the engine's oryx-win profile (Goo lab's Oryx tab).
-            if let Some(vals) = engine::link::profile("oryx-win")
-                && vals.len() == host.vals.len()
-            {
-                host.vals = vals;
-            }
             Arc::new(Shared {
-                goo: Mutex::new(Liquid { host, frames: 0, steps: 0, busy: 0.0 }),
+                goo: Mutex::new(oryx_win::goo::Runner::default()),
                 look: Mutex::new(Look::default()),
                 stirs: Mutex::new(Vec::new()),
                 showing: AtomicBool::new(false),

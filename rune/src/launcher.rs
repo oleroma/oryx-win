@@ -13,8 +13,8 @@ use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
-use oryx_win::sys::reveal;
 use oryx_win::sys::handoff::{self, Job, Target};
+use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, units};
@@ -81,7 +81,6 @@ impl DeckLook {
     pub fn tile_round(self) -> f32 {
         (self.pill_round() - (self.room - PILL_GAP / 2.0)).clamp(0.0, self.tile / 2.0)
     }
-
 }
 
 /// One line in the results.
@@ -236,6 +235,10 @@ pub struct State {
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
+    /// The liquid's grid picked for this PC, and what it was picked for.
+    goo_cells: Option<(GridKey, i32)>,
+    /// How many letters were typed, for the liquid to feel one added or taken away.
+    typed_len: usize,
     last_frame: Option<Instant>,
     fonts: bool,
     pub tray: Option<rune::Tray>,
@@ -349,6 +352,8 @@ impl State {
             gov,
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
+            goo_cells: None,
+            typed_len: 0,
             last_frame: None,
             fonts: false,
             tray: None,
@@ -454,7 +459,7 @@ impl State {
         }
         self.set_text("");
         self.pics.clear();
-        self.shared.look.lock().unwrap().text.clear();
+        self.typed_len = 0;
         self.chip = None;
         self.reply = None;
         self.card = None;
@@ -684,14 +689,9 @@ impl State {
 
     /// What's typed changed.
     pub fn typed(&mut self) {
-        let text = self.query.text.clone();
-        let mut look = self.shared.look.lock().unwrap();
-        let added = text.chars().count() >= look.text.chars().count();
-        drop(look);
+        let len = self.query.text.chars().count();
+        let added = len >= std::mem::replace(&mut self.typed_len, len);
         self.shared.stir(Stir::Typed(added));
-        look = self.shared.look.lock().unwrap();
-        look.text = text;
-        drop(look);
         self.refresh();
     }
 
@@ -1685,8 +1685,8 @@ impl State {
     /// Hands the goo's painter where everything is now.
     pub fn publish(
         &mut self,
-        well: [f32; 4],
-        pill: Option<(f32, f32, f32)>,
+        frame: FrameAt,
+        (marks, caret): (Vec<oryx_win::shallows::Mark>, (f32, f32)),
         rim: crate::frame::Rim,
         palette: &crate::view::Palette,
     ) {
@@ -1697,20 +1697,83 @@ impl State {
         self.glow.style = config.glow_style();
         self.glow.on_light = !palette.dark;
         self.glow.tint = tint;
+        let screen = self.screen();
         let mut look = self.shared.look.lock().unwrap();
-        look.well = well;
-        look.radius = (self.corner_radius() - WELL_INSET).clamp(2.0, self.look.pill_round());
-        look.pill = pill;
-        look.pill_height = self.look.pill_height();
+        look.panel = frame.panel;
+        look.well = frame.well;
+        look.inset = WELL_INSET;
+        look.pill = frame.pill;
+        look.extra = frame.extra;
+        // The tab is the chosen pill's own shape at its top, round as the pill; the frame's other
+        // corners nest in the panel's, never rounder than the tab; where the tab meets the frame
+        // it bends round the pill beside it, the same gap from it all the way.
         look.round = self.look.pill_round();
-        look.fillet = self.look.pill_round() + PILL_GAP;
-        look.text_from = self.geo.row_pad.0 - WELL_INSET;
-        look.text_size = crate::view::INPUT_SIZE;
+        look.radius = (self.corner_radius() - WELL_INSET).clamp(2.0, look.round);
+        look.fillet = look.round + PILL_GAP;
+        look.pill_height = self.look.pill_height();
         look.slid += std::mem::take(&mut self.slid);
+        look.screen = screen;
+        look.marks = marks;
+        look.caret = caret;
         look.back = [palette.background.r, palette.background.g, palette.background.b];
         look.rim = rim;
-        look.physics = config.goo_physics();
         look.glow = self.glow;
+    }
+
+    /// The window's top left on the screen, in points.
+    fn screen(&self) -> (f32, f32) {
+        if self.hwnd == 0 {
+            return (0.0, 0.0);
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: reads the window's own rectangle.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd(), &mut rect);
+        }
+        let scale = self.scale.max(0.5);
+        (rect.left as f32 / scale, rect.top as f32 / scale)
+    }
+
+    /// The Animation settings as the frame-time governor lets them run now, as the GPUI Oryx's
+    /// `governed`: its frame rate and liquid rate, the grid picked for this PC from the liquid's
+    /// measured steps (never coarser on a busy PC), and its sparkles.
+    fn governed(&mut self, power: oryx_win::frame_gov::Power, hz: i32) -> oryx_win::goo::Physics {
+        let mut physics = self.store.config.goo_physics();
+        let (fps, detail, rate) = oryx_win::goo::quality_for(&physics, power.mode());
+        let mode = fps.map_or(power.mode(), engine::governor::Mode::Custom);
+        let detail = detail.round() as i32;
+        let rate = rate.round() as i32;
+        let key = (detail, rate, power, hz, fps.unwrap_or(0));
+        let cells = match self.goo_cells {
+            Some((k, cells)) if k == key => cells,
+            _ => {
+                let goo = self.shared.goo.lock().unwrap();
+                if goo.step_ms(engine::governor::CELLS[0]).is_some() {
+                    let cells =
+                        engine::governor::pick_cells(mode, hz, detail, rate, |c| goo.step_ms(c).unwrap_or(f32::MAX));
+                    crate::log::line(&format!(
+                        "goo grid: {cells} cells (Liquid detail {detail}, rate {rate}, {power:?}, {mode:?}, {hz} Hz)"
+                    ));
+                    self.goo_cells = Some((key, cells));
+                    cells
+                } else {
+                    detail
+                }
+            }
+        };
+        let base = engine::governor::Base {
+            liquid_cells: cells,
+            liquid_hz: rate,
+            sparkles: 1.0,
+            rim_lobes: oryx_win::spring::RIM_LOBES,
+        };
+        self.gov.set(power, fps, hz, base);
+        let plan = self.gov.plan();
+        physics.fps = plan.fps as f32;
+        physics.rate = plan.liquid_hz as f32;
+        physics.detail = cells as f32;
+        physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
+        physics
     }
 
     /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
@@ -1765,15 +1828,13 @@ impl State {
         // The governor's frame rate: one frame each step, never faster.
         let (power, hz) =
             if self.hwnd != 0 { self.power.now(self.hwnd()) } else { (oryx_win::frame_gov::Power::Balanced, 60) };
-        let physics = self.store.config.goo_physics();
-        let (fps, _, rate) = oryx_win::goo::quality_for(&physics, power.mode());
-        let base = engine::governor::Base {
-            liquid_cells: engine::governor::CELLS[0],
-            liquid_hz: rate.round() as i32,
-            sparkles: 1.0,
-            rim_lobes: oryx_win::spring::RIM_LOBES,
-        };
-        self.gov.set(power, fps, hz, base);
+        let physics = self.governed(power, hz);
+        let lobes = self.gov.plan().rim_lobes;
+        {
+            let mut look = self.shared.look.lock().unwrap();
+            look.physics = physics;
+            look.lobes = lobes;
+        }
         let plan_fps = self.gov.plan().fps.max(24) as f32;
         let step = Duration::from_secs_f32(1.0 / plan_fps);
         *self.shared.step.lock().unwrap() = step;
@@ -1785,7 +1846,8 @@ impl State {
             return changed;
         }
         let work = *self.shared.work_ms.lock().unwrap();
-        self.gov.frame(self.gov_clock.elapsed().as_secs_f64() * 1000.0, work, work);
+        let liquid = self.shared.goo.lock().unwrap().take_work_ms();
+        self.gov.frame(self.gov_clock.elapsed().as_secs_f64() * 1000.0, work, liquid);
         self.last_frame = Some(now);
         tx.wake_after(step);
         // The waiting dots step every 400 ms.
@@ -1793,6 +1855,20 @@ impl State {
         changed | (std::mem::replace(&mut self.dots_at, dots) != dots)
     }
 }
+
+/// Where the input's frame is, in window points: the panel's left, top and width, the frame's top
+/// and bottom in the panel, the chosen pill (left, right, top), and how much taller the input row
+/// is than one line.
+pub struct FrameAt {
+    pub panel: [f32; 3],
+    pub well: (f32, f32),
+    pub pill: Option<(f32, f32, f32)>,
+    pub extra: f32,
+}
+
+/// What the liquid's grid was picked for: Liquid detail, its rate, the power mode, the screen's
+/// refresh rate and a set frame rate.
+type GridKey = (i32, i32, oryx_win::frame_gov::Power, i32, i32);
 
 fn text_len(text: &str) -> usize {
     text.chars().count()
