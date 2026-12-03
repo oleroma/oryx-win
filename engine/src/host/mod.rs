@@ -7,6 +7,7 @@
 //!
 //! Units: CSS px (DIPs), `dpr` device px each. A point is given from the shape's middle.
 
+pub mod profile;
 pub mod settings;
 
 use crate::fluid::FluidCore;
