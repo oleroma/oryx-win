@@ -64,8 +64,9 @@ saved at once. Pages:
 ## Build
 
 You need [Rust](https://rustup.rs/) and the Visual Studio C++ build tools.
-Agents build it with the shared pipeline (`.agents/agent-build`, see
-`AGENTS.md`), on the PC: it runs the tests, builds the committed branch and puts
+Builds run on the PC in Git Bash, with `bash .agents/agent-build pc <branch>`
+from `D:\dev\oryx-win` ([How builds run on Windows](.agents/docs/building.md)
+explains the steps every repo shares): it runs the tests, builds the committed branch and puts
 the newest `oryx-win.exe` in `build\` (ignored by git), keeping the last 4
 builds in `build\builds\<version>-<commit>\`. The repo's own steps are in
 `.agents/hooks/` (`quick-test`, `build`, `full-check`). When the PC is offline
