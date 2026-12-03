@@ -1,362 +1,212 @@
-//! Oryx (Rune): Oryx's launcher on Rune, growing beside the GPUI Oryx so the two can be compared.
+//! Oryx (Rune): Oryx's launcher on Rune, beside the GPUI Oryx so the two can be compared.
 //!
-//! Step 1 (the test build): a launcher window on its own hotkey (Ctrl+Alt+Space) with the input
-//! box's goo, run by the engine's host part with Oryx's profile and drawn by the engine's WGSL look
-//! inside Rune's frame. It answers the questions that could stop the move to Rune:
-//! - how soon the window shows after the hotkey, and how long the first start takes;
-//! - whether the window is see-through outside the box;
-//! - whether a WebView2 page (the page popup's) shows over Rune's window (Ctrl+W);
-//! - which graphics chip draws it.
+//! The same launcher as the GPUI Oryx's, on Oryx's own library: search, the deck, answers as
+//! you type, Ask items, the page popup, the answer page and Settings, with the input's goo, its
+//! tab to the chosen pill and its glow drawn by the graphics card inside Rune's frame. It opens
+//! on its own hotkey (Ctrl+Alt+Space) and shares the GPUI Oryx's settings and caches; the tray,
+//! the hotkey, remaps and toasts stay the GPUI Oryx's.
 //!
-//! The readout under the box shows each, and `%LOCALAPPDATA%\Oryx (Rune)\oryx-rune.log` keeps them.
+//! `%LOCALAPPDATA%\Oryx (Rune)\oryx-rune.log` keeps the timings (how soon the launcher shows
+//! after the hotkey, the first start) and which graphics chip draws.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+// Elsewhere only the tests run: the app's parts are there for them.
+#![cfg_attr(not(windows), allow(dead_code))]
 
+mod frame;
 mod gfx;
+mod goo;
 mod gpu;
 mod log;
-#[cfg(windows)]
-mod web;
 mod words;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+mod answers;
+#[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod store;
+#[cfg(windows)]
+mod view;
+#[cfg(windows)]
+mod window;
 
-use engine::host::{Host, Shape};
-use rune::tok::{self, type_};
-use rune::{
-    Align, App, AppHandle, AppSpec, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement, ScreenEdge,
-    TextEdit, Tx, WindowOptions, WindowsWindowOptions, col, el, text, text_input,
-};
+#[cfg(windows)]
+mod app {
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
-/// The input box, as the GPUI Oryx's launcher opens: 680 × 56 DIPs, its ends as round as can be.
-pub const BOX: (f32, f32, f32) = (340.0, 28.0, 28.0);
-/// The effect slot's room round the box for the edge's glow, points each side.
-pub const GLOW: f32 = 12.0;
-/// The window: the box with its glow, the readout, and the page test below.
-const WINDOW: (f32, f32) = (2.0 * (BOX.0 + GLOW) + 16.0, 560.0);
-const HOTKEY: &str = "ctrl+alt+space";
+    use oryx_win::sys::catalog::{self, Scanner};
+    use oryx_win::sys::{ai, kiwix, logger};
+    use rune::{App, AppHandle, AppSpec, Tx, WindowOptions, WindowsWindowOptions};
 
-/// The box's shape in a picture `w` × `h` points: in its middle.
-pub fn box_shape(w: f32, h: f32) -> Shape {
-    Shape { cx: w / 2.0, cy: h / 2.0, hx: BOX.0, hy: BOX.1, rc: BOX.2 }
-}
+    use crate::launcher::{MARGIN, State};
+    use crate::{gfx, goo, gpu, log};
 
-/// The liquid, with what the readout counts.
-pub struct Liquid {
-    pub host: Host,
-    pub frames: u64,
-    pub steps: u64,
-    /// Seconds spent moving the liquid on and readying its maps.
-    pub busy: f64,
-}
+    const HOTKEY: &str = "ctrl+alt+space";
 
-impl Liquid {
-    pub fn stepped(&mut self, n: u64) {
-        self.steps += n;
+    static SCANNER: OnceLock<Scanner> = OnceLock::new();
+
+    /// Looks for new apps now.
+    pub fn rescan() {
+        if let Some(scanner) = SCANNER.get() {
+            scanner.rescan();
+        }
     }
-}
 
-/// What the window's state and the compositor share.
-pub struct Shared {
-    pub goo: Mutex<Liquid>,
-    pub words: Mutex<String>,
-    pub showing: AtomicBool,
-    /// The graphics chip that draws, once the first frame has.
-    pub gpu: Mutex<Option<String>>,
-    /// When the compositor last drew a frame.
-    pub drawn: Mutex<Option<Instant>>,
-    pub started: Instant,
-}
+    fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+        s.lay_out();
+        s.poll(tx)
+    }
 
-fn shared() -> Arc<Shared> {
-    static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let mut host = Host::default();
-            // Oryx's own settings: the engine's oryx-win profile (Goo lab's Oryx tab).
-            if let Some(vals) = engine::link::profile("oryx-win")
-                && vals.len() == host.vals.len()
-            {
-                host.vals = vals;
+    /// Oryx's teal dot for the tray (32 × 32).
+    fn tray_icon() -> rune::TrayIcon {
+        let n = 32u32;
+        let mut px = vec![0u8; (n * n * 4) as usize];
+        for y in 0..n {
+            for x in 0..n {
+                let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
+                let a = (14.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                let i = ((y * n + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[40, 200, 190, (a * 255.0) as u8]);
             }
-            Arc::new(Shared {
-                goo: Mutex::new(Liquid { host, frames: 0, steps: 0, busy: 0.0 }),
-                words: Mutex::new(String::new()),
-                showing: AtomicBool::new(false),
-                gpu: Mutex::new(None),
-                drawn: Mutex::new(None),
-                started: Instant::now(),
-            })
-        })
-        .clone()
-}
-
-pub struct State {
-    shared: Arc<Shared>,
-    query: TextEdit,
-    me: Option<AppHandle<State>>,
-    #[cfg(windows)]
-    tray: Option<rune::Tray>,
-    #[cfg(windows)]
-    page: Option<web::Page>,
-    /// When the hotkey last showed the window, until its first frame is drawn; how long that took.
-    opened: Option<Instant>,
-    open_ms: Option<f64>,
-    /// From the process starting to its first frame drawn.
-    start_ms: Option<f64>,
-    readout: String,
-    page_note: String,
-    last: (Instant, u64, u64, f64),
-}
-
-impl State {
-    fn new(shared: Arc<Shared>) -> State {
-        let mut query = TextEdit::new("");
-        query.focused = true;
-        State {
-            shared,
-            query,
-            me: None,
-            #[cfg(windows)]
-            tray: None,
-            #[cfg(windows)]
-            page: None,
-            opened: None,
-            open_ms: None,
-            start_ms: None,
-            readout: String::new(),
-            page_note: "Ctrl+W: page test".into(),
-            last: (Instant::now(), 0, 0, 0.0),
         }
+        rune::TrayIcon::rgba(n, n, px)
     }
 
-    /// The hotkey: the window shows at the top of the screen, the liquid bursts as Oryx's does.
-    fn open(&mut self) {
-        let Some(me) = &self.me else { return };
-        self.opened = Some(Instant::now());
-        self.shared.showing.store(true, Ordering::Relaxed);
-        self.shared.goo.lock().unwrap().host.burst();
-        me.place(
-            DisplayTarget::Primary,
-            OverlayPlacement::Edge { edge: ScreenEdge::Top, margin: 160.0, align: Align::Center, inset: 0.0 },
+    fn tray(me: &AppHandle<State>) {
+        let menu = vec![
+            rune::TrayItem::action("open", "Open Oryx (Rune)"),
+            rune::TrayItem::action("settings", "Settings"),
+            rune::TrayItem::action("answers", "Answers"),
+            rune::TrayItem::action("rescan", "Rescan apps"),
+            rune::TrayItem::action("quit", "Quit Oryx (Rune)"),
+        ];
+        let handle = me.clone();
+        let tray = rune::Tray::new(
+            rune::TraySpec::new("oryx-rune", "Oryx (Rune)", tray_icon()).menu(menu),
+            move |ev| match ev {
+                rune::TrayEvent::Menu(id) => match id.as_str() {
+                    "open" => handle.update(|s, tx| s.show(tx)),
+                    "settings" => handle.update(|_, _| crate::settings::open()),
+                    "answers" => handle.update(|_, _| crate::answers::open(None)),
+                    "rescan" => rescan(),
+                    "quit" => handle.quit(),
+                    _ => {}
+                },
+                rune::TrayEvent::Activate { .. } => handle.update(|s, tx| s.show(tx)),
+                _ => {}
+            },
         );
-        me.show();
-        me.focus();
-    }
-
-    fn close(&mut self, tx: &mut Tx) {
-        #[cfg(windows)]
-        {
-            self.page = None;
+        match tray {
+            Ok(t) => me.update(move |s, _| s.tray = Some(t)),
+            Err(e) => log::line(&format!("tray: failed: {e:?}")),
         }
-        self.shared.showing.store(false, Ordering::Relaxed);
-        if let Some(me) = &self.me {
-            me.hide();
-        }
-        let _ = tx;
     }
 
-    /// The text changed: the caret pushes the liquid, out as a character comes, in as one goes.
-    fn typed(&mut self) {
-        let text = self.query.text.clone();
-        let mut w = self.shared.words.lock().unwrap();
-        let added = text.chars().count() >= w.chars().count();
-        let x = words::caret(&text, BOX.0);
-        self.shared.goo.lock().unwrap().host.typed((x, 0.0), added);
-        *w = text;
-    }
-
-    #[cfg(windows)]
-    fn toggle_page(&mut self) {
-        if self.page.take().is_some() {
-            self.page_note = "Page closed".into();
+    pub fn run() {
+        if std::env::args().any(|arg| arg == "--scan") {
+            logger::init(&crate::log::dir());
+            catalog::scan_process();
             return;
         }
-        let rect = (24.0, 2.0 * (BOX.1 + GLOW) + 60.0, 2.0 * BOX.0, 380.0);
-        match web::Page::open(rect, "https://en.wikipedia.org/wiki/Liquid") {
-            Ok(p) => {
-                self.page_note = "Page open (Ctrl+W closes it)".into();
-                log::line("page: WebView2 child made over Rune's window");
-                self.page = Some(p);
-            }
-            Err(e) => {
-                self.page_note = format!("Page failed: {e}");
-                log::line(&format!("page: failed: {e}"));
-            }
-        }
+        let chip = gpu::follow_windows();
+        let started = Instant::now();
+        logger::init(&crate::log::dir());
+        let shared = goo::shared();
+        log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
+        gfx::warm();
+        rune::set_app_icon_resource(1);
+
+        let (cached, icons) = catalog::load_cached();
+        let (scans_tx, scans) = futures::channel::mpsc::unbounded();
+        let scans = std::sync::Mutex::new(Some(scans));
+        let _ = SCANNER.set(Scanner::start(scans_tx));
+
+        let state = State::new(shared.clone(), cached, icons);
+        let width = state.panel_width + 2.0 * MARGIN;
+        let mut spec = AppSpec::new("Oryx (Rune)", (width, 200.0), || unreachable!(), crate::view::view);
+        spec.poll = Some(poll);
+        let app = App::new(spec);
+        let me = app.handle();
+        let options = WindowOptions {
+            visible: false,
+            borderless: true,
+            transparent: true,
+            resizable: false,
+            always_on_top: true,
+            ..Default::default()
+        };
+        let state = std::sync::Mutex::new(Some(state));
+        let app = app
+            .init({
+                let me = me.clone();
+                move || {
+                    let mut s = state.lock().unwrap().take().expect("one launcher");
+                    s.set_me(me.clone());
+                    s
+                }
+            })
+            .window_options(options)
+            .windows_window(WindowsWindowOptions::default().tool_window(true))
+            .fit_content_height()
+            .keep_running()
+            .global_shortcut(HOTKEY, |s, tx| s.toggle(tx))
+            .on_focus(|s, focused, tx| {
+                // The page takes the focus when clicked; the launcher stays while it's open.
+                if !focused && s.page.is_none() {
+                    s.hide(tx);
+                }
+            })
+            .on_window({
+                let me = me.clone();
+                move |w| {
+                    let hwnd = w.with_raw_handle(|h| match h.as_raw() {
+                        rune::raw_window_handle::RawWindowHandle::Win32(h) => h.hwnd.get(),
+                        _ => 0,
+                    });
+                    let scale = w.scale().unwrap_or(1.0) as f32;
+                    if let Ok(hwnd) = hwnd {
+                        me.update(move |s, tx| s.window_made(hwnd, scale, tx));
+                    }
+                }
+            })
+            .compositor(gfx::GooPaint::new(shared.clone()))
+            .on_ready({
+                let me = me.clone();
+                move |_| {
+                    tray(&me);
+                    // The scanner's findings, handed to the launcher as they come.
+                    let scans_me = me.clone();
+                    let Some(scans) = scans.lock().unwrap().take() else { return };
+                    std::thread::spawn(move || {
+                        for result in futures::executor::block_on_stream(scans) {
+                            scans_me.update(move |s, tx| s.scanned(result, tx));
+                        }
+                    });
+                    let config = crate::store::Store::load().config;
+                    kiwix::resume_downloads(&config.sources());
+                    ai::watch_games(ai::Setup::from(&config));
+                    if config.ai_load() == "start" {
+                        ai::preload(ai::Setup::from(&config));
+                    }
+                    log::line(&format!("ready in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0));
+                }
+            });
+        app.run();
     }
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let t = tok::theme(true);
-    let field = text_input(&s.query, rune::TextStyle { size: words::SIZE, ..type_::BODY }.lh(28.0))
-        .key("query")
-        .label("Search")
-        .single_line()
-        .w(2.0 * BOX.0 - 2.0 * words::PAD)
-        .color(Color::WHITE.alpha(0.92))
-        .placeholder("Type here (Oryx on Rune)", Color::WHITE.alpha(0.45))
-        .on_edit(|s: &mut State| &mut s.query)
-        .on_input_change(|s: &mut State, _| s.typed())
-        .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Escape {
-                s.close(tx);
-                return true;
-            }
-            #[cfg(windows)]
-            if ev.is_command('w') {
-                s.toggle_page();
-                return true;
-            }
-            false
-        });
-    let slot = el()
-        .key("goo")
-        .effect(gfx::SLOT)
-        .size(2.0 * (BOX.0 + GLOW), 2.0 * (BOX.1 + GLOW))
-        .child(field.absolute(GLOW + words::PAD, GLOW + BOX.1 - 14.0));
-    let line = |s: String| text(s).font(type_::MONO_CAPTION).color(t.text_secondary);
-    let readout = col()
-        .key("readout")
-        .padding(8.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(Color::BLACK.alpha(0.6))
-        .child(line(s.readout.clone()))
-        .child(line(s.page_note.clone()));
-    col().w_full().h_full().padding(8.0).gap(8.0).child(slot).child(readout)
-}
-
-/// Twice a second: the readout and the log's timings.
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    tx.wake_after(Duration::from_millis(250));
-    let drawn = *s.shared.drawn.lock().unwrap();
-    if s.start_ms.is_none()
-        && let Some(d) = drawn
-    {
-        let ms = d.duration_since(s.shared.started).as_secs_f64() * 1000.0;
-        s.start_ms = Some(ms);
-        log::line(&format!("start: first frame {ms:.0} ms after the process began"));
-    }
-    if let (Some(o), Some(d)) = (s.opened, drawn)
-        && d > o
-    {
-        let ms = d.duration_since(o).as_secs_f64() * 1000.0;
-        s.open_ms = Some(ms);
-        s.opened = None;
-        log::line(&format!("open: first frame {ms:.1} ms after the hotkey"));
-    }
-    let now = Instant::now();
-    let secs = now.duration_since(s.last.0).as_secs_f64();
-    if secs < 0.5 {
-        return false;
-    }
-    let g = s.shared.goo.lock().unwrap();
-    let (frames, steps, busy) = (g.frames - s.last.1, g.steps - s.last.2, g.busy - s.last.3);
-    s.last = (now, g.frames, g.steps, g.busy);
-    drop(g);
-    let gpu = s.shared.gpu.lock().unwrap().clone().unwrap_or_else(|| "?".into());
-    let per = if frames > 0 { busy * 1000.0 / frames as f64 } else { 0.0 };
-    let ms = |v: Option<f64>| v.map_or("-".into(), |v| format!("{v:.0} ms"));
-    s.readout = format!(
-        "{:.0} fps · {:.0} steps/s · {per:.2} ms a frame (engine) · GPU {gpu}\nopen {} after the hotkey · start {}",
-        frames as f64 / secs,
-        steps as f64 / secs,
-        ms(s.open_ms),
-        ms(s.start_ms)
-    );
-    true
-}
-
-/// The tray icon: Oryx's teal dot, drawn here (32 × 32).
 #[cfg(windows)]
-fn tray_icon() -> rune::TrayIcon {
-    let n = 32u32;
-    let mut px = vec![0u8; (n * n * 4) as usize];
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as f32 + 0.5 - 16.0, y as f32 + 0.5 - 16.0);
-            let a = (14.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            let i = ((y * n + x) * 4) as usize;
-            px[i..i + 4].copy_from_slice(&[40, 200, 190, (a * 255.0) as u8]);
-        }
-    }
-    rune::TrayIcon::rgba(n, n, px)
-}
+pub use app::rescan;
 
 fn main() {
-    let chip = gpu::follow_windows();
-    let shared = shared();
-    log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
-    gfx::warm();
     #[cfg(windows)]
-    rune::set_app_icon_resource(1);
-    let mut spec = AppSpec::new("Oryx (Rune)", WINDOW, || unreachable!(), view);
-    spec.poll = Some(poll);
-    let app = App::new(spec);
-    let me = app.handle();
-    let options = WindowOptions {
-        visible: false,
-        borderless: true,
-        transparent: true,
-        resizable: false,
-        always_on_top: true,
-        ..Default::default()
-    };
-    let app = app
-        .init({
-            let (shared, me) = (shared.clone(), me.clone());
-            move || {
-                let mut s = State::new(shared);
-                s.me = Some(me);
-                s
-            }
-        })
-        .window_options(options)
-        .windows_window(WindowsWindowOptions::default().tool_window(true))
-        .keep_running()
-        .global_shortcut(HOTKEY, |s, _| s.open())
-        .on_focus(|s, focused, tx| {
-            #[cfg(windows)]
-            let page = s.page.is_some();
-            #[cfg(not(windows))]
-            let page = false;
-            // The page takes focus when clicked; the launcher stays while it's open.
-            if !focused && !page {
-                s.close(tx);
-            }
-        })
-        .on_window(|w| {
-            #[cfg(windows)]
-            web::keep_window(w);
-            let _ = w;
-        })
-        .compositor(gfx::GooPaint::new(shared.clone()));
-    #[cfg(windows)]
-    let app = {
-        let me = me.clone();
-        app.on_ready(move |_| {
-            let tray = rune::Tray::new(
-                rune::TraySpec::new("oryx-rune", "Oryx (Rune)", tray_icon())
-                    .menu(vec![rune::TrayItem::action("quit", "Quit Oryx (Rune)")]),
-                {
-                    let me = me.clone();
-                    move |ev| match ev {
-                        rune::TrayEvent::Menu(id) if id == "quit" => me.quit(),
-                        rune::TrayEvent::Activate { .. } => me.update(|s, _| s.open()),
-                        _ => {}
-                    }
-                },
-            );
-            match tray {
-                Ok(t) => me.update(move |s, _| s.tray = Some(t)),
-                Err(e) => log::line(&format!("tray: failed: {e:?}")),
-            }
-        })
-    };
-    app.run();
+    app::run();
+    #[cfg(not(windows))]
+    eprintln!("Oryx (Rune) runs on Windows; elsewhere only its tests run.");
 }
 
 #[cfg(test)]
@@ -374,14 +224,8 @@ mod tests {
     }
 
     #[test]
-    fn the_box_sits_in_the_middle_of_its_picture() {
-        let b = box_shape(704.0, 80.0);
-        assert_eq!((b.cx, b.cy, b.hx, b.hy, b.rc), (352.0, 40.0, 340.0, 28.0, 28.0));
-    }
-
-    #[test]
     fn oryx_profile_fits_the_host() {
         let vals = engine::host::profile::values("oryx-win").expect("an oryx-win profile");
-        assert_eq!(vals.len(), Host::default().vals.len());
+        assert_eq!(vals.len(), engine::host::Host::default().vals.len());
     }
 }

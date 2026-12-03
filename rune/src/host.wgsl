@@ -1,9 +1,8 @@
-// Oryx (Rune)'s own part of the goo's shader: the input box's liquid shape, drawn into a see-through
+// Oryx (Rune)'s own part of the goo's shader: the input's frame (the well and the chosen tab), drawn into a see-through
 // picture (copied from the modules playground's host.wgsl; only the ending differs). How the goo is lit and coloured (the look) is the engine's, made from the one source
 // both apps draw with (engine/shader/goo.look, made into WGSL as engine/rust/src/look/goo.wgsl);
 // the page puts it in at the "// @look" line. This file holds only what is the dot's own:
-//  - its distance: a rounded rectangle round its middle `dot.xy`, `box.xy` px each way, its
-//    corners `dot.z` px round (a circle when they're as round as it is big);
+//  - its distance: the frame's (`Frame`, below);
 //  - the liquid's grid (reach and cells from the engine) and its maps, read as swipely's `.eval`
 //    reads them (in their own texels, texel centres at .5);
 //  - the text's cover (Shallows to the pixel: the look's `shoalAt`);
@@ -56,9 +55,66 @@ fn shoalAt(p: vec2f) -> f32 {
     return textureSampleLevel(textMap, linearClamp, (p - (D.dot.xy - 0.5 * n)) / n, 0.0).a;
 }
 
+// The input's frame (Oryx's own part): the well, a rounded box, with the chosen pill's tab
+// rising out of its top, joined by curves bending the other way (see `frame.rs`). Device px.
+struct Frame {
+    well: vec4f,      // left, top, right, bottom
+    wellR: vec4f,     // its corners' radius
+    tab: vec4f,       // left, right, top, on (1)
+    tabR: vec4f,      // its top corners' radius, the curves' radius, flush left (1), flush right (1)
+    glow: array<vec4f, 12>, // per layer: colour (straight alpha), then spread, blur, offset x, y
+    glowN: vec4f,     // how many layers
+};
+@group(0) @binding(8) var<uniform> F: Frame;
+
+fn roundBox(p: vec2f, c: vec2f, h: vec2f, r: f32) -> f32 {
+    let q = abs(p - c) - (h - r);
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
 fn field(p: vec2f) -> f32 {
-    let q = abs(p - D.dot.xy) - (D.box.xy - D.dot.z);
-    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - D.dot.z;
+    let c = 0.5 * (F.well.xy + F.well.zw);
+    let h = 0.5 * (F.well.zw - F.well.xy);
+    let r = F.wellR.x;
+    var d = roundBox(p, c, h, r);
+    if (F.tab.w > 0.5) {
+        let top = F.well.y;
+        let bottom = top + r + 0.5;
+        let tc = vec2f(0.5 * (F.tab.x + F.tab.y), 0.5 * (F.tab.z + bottom));
+        let th = vec2f(0.5 * (F.tab.y - F.tab.x), 0.5 * (bottom - F.tab.z));
+        let tr = select(0.0, F.tabR.x, p.y < tc.y);
+        d = min(d, roundBox(p, tc, th, tr));
+        let f = F.tabR.y;
+        if (f > 0.0 && F.tabR.z < 0.5) {
+            let sq = roundBox(p, vec2f(F.tab.x - 0.5 * f, top - 0.5 * f), vec2f(0.5 * f), 0.0);
+            d = min(d, max(sq, f - length(p - vec2f(F.tab.x - f, top - f))));
+        }
+        if (f > 0.0 && F.tabR.w < 0.5) {
+            let sq = roundBox(p, vec2f(F.tab.y + 0.5 * f, top - 0.5 * f), vec2f(0.5 * f), 0.0);
+            d = min(d, max(sq, f - length(p - vec2f(F.tab.y + f, top - f))));
+        }
+    }
+    return d;
+}
+// The glow shining in from the rim: each layer an inset shadow, as GPUI draws Oryx's, whose light
+// fades from `spread` in over a Gaussian `blur` wide. Premultiplied, the first layer on top.
+fn erfApprox(x: f32) -> f32 {
+    let s = sign(x);
+    let a = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+fn rimGlow(p: vec2f, base: vec4f) -> vec4f {
+    var o = base;
+    let n = i32(F.glowN.x);
+    for (var i = n - 1; i >= 0; i = i - 1) {
+        let col = F.glow[2 * i];
+        let k = F.glow[2 * i + 1];
+        let depth = -field(p - k.zw);
+        let a = col.a * 0.5 * (1.0 - erfApprox((depth - k.x) / (k.y * 1.41421356)));
+        o = vec4f(col.rgb * a + o.rgb * (1.0 - a), a + o.a * (1.0 - a));
+    }
+    return o;
 }
 fn accentTaps(p: vec2f, e: f32, r: f32) -> vec4f {
     return vec4f(field(p + vec2f(e, 0.0)), field(p - vec2f(e, 0.0)), field(p + vec2f(0.0, e)), field(p - vec2f(0.0, e)));
@@ -89,5 +145,11 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // The look's colour is premultiplied. Inside the shape it lies over the box's own plate
     // (`back`); outside it, only the edge's glow shows, over nothing: the window is see-through.
     let plate = clamp(ac, 0.0, 1.0) * (1.0 - clamp(o.a, 0.0, 1.0));
-    return vec4f(o.rgb + D.back.rgb * plate, clamp(o.a, 0.0, 1.0) + plate);
+    var c = vec4f(o.rgb + D.back.rgb * plate, clamp(o.a, 0.0, 1.0) + plate);
+    // The rim's light, inside the frame only.
+    if (F.glowN.x > 0.5 && ac > 0.0) {
+        let lit = rimGlow(p, vec4f(0.0));
+        c = vec4f(c.rgb * (1.0 - lit.a * ac) + lit.rgb * ac, c.a);
+    }
+    return c;
 }

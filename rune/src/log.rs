@@ -19,3 +19,8 @@ pub fn line(text: &str) {
         let _ = writeln!(f, "{secs} {text}");
     }
 }
+
+/// Where Oryx (Rune) keeps its logs.
+pub fn dir() -> PathBuf {
+    path().parent().map(PathBuf::from).unwrap_or_default()
+}

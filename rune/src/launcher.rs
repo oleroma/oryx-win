@@ -1,0 +1,1742 @@
+//! The launcher: what it holds and what each key, click and answer does. The same rules as the
+//! GPUI Oryx's launcher (`src/win/launcher.rs`), on Oryx's shared library and its Windows parts
+//! (`oryx_win::sys`); how it looks is in `view.rs`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use oryx_win::apps::{AppEntry, Catalog};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::icons::IconPixels;
+use oryx_win::search::rank;
+use oryx_win::shellcmd::{self, Shell};
+use oryx_win::sys::catalog::{self, ScanResult};
+use oryx_win::sys::handoff::{self, Job, Target};
+use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
+use oryx_win::system::SystemAction;
+use oryx_win::{calc, duration, settings, units};
+use rune::{AppHandle, Key, KeyEvent, Pixels, TextEdit, Tx};
+use windows::Win32::Foundation::HWND;
+
+use crate::frame::{GLOW_END, Glow, GlowState};
+use crate::goo::{Shared, Stir};
+use crate::store::Store;
+
+/// The window's height while it shows only the input, and the results' rows.
+pub const INPUT_HEIGHT: f32 = 56.0;
+pub const ROW_HEIGHT: f32 = 40.0;
+pub const ICON: f32 = 28.0;
+pub const LIST_PADDING: f32 = 6.0;
+pub const STATUS_HEIGHT: f32 = 30.0;
+/// Room between neighbouring deck pills, half each side, and round the deck.
+pub const PILL_GAP: f32 = 4.0;
+pub const DECK_PADDING: f32 = PILL_GAP / 2.0;
+/// How far the input's frame sits in from the panel's sides.
+pub const WELL_INSET: f32 = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
+/// The widest a pill's label gets.
+pub const PILL_LABEL_MAX: f32 = 160.0;
+pub const PILL_LABEL_SIZE: f32 = 13.0;
+/// The see-through room round the panel, where nothing is drawn.
+pub const MARGIN: f32 = 16.0;
+/// The most result rows shown at once; more scroll.
+pub const MOST_ROWS: usize = 9;
+pub const SEARCH_LABEL: &str = "Oryx";
+pub const PLACEHOLDER: &str = "Type an app name, or a sentence for the deck";
+const CARD_DELAY: Duration = Duration::from_millis(600);
+const STATUS_FOR: Duration = Duration::from_secs(2);
+/// How long the window stays off screen at the start, while Rune shows it the first time.
+const BOOT: Duration = Duration::from_millis(1500);
+
+/// How the deck's cells are laid out (Settings → Look).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeckLook {
+    pub labels: bool,
+    pub tile: f32,
+    pub room: f32,
+    pub round: f32,
+}
+
+impl DeckLook {
+    pub fn from(config: &oryx_win::config::Config) -> DeckLook {
+        DeckLook {
+            labels: config.deck_labels(),
+            tile: config.tile_size(),
+            room: config.tile_room(),
+            round: config.tile_radius(),
+        }
+    }
+
+    pub fn cell_height(self) -> f32 {
+        self.tile + self.room * 2.0
+    }
+
+    pub fn pill_height(self) -> f32 {
+        self.cell_height() - PILL_GAP
+    }
+
+    /// A pill's and the tab's corner radius: round ends.
+    pub fn pill_round(self) -> f32 {
+        self.cell_height() / 2.0 - PILL_GAP / 2.0
+    }
+
+    /// The icon tile's corner radius in a pill: one centre with the pill's.
+    pub fn tile_round(self) -> f32 {
+        (self.pill_round() - (self.room - PILL_GAP / 2.0)).clamp(0.0, self.tile / 2.0)
+    }
+
+    /// A pill's width with this label.
+    pub fn pill_width(self, label: &str) -> f32 {
+        let inner = self.room - PILL_GAP / 2.0;
+        let mut w = self.tile + 2.0 * inner;
+        if self.labels {
+            let text = crate::words::text_width(label, PILL_LABEL_SIZE).min(PILL_LABEL_MAX).ceil();
+            w += text + inner.max(6.0);
+        }
+        w
+    }
+}
+
+/// One line in the results.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Row {
+    Entry(usize),
+    SearchSettings,
+    Suggestion(usize),
+    Meaning(usize),
+}
+
+/// The answer card as you type: passages from the offline sources, and a short answer.
+pub struct Card {
+    pub query: String,
+    pub passages: Vec<oryx_win::kiwix::Passage>,
+    pub text: String,
+    pub stale: bool,
+    pub busy: bool,
+    pub done_at: Option<Instant>,
+    pub answering: bool,
+    pub model: String,
+    /// Which card the events are for: a newer card's events never reach an older one.
+    pub run: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub enum CardEvent {
+    Started,
+    Model(String),
+    Passages(Vec<oryx_win::kiwix::Passage>),
+    Text(String),
+    Done,
+}
+
+/// An Ask item's answer, shown instead of the results while its item stays chosen.
+pub struct Reply {
+    pub question: String,
+    pub conversation: String,
+    pub model: Option<String>,
+    pub text: String,
+    pub waiting: Option<String>,
+    pub error: Option<String>,
+    pub done: bool,
+    pub done_at: Option<Instant>,
+    pub sources: Option<Vec<oryx_win::kiwix::Passage>>,
+    pub run: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Something to do once a moment has passed with nothing changed.
+#[derive(Clone, Debug, PartialEq)]
+enum Wait {
+    /// A website item's page, for this text.
+    Page(String, String),
+    /// An Ask item's answer, for this text.
+    Ask(String, String),
+    /// The card as you type, for this text.
+    Card(String),
+    Suggest(String),
+    Meaning(String),
+}
+
+/// A pill in the deck as laid out: its item (the Oryx pill is one past the items), where it is in
+/// the window, and its row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pill {
+    pub index: usize,
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub row: usize,
+}
+
+pub struct State {
+    pub me: Option<AppHandle<State>>,
+    pub hwnd: isize,
+    pub shared: Arc<Shared>,
+    pub store: Store,
+    pub query: TextEdit,
+    pub catalog: Catalog,
+    pub loaded: bool,
+    pub icons: HashMap<String, Pixels>,
+    pub site_icons: HashMap<String, Pixels>,
+    site_asked: HashSet<String>,
+    pending: Vec<ScanResult>,
+    pub rows: Vec<Row>,
+    pub answer: Option<String>,
+    pub hint: Option<String>,
+    pub suggestions: Vec<String>,
+    suggested_for: String,
+    pub meaning: (String, Vec<usize>),
+    pub selected: Option<usize>,
+    submit_when_loaded: bool,
+    pub status: Option<(String, Instant)>,
+    pub deck: Deck,
+    pub look: DeckLook,
+    pub chip: Option<String>,
+    cycled_back: bool,
+    pub reply: Option<Reply>,
+    pub card: Option<Card>,
+    card_dismissed: Option<String>,
+    pub page: Option<(String, String)>,
+    waits: Vec<(Instant, Wait)>,
+    runs: u64,
+    pub glow: GlowState,
+    pulse_at: Option<Instant>,
+    tints: HashMap<String, Option<[f32; 3]>>,
+    /// Each icon's colour: by app id, and "site:<host>" for sites.
+    icon_tints: HashMap<String, Option<[f32; 3]>>,
+    /// Whether Windows is in dark mode, read as the launcher shows.
+    pub system_dark: bool,
+    /// From the window's making until it's readied out of sight.
+    booting: Option<Instant>,
+    /// Where each deck row is seen from (how far it's slid left), and the chosen pill's row's
+    /// slide since the last frame.
+    pub deck_view: Vec<f32>,
+    slid: f32,
+    /// The panel as laid out now: its width and the deck's pills.
+    pub panel_width: f32,
+    pub pills: Vec<Pill>,
+    /// Whether the window is out: on screen, or being readied to come.
+    pub out: bool,
+    /// When the hotkey asked for it, until its first frame lands; when it was hidden, until
+    /// its fresh frame for the next time is drawn.
+    opened: Option<Instant>,
+    parked: Option<Instant>,
+    gov: oryx_win::frame_gov::FrameGov,
+    power: oryx_win::sys::power::Watch,
+    gov_clock: Instant,
+    last_frame: Option<Instant>,
+    fonts: bool,
+    pub tray: Option<rune::Tray>,
+    pub scale: f32,
+    /// Where the page view goes, in the window's points.
+    pub page_rect: Option<[f32; 4]>,
+}
+
+/// Rgba pixels from Oryx's cached icon (bgra).
+pub fn icon_pixels(icon: &IconPixels) -> Pixels {
+    let mut rgba = icon.bgra.clone();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Pixels::from_rgba(icon.width, icon.height, rgba)
+}
+
+/// Pixels from a PNG's bytes, and the colour they're mostly.
+pub fn png_pixels(bytes: &[u8]) -> Option<(Pixels, Option<[f32; 3]>)> {
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = image.dimensions();
+    let rgba = image.into_raw();
+    let tint = oryx_win::glow::icon_tint(rgba.as_chunks::<4>().0.iter().copied());
+    Some((Pixels::from_rgba(w, h, rgba), tint))
+}
+
+/// The colour a cached icon (bgra) is mostly.
+fn tint_of_icon(icon: &IconPixels) -> Option<[f32; 3]> {
+    oryx_win::glow::icon_tint(icon.bgra.as_chunks::<4>().0.iter().map(|p| [p[2], p[1], p[0], p[3]]))
+}
+
+fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::Rates>> {
+    if config.currency_conversion() { rates::current() } else { None }
+}
+
+impl State {
+    pub fn new(shared: Arc<Shared>, cached: Option<Vec<AppEntry>>, icons: HashMap<String, IconPixels>) -> State {
+        let store = Store::load();
+        let loaded = cached.is_some();
+        let catalog =
+            Catalog::with_settings(cached.unwrap_or_default(), catalog::settings_entries(store.config.shortcuts()));
+        let look = DeckLook::from(&store.config);
+        let mut query = TextEdit::new("");
+        query.focused = true;
+        let gov = oryx_win::frame_gov::FrameGov::new(
+            oryx_win::frame_gov::Power::Balanced,
+            60,
+            engine::governor::Base {
+                liquid_cells: engine::governor::CELLS[0],
+                liquid_hz: 60,
+                sparkles: 1.0,
+                rim_lobes: oryx_win::spring::RIM_LOBES,
+            },
+        );
+        let mut s = State {
+            me: None,
+            hwnd: 0,
+            shared,
+            catalog,
+            loaded,
+            icons: icons.iter().map(|(id, icon)| (id.clone(), icon_pixels(icon))).collect(),
+            site_icons: HashMap::new(),
+            site_asked: HashSet::new(),
+            pending: Vec::new(),
+            rows: Vec::new(),
+            answer: None,
+            hint: None,
+            suggestions: Vec::new(),
+            suggested_for: String::new(),
+            meaning: (String::new(), Vec::new()),
+            selected: None,
+            submit_when_loaded: false,
+            status: None,
+            deck: Deck::default(),
+            look,
+            chip: None,
+            cycled_back: false,
+            reply: None,
+            card: None,
+            card_dismissed: None,
+            page: None,
+            waits: Vec::new(),
+            runs: 0,
+            glow: GlowState::new(),
+            pulse_at: None,
+            tints: HashMap::new(),
+            icon_tints: icons.iter().map(|(id, icon)| (id.clone(), tint_of_icon(icon))).collect(),
+            system_dark: crate::window::system_dark(),
+            booting: None,
+            deck_view: Vec::new(),
+            slid: 0.0,
+            panel_width: store.config.panel_width(),
+            pills: Vec::new(),
+            out: false,
+            opened: None,
+            parked: None,
+            gov,
+            power: oryx_win::sys::power::Watch::default(),
+            gov_clock: Instant::now(),
+            last_frame: None,
+            fonts: false,
+            tray: None,
+            scale: 1.0,
+            page_rect: None,
+            store,
+            query,
+        };
+        s.load_deck();
+        s.refresh();
+        s
+    }
+
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as _)
+    }
+
+    pub fn text(&self) -> String {
+        self.query.text.trim().to_string()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        let mut edit = TextEdit::new(text);
+        edit.focused = true;
+        edit.set_caret(text.len());
+        self.query = edit;
+    }
+
+    // ---- showing and hiding ------------------------------------------------------------------
+
+    /// The hotkey: shows the launcher, or hides it when it shows. Its frame is ready, drawn
+    /// while it was away, so it comes in one frame: only the cloak lifts.
+    pub fn toggle(&mut self, tx: &mut Tx) {
+        if self.out && self.parked.is_none() {
+            return self.hide(tx);
+        }
+        self.show(tx);
+    }
+
+    pub fn show(&mut self, tx: &mut Tx) {
+        let Some(me) = self.me.clone() else { return };
+        self.opened = Some(Instant::now());
+        self.parked = None;
+        self.system_dark = crate::window::system_dark();
+        if self.booting.take().is_some() {
+            self.place_window();
+        }
+        if self.store.reload_if_changed() {
+            self.look = DeckLook::from(&self.store.config);
+            self.panel_width = self.store.config.panel_width();
+            let settings = catalog::settings_entries(self.store.config.shortcuts());
+            if settings.len() != self.catalog.settings.len() {
+                let apps = std::mem::take(&mut self.catalog.apps);
+                self.catalog = Catalog::with_settings(apps, settings);
+            }
+            self.load_deck();
+            self.refresh();
+        }
+        let config = &self.store.config;
+        if config.currency_conversion() {
+            rates::refresh_if_stale();
+        }
+        let asks = self.deck.items.iter().any(|item| item.kind() == Some(ItemKind::Ask));
+        if asks || config.meaning_sources() || config.meaning_apps() {
+            ai::look(ai::Setup::from(config));
+        }
+        let every = config.page_popup();
+        if self.deck.items.iter().any(|item| item.opens_in_popup(every)) && self.hwnd != 0 {
+            page::warm(self.hwnd);
+        }
+        let setup = ai::Setup::from(config);
+        let documents = self.meaning_documents(&setup);
+        meaning::prepare(setup, documents);
+        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
+            ai::preload(ai::Setup::from(config));
+        }
+        self.out = true;
+        self.shared.showing.store(true, Ordering::Relaxed);
+        self.shared.stir(Stir::Burst);
+        self.query.focused = true;
+        if self.hwnd != 0 {
+            crate::window::come(self.hwnd);
+        } else {
+            me.show();
+        }
+        me.focus();
+        tx.request_poll();
+    }
+
+    /// Hides the launcher at once (cloaked), then readies it for next time: empty, its frame
+    /// drawn out of sight.
+    pub fn hide(&mut self, tx: &mut Tx) {
+        if !self.out {
+            return;
+        }
+        if self.hwnd != 0 {
+            crate::window::go(self.hwnd);
+        } else if let Some(me) = &self.me {
+            me.hide();
+        }
+        self.set_text("");
+        self.shared.look.lock().unwrap().text.clear();
+        self.chip = None;
+        self.reply = None;
+        self.card = None;
+        self.close_page();
+        self.status = None;
+        self.submit_when_loaded = false;
+        self.waits.clear();
+        self.selected = None;
+        self.apply_pending(tx);
+        self.refresh();
+        self.glow = GlowState::new();
+        self.parked = Some(Instant::now());
+        tx.request_poll();
+    }
+
+    /// Esc: the popup closes first (a page, a card, an answer), then the launcher hides.
+    pub fn dismiss(&mut self, tx: &mut Tx) {
+        let page = self.page.is_some();
+        self.close_page();
+        let card = self.card.take().inspect(|card| self.card_dismissed = Some(card.query.clone())).is_some();
+        let reply = self.reply.take().is_some();
+        if !(page || card || reply) {
+            self.hide(tx);
+        }
+    }
+
+    // ---- the app list ---------------------------------------------------------------------------
+
+    pub fn scanned(&mut self, result: ScanResult, tx: &mut Tx) {
+        self.pending.push(result);
+        if !self.out || self.parked.is_some() || !self.loaded {
+            self.apply_pending(tx);
+            self.refresh();
+        }
+    }
+
+    fn apply_pending(&mut self, tx: &mut Tx) {
+        for result in std::mem::take(&mut self.pending) {
+            match result {
+                ScanResult::Apps(apps) => {
+                    self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
+                    let settings = std::mem::take(&mut self.catalog.settings);
+                    self.catalog = Catalog::with_settings(apps, settings);
+                    self.loaded = true;
+                    self.load_deck();
+                }
+                ScanResult::Icons(icons) => {
+                    for (id, icon) in icons {
+                        self.tints.retain(|_, _| false);
+                        self.icon_tints.insert(id.clone(), tint_of_icon(&icon));
+                        self.icons.insert(id, icon_pixels(&icon));
+                    }
+                }
+            }
+        }
+        if std::mem::take(&mut self.submit_when_loaded) && self.loaded {
+            self.submit(tx);
+        }
+    }
+
+    /// The deck from the settings; a settings file without one gets the default deck, saved once
+    /// the app list is known.
+    fn load_deck(&mut self) {
+        self.look = DeckLook::from(&self.store.config);
+        match self.store.config.deck() {
+            Some(deck) => self.deck = deck,
+            None => {
+                self.deck = deck::default_deck(|name| self.catalog.by_name(name).map(|app| app.id.clone()));
+                if self.loaded {
+                    let deck = self.deck.clone();
+                    self.store.update(|config| config.set_deck(&deck));
+                }
+            }
+        }
+        if self.chip.as_ref().is_some_and(|id| !self.deck.items.iter().any(|item| &item.id == id)) {
+            self.chip = None;
+        }
+        self.load_site_icons();
+    }
+
+    fn load_site_icons(&mut self) {
+        let config = &self.store.config;
+        let hosts: Vec<String> = self
+            .deck
+            .items
+            .iter()
+            .filter_map(|item| {
+                deck::site_host(item).or_else(|| ai::ask_badge(item, config).map(|(h, _)| h.to_string()))
+            })
+            .collect();
+        for host in hosts {
+            if !self.site_asked.insert(host.clone()) {
+                continue;
+            }
+            let Some(me) = self.me.clone() else {
+                self.site_asked.remove(&host);
+                continue;
+            };
+            std::thread::spawn(move || {
+                let Some((pixels, tint)) = suggest::site_icon(&host).and_then(|bytes| png_pixels(&bytes)) else {
+                    return;
+                };
+                me.update(move |s, _| {
+                    s.tints.clear();
+                    s.icon_tints.insert(format!("site:{host}"), tint);
+                    s.site_icons.insert(host, pixels);
+                });
+            });
+        }
+    }
+
+    /// Rune made the window: it shows once, far off screen, so Rune's own first showing is
+    /// done with; then it's cloaked and put in its place, readied out of sight (in `poll`).
+    pub fn window_made(&mut self, hwnd: isize, scale: f32, tx: &mut Tx) {
+        self.hwnd = hwnd;
+        self.scale = scale;
+        if let Some(me) = &self.me {
+            me.set_position((-32000, -32000));
+            me.show();
+        }
+        self.booting = Some(Instant::now());
+        tx.wake_after(BOOT);
+    }
+
+    fn boot(&mut self, tx: &mut Tx) {
+        let Some(at) = self.booting else { return };
+        if at.elapsed() < BOOT {
+            tx.wake_after(BOOT - at.elapsed());
+            return;
+        }
+        self.booting = None;
+        crate::window::go(self.hwnd);
+        self.place_window();
+        // Its first frame drawn now, out of sight, for the hotkey.
+        self.out = true;
+        self.parked = Some(Instant::now());
+        self.shared.showing.store(true, Ordering::Relaxed);
+        tx.request_poll();
+    }
+
+    /// The launcher's place: near the top of the main screen, in the middle.
+    fn place_window(&self) {
+        if let Some(me) = &self.me {
+            me.place(
+                rune::DisplayTarget::Primary,
+                rune::OverlayPlacement::Edge {
+                    edge: rune::ScreenEdge::Top,
+                    margin: 160.0,
+                    align: rune::Align::Center,
+                    inset: 0.0,
+                },
+            );
+        }
+    }
+
+    pub fn set_me(&mut self, me: AppHandle<State>) {
+        self.me = Some(me);
+        self.load_site_icons();
+    }
+
+    // ---- results ------------------------------------------------------------------------------
+
+    pub fn chip_item(&self) -> Option<&DeckItem> {
+        let id = self.chip.as_ref()?;
+        self.deck.items.iter().find(|item| &item.id == id)
+    }
+
+    pub fn search_index(&self) -> usize {
+        self.deck.items.len()
+    }
+
+    pub fn is_chosen(&self, index: usize) -> bool {
+        match self.deck.items.get(index) {
+            Some(item) => self.chip.as_ref() == Some(&item.id),
+            None => index == self.search_index() && self.chip.is_none(),
+        }
+    }
+
+    /// The deck's rows that have items, as item indexes, the Oryx pill first.
+    pub fn deck_rows(&self) -> Vec<Vec<usize>> {
+        let mut rows: Vec<Vec<usize>> = self.deck.rows().into_iter().filter(|row| !row.is_empty()).collect();
+        match rows.first_mut() {
+            Some(first) => first.insert(0, self.search_index()),
+            None => rows.push(vec![self.search_index()]),
+        }
+        rows
+    }
+
+    pub fn placeholder(&self) -> String {
+        match self.chip_item() {
+            Some(item) => format!("Text for {}", ai::chip_label(item, &self.store.config)),
+            None => PLACEHOLDER.to_string(),
+        }
+    }
+
+    /// What's typed changed.
+    pub fn typed(&mut self) {
+        let text = self.query.text.clone();
+        let mut look = self.shared.look.lock().unwrap();
+        let added = text.chars().count() >= look.text.chars().count();
+        drop(look);
+        self.shared.stir(Stir::Typed(added));
+        look = self.shared.look.lock().unwrap();
+        look.text = text;
+        drop(look);
+        self.refresh();
+    }
+
+    pub fn refresh(&mut self) {
+        let query = self.text();
+        let config = &self.store.config;
+        let every = config.page_popup();
+        let website = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned();
+        let stale = self.page.as_ref().is_some_and(|(_, typed)| *typed != query);
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Page(..)));
+        match website {
+            Some(item) if !query.is_empty() && (stale || self.page.is_none()) => {
+                self.wait(Duration::from_millis(300), Wait::Page(item.id.clone(), query.clone()));
+                if self.page.is_some() {
+                    return;
+                }
+            }
+            _ if stale => self.close_page(),
+            _ => {}
+        }
+        let config = &self.store.config;
+        self.answer = None;
+        self.hint = None;
+        let mut rows = Vec::new();
+        let mut wants_suggestions = false;
+        let mut wants_meaning = false;
+        if self.chip.is_some() {
+        } else if shellcmd::bang(&query).is_some() {
+            self.hint = Some(format!("Return runs this in {}", command::shell_for(config.shell()).label()));
+        } else if let Some(answer) =
+            calc::answer(&query).or_else(|| units::convert(&query, rates_for(config).as_deref()).map(|c| c.shown()))
+        {
+            self.answer = Some(answer);
+        } else if query.is_empty() {
+            rows = config.pins().iter().filter_map(|id| self.catalog.index_of(id)).map(Row::Entry).collect();
+        } else {
+            let catalog = &self.catalog;
+            let launches = &self.store.launches;
+            let count = |i| catalog.entry(i).map_or(0, |e| launches.get(&e.id));
+            rows = rank(&query, &catalog.searchable, count).into_iter().map(Row::Entry).collect();
+            if query.chars().count() >= 2 {
+                wants_suggestions = config.suggestions() && (!config.suggestions_when_no_match() || rows.is_empty());
+                if config.settings_search_row() {
+                    rows.push(Row::SearchSettings);
+                }
+                if wants_suggestions && self.suggested_for == query {
+                    rows.extend((0..self.suggestions.len()).map(Row::Suggestion));
+                }
+            }
+            wants_meaning = oryx_win::answers::worth_answering(&query, 2) || query.chars().count() >= 5;
+            if wants_meaning && self.meaning.0 == query {
+                let at = rows.iter().take_while(|row| matches!(row, Row::Entry(_))).count();
+                let found: Vec<Row> = self
+                    .meaning
+                    .1
+                    .iter()
+                    .filter(|&&i| !rows.iter().any(|row| matches!(row, Row::Entry(e) if *e == i)))
+                    .map(|&i| Row::Meaning(i))
+                    .collect();
+                rows.splice(at..at, found);
+            }
+        }
+        self.rows = rows;
+        let config = &self.store.config;
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Meaning(_) | Wait::Suggest(_)));
+        if wants_meaning && meaning::for_apps(&ai::Setup::from(config)).is_some() && self.meaning.0 != query {
+            self.wait(Duration::from_millis(250), Wait::Meaning(query.clone()));
+        }
+        if wants_suggestions && self.suggested_for != query {
+            self.wait(Duration::from_millis(200), Wait::Suggest(query.clone()));
+        }
+        self.selected = None;
+        self.update_card(&query);
+    }
+
+    fn wait(&mut self, after: Duration, what: Wait) {
+        self.waits.retain(|(_, w)| std::mem::discriminant(w) != std::mem::discriminant(&what));
+        self.waits.push((Instant::now() + after, what));
+    }
+
+    /// Does what's waited for once its moment has come. True when something happened.
+    fn run_waits(&mut self, tx: &mut Tx) -> bool {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.waits).into_iter().partition(|(at, _)| *at <= now);
+        self.waits = later;
+        if let Some(next) = self.waits.iter().map(|(at, _)| *at).min() {
+            tx.wake_after(next.saturating_duration_since(now));
+        }
+        let query = self.text();
+        let mut any = false;
+        for (_, what) in due {
+            any = true;
+            match what {
+                Wait::Page(id, typed) => {
+                    let shown = self.page.as_ref().is_some_and(|(_, t)| *t == typed);
+                    if self.chip.as_ref() == Some(&id)
+                        && query == typed
+                        && !shown
+                        && let Some(item) = self.chip_item().cloned()
+                    {
+                        self.run_item(item, typed, tx);
+                    }
+                }
+                Wait::Ask(id, typed) => {
+                    if self.chip.as_ref() == Some(&id)
+                        && query == typed
+                        && let Some(item) = self.chip_item().cloned()
+                    {
+                        self.ask(item, typed);
+                    }
+                }
+                Wait::Card(asked) if asked == query => self.start_card(asked),
+                Wait::Suggest(asked) if asked == query => self.fetch_suggestions(asked),
+                Wait::Meaning(asked) if asked == query => self.find_by_meaning(asked),
+                _ => {}
+            }
+        }
+        any
+    }
+
+    fn fetch_suggestions(&mut self, query: String) {
+        let Some(me) = self.me.clone() else { return };
+        std::thread::spawn(move || {
+            let list = suggest::fetch(&query);
+            me.update(move |s, _| {
+                if s.text() == query {
+                    s.suggestions = list;
+                    s.suggested_for = query;
+                    let selected = s.selected;
+                    s.refresh();
+                    s.selected = selected;
+                }
+            });
+        });
+    }
+
+    fn meaning_documents(&self, setup: &ai::Setup) -> Vec<String> {
+        (0..self.catalog.searchable.len())
+            .map(|i| {
+                let name = self.catalog.entry(i).map(|e| e.name.as_str()).unwrap_or_default();
+                let text = if self.catalog.is_setting(i) {
+                    match settings::hints(name) {
+                        "" => format!("Windows setting: {name}"),
+                        hints => format!("Windows setting: {name}. For {hints}."),
+                    }
+                } else {
+                    format!("App: {name}")
+                };
+                meaning::document_text(setup, name, &text)
+            })
+            .collect()
+    }
+
+    fn find_by_meaning(&mut self, query: String) {
+        let Some(me) = self.me.clone() else { return };
+        let setup = ai::Setup::from(&self.store.config);
+        let documents = self.meaning_documents(&setup);
+        std::thread::spawn(move || {
+            let found = match meaning::nearest(&setup, &query, &documents, 4) {
+                Ok(found) => found.into_iter().map(|(i, _)| i).collect(),
+                Err(err) => {
+                    log::warn!("meaning: {err}");
+                    Vec::new()
+                }
+            };
+            me.update(move |s, _| {
+                if s.text() == query {
+                    s.meaning = (query, found);
+                    let selected = s.selected;
+                    s.refresh();
+                    s.selected = selected;
+                }
+            });
+        });
+    }
+
+    // ---- the card as you type -------------------------------------------------------------------
+
+    fn update_card(&mut self, query: &str) {
+        let config = &self.store.config;
+        let mode = config.ai_as_you_type().to_string();
+        let wanted = mode != "off"
+            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
+            && self.chip.is_none()
+            && self.reply.is_none()
+            && self.answer.is_none()
+            && self.hint.is_none()
+            && oryx_win::answers::worth_answering(query, config.ai_min_words())
+            && !(config.ai_only_without_matches() && self.rows.iter().any(|row| matches!(row, Row::Entry(_))));
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Card(_)));
+        if !wanted {
+            self.card = None;
+            return;
+        }
+        if self.card.as_ref().is_some_and(|card| card.query == query) || self.card_dismissed.as_deref() == Some(query) {
+            return;
+        }
+        self.card_dismissed = None;
+        // The old card stays until the new one has something, so the window doesn't jump.
+        if let Some(card) = &mut self.card {
+            card.stale = true;
+            card.busy = true;
+            card.query = query.to_string();
+            card.run = u64::MAX;
+        }
+        self.wait(CARD_DELAY, Wait::Card(query.to_string()));
+    }
+
+    fn start_card(&mut self, query: String) {
+        let Some(me) = self.me.clone() else { return };
+        let config = &self.store.config;
+        let mode = config.ai_as_you_type().to_string();
+        let mut setup = ai::Setup::quick(config);
+        if mode == "sources" {
+            setup.sources = config.sources();
+            if kiwix::usable(&setup.sources).is_empty() {
+                self.card = None;
+                return;
+            }
+        }
+        let (passages, text) = self
+            .card
+            .take()
+            .map(|mut old| (std::mem::take(&mut old.passages), std::mem::take(&mut old.text)))
+            .unwrap_or_default();
+        let answer = mode == "answer" || mode == "cited";
+        self.runs += 1;
+        let run = self.runs;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_stop, asked) = (stop.clone(), query.clone());
+        let send = move |event: CardEvent| me.update(move |s, _| s.card_event(run, event));
+        send(CardEvent::Started);
+        std::thread::spawn(move || {
+            if answer {
+                let request = ai::Request {
+                    question: asked,
+                    extra: "Answer in two or three sentences.".into(),
+                    earlier: Vec::new(),
+                    reading: kiwix::CARD_READ,
+                    quick: true,
+                };
+                ai::ask_with(&setup, &request, thread_stop, |event| match event {
+                    ai::Event::Sources(passages) => send(CardEvent::Passages(passages)),
+                    ai::Event::Model(id) => send(CardEvent::Model(id)),
+                    ai::Event::Piece(oryx_win::ai::Piece::Text(text)) => send(CardEvent::Text(text)),
+                    ai::Event::Piece(oryx_win::ai::Piece::Error(err)) => log::warn!("card: {err}"),
+                    _ => {}
+                });
+            } else {
+                match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ, meaning::for_sources(&setup)) {
+                    Ok(passages) => send(CardEvent::Passages(passages)),
+                    Err(err) => log::warn!("kiwix: card: {err}"),
+                }
+            }
+            send(CardEvent::Done);
+        });
+        let answering = answer && (!passages.is_empty() || !text.is_empty());
+        self.card = Some(Card {
+            query,
+            passages,
+            text,
+            stale: true,
+            busy: true,
+            done_at: None,
+            answering,
+            model: String::new(),
+            run,
+            stop,
+        });
+    }
+
+    fn card_event(&mut self, run: u64, event: CardEvent) {
+        let mode = self.store.config.ai_as_you_type().to_string();
+        let Some(card) = self.card.as_mut().filter(|card| card.run == run) else { return };
+        match event {
+            CardEvent::Started => card.busy = true,
+            CardEvent::Model(id) => card.model = id,
+            CardEvent::Passages(passages) => {
+                card.passages = passages;
+                card.text.clear();
+                card.stale = false;
+                card.answering = mode == "answer" || mode == "cited";
+            }
+            CardEvent::Text(text) => {
+                card.busy = false;
+                if card.stale {
+                    card.text.clear();
+                    card.passages.clear();
+                    card.stale = false;
+                }
+                card.text.push_str(&text);
+            }
+            CardEvent::Done => {
+                card.busy = false;
+                card.done_at = Some(Instant::now());
+                card.answering = false;
+                if card.stale {
+                    card.text.clear();
+                    card.passages.clear();
+                }
+            }
+        }
+    }
+
+    /// Whether the card has anything to show yet.
+    pub fn card_shows(&self) -> bool {
+        self.reply.is_none()
+            && self
+                .card
+                .as_ref()
+                .is_some_and(|card| !card.passages.is_empty() || card.busy || !card.text.is_empty() || card.answering)
+    }
+
+    // ---- choosing ----------------------------------------------------------------------------------
+
+    pub fn highlighted(&self) -> Option<usize> {
+        self.selected
+            .or_else(|| (matches!(self.rows.first(), Some(Row::Entry(_))) && !self.text().is_empty()).then_some(0))
+    }
+
+    fn move_selection(&mut self, by: isize, tx: &mut Tx) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let next = match self.highlighted() {
+            Some(at) => (at as isize + by).clamp(0, self.rows.len() as isize - 1) as usize,
+            None if by > 0 => 0,
+            None => return,
+        };
+        self.selected = Some(next);
+        tx.scroll_into_view(format!("row/{next}"));
+    }
+
+    /// Return: the first rule that applies, and exactly one thing.
+    pub fn submit(&mut self, tx: &mut Tx) {
+        let query = self.text();
+        if let Some(reply) = &self.reply
+            && reply.question == query
+        {
+            if reply.done && reply.error.is_none() && !reply.text.trim().is_empty() {
+                let text = reply.text.trim().to_string();
+                self.handoff(Job::Copy(text), tx);
+            }
+            return;
+        }
+        if let Some(item) = self.chip_item().cloned() {
+            if !self.loaded {
+                self.submit_when_loaded = true;
+                return;
+            }
+            return self.run_item(item, query, tx);
+        }
+        if let Some(cmd) = shellcmd::bang(&query) {
+            if !cmd.is_empty() {
+                command::run(cmd.to_string(), self.store.config.shell());
+                self.hide(tx);
+            }
+            return;
+        }
+        if query.is_empty() {
+            return;
+        }
+        let rates = rates_for(&self.store.config);
+        if let Some(answer) = calc::answer(&query).or_else(|| units::convert(&query, rates.as_deref()).map(|c| c.value))
+        {
+            return self.handoff(Job::Copy(answer), tx);
+        }
+        if !self.loaded {
+            self.submit_when_loaded = true;
+            return;
+        }
+        match self.highlighted() {
+            Some(row) => self.open_row(row, tx),
+            None => self.send_to_primary(query, tx),
+        }
+    }
+
+    fn handoff(&mut self, job: Job, tx: &mut Tx) {
+        // Sharing needs the GPUI Oryx's shell window; here the text is copied instead.
+        let job = match job {
+            Job::Share(text) => {
+                self.status("Sharing comes later in Oryx (Rune): the text was copied");
+                Job::Copy(text)
+            }
+            job => job,
+        };
+        handoff::run(job, self.hwnd());
+        self.hide(tx);
+    }
+
+    fn send_to_primary(&mut self, text: String, tx: &mut Tx) {
+        match self.deck.primary() {
+            Some(primary) => {
+                let item = self.deck.items[primary].clone();
+                self.run_item(item, text, tx);
+            }
+            None => self.status("Add an app to the deck in settings first"),
+        }
+    }
+
+    pub fn status(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), Instant::now()));
+    }
+
+    pub fn open_row(&mut self, row: usize, tx: &mut Tx) {
+        match self.rows.get(row).copied() {
+            Some(Row::Entry(index) | Row::Meaning(index)) => {
+                let Some(entry) = self.catalog.entry(index).cloned() else { return };
+                if entry.open == settings::ORYX_SETTINGS {
+                    self.hide(tx);
+                    crate::settings::open();
+                } else if let Some(action) = SystemAction::from_open(&entry.open) {
+                    handoff::run(Job::System(action), self.hwnd());
+                    self.hide(tx);
+                } else {
+                    launch::open(&entry.open);
+                    self.hide(tx);
+                }
+                self.store.record_launch(&entry.id);
+            }
+            Some(Row::SearchSettings) => {
+                let text = self.text();
+                self.handoff(Job::SettingsSearch(text), tx);
+            }
+            Some(Row::Suggestion(i)) => {
+                let Some(text) = self.suggestions.get(i).cloned() else { return };
+                self.send_to_primary(text, tx);
+            }
+            None => {}
+        }
+    }
+
+    /// Right click on a row, or Ctrl+P: pins the app to the empty launcher's list, or unpins it;
+    /// on a suggestion it puts the text in the input to edit.
+    pub fn toggle_pin_row(&mut self, row: usize) {
+        let index = match self.rows.get(row).copied() {
+            Some(Row::Entry(index) | Row::Meaning(index)) => index,
+            Some(Row::Suggestion(i)) => {
+                let Some(text) = self.suggestions.get(i).cloned() else { return };
+                self.set_text(&text);
+                return self.typed();
+            }
+            _ => return,
+        };
+        let Some(app) = self.catalog.entry(index).cloned() else { return };
+        let pinned = self.store.update(|config| config.toggle_pin(&app.id));
+        let selected = self.selected;
+        if self.text().is_empty() {
+            self.refresh();
+        } else {
+            self.selected = selected;
+        }
+        self.status(if pinned { format!("Pinned {}", app.name) } else { format!("Unpinned {}", app.name) });
+    }
+
+    /// Ctrl+D: adds the highlighted app to the deck, or takes it off.
+    fn toggle_deck(&mut self) {
+        let Some(row) = self.highlighted() else { return };
+        let Some(Row::Entry(index) | Row::Meaning(index)) = self.rows.get(row).copied() else { return };
+        let Some(app) = self.catalog.apps.get(index).cloned() else { return };
+        let on_deck = |item: &DeckItem| item.kind() == Some(ItemKind::App) && item.app == app.id;
+        let message = if let Some(at) = self.deck.items.iter().position(on_deck) {
+            self.deck.items.remove(at);
+            format!("Took {} off the deck", app.name)
+        } else {
+            let mut item = DeckItem::new(ItemKind::App, &app.name);
+            item.app = app.id.clone();
+            self.deck.items.push(item);
+            format!("Added {} to the deck", app.name)
+        };
+        let deck = self.deck.clone();
+        self.store.update(|config| config.set_deck(&deck));
+        self.status(message);
+    }
+
+    // ---- the deck --------------------------------------------------------------------------------
+
+    pub fn set_chip(&mut self, chip: Option<String>) {
+        if chip != self.chip {
+            self.pulse_at = Some(Instant::now());
+            let tint = chip.as_ref().and_then(|id| self.tint_of(id));
+            self.shared.stir(Stir::Switched(!self.cycled_back, tint));
+            let every = self.store.config.page_popup();
+            let typed = !self.text().is_empty();
+            let next = chip.as_ref().and_then(|id| self.deck.items.iter().find(|item| &item.id == id));
+            let pops = next.is_some_and(|item| item.opens_in_popup(every) || item.kind() == Some(ItemKind::Ask));
+            if !(typed && pops) {
+                self.reply = None;
+                self.close_page();
+            }
+        }
+        self.chip = chip;
+        self.query.focused = true;
+        self.refresh();
+    }
+
+    /// The Oryx pill clicked: the text goes to Oryx's own search again.
+    pub fn click_search(&mut self) {
+        if self.chip.is_some() {
+            self.cycled_back = true;
+            self.set_chip(None);
+        }
+    }
+
+    pub fn click_item(&mut self, index: usize, tx: &mut Tx) {
+        let Some(item) = self.deck.items.get(index).cloned() else { return self.click_search() };
+        let text = self.text();
+        let same = self.chip.as_ref() == Some(&item.id);
+        if !self.loaded {
+            return self.status("Still reading the app list, try again in a moment");
+        }
+        let popup = item.opens_in_popup(self.store.config.page_popup());
+        let ask = item.kind() == Some(ItemKind::Ask);
+        if !text.is_empty() && (popup || ask) && !(same && (self.page.is_some() || self.reply.is_some())) {
+            if !same {
+                self.cycled_back = self.chosen_index().is_some_and(|i| i > index);
+                self.set_chip(Some(item.id.clone()));
+            }
+            if ask {
+                self.ask(item, text);
+            } else {
+                self.run_item(item, text, tx);
+            }
+        } else if same || !item.takes_text() || (self.chip.is_none() && !text.is_empty()) {
+            self.run_item(item, text, tx);
+        } else {
+            self.cycled_back = self.chosen_index().is_some_and(|i| i > index);
+            self.set_chip(Some(item.id));
+        }
+    }
+
+    fn chosen_index(&self) -> Option<usize> {
+        let id = self.chip.as_ref()?;
+        self.deck.items.iter().position(|item| &item.id == id)
+    }
+
+    fn click_nth(&mut self, n: usize, tx: &mut Tx) {
+        if let Some(&index) = self.deck.ordered().get(n) {
+            self.click_item(index, tx);
+        }
+    }
+
+    /// Tab and Shift+Tab: the text goes to the next or previous deck item.
+    fn cycle(&mut self, forward: bool, tx: &mut Tx) {
+        let next = self.deck.cycle(self.chosen_index(), forward, true).map(|i| self.deck.items[i].id.clone());
+        self.cycled_back = !forward;
+        self.set_chip(next);
+        self.preview_chip(tx);
+    }
+
+    /// Shows what the chosen item gives for the text typed: a website's page at once, an
+    /// assistant's answer once Tab rests on it a moment.
+    fn preview_chip(&mut self, tx: &mut Tx) {
+        let query = self.text();
+        let (every, delay) = (self.store.config.page_popup(), self.store.config.ask_delay());
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Page(..) | Wait::Ask(..)));
+        if query.is_empty() {
+            return;
+        }
+        if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
+            let amazon = handoff::amazon_domain(self.store.config.amazon());
+            let url = deck::link_target(&item.template.replace("{amazon}", &amazon), &query);
+            if url.is_some_and(|url| self.page.as_ref().is_none_or(|(shown, _)| *shown != url)) {
+                self.run_item(item, query, tx);
+            }
+            return;
+        }
+        if let Some(item) = self.chip_item().filter(|item| item.kind() == Some(ItemKind::Ask)).cloned() {
+            self.wait(Duration::from_millis(delay), Wait::Ask(item.id, query));
+        }
+    }
+
+    /// Runs a deck item with the text, then hides. What the user can fix here shows in the
+    /// status line and keeps the launcher up.
+    pub fn run_item(&mut self, item: DeckItem, text: String, tx: &mut Tx) {
+        let amazon = handoff::amazon_domain(self.store.config.amazon());
+        let job = match item.kind() {
+            Some(ItemKind::App) => {
+                let Some(app) = self.catalog.by_id(&item.app).cloned() else {
+                    return self.status(if item.app.is_empty() {
+                        format!("Pick an app for {} in settings", item.label)
+                    } else {
+                        format!("{} isn't installed", item.label)
+                    });
+                };
+                self.store.record_launch(&app.id);
+                if text.is_empty() {
+                    Job::Open(app.open.clone())
+                } else {
+                    let handoffs = deck::app_handoffs(&item, &app.name, &amazon, &text);
+                    Job::App { target: Target::of(&app), text, handoffs }
+                }
+            }
+            Some(ItemKind::Link) => match deck::link_target(&item.template.replace("{amazon}", &amazon), &text) {
+                Some(url)
+                    if item.opens_in_popup(self.store.config.page_popup())
+                        && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
+                {
+                    return self.show_page(url, text, false);
+                }
+                Some(url) => Job::Open(url),
+                None => return self.status(format!("Type something for {}", item.label)),
+            },
+            Some(ItemKind::Copy) => {
+                let value = deck::fill(&item.template, &text);
+                if value.is_empty() {
+                    return self.status("Type something to copy");
+                }
+                Job::Copy(value)
+            }
+            Some(ItemKind::Text) => {
+                let value = deck::stored_text(&item, &text);
+                match item.then.as_str() {
+                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                        Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
+                        _ => return self.status(format!("Type something for {}", item.label)),
+                    },
+                    deck::THEN_SHARE if value.trim().is_empty() => return self.status("Type something to share"),
+                    deck::THEN_SHARE => Job::Share(value),
+                    _ if value.is_empty() => return self.status("Type something to copy"),
+                    _ => Job::Copy(value),
+                }
+            }
+            Some(ItemKind::Settings) => {
+                let page = item.template.trim();
+                Job::Open(if page.is_empty() { "ms-settings:".into() } else { page.to_string() })
+            }
+            Some(ItemKind::Screenshot) => Job::Open("ms-screenclip:".into()),
+            Some(ItemKind::Ask) => {
+                if text.trim().is_empty() {
+                    return self.status("Type a question");
+                }
+                return self.ask(item, text);
+            }
+            Some(ItemKind::Terminal) => {
+                let picked = Shell::parse(&item.app).or_else(|| self.store.config.shell());
+                Job::Terminal {
+                    command: shellcmd::terminal_command(&item.template, &text),
+                    shell: command::shell_for(picked),
+                }
+            }
+            Some(ItemKind::Share) => {
+                let value = deck::fill(&item.template, &text);
+                if value.trim().is_empty() {
+                    return self.status("Type something to share");
+                }
+                Job::Share(value)
+            }
+            Some(ItemKind::Timer) => {
+                let raw = if text.trim().is_empty() { item.template.clone() } else { text.clone() };
+                let Some((seconds, words)) = duration::parse_duration(&raw, 60) else {
+                    return self.status("Say how long, like 10m or 1h30m");
+                };
+                if !(1..=24 * 3600).contains(&seconds) {
+                    return self.status("A timer can run from 1 second to 24 hours");
+                }
+                let label = if words.is_empty() { item.label.clone() } else { words };
+                timers::start(seconds, label);
+                return self.hide(tx);
+            }
+            None => return self.status(format!("{} has an unknown type \"{}\"", item.label, item.kind)),
+        };
+        log::info!("deck: {} ({}) with {} characters", item.label, item.kind, text_len(&self.query.text));
+        self.handoff(job, tx);
+    }
+
+    // ---- answers -------------------------------------------------------------------------------
+
+    /// An Ask item: its answer streams in under the input, and the item stays chosen.
+    pub fn ask(&mut self, item: DeckItem, question: String) {
+        let Some(me) = self.me.clone() else { return };
+        let config = &self.store.config;
+        let mut setup = ai::Setup::for_item(config, Some(&item));
+        if item.model().is_none()
+            && let Some(model) = config.ai_quick_model()
+        {
+            setup.model = Some(model);
+        }
+        let mut extra = item.template.clone();
+        let next_model = ai::ask_model(&item, config).map(|id| ai::short_name(&id));
+        if config.ai_pass_answer()
+            && let Some((model, text)) = self.answer_so_far(&question)
+            && next_model.as_deref() != Some(model.as_str())
+        {
+            let passed = oryx_win::answers::passed_answer(&model, &text);
+            extra = if extra.trim().is_empty() { passed } else { format!("{}\n\n{passed}", extra.trim()) };
+        }
+        self.close_page();
+        self.runs += 1;
+        let run = self.runs;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_stop, asked) = (stop.clone(), question.clone());
+        std::thread::spawn(move || {
+            ai::ask(&setup, &asked, &extra, thread_stop, |event| {
+                me.update(move |s, _| s.reply_event(run, event));
+            });
+        });
+        if self.chip.as_ref() != Some(&item.id) {
+            self.chip = Some(item.id.clone());
+        }
+        self.card = None;
+        self.reply = Some(Reply {
+            question,
+            conversation: answers::new_id(),
+            model: None,
+            text: String::new(),
+            waiting: Some("Asking…".into()),
+            error: None,
+            done: false,
+            done_at: None,
+            sources: None,
+            run,
+            stop,
+        });
+        self.rows.clear();
+        self.answer = None;
+        self.status = None;
+    }
+
+    fn answer_so_far(&self, question: &str) -> Option<(String, String)> {
+        if let Some(reply) = &self.reply
+            && reply.question.trim() == question.trim()
+            && reply.error.is_none()
+            && !reply.text.trim().is_empty()
+        {
+            return Some((reply.model.clone().unwrap_or_default(), reply.text.clone()));
+        }
+        let card = self.card.as_ref()?;
+        (card.query.trim() == question.trim() && !card.stale && !card.text.trim().is_empty())
+            .then(|| (ai::short_name(&card.model), card.text.clone()))
+    }
+
+    fn reply_event(&mut self, run: u64, event: ai::Event) {
+        let Some(reply) = self.reply.as_mut().filter(|r| r.run == run) else { return };
+        match event {
+            ai::Event::Waiting(text) => reply.waiting = Some(text),
+            ai::Event::Model(id) => reply.model = Some(ai::short_name(&id)),
+            ai::Event::Sources(passages) => reply.sources = Some(passages),
+            ai::Event::Piece(piece) => match piece {
+                oryx_win::ai::Piece::Text(text) => {
+                    reply.waiting = None;
+                    reply.text.push_str(&text);
+                }
+                oryx_win::ai::Piece::Thinking(_) => {
+                    if reply.text.is_empty() {
+                        reply.waiting = Some("Thinking…".into());
+                    }
+                }
+                oryx_win::ai::Piece::Error(error) => {
+                    reply.waiting = None;
+                    reply.error = Some(error);
+                    reply.done = true;
+                    reply.done_at = Some(Instant::now());
+                }
+                oryx_win::ai::Piece::Done => {
+                    reply.waiting = None;
+                    reply.done = true;
+                    reply.done_at = Some(Instant::now());
+                    if !reply.text.trim().is_empty() {
+                        let sources = reply.sources.clone().unwrap_or_default();
+                        answers::keep(
+                            &reply.conversation,
+                            oryx_win::answers::Turn {
+                                question: reply.question.clone(),
+                                answer: reply.text.clone(),
+                                unchecked: sources.is_empty(),
+                                sources,
+                                model: reply.model.clone().unwrap_or_default(),
+                                deep: false,
+                            },
+                        );
+                    }
+                }
+            },
+        }
+    }
+
+    /// Ctrl+Return: the answer page, with this answer or the question asked there.
+    fn open_answers(&mut self, tx: &mut Tx) {
+        let query = self.text();
+        if let Some(reply) = &self.reply
+            && reply.question == query
+            && reply.done
+            && reply.error.is_none()
+        {
+            let id = reply.conversation.clone();
+            self.hide(tx);
+            return crate::answers::open(Some(id));
+        }
+        if query.is_empty() {
+            self.hide(tx);
+            return crate::answers::open(None);
+        }
+        if let Some(card) = &self.card
+            && self.chip.is_none()
+            && card.query == query
+            && card.done_at.is_some()
+            && !card.stale
+            && !card.text.trim().is_empty()
+        {
+            let id = answers::new_id();
+            answers::keep(
+                &id,
+                oryx_win::answers::Turn {
+                    question: query.clone(),
+                    answer: card.text.clone(),
+                    unchecked: card.passages.is_empty(),
+                    sources: card.passages.clone(),
+                    model: ai::short_name(&card.model),
+                    deep: false,
+                },
+            );
+            self.hide(tx);
+            return crate::answers::open(Some(id));
+        }
+        let setup = ai::Setup::for_item(&self.store.config, self.chip_item());
+        let id = answers::new_id();
+        answers::ask(setup, id.clone(), query, false);
+        self.hide(tx);
+        crate::answers::open(Some(id));
+    }
+
+    // ---- the page view -------------------------------------------------------------------------
+
+    pub fn show_page(&mut self, url: String, typed: String, local: bool) {
+        if !local {
+            self.reply = None;
+        }
+        self.rows.clear();
+        self.answer = None;
+        self.status = None;
+        self.page = Some((url.clone(), typed));
+        self.page_rect = None;
+        let unplaced = page::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            radii: [0.0; 4],
+            smoothing: 0.0,
+            shape_top: 0.0,
+            shape_height: 0.0,
+            holes: [[0.0; 7]; 2],
+        };
+        let back = crate::view::Palette::of(self).panel;
+        let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let background = (to(back.r), to(back.g), to(back.b), 255);
+        page::set_edge_colour(background);
+        let me = self.me.clone();
+        page::show(self.hwnd, &url, local, unplaced, background, move |event| {
+            let Some(me) = &me else { return };
+            me.update(move |s, tx| match event {
+                page::PageEvent::Open(url) | page::PageEvent::Failed(url) => s.handoff(Job::Open(url), tx),
+                page::PageEvent::OpenBehind(url) => launch::open_behind(&url),
+                page::PageEvent::Close => {
+                    s.close_page();
+                    s.query.focused = true;
+                }
+            });
+        });
+    }
+
+    pub fn close_page(&mut self) {
+        if self.page.take().is_some() {
+            page::close();
+        }
+        self.page_rect = None;
+    }
+
+    /// The page's panel was laid out at `rect` (points in the window): the page view goes there.
+    pub fn place_page(&mut self, rect: [f32; 4]) {
+        if self.page.is_none() || self.page_rect == Some(rect) {
+            return;
+        }
+        self.page_rect = Some(rect);
+        let s = self.scale;
+        page::place(page::Bounds {
+            x: rect[0] * s,
+            y: rect[1] * s,
+            width: rect[2] * s,
+            height: rect[3] * s,
+            radii: [0.0, 0.0, 12.0 * s, 12.0 * s],
+            smoothing: 0.0,
+            shape_top: 0.0,
+            shape_height: 0.0,
+            holes: [[0.0; 7]; 2],
+        });
+    }
+
+    // ---- keys ------------------------------------------------------------------------------------
+
+    /// The input's keys, ahead of its own editing. True when taken.
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match &ev.key {
+            Key::Escape => self.dismiss(tx),
+            Key::Tab => self.cycle(!ev.mods.shift, tx),
+            Key::Up if !self.rows.is_empty() => self.move_selection(-1, tx),
+            Key::Down if !self.rows.is_empty() => self.move_selection(1, tx),
+            Key::Enter if ev.mods.ctrl => self.open_answers(tx),
+            Key::Enter if !ev.mods.shift => self.submit(tx),
+            Key::Backspace if self.chip.is_some() && self.query.text.is_empty() => {
+                self.cycled_back = true;
+                self.set_chip(None);
+            }
+            _ if ev.is_command('p') => {
+                if let Some(row) = self.selected.or_else(|| self.highlighted()) {
+                    self.toggle_pin_row(row);
+                }
+            }
+            _ if ev.is_command('d') => self.toggle_deck(),
+            _ if ev.is_command(',') => {
+                self.hide(tx);
+                crate::settings::open();
+            }
+            _ => {
+                let digit = ('1'..='9').find(|&c| ev.is_command(c));
+                match digit {
+                    Some(c) => self.click_nth(c as usize - '1' as usize, tx),
+                    None => return false,
+                }
+            }
+        }
+        true
+    }
+
+    // ---- frames ----------------------------------------------------------------------------------
+
+    /// The glow for what's going on now.
+    fn glow_now(&self) -> Glow {
+        let config = &self.store.config;
+        let working = |done_at: Option<Instant>, busy: bool, writing: bool| match done_at {
+            Some(at) if at.elapsed() < GLOW_END => Some(Glow::Ending(at)),
+            Some(_) => None,
+            None if writing => Some(Glow::Writing),
+            None if busy => Some(Glow::Waiting),
+            None => None,
+        };
+        if let Some(reply) = &self.reply
+            && let Some(glow) = working(reply.done_at, !reply.done, !reply.text.is_empty())
+        {
+            return glow;
+        }
+        if self.card_shows()
+            && let Some(card) = &self.card
+            && let Some(glow) = working(card.done_at, card.busy, !card.text.is_empty())
+        {
+            return glow;
+        }
+        if self.page.is_some() && page::loading() {
+            return Glow::Waiting;
+        }
+        if let Some(at) = self.pulse_at
+            && at.elapsed() < Duration::from_millis(650)
+        {
+            return Glow::Pulse(at);
+        }
+        if self.chip.is_some() && config.glow_style().brightness > 0.0 {
+            return Glow::Chosen;
+        }
+        Glow::Off
+    }
+
+    /// The colour of an item's icon, for the glow and the colour poured in on choosing it.
+    fn tint_of(&mut self, id: &str) -> Option<[f32; 3]> {
+        if let Some(&tint) = self.tints.get(id) {
+            return tint;
+        }
+        let item = self.deck.items.iter().find(|item| item.id == id)?.clone();
+        let host =
+            deck::site_host(&item).or_else(|| ai::ask_badge(&item, &self.store.config).map(|(h, _)| h.to_string()));
+        let tint = deck::icon_app(&item)
+            .and_then(|app| self.icon_tints.get(app))
+            .or_else(|| host.as_ref().and_then(|h| self.icon_tints.get(&format!("site:{h}"))))
+            .copied()
+            .flatten();
+        self.tints.insert(id.to_string(), tint);
+        tint
+    }
+
+    /// Hands the goo's painter where everything is now.
+    pub fn publish(&mut self, well: [f32; 4], pill: Option<(f32, f32, f32)>, palette: &crate::view::Palette) {
+        let tint = self.chip.clone().and_then(|id| self.tint_of(&id));
+        let config = &self.store.config;
+        let glow = self.glow_now();
+        self.glow.set(glow);
+        self.glow.style = config.glow_style();
+        self.glow.on_light = !palette.dark;
+        self.glow.tint = tint;
+        let mut look = self.shared.look.lock().unwrap();
+        look.well = well;
+        look.radius = (config.panel_radius() - WELL_INSET).clamp(2.0, self.look.pill_round());
+        look.pill = pill;
+        look.pill_height = self.look.pill_height();
+        look.round = self.look.pill_round();
+        look.fillet = self.look.pill_round() + PILL_GAP;
+        look.text_from = crate::words::PAD;
+        look.text_size = crate::words::SIZE;
+        look.slid = std::mem::take(&mut self.slid);
+        look.back = [palette.well.r, palette.well.g, palette.well.b];
+        look.physics = config.goo_physics();
+        look.glow = self.glow;
+    }
+
+    /// Where the chosen pill's row is seen from: slid so the chosen pill shows whole.
+    pub fn deck_slide(&mut self, row: usize, chosen: Option<(f32, f32)>, length: f32, room: f32) -> f32 {
+        if self.deck_view.len() <= row {
+            self.deck_view.resize(row + 1, 0.0);
+        }
+        let was = self.deck_view[row];
+        let mut view = if length <= room { 0.0 } else { was.clamp(0.0, length - room) };
+        if let Some((l, r)) = chosen {
+            if l - view < 0.0 {
+                view = l;
+            } else if r - view > room {
+                view = r - room;
+            }
+        }
+        self.deck_view[row] = view;
+        if chosen.is_some() {
+            self.slid += was - view;
+        }
+        view
+    }
+
+    /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        self.boot(tx);
+        if !self.fonts {
+            self.fonts = true;
+            let families = tx.add_font(crate::words::FONT);
+            if let Some(family) = families.first() {
+                tx.set_font_families(family, "ui-monospace");
+            }
+        }
+        let mut changed = self.run_waits(tx);
+        if let Some((_, at)) = &self.status
+            && at.elapsed() >= STATUS_FOR
+        {
+            self.status = None;
+            changed = true;
+        }
+        let drawn = *self.shared.drawn.lock().unwrap();
+        // Shown: the time from the hotkey to its first frame, for the log.
+        if let (Some(o), Some(d)) = (self.opened, drawn)
+            && d > o
+        {
+            crate::log::line(&format!(
+                "open: first frame {:.1} ms after the hotkey",
+                d.duration_since(o).as_secs_f64() * 1000.0
+            ));
+            self.opened = None;
+        }
+        // Hidden: once its fresh frame is drawn out of sight, nothing more is drawn.
+        if let (Some(p), Some(d)) = (self.parked, drawn)
+            && d > p + Duration::from_millis(40)
+        {
+            self.out = false;
+            self.parked = None;
+            self.shared.showing.store(false, Ordering::Relaxed);
+            self.gov.pause();
+        }
+        if !self.shared.showing.load(Ordering::Relaxed) {
+            return changed;
+        }
+        // The governor's frame rate: one frame each step, never faster.
+        let (power, hz) =
+            if self.hwnd != 0 { self.power.now(self.hwnd()) } else { (oryx_win::frame_gov::Power::Balanced, 60) };
+        let physics = self.store.config.goo_physics();
+        let (fps, _, rate) = oryx_win::goo::quality_for(&physics, power.mode());
+        let base = engine::governor::Base {
+            liquid_cells: engine::governor::CELLS[0],
+            liquid_hz: rate.round() as i32,
+            sparkles: 1.0,
+            rim_lobes: oryx_win::spring::RIM_LOBES,
+        };
+        self.gov.set(power, fps, hz, base);
+        let plan_fps = self.gov.plan().fps.max(24) as f32;
+        let step = Duration::from_secs_f32(1.0 / plan_fps);
+        let now = Instant::now();
+        if let Some(last) = self.last_frame
+            && now.duration_since(last) < step
+        {
+            tx.wake_after(step - now.duration_since(last));
+            return changed;
+        }
+        let work = *self.shared.work_ms.lock().unwrap();
+        self.gov.frame(self.gov_clock.elapsed().as_secs_f64() * 1000.0, work, work);
+        self.last_frame = Some(now);
+        tx.wake_after(step);
+        true
+    }
+}
+
+fn text_len(text: &str) -> usize {
+    text.chars().count()
+}

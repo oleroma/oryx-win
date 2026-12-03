@@ -4,10 +4,10 @@
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 
-const FONT: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
+pub const FONT: &[u8] = include_bytes!("../assets/Inter-Medium.ttf");
 
-/// Points from the box's left end to the text, as the input field sits in it.
-pub const PAD: f32 = 28.0;
+/// Points from the well's left end to the text, as the input field sits in it.
+pub const PAD: f32 = 20.0;
 /// The text's size, points.
 pub const SIZE: f32 = 20.0;
 
@@ -31,15 +31,15 @@ fn font() -> FontRef<'static> {
 
 /// The cover picture, `w` × `h`, for `text` in a box `2 hx` × `2 hy` points at `dpr` device pixels
 /// a point.
-pub fn cover(text: &str, hx: f32, hy: f32, dpr: f32) -> (u32, u32, Vec<u8>) {
+pub fn cover(text: &str, (hx, hy): (f32, f32), dpr: f32, pad: f32, size: f32) -> (u32, u32, Vec<u8>) {
     let font = font();
     let w = (2.0 * hx * dpr).ceil().max(1.0) as u32;
     let h = (2.0 * hy * dpr).ceil().max(1.0) as u32;
     let mut out = vec![0u8; (w * h) as usize];
-    let px = SIZE * dpr;
+    let px = size * dpr;
     let f = font.as_scaled(PxScale::from(px));
     let base = h as f32 / 2.0 + (f.ascent() + f.descent()) / 2.0;
-    let mut x = PAD * dpr;
+    let mut x = pad * dpr;
     let mut last = None;
     for c in text.chars() {
         let id = f.glyph_id(c);
@@ -64,10 +64,17 @@ pub fn cover(text: &str, hx: f32, hy: f32, dpr: f32) -> (u32, u32, Vec<u8>) {
 }
 
 /// Where the text ends (the caret), points right of the box's middle.
-pub fn caret(text: &str, hx: f32) -> f32 {
+pub fn caret(text: &str, hx: f32, pad: f32, size: f32) -> f32 {
     let font = font();
-    let f = font.as_scaled(PxScale::from(SIZE));
-    (PAD + width(&f, text)).min(2.0 * hx) - hx
+    let f = font.as_scaled(PxScale::from(size));
+    (pad + width(&f, text)).min(2.0 * hx) - hx
+}
+
+/// How wide `text` is at `size` points.
+pub fn text_width(text: &str, size: f32) -> f32 {
+    let font = font();
+    let f = font.as_scaled(PxScale::from(size));
+    width(&f, text)
 }
 
 #[cfg(test)]
@@ -76,7 +83,7 @@ mod tests {
 
     #[test]
     fn the_cover_holds_the_letters_after_the_pad() {
-        let (w, h, c) = cover("oryx", 340.0, 28.0, 1.0);
+        let (w, h, c) = cover("oryx", (340.0, 28.0), 1.0, PAD, SIZE);
         assert_eq!((w, h), (680, 56));
         let col = |x: u32| (0..h).map(|y| c[(y * w + x) as usize] as u32).sum::<u32>();
         assert_eq!((0..PAD as u32 - 2).map(col).sum::<u32>(), 0, "nothing before the pad");
@@ -85,7 +92,7 @@ mod tests {
 
     #[test]
     fn the_caret_moves_right_as_text_is_typed() {
-        assert!((caret("", 340.0) - (PAD - 340.0)).abs() < 1e-3);
-        assert!(caret("oryx", 340.0) > caret("or", 340.0));
+        assert!((caret("", 340.0, PAD, SIZE) - (PAD - 340.0)).abs() < 1e-3);
+        assert!(caret("oryx", 340.0, PAD, SIZE) > caret("or", 340.0, PAD, SIZE));
     }
 }
