@@ -9,7 +9,7 @@
 //! The water's depth is [`Depth`]'s: it needs Compressibility above 0 to move.
 
 use crate::blocks::field::{Depth, Liquid};
-use crate::blocks::grid::Grid;
+use crate::blocks::grid::{sample, Grid};
 use crate::blocks::shape::Shape;
 use crate::jm::{self, coerce};
 
@@ -25,6 +25,9 @@ pub const BLOCK_RATE: f32 = 400.0;
 pub const SOFT_R: f32 = 0.2;
 /// How long the floor takes to rise at Rise time 0, seconds: a step or two, never a jump.
 pub const RISE_MIN_S: f32 = 0.01;
+/// The thinnest water a sparkle swims in, of the liquid's full depth: over a shallow thinner than
+/// that it can't pass, and turns off the shallow's slope as off a wall.
+pub const FLAKE_DEPTH: f32 = 0.7;
 
 /// What lies on the liquid, as the app draws it: `cols` × `rows` spots of cover (0 open, 1 fully
 /// covered), the first spot's corner at (`x0`, `y0`) radii from the shape's middle, each spot
@@ -163,6 +166,8 @@ pub struct Shallows {
     pub on: bool,
     /// The first and last rows with any cover, one more each way (the pushers only look there).
     rows: (usize, usize),
+    /// The depth asked for over the shallows this step (1 off).
+    pub level: f32,
 }
 
 impl Shallows {
@@ -262,6 +267,64 @@ impl Shallows {
         } else {
             (1, 0)
         };
+    }
+
+    /// Where a sparkle going from (`x`, `y`) to (`nx`, `ny`) (radii from the middle) ends up: a
+    /// move into water thinner than [`FLAKE_DEPTH`] turns off the shallow's slope, as off a wall
+    /// (what crosses the slope is mirrored, what runs along it kept), and one already caught
+    /// there (the floor rose under it) slides down the slope a step at a time.
+    pub fn keep_out(&self, g: &Grid, x: f32, y: f32, nx: f32, ny: f32) -> (f32, f32) {
+        let lv = coerce(self.level, THINNEST, 1.0);
+        // Off, deep enough to pass over, or not yet made for this grid (it was just refit).
+        if !self.on || lv >= FLAKE_DEPTH || self.now.len() != g.w * g.wy {
+            return (nx, ny);
+        }
+        // The cover a sparkle can't pass: where the water is FLAKE_DEPTH deep.
+        let edge = (1.0 - FLAKE_DEPTH) / (1.0 - lv);
+        let at = |x: f32, y: f32| {
+            sample(
+                &self.now,
+                g.w,
+                g.wy,
+                (x + g.rx) / g.h + 0.5,
+                (y + g.ry) / g.h + 0.5,
+            )
+        };
+        // The way up the shallow at (x, y): looked for farther out where it's flat (inside a
+        // wide letter).
+        let up = |x: f32, y: f32| {
+            let mut e = 0.5 * g.h;
+            for _ in 0..6 {
+                let sx = at(x + e, y) - at(x - e, y);
+                let sy = at(x, y + e) - at(x, y - e);
+                let n = jm::hypot(sx, sy);
+                if n > 1e-4 {
+                    return Some((sx / n, sy / n));
+                }
+                e *= 2.0;
+            }
+            None
+        };
+        if at(x, y) >= edge {
+            // Caught on the shallow (the floor rose under it): down its slope, a third of a cell
+            // a step.
+            return match up(x, y) {
+                Some((ux, uy)) => (x - ux * g.h / 3.0, y - uy * g.h / 3.0),
+                None => (nx, ny),
+            };
+        }
+        if at(nx, ny) < edge {
+            return (nx, ny);
+        }
+        let Some((ux, uy)) = up(nx, ny) else {
+            return (x, y);
+        };
+        let (dx, dy) = (nx - x, ny - y);
+        let into = dx * ux + dy * uy;
+        if into <= 0.0 {
+            return (nx, ny);
+        }
+        (x + dx - 2.0 * into * ux, y + dy - 2.0 * into * uy)
     }
 
     /// How deep the water is let be at cell `q` with `level` the depth asked for (1 off).
@@ -435,6 +498,46 @@ mod tests {
             rows: n,
             cover,
         })
+    }
+
+    #[test]
+    fn sparkles_turn_off_the_shallows_as_off_a_wall() {
+        let g = grid(40);
+        let mut s = Shallows::default();
+        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        s.level = 0.4;
+        let at = |x: f32, y: f32| {
+            sample(
+                &s.now,
+                g.w,
+                g.wy,
+                (x + g.rx) / g.h + 0.5,
+                (y + g.ry) / g.h + 0.5,
+            )
+        };
+        let edge = (1.0 - FLAKE_DEPTH) / (1.0 - 0.4);
+        // Flakes carried straight at it from the left, at several heights, never get onto it.
+        for k in 0..9 {
+            let (mut x, mut y) = (-1.5, -0.4 + 0.1 * k as f32);
+            for _ in 0..400 {
+                (x, y) = s.keep_out(&g, x, y, x + 0.01, y);
+                assert!(
+                    at(x, y) < edge,
+                    "a flake got onto the shallow at ({x}, {y})"
+                );
+            }
+        }
+        // One running along it goes on.
+        assert_eq!(s.keep_out(&g, -1.0, 0.9, -0.9, 0.9), (-0.9, 0.9));
+        // One the floor rose under slides off it.
+        let (mut x, mut y) = (0.1, 0.05);
+        for _ in 0..60 {
+            (x, y) = s.keep_out(&g, x, y, x, y);
+        }
+        assert!(at(x, y) < edge, "still on it at ({x}, {y})");
+        // Water deep enough over it (Shallows 0.8): flakes pass over.
+        s.level = 0.8;
+        assert_eq!(s.keep_out(&g, -0.6, 0.0, -0.4, 0.0), (-0.4, 0.0));
     }
 
     #[test]

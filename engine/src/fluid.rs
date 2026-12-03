@@ -1269,6 +1269,7 @@ impl FluidCore {
         let f = i.look;
         let m = f.motion;
         let ww = self.g.w * self.g.wy;
+        self.shallows.level = i.shallow;
         if i.shallow < 1.0 && (i.floor.is_some() || i.marks.is_some() || self.shallows.on) {
             self.shallows.rise_with(
                 &self.g,
@@ -2188,6 +2189,10 @@ impl FluidCore {
                     * (gs / (gs + Self::TUMBLE_REST)
                         + jm::min(gs / crate::tune::get(crate::tune::K::TUMBLE), 1.0)))
                 % Self::TWO_PI;
+            // The shallows' thin water turns it as a wall does (only with letters on the liquid).
+            (nx, ny) =
+                self.shallows
+                    .keep_out(&self.g, self.sparkles.gx[k], self.sparkles.gy[k], nx, ny);
             if self.dot.part_move(
                 self.domain.as_deref(),
                 self.sparkles.gx[k],
@@ -2356,6 +2361,7 @@ impl FluidCore {
             &mut self.liquid.flow_u,
             &mut self.liquid.flow_v,
             &mut self.depth.dep,
+            &mut self.depth.dep_was,
             &mut self.depth.hgt,
         ] {
             fields.push(std::mem::take(f));
@@ -2377,6 +2383,7 @@ impl FluidCore {
             &mut self.liquid.flow_u,
             &mut self.liquid.flow_v,
             &mut self.depth.dep,
+            &mut self.depth.dep_was,
             &mut self.depth.hgt,
         ] {
             *f = it.next().unwrap();
