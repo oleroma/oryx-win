@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod gfx;
+mod gpu;
 mod log;
 #[cfg(windows)]
 mod web;
@@ -32,7 +33,7 @@ use rune::{
 /// The input box, as the GPUI Oryx's launcher opens: 680 × 56 DIPs, its ends as round as can be.
 pub const BOX: (f32, f32, f32) = (340.0, 28.0, 28.0);
 /// The effect slot's room round the box for the edge's glow, points each side.
-const GLOW: f32 = 12.0;
+pub const GLOW: f32 = 12.0;
 /// The window: the box with its glow, the readout, and the page test below.
 const WINDOW: (f32, f32) = (2.0 * (BOX.0 + GLOW) + 16.0, 560.0);
 const HOTKEY: &str = "alt+shift+space";
@@ -286,8 +287,10 @@ fn tray_icon() -> rune::TrayIcon {
 }
 
 fn main() {
+    let chip = gpu::follow_windows();
     let shared = shared();
-    log::line(&format!("Oryx (Rune) {} starting", env!("ORYX_VERSION")));
+    log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
+    gfx::warm();
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
     let mut spec = AppSpec::new("Oryx (Rune)", WINDOW, || unreachable!(), view);

@@ -6,7 +6,8 @@
 # - Oryx not running: the exe is replaced, and the new build runs the next time Oryx starts.
 # Oryx (Rune), when built, goes to %LOCALAPPDATA%\Programs\Oryx (Rune) with its own Start menu
 # entry. A running one is closed so its exe can be replaced (it has no updater yet); Olex starts
-# the new one himself (agents never start apps on the PC).
+# the new one himself (agents never start apps on the PC). The Windows SDK's DXC shader compiler
+# goes beside it when the PC has one.
 # Usage: install <version>-<commit> <path to oryx-win.exe> [<path to oryx-rune.exe>]
 set -euo pipefail
 build_id="$1"
@@ -54,6 +55,14 @@ if powershell.exe -NoProfile -NonInteractive -Command 'if (@(Get-Process -Name o
   powershell.exe -NoProfile -NonInteractive -Command 'Get-Process -Name oryx-rune -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500' </dev/null
 fi
 cp -f "$rune_exe" "$rdest/oryx-rune.exe"
+# Microsoft's newer shader compiler (DXC) from the Windows SDK, beside the exe: Rune uses it when
+# it's there (much faster than the old FXC on the first start), FXC otherwise.
+dxc_dir="$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64 2>/dev/null | sort -V | tail -1 || true)"
+if [ -n "$dxc_dir" ] && [ -f "$dxc_dir/dxcompiler.dll" ] && [ -f "$dxc_dir/dxil.dll" ]; then
+  cp -f "$dxc_dir/dxcompiler.dll" "$dxc_dir/dxil.dll" "$rdest/"
+else
+  echo "note: No DXC in the Windows SDK; Oryx (Rune) compiles its shaders with FXC."
+fi
 export RUNE_EXE_W
 RUNE_EXE_W="$(cygpath -w "$rdest/oryx-rune.exe")"
 rlnk="$(cygpath -w "$APPDATA")\\Microsoft\\Windows\\Start Menu\\Programs\\Oryx (Rune).lnk"

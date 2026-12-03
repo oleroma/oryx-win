@@ -6,11 +6,11 @@
 //! The same pattern as Goo lab's `gfx.rs` (oleroma/modules engine/lab): drawing stays in each app.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use engine::host::Shown;
-use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::compose::{Compositor, Frame};
 
 use crate::Shared;
 
@@ -47,7 +47,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
 
 /// What lives on one device.
 struct Card {
-    key: DeviceKey,
+    device: wgpu::Device,
     goo: wgpu::RenderPipeline,
     goo_layout: wgpu::BindGroupLayout,
     look_buf: wgpu::Buffer,
@@ -100,7 +100,7 @@ pub fn goo_shader() -> String {
 }
 
 impl Card {
-    fn new(device: &wgpu::Device, key: DeviceKey, look_floats: usize, dot_floats: usize) -> Card {
+    fn new(device: &wgpu::Device, look_floats: usize, dot_floats: usize) -> Card {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("goo"),
             source: wgpu::ShaderSource::Wgsl(goo_shader().into()),
@@ -160,7 +160,7 @@ impl Card {
             entries: &[tex_entry(0), entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering))],
         });
         Card {
-            key,
+            device: device.clone(),
             goo,
             goo_layout,
             look_buf: buffer(look_floats),
@@ -303,6 +303,51 @@ impl Card {
     }
 }
 
+/// The surface formats the paint is readied for ahead of the first frame.
+const FORMATS: [wgpu::TextureFormat; 4] = [
+    wgpu::TextureFormat::Bgra8Unorm,
+    wgpu::TextureFormat::Bgra8UnormSrgb,
+    wgpu::TextureFormat::Rgba8Unorm,
+    wgpu::TextureFormat::Rgba8UnormSrgb,
+];
+
+/// A card made at start on the device the window will draw with, for its first frame to take.
+static WARM: Mutex<Option<Card>> = Mutex::new(None);
+
+/// At start, on Rune's GPU thread: makes the device a window would take and the goo's pipelines
+/// on it, so the driver compiles the shaders now rather than on the first hotkey. A window shown
+/// within half a minute takes them as they are; later, the driver's own cache of what it compiled
+/// makes the next ones quick. Says how long it took in the log.
+pub fn warm() {
+    let t0 = Instant::now();
+    rune::warm_gpu_with(wgpu::Features::IMMEDIATES, move |device| {
+        let names = engine::look::wgsl_uniforms();
+        let host = engine::host::Host::default();
+        let shape = crate::box_shape(2.0 * (crate::BOX.0 + crate::GLOW), 2.0 * (crate::BOX.1 + crate::GLOW));
+        let mut u = Vec::new();
+        host.uniforms(&names, &shape, &Shown { x: shape.cx, y: shape.cy, pointer: None }, &mut u);
+        let look = names.len() * 4;
+        let t1 = Instant::now();
+        let mut card = Card::new(device, look, u.len() - look);
+        for f in FORMATS {
+            card.paint_for(device, f);
+        }
+        *WARM.lock().unwrap() = Some(card);
+        // Rune lets an unclaimed warm device go after half a minute; this card goes with it. The
+        // driver keeps what it compiled on disk for this exe, so a later first frame still finds
+        // the shaders compiled.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(35));
+            WARM.lock().unwrap().take();
+        });
+        crate::log::line(&format!(
+            "warm: device in {:.0} ms, goo shaders in {:.0} ms",
+            t1.duration_since(t0).as_secs_f64() * 1000.0,
+            t1.elapsed().as_secs_f64() * 1000.0
+        ));
+    });
+}
+
 /// Moves the liquid on, draws it, and paints it at the slot; Rune draws everything else.
 pub struct GooPaint {
     shared: Arc<Shared>,
@@ -328,7 +373,9 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let shared = self.shared.clone();
         if shared.gpu.lock().unwrap().is_none() {
             let info = f.device.adapter_info();
-            *shared.gpu.lock().unwrap() = Some(format!("{} ({:?})", info.name, info.backend));
+            let gpu = format!("{} ({:?})", info.name, info.backend);
+            crate::log::line(&format!("gpu: {gpu}"));
+            *shared.gpu.lock().unwrap() = Some(gpu);
         }
         let Some(slot) = f.effect_slot(SLOT) else { return f.draw_ui() };
         let [_, _, sw, sh] = slot.rect;
@@ -353,8 +400,14 @@ impl<St: 'static> Compositor<St> for GooPaint {
         goo.host.uniforms(&self.names, &shape, &at, &mut self.uniforms);
         let look_floats = self.names.len() * 4;
         let (device, queue) = (f.device, f.queue);
-        if self.card.as_ref().is_none_or(|c| c.key != f.device_key()) {
-            self.card = Some(Card::new(device, f.device_key(), look_floats, self.uniforms.len() - look_floats));
+        if self.card.as_ref().is_none_or(|c| c.device != *device) {
+            let warm = WARM.lock().unwrap().take().filter(|c| c.device == *device);
+            crate::log::line(if warm.is_some() {
+                "frame: took the goo made at start"
+            } else {
+                "frame: no goo from start on this device, making it now"
+            });
+            self.card = Some(warm.unwrap_or_else(|| Card::new(device, look_floats, self.uniforms.len() - look_floats)));
         }
         let card = self.card.as_mut().unwrap();
         card.upload(device, queue, &goo.host.maps);
