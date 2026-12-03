@@ -80,8 +80,10 @@ rlnk="$(cygpath -w "$APPDATA")\\Microsoft\\Windows\\Start Menu\\Programs\\Oryx (
 powershell.exe -NoProfile -NonInteractive -Command "\$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$rlnk'); \$s.TargetPath = \$env:RUNE_EXE_W; \$s.WorkingDirectory = '$(cygpath -w "$rdest")'; \$s.Description = 'Oryx on Rune (test)'; \$s.Save()" </dev/null \
   || echo "note: Couldn't create the Oryx (Rune) Start menu shortcut."
 if [ "$was_running" = 1 ]; then
-  # Started on its own, away from this shell, so the install ends while it runs on.
-  if powershell.exe -NoProfile -NonInteractive -Command "Start-Process -FilePath \$env:RUNE_EXE_W -WorkingDirectory '$(cygpath -w "$rdest")'" </dev/null; then
+  # Started by Explorer through its Start menu entry, as Olex starts it: a process started from
+  # this shell inherits the Claude desktop app's package redirect, and would read stale copies of
+  # %APPDATA% and %LOCALAPPDATA% (old settings). Explorer starts it on its own, outside it.
+  if explorer.exe "$rlnk" </dev/null || [ $? -eq 1 ]; then
     rnote="installed and restarted"
   else
     rnote="installed; the running one was closed and couldn't be started again, start it from the Start menu (Oryx (Rune))"
