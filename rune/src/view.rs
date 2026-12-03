@@ -1473,53 +1473,65 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(p.dark);
     let g = &s.geo;
     let config = &s.store.config;
+    // Each part of the launcher goes in its own keyed layer, so Rune matches every element with
+    // itself from frame to frame: unkeyed, the elements are matched by their place in one list,
+    // and when the results come or go every later part (the panel's tiles, the deck's fades)
+    // would be taken for another and drawn in its place for a frame.
+    let mut layers: Vec<El> = Vec::new();
+    let mut layer = |name: &'static str, els: Vec<El>| {
+        layers.push(els.into_iter().fold(el().key(name).absolute(0.0, 0.0).w_full().h_full(), |l, e| l.child(e)));
+    };
     let mut out: Vec<El> = Vec::new();
     move_handle(s, &p, &mut out);
+    layer("handle", std::mem::take(&mut out));
     let bounds = (g.left, g.top, g.width, g.panel);
     // The panel: the deck's strip, under the input the frame's colour for the results.
-    out.extend(chrome::panel(&s.pics, bounds, &g.shape, p.strip(), Some(p.border), g.scale));
+    layer("strip", chrome::panel(&s.pics, bounds, &g.shape, p.strip(), Some(p.border), g.scale));
     let below = shape::band(&g.shape, g.top + g.input_bottom, g.top + g.height());
-    out.extend(chrome::panel(&s.pics, bounds, &below, p.background, Some(p.border), g.scale));
+    layer("below", chrome::panel(&s.pics, bounds, &below, p.background, Some(p.border), g.scale));
     // The input's frame with the chosen pill's tab: its plate, the deck's shade falling into it
     // from its top, drawn by the graphics card under the deck's pills.
     let goo_box = |e: El| e.absolute(g.left, g.top).size(g.width, g.input_bottom);
-    out.push(goo_box(el().key("goo-plate").effect(crate::gfx::SLOT_PLATE)));
+    layer("plate", vec![goo_box(el().key("goo-plate").effect(crate::gfx::SLOT_PLATE))]);
     deck_pills(s, &p, &mut out);
+    layer("deck", std::mem::take(&mut out));
     if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
         out.push(
             pill_face(s, &p, pill, (0.0, 0.0))
                 .on_wheel(|s: &mut State, e: WheelEvent, tx: &mut Tx| s.wheel(true, e, tx)),
         );
     }
+    layer("chosen", std::mem::take(&mut out));
     input(s, &p, &mut out);
+    layer("input", std::mem::take(&mut out));
     results(s, &p, &mut out);
+    layer("results", std::mem::take(&mut out));
     notes(s, &p, &mut out);
+    layer("notes", std::mem::take(&mut out));
     // The shade inside the panel's edge, and its border again over what's in it.
-    out.extend(chrome::shade(
-        &s.pics,
-        bounds,
-        &g.shape,
-        (config.edge_shadow(), config.edge_shadow_depth()),
-        BLACK,
-        g.scale,
-    ));
-    out.extend(chrome::panel(&s.pics, bounds, &g.shape, CLEAR, Some(p.border), g.scale));
+    layer(
+        "shade",
+        chrome::shade(&s.pics, bounds, &g.shape, (config.edge_shadow(), config.edge_shadow_depth()), BLACK, g.scale),
+    );
+    layer("border", chrome::panel(&s.pics, bounds, &g.shape, CLEAR, Some(p.border), g.scale));
     answer_panel(s, &p, &k, &mut out);
+    layer("answer", std::mem::take(&mut out));
     // The goo filling the frame, lit from within along its edge, and the tab's shadow on the
     // pills beside it: over everything in the panel, as the GPUI Oryx draws it.
-    out.push(goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO)));
+    layer("goo", vec![goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO))]);
     if let Some(side) = &g.open {
         side_button(s, &p, side, true, &mut out);
     }
     if let Some(side) = &g.esc {
         side_button(s, &p, side, false, &mut out);
     }
+    layer("sides", std::mem::take(&mut out));
     grips(s, &p, &mut out);
+    layer("grips", std::mem::take(&mut out));
     s.pics.end_frame();
     // Everything lands in the frame it changes in, as in the GPUI Oryx: Rune would otherwise fade
-    // what comes and goes and slide what moves, and the panel's parts, matched by their place in
-    // this list, would cross-fade into each other when the results come or go.
-    out.into_iter().fold(el().w_full().h_full().instant_changes(), |root, child| root.child(child))
+    // what comes and goes and slide what moves.
+    layers.into_iter().fold(el().w_full().h_full().instant_changes(), |root, child| root.child(child))
 }
 
 impl State {
