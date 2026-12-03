@@ -7,32 +7,17 @@
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::blocks::shape::Shape;
 use engine::fluid::{Domain, FluidInput, FluidOutput, Marks, Placed};
-use engine::link::{Fluid, LinkedSlosh};
+use engine::link::{Fluid, LinkedPushes};
 use engine::material::LiquidPhysics;
+use engine::pushes::{Feel, Pushes};
 use engine::slosh::Grid;
 use std::sync::Arc;
 
 /// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`).
 const BODY_ALPHA: f32 = 0.46;
-/// A switch throws the liquid as swipely's dot throws its liquid on a snap: an acceleration of
-/// this many radii a second squared along the row, then a smaller one back as the tab lands.
-const KICK: f32 = 600.0;
-const LAND: f32 = 0.6;
-/// A typed character pushes the liquid at the caret this fast, radii a second, for this long
-/// (seconds, whatever the Liquid rate): a short jet that rolls up into a pair of swirls. Fast typing
-/// keeps at most two characters' pushes waiting, so it never runs on after the typing stops.
-const TYPE_PUSH: f32 = 60.0;
-const TYPE_TIME: f32 = 1.0 / 30.0;
-
-/// How hard opening the launcher stirs the liquid: one burst of random swirls (a hard jolt is 1).
-const OPEN_BURST: f32 = 0.6;
-/// How fast and how much the stir an answer being written keeps up adds to the drift.
-const STIR_DRIFT: f32 = 2.0;
-/// The liquid feels the box's motion where it's shown, critically damped at this rate (radians a
-/// second, as the old liquid's `FEEL`): a window moves in steps, and the liquid feels the smooth
-/// motion through them, lagging as a drag starts and running on as it stops. A move farther than
-/// `JUMP` DIPs at once (another screen) isn't felt.
-const FEEL: f32 = 30.0;
+/// A move farther than this many DIPs at once (another screen) isn't felt. How the liquid feels
+/// the box moving, a tab switch, typing, opening and being kept stirred is the engine's
+/// (`engine::pushes`), in the engine file when one is loaded.
 const JUMP: f32 = 1500.0;
 /// The outline's distance is sampled every this many radii.
 const SHAPE_STEP: f32 = 0.05;
@@ -53,7 +38,8 @@ pub struct EngineGoo {
     ink_lost_logged: u32,
     input: FluidInput,
     out: FluidOutput,
-    slosh: LinkedSlosh,
+    /// What moves the liquid from outside, and its surface liquid (`engine::pushes`).
+    pushes: LinkedPushes,
     grid: Grid,
     pub physics: Physics,
     /// How it's lit and what its skin and water do to the light.
@@ -70,18 +56,8 @@ pub struct EngineGoo {
     floor: Option<Arc<Marks>>,
     /// The same, as the look draws it to the pixel.
     shoal: Option<Arc<crate::shallows::Shoal>>,
-    /// How far the box is shown from where the liquid feels it (DIPs), and the felt place's
-    /// velocity (DIPs a second).
-    moved: (f32, f32),
-    vel: (f32, f32),
-    /// Accelerations still to give the liquid (radii a second squared), one a step.
-    kicks: Vec<(f32, f32)>,
-    /// A typed character's push still to give: where (DIPs in the box) and which way.
-    pushes: Vec<((f32, f32), bool)>,
-    switches: i64,
+    /// How much something keeps it stirred now (0..1), given at the next step.
     stirred: f32,
-    /// A burst of random swirls still to give ([`EngineGoo::burst`]).
-    burst: bool,
     pub steps: u64,
     pub left: f32,
     field: Arc<Field>,
@@ -95,7 +71,7 @@ impl Default for EngineGoo {
             ink_lost_logged: 0,
             input: FluidInput { fresh: true, ..FluidInput::default() },
             out: FluidOutput::default(),
-            slosh: LinkedSlosh::new(11),
+            pushes: LinkedPushes::new(11),
             grid: Grid::default(),
             physics: Physics::default(),
             gel: Gel::default(),
@@ -107,13 +83,7 @@ impl Default for EngineGoo {
             marks: Vec::new(),
             floor: None,
             shoal: None,
-            moved: (0.0, 0.0),
-            vel: (0.0, 0.0),
-            kicks: Vec::new(),
-            pushes: Vec::new(),
-            switches: 0,
             stirred: 0.0,
-            burst: false,
             steps: 0,
             left: 0.0,
             field: Arc::new(Field::default()),
@@ -151,8 +121,7 @@ impl EngineGoo {
             let (rr, bb) = (l + size.0 - self.size.0, t + size.1 - self.size.1);
             let d = if resized { (way(l, rr), way(t, bb)) } else { (l, t) };
             if d.0.hypot(d.1) < JUMP {
-                self.moved.0 += d.0;
-                self.moved.1 += d.1;
+                self.pushes.moved(d.0, d.1);
             }
             if resized && self.domain.is_some() {
                 // Where the new box's middle is in the old one's, in radii, past what it moved.
@@ -249,38 +218,24 @@ impl EngineGoo {
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
     /// there, out and up as the text goes, back in as it's taken away.
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
-        let steps = self.steps_for(TYPE_TIME);
-        let most = 2 * steps;
-        if self.pushes.len() + steps > most {
-            self.pushes.drain(..(self.pushes.len() + steps - most).min(self.pushes.len()));
-        }
-        for _ in 0..steps {
-            self.pushes.push((at, added));
-        }
+        let at = (at.0 - self.size.0 / 2.0, at.1 - self.size.1 / 2.0);
+        self.pushes.typed(at, added, self.physics.rate);
     }
 
     /// The launcher opened: one burst of random swirls all through the liquid.
     pub fn burst(&mut self) {
-        self.burst = true;
+        self.pushes.burst();
     }
 
     /// The tab switched `forward` or back to the pill at `at` (DIPs in the box), whose icon's
     /// colour `colour` pours in as ink there.
     pub fn switch(&mut self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
-        self.switches += 1;
         let r = self.radius();
         self.input.pour_x = (at.0 - self.size.0 / 2.0) / r;
         self.input.pour_y = (at.1 - self.size.1 / 2.0) / r;
         let sat = self.physics.ink_saturation;
         self.input.ink_color = colour.map_or(0, |c| ink_adjust(argb(c, 1.0), sat));
-        let way = if forward { 1.0 } else { -1.0 };
-        let k = KICK * self.physics.shake;
-        self.kicks.extend([(way * k, 0.0), (0.0, 0.0), (0.0, 0.0), (-way * k * LAND, 0.0)]);
-    }
-
-    /// How many of the liquid's steps (at Liquid rate) make `secs` seconds, at least one.
-    fn steps_for(&self, secs: f32) -> usize {
-        (secs * self.physics.rate.clamp(15.0, 480.0)).round().max(1.0) as usize
+        self.pushes.switched(forward, self.physics.shake);
     }
 
     /// Something keeps it stirred (an answer being written): `level` 0..1.
@@ -401,101 +356,34 @@ impl EngineGoo {
         let r = self.radius();
         let lp = self.liquid();
         let mut motion = self.core.motion(&lp, 0.4, p.body.squash);
-        motion.drift += STIR_DRIFT * self.stirred;
-        self.stirred = 0.0;
-        // The box's own motion as felt: its felt place follows where it's shown, critically
-        // damped, and the liquid feels that place's velocity and acceleration.
-        // In short enough sub-steps to stay stable at a slow Liquid rate; the liquid feels
-        // their mean acceleration.
-        let n = (dt * FEEL / 0.25).ceil().max(1.0) as usize;
-        let h = dt / n as f32;
-        let v0 = self.vel;
-        for _ in 0..n {
-            let pull = self.moved;
-            let accel =
-                (FEEL * FEEL * pull.0 - 2.0 * FEEL * self.vel.0, FEEL * FEEL * pull.1 - 2.0 * FEEL * self.vel.1);
-            self.vel = (self.vel.0 + accel.0 * h, self.vel.1 + accel.1 * h);
-            self.moved = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
-        }
-        let vel = (self.vel.0 * p.carry, self.vel.1 * p.carry);
-        let acc = ((self.vel.0 - v0.0) / dt, (self.vel.1 - v0.1) / dt);
+        // What moves it from outside, and its surface liquid, one surface size a ripple: the
+        // box's motion as felt, a switch's kick, a typed character's push, a burst, the stir.
         let i = &mut self.input;
-        i.tick_n = 0;
-        let mut tick = |ax: f32, ay: f32| {
-            if i.tick_n < FluidInput::TICKS && (ax != 0.0 || ay != 0.0) {
-                i.tick_ax[i.tick_n] = ax;
-                i.tick_ay[i.tick_n] = ay;
-                i.tick_n += 1;
-            }
-        };
-        // The engine's ticks are the box speeding up for a 60th of a second each (as swipely's
-        // dot's are); this step's is that much of it.
-        let share = dt * 60.0;
-        tick(acc.0 * share, acc.1 * share);
-        // A switch's kick is a tick of its own; it always swirls the liquid, as it did before
-        // sloshing (Switch shake).
-        let mut kicked = false;
-        if !self.kicks.is_empty() {
-            let (kx, ky) = self.kicks.remove(0);
-            kicked = kx != 0.0 || ky != 0.0;
-            tick(kx * r, ky * r);
-        }
-        // The slosh: the box's motion, a surface `2 r` big, and what the grid measured.
-        let size = 2.0 * r;
-        self.slosh.step(
-            &motion,
-            vel.0 / size,
-            vel.1 / size,
-            0.0,
-            0.0,
-            self.switches,
-            dt * 1000.0,
-            true,
-            Some(&self.grid),
-            0.0,
-            0.0,
-        );
-        let i = &mut self.input;
-        i.drift_x = self.slosh.drift_x;
-        i.drift_y = self.slosh.drift_y;
-        i.drift_way = self.slosh.drift_way;
         i.domain = Some(domain.clone());
         i.r = r;
         i.cx = self.size.0 / 2.0;
         i.cy = self.size.1 / 2.0;
-        i.dt = dt;
+        let feel = Feel {
+            r,
+            carry: p.carry,
+            move_swirls: p.move_swirls,
+            typing: p.typing,
+            stirred: std::mem::take(&mut self.stirred),
+        };
+        self.pushes.step(dt, &feel, None, None, &mut motion, &self.grid, &mut self.input);
+        let i = &mut self.input;
         i.cells = p.detail.round() as i32;
         // Full detail up to an area in DIPs: as many of the engine's cells as fit in it.
         let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
         i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
-        i.body_vx = vel.0;
-        i.body_vy = vel.1;
-        i.want_push = true;
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
         i.sparkles = 1.0;
-        // Moving the box: real sloshing as strong as Slosh when moved asks (the engine takes up to
-        // 3, harder and with more room before it eases off), and the random swirls as much as
-        // Swirls when moved asks.
-        i.move_slosh = p.carry.clamp(0.0, 3.0);
-        i.move_swirls = if kicked { p.move_swirls.max(1.0) } else { p.move_swirls.max(0.0) };
-        i.swirl_burst = if std::mem::take(&mut self.burst) { OPEN_BURST } else { 0.0 };
         // Shallows: the water under the letters and the tab's icon and label held thin.
         i.marks = self.floor.clone();
         i.shallow = p.shallow.clamp(0.0, 1.0);
         i.shallow_drag = p.shallow_drag.clamp(0.0, 1.0);
         i.shallow_soft = p.shallow_soft.clamp(0.0, 1.0);
         i.shallow_rise = p.shallow_rise.clamp(0.0, 2.0);
-        // A typed character: a push at the caret, as a finger's.
-        i.finger_x = f32::NAN;
-        i.finger_y = f32::NAN;
-        if !self.pushes.is_empty() {
-            let ((x, y), added) = self.pushes.remove(0);
-            let way = if added { 1.0 } else { -1.0 };
-            i.finger_x = x;
-            i.finger_y = y;
-            i.finger_vx = way * TYPE_PUSH * p.typing * r * 0.6 + vel.0;
-            i.finger_vy = -way * TYPE_PUSH * p.typing * r * 0.8 + vel.1;
-        }
         let area = polygon_area(&self.shape) / (r * r);
         i.look = engine::fluid::FluidLook {
             density: (p.sparkle_count / (260.0 * area / std::f32::consts::PI).max(1.0)).clamp(0.0, 400.0),
@@ -530,14 +418,7 @@ impl EngineGoo {
         self.input.shift_y = 0.0;
         self.input.fresh = false;
         self.input.forget = false;
-        let o = &self.out;
-        self.grid = Grid {
-            on: true,
-            flow_x: o.core_x / size,
-            flow_y: o.core_y / size,
-            spin: o.swirl,
-            kinetic: o.kinetic / (size * size),
-        };
+        self.grid = Pushes::measured(&self.out);
         self.steps += 1;
     }
 
@@ -657,7 +538,7 @@ impl EngineGoo {
             quick: o.top * r,
             push,
             maps,
-            churn: [self.slosh.energy, self.slosh.flow_x, self.slosh.flow_y, o.curl, o.shear],
+            churn: [self.pushes.energy, self.pushes.flow_x, self.pushes.flow_y, o.curl, o.shear],
         });
     }
 
@@ -669,7 +550,7 @@ impl EngineGoo {
         let n = (cols * rows) as usize;
         let take = |m: &[i32]| m[..n.min(m.len())].iter().map(|&c| c as u32).collect::<Vec<u32>>();
         let (gc, gr) = (o.glint_cols.max(0) as u32, o.glint_rows.max(0) as u32);
-        let s = &self.slosh;
+        let s = &*self.pushes;
         Maps {
             cols,
             rows,
@@ -1004,7 +885,7 @@ mod tests {
         let r = g.radius();
         assert!((g.input.shift_x - 50.0 / r).abs() < 1e-4 && g.input.shift_y.abs() < 1e-4);
         // It isn't felt as the window moving.
-        assert_eq!(g.moved, (0.0, 0.0));
+        assert_eq!(g.pushes.lag(), (0.0, 0.0));
         g.advance(1.0 / 60.0);
         assert_eq!((g.input.shift_x, g.input.shift_y), (0.0, 0.0));
         assert!(g.field().quick > 0.0);
@@ -1048,17 +929,17 @@ mod tests {
                 g.fit(&frame(560.0, 40.0), (x, 100.0), 20.0);
             }
             g.advance(1.0 / 60.0);
-            speeds.push(g.vel.0);
+            speeds.push(g.input.body_vx / g.physics.carry);
         }
         // It never feels the liquid going back the other way, and it settles on the drag's speed.
         assert!(speeds.iter().all(|&v| v > -1.0), "{speeds:?}");
         let late = &speeds[40..];
         assert!(late.iter().all(|&v| (v - 300.0).abs() < 150.0), "{late:?}");
         // Onto another screen: not felt.
-        let before = g.vel;
+        let before = g.input.body_vx;
         g.fit(&frame(560.0, 40.0), (x + 3000.0, 100.0), 20.0);
-        assert!(g.moved.0.abs() < 40.0);
-        assert!(before.0.is_finite());
+        assert!(g.pushes.lag().0.abs() < 40.0);
+        assert!(before.is_finite());
     }
 
     #[test]
