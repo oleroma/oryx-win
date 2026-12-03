@@ -358,9 +358,10 @@ impl Config {
     }
 
     /// How the goo's liquid behaves and looks (Settings → Animation): each of `goo::KNOBS`, a
-    /// whole number in its units; the defaults are swipely's as Olex set it.
+    /// whole number in its units. One left unset takes the engine's Oryx profile (Goo lab's), so
+    /// a new engine moves it; "Back to the default liquid" unsets them all.
     pub fn goo_physics(&self) -> crate::goo::Physics {
-        let mut physics = crate::goo::Physics::default();
+        let mut physics = crate::goo::Physics::profiled();
         for knob in &crate::goo::KNOBS {
             if let Some(n) = self.signed_of(knob.key) {
                 (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
