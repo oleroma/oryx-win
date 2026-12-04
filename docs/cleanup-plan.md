@@ -31,12 +31,29 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
    - full-check: clippy clean; `cargo test --bins` 4 passed; `rune` clippy clean and 5 passed.
    - Total 245 passed + 2 ignored = all 247 `#[test]`s in `src/` and `rune/`.
    - Full-check took about a minute (light build, warm caches).
-2. **Complexity limits in full-check** (a Cargo.toml change, but it changes what full-check fails
+2. ✅ **Complexity limits in full-check** (a Cargo.toml change, but it changes what full-check fails
    on: Olex tests it himself). Turn on `cognitive_complexity` and `too_many_lines` as warnings in
    Cargo.toml `[lints.clippy]` (clippy already runs with `-D warnings`), with loose limits in
    `clippy.toml` so today's code passes, and list the functions closest to them. Allow today's worst
    offenders by name (`#[allow]` with a one-line reason) rather than raising the limits for
    everyone. Keep the lints off for `engine/`.
+   Done (2026-12-04): limits are cognitive complexity 20 and 100 lines (clippy's own count:
+   code lines only, no blanks or comments). These 30 functions carry `#[expect]` until step 3 splits
+   them (`expect`, not `allow`, so clippy fails once one is split and the line is left behind):
+   - `launcher.rs`: `render_launcher` (772 lines, complexity 30), `render_deck` (207), `new` (170),
+     `finish_show` (116)
+   - `settings_window.rs`: `ai_page` (264), `sources_page` (261), `item_editor` (196),
+     `look_page` (173), `deck_board` (148), `new` (101)
+   - `page.rs`: `work` (262 lines, complexity 26), `make` (111)
+   - `goo.rs`: `fit` (161 lines, complexity 31), `flow_step` (144), `make_field` (107)
+   - `mod.rs`: `run` (170); `settings.rs`: `hints` (107); `sys/ai.rs`: `try_ask` (105)
+   - `rune/`: `view.rs` `lay_out` (268 lines, complexity 27), `settings/sources.rs` `ai` (206) and
+     `sources` (180), `settings/deck.rs` `editor` (209) and `board` (112), `settings/pages.rs`
+     `look` (197) and `remap_table` (115), `gfx.rs` `upload` (148), `answers.rs` `view` (115),
+     `main.rs` `run` (114), `launcher.rs` `State::new` (102) and `poll` (101)
+   Closest under the limits: complexity `converts` (units.rs, 20), a test in ai.rs (19), `find`
+   (kiwix.rs, 18), `refresh_results` (17), `math` (calc.rs, 16); lines `run_item` (99),
+   `memory_items` and `main_model_items` (settings_window.rs, 96 and 95), `fields` (shape.rs, 93).
 3. **Split the worst functions,** one area per branch, worst first: the launcher (`render_launcher`,
    `run_item`, `refresh_results`), then `page.rs work`, the settings window (`ai_page`, `hints`),
    then `goo.rs fit` and `mod.rs run`. Add tests first where a function has none (pure logic first;

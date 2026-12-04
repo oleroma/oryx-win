@@ -500,6 +500,7 @@ impl State {
 
     /// Lays the launcher out for this frame (see `Geo`), hands the goo its frame and the window
     /// its cut, and puts the page view in its place.
+    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "268 lines, complexity 27: split in cleanup step 3")]
     pub fn lay_out(&mut self) {
         let config = self.store.config.clone();
         reveal::set_gaps(&config);

@@ -930,6 +930,7 @@ pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: i
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "105 lines: split in cleanup step 3")]
 fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
     let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = server(setup, || send(Event::Waiting("Starting the model server…".into())))?;

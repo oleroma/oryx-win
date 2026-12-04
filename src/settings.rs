@@ -186,6 +186,7 @@ pub fn pages_for(build: u32) -> impl Iterator<Item = &'static SettingPage> {
 
 /// What a page is for, in the words people search with, for search by meaning: "Display" is
 /// where the screen resolution is. Empty for pages whose name says it all.
+#[expect(clippy::too_many_lines, reason = "107 lines: split in cleanup step 3")]
 pub fn hints(name: &str) -> &'static str {
     match name {
         "Display" => "screen resolution, brightness, orientation, refresh rate, HDR, multiple monitors, second screen",

@@ -101,3 +101,8 @@ opt-level = 3
 # its final step several times slower for an exe that runs the same.
 [profile.release]
 strip = true
+
+# Complexity limits (docs/cleanup-plan.md step 2), set in clippy.toml. Off in engine/, its own crate.
+[lints.clippy]
+cognitive_complexity = "warn"
+too_many_lines = "warn"

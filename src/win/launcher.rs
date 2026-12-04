@@ -555,6 +555,7 @@ impl Launcher {
         Ok((handle, launcher.expect("the window builds its view")))
     }
 
+    #[expect(clippy::too_many_lines, reason = "170 lines: split in cleanup step 3")]
     fn new(
         cached_apps: Option<Vec<AppEntry>>,
         cached_icons: HashMap<String, IconPixels>,
@@ -3338,6 +3339,7 @@ impl Launcher {
     /// Finishes a show that `reveal::begin_show` started outside any GPUI update: focuses the
     /// input and, when the window was shown cloaked, uncloaks it with the first frame drawn for
     /// this show, so the old frame never flashes.
+    #[expect(clippy::too_many_lines, reason = "116 lines: split in cleanup step 3")]
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         super::shell::launcher_shown(Store::get(cx).config.esc_anywhere());
         self.max_height = shown.max_height;
@@ -3704,6 +3706,7 @@ impl Launcher {
             .collect()
     }
 
+    #[expect(clippy::too_many_lines, reason = "207 lines: split in cleanup step 3")]
     fn render_deck(&self, widths: &[f32], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let rows = self.deck_rows();
         if rows.is_empty() {
@@ -3995,6 +3998,7 @@ impl Render for Launcher {
 }
 
 impl Launcher {
+    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "772 lines, complexity 30: split in cleanup step 3")]
     fn render_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);

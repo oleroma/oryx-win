@@ -315,6 +315,7 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
 }
 
 impl State {
+    #[expect(clippy::too_many_lines, reason = "102 lines: split in cleanup step 3")]
     pub fn new(shared: Arc<Shared>, cached: Option<Vec<AppEntry>>, icons: HashMap<String, IconPixels>) -> State {
         let store = Store::load();
         let loaded = cached.is_some();
@@ -1974,6 +1975,7 @@ impl State {
     }
 
     /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
+    #[expect(clippy::too_many_lines, reason = "101 lines: split in cleanup step 3")]
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.boot(tx);
         if let Some(at) = self.tighten_at {

@@ -713,6 +713,7 @@ impl GooPaint {
     }
 
     /// Sends this frame's textures and numbers to the card; true when there's goo to draw.
+    #[expect(clippy::too_many_lines, reason = "148 lines: split in cleanup step 3")]
     #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,

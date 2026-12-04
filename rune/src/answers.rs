@@ -245,6 +245,7 @@ fn live_turn(live: &answers::Live) -> Turn {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "115 lines: split in cleanup step 3")]
 fn view(page: &Page, cx: &mut Cx<Page>) -> El {
     let _ = cx;
     let k = Kit::neutral(page.dark);

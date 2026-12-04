@@ -284,6 +284,7 @@ fn slider_style(sliders: &[gpui::Entity<SliderState>], cx: &App) -> oryx_win::gl
 }
 
 impl SettingsWindow {
+    #[expect(clippy::too_many_lines, reason = "101 lines: split in cleanup step 3")]
     fn new(selected: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)).detach();
         let app_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps"));
@@ -1059,6 +1060,7 @@ impl SettingsWindow {
         SettingPage::new("Keyboard").group(SettingGroup::new().item(on)).group(taps).group(remaps)
     }
 
+    #[expect(clippy::too_many_lines, reason = "264 lines: split in cleanup step 3")]
     fn ai_page(&self, view: &View, cx: &App) -> SettingPage {
         let info = ai::info();
         let server = SettingItem::new(
@@ -1330,6 +1332,7 @@ impl SettingsWindow {
             .group(SettingGroup::new().title("Instruction").items([instruction_on, instruction]))
     }
 
+    #[expect(clippy::too_many_lines, reason = "261 lines: split in cleanup step 3")]
     fn sources_page(&self, view: &View, cx: &App) -> SettingPage {
         let state = kiwix::state();
         let config = &Store::get(cx).config;
@@ -1596,6 +1599,7 @@ impl SettingsWindow {
             .group(SettingGroup::new().title("Get sources").items(catalog_items))
     }
 
+    #[expect(clippy::too_many_lines, reason = "173 lines: split in cleanup step 3")]
     fn look_page(&self) -> SettingPage {
         let theme = SettingItem::new(
             "Theme",
@@ -2025,6 +2029,7 @@ impl SettingsWindow {
         page
     }
 
+    #[expect(clippy::too_many_lines, reason = "196 lines: split in cleanup step 3")]
     fn item_editor(&self, view: &View, cx: &App) -> Option<SettingGroup> {
         let id = self.selected.clone()?;
         let item = current_deck(cx).items.into_iter().find(|item| item.id == id)?;
@@ -2988,6 +2993,7 @@ fn set_slot(view: &View, slot: (usize, usize), cx: &mut App) {
 
 /// The deck as the launcher shows it: rows of items, a + at the end of each row for a new
 /// item, and a + under the last row for a new row. Items move by dragging.
+#[expect(clippy::too_many_lines, reason = "148 lines: split in cleanup step 3")]
 fn deck_board(view: &View, cx: &App) -> gpui::AnyElement {
     let deck = current_deck(cx);
     let chosen = selected(view, cx);

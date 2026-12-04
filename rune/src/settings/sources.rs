@@ -16,6 +16,7 @@ fn setup(p: &Page) -> ai::Setup {
     ai::Setup::from(p.config())
 }
 
+#[expect(clippy::too_many_lines, reason = "206 lines: split in cleanup step 3")]
 pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
     let info = ai::info();
     let config = ui.config().clone();
@@ -566,6 +567,7 @@ fn choose_zim_files(tx: &mut Tx) {
     });
 }
 
+#[expect(clippy::too_many_lines, reason = "180 lines: split in cleanup step 3")]
 pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
     let k = ui.k;
     let state = kiwix::state();
