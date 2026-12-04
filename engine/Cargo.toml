@@ -7,3 +7,9 @@ license = "UNLICENSED"
 publish = false
 
 [dependencies]
+
+# The shared code rules: no function over 100 lines or past complexity 20 (clippy.toml at the
+# repo root). full-check runs clippy with -D warnings, so these fail it.
+[lints.clippy]
+cognitive_complexity = "warn"
+too_many_lines = "warn"

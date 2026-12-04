@@ -35,9 +35,24 @@ fn modes(transpose: i32, which: &[usize], balance: i32) -> Source {
 
 /// The default bank.
 pub fn presets() -> Bank {
-    let mut sounds = Vec::new();
+    Bank {
+        sounds: vec![
+            click(),
+            gel_ring(),
+            wobble_hum(),
+            landing(),
+            plop(),
+            swirl(),
+            bubbles(),
+            splash(),
+            sparkle(),
+            wall_tap(),
+        ],
+    }
+}
 
-    // The click, as Olex's v1 bank shapes it.
+/// The click, as Olex's v1 bank shapes it.
+fn click() -> Sound {
     let mut c = sound(
         carry::CLICK_ID,
         "Click",
@@ -58,9 +73,11 @@ pub fn presets() -> Bank {
         drive(q::STIR, 40),
     ];
     c.slots[slot::DECAY] = vec![drive(q::VISCOSITY, -30), drive(q::DAMPING, -30)];
-    sounds.push(c);
+    c
+}
 
-    // The gel rings: every mode, six octaves up, struck by the snap.
+/// The gel rings: every mode, six octaves up, struck by the snap.
+fn gel_ring() -> Sound {
     let mut s = sound(
         "ring",
         "Gel ring",
@@ -74,9 +91,11 @@ pub fn presets() -> Bank {
     s.slots[slot::BRIGHTNESS] = vec![drive(q::KICK, 40)];
     s.slots[slot::DECAY] = vec![drive(q::VISCOSITY, -50)];
     s.slots[slot::SUSTAIN] = vec![drive(q::WOBBLE, 30)];
-    sounds.push(s);
+    s
+}
 
-    // While it wobbles: the core and rim, six octaves up (a phone plays little lower), soft.
+/// While it wobbles: the core and rim, six octaves up (a phone plays little lower), soft.
+fn wobble_hum() -> Sound {
     let mut s = sound(
         "hum",
         "Wobble hum",
@@ -89,9 +108,11 @@ pub fn presets() -> Bank {
         at: 8,
     });
     s.slots[slot::PITCH] = vec![drive(q::SWING, 15)];
-    sounds.push(s);
+    s
+}
 
-    // The core landing: its own mode, a thump.
+/// The core landing: its own mode, a thump.
+fn landing() -> Sound {
     let mut s = sound(
         "landing",
         "Landing",
@@ -101,9 +122,11 @@ pub fn presets() -> Bank {
     );
     s.strike = vec![t::LANDING];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100)];
-    sounds.push(s);
+    s
+}
 
-    // The rim at its flattest: the rim's modes, a plop that rises with surface tension.
+/// The rim at its flattest: the rim's modes, a plop that rises with surface tension.
+fn plop() -> Sound {
     let mut s = sound(
         "plop",
         "Plop",
@@ -114,9 +137,11 @@ pub fn presets() -> Bank {
     s.strike = vec![t::RIM];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100)];
     s.slots[slot::PITCH] = vec![drive(q::TENSION, 50)];
-    sounds.push(s);
+    s
+}
 
-    // The liquid swirling: a hiss that brightens with the shear.
+/// The liquid swirling: a hiss that brightens with the shear.
+fn swirl() -> Sound {
     let mut s = sound(
         "swirl",
         "Swirl",
@@ -133,9 +158,11 @@ pub fn presets() -> Bank {
     });
     s.slots[slot::LEVEL] = vec![drive(q::FLOW, 50)];
     s.slots[slot::BRIGHTNESS] = vec![drive(q::SHEAR, 60)];
-    sounds.push(s);
+    s
+}
 
-    // Deep eddies: dark water full of bubbles.
+/// Deep eddies: dark water full of bubbles.
+fn bubbles() -> Sound {
     let mut s = sound(
         "bubbles",
         "Bubbles",
@@ -152,9 +179,11 @@ pub fn presets() -> Bank {
     });
     s.slots[slot::LEVEL] = vec![ranged(q::EDDIES, 60, 25, 100)];
     s.slots[slot::BRIGHTNESS] = vec![drive(q::STIR, 30)];
-    sounds.push(s);
+    s
+}
 
-    // A shear starting: a splash.
+/// A shear starting: a splash.
+fn splash() -> Sound {
     let mut s = sound(
         "splash",
         "Splash",
@@ -170,9 +199,11 @@ pub fn presets() -> Bank {
     s.gap = 120;
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 80)];
     s.slots[slot::BRIGHTNESS] = vec![drive(q::FLOW, 50)];
-    sounds.push(s);
+    s
+}
 
-    // Flakes flashing: bright sine grains across the room.
+/// Flakes flashing: bright sine grains across the room.
+fn sparkle() -> Sound {
     let mut s = sound(
         "sparkle",
         "Sparkle",
@@ -190,9 +221,11 @@ pub fn presets() -> Bank {
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 50)];
     s.slots[slot::PITCH] = vec![drive(q::SIZE, 30)];
     s.slots[slot::PAN] = vec![drive(q::PLACE, 70)];
-    sounds.push(s);
+    s
+}
 
-    // Flakes hitting the wall: short noise ticks, off until wanted.
+/// Flakes hitting the wall: short noise ticks, off until wanted.
+fn wall_tap() -> Sound {
     let mut s = sound(
         "wall",
         "Wall tap",
@@ -209,9 +242,7 @@ pub fn presets() -> Bank {
     s.strike = vec![t::WALL];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100), drive(q::VISCOSITY, -60)];
     s.slots[slot::PAN] = vec![drive(q::PLACE, 80)];
-    sounds.push(s);
-
-    Bank { sounds }
+    s
 }
 
 #[cfg(test)]

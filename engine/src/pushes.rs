@@ -157,51 +157,20 @@ impl Pushes {
         let r = feel.r.max(1.0);
         motion.drift += STIR_DRIFT * feel.stirred.clamp(0.0, 1.0);
         i.tick_n = 0;
-        let tick = |i: &mut FluidInput, ax: f32, ay: f32| {
-            if i.tick_n < FluidInput::TICKS && (ax != 0.0 || ay != 0.0) {
-                i.tick_ax[i.tick_n] = ax;
-                i.tick_ay[i.tick_n] = ay;
-                i.tick_n += 1;
-            }
-        };
         let vel = match body {
             Some(b) => {
                 for &(ax, ay) in b.ticks {
-                    tick(i, ax, ay);
+                    add_tick(i, ax, ay);
                 }
                 (b.vx, b.vy)
             }
-            None => {
-                // The felt place follows where the shape is shown, critically damped, in sub-steps
-                // short enough to stay stable; the liquid feels their mean speeding up, as the
-                // engine's ticks (a 60th of a second each: this step's is that much of it).
-                let n = (dt * FEEL / 0.25).ceil().max(1.0) as usize;
-                let h = dt / n as f32;
-                let v0 = self.vel;
-                for _ in 0..n {
-                    let pull = self.lag;
-                    let acc = (
-                        FEEL * FEEL * pull.0 - 2.0 * FEEL * self.vel.0,
-                        FEEL * FEEL * pull.1 - 2.0 * FEEL * self.vel.1,
-                    );
-                    self.vel = (self.vel.0 + acc.0 * h, self.vel.1 + acc.1 * h);
-                    self.lag = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
-                }
-                let dt = dt.max(1e-6);
-                let share = dt * 60.0;
-                tick(
-                    i,
-                    (self.vel.0 - v0.0) / dt * share,
-                    (self.vel.1 - v0.1) / dt * share,
-                );
-                (self.vel.0 * feel.carry, self.vel.1 * feel.carry)
-            }
+            None => self.felt(dt, feel, i),
         };
         // A switch's kick is a tick of its own, and always swirls the liquid.
         let mut kicked = false;
         if let Some((kx, ky)) = self.kicks.pop_front() {
             kicked = kx != 0.0 || ky != 0.0;
-            tick(i, kx * r, ky * r);
+            add_tick(i, kx * r, ky * r);
         }
         // A typed character: a push at the caret, as a finger's (unless a finger is on it).
         let typed = self.typed.pop_front();
@@ -266,6 +235,34 @@ impl Pushes {
         i.want_push = true;
     }
 
+    /// The felt place following where the shape is shown, and the tick of its speeding up; the
+    /// speed it hands the liquid.
+    fn felt(&mut self, dt: f32, feel: &Feel, i: &mut FluidInput) -> (f32, f32) {
+        // The felt place follows where the shape is shown, critically damped, in sub-steps
+        // short enough to stay stable; the liquid feels their mean speeding up, as the
+        // engine's ticks (a 60th of a second each: this step's is that much of it).
+        let n = (dt * FEEL / 0.25).ceil().max(1.0) as usize;
+        let h = dt / n as f32;
+        let v0 = self.vel;
+        for _ in 0..n {
+            let pull = self.lag;
+            let acc = (
+                FEEL * FEEL * pull.0 - 2.0 * FEEL * self.vel.0,
+                FEEL * FEEL * pull.1 - 2.0 * FEEL * self.vel.1,
+            );
+            self.vel = (self.vel.0 + acc.0 * h, self.vel.1 + acc.1 * h);
+            self.lag = (pull.0 - self.vel.0 * h, pull.1 - self.vel.1 * h);
+        }
+        let dt = dt.max(1e-6);
+        let share = dt * 60.0;
+        add_tick(
+            i,
+            (self.vel.0 - v0.0) / dt * share,
+            (self.vel.1 - v0.1) / dt * share,
+        );
+        (self.vel.0 * feel.carry, self.vel.1 * feel.carry)
+    }
+
     /// What the liquid measured this step, as the surface liquid reads it: its flow in surface
     /// sizes a second (ripples a second already) and its mean speed squared.
     pub fn measured(out: &FluidOutput) -> Grid {
@@ -276,6 +273,15 @@ impl Pushes {
             spin: out.swirl,
             kinetic: out.kinetic,
         }
+    }
+}
+
+/// A tick of the box speeding up (`ax`, `ay`) for the liquid, while there's room for one.
+fn add_tick(i: &mut FluidInput, ax: f32, ay: f32) {
+    if i.tick_n < FluidInput::TICKS && (ax != 0.0 || ay != 0.0) {
+        i.tick_ax[i.tick_n] = ax;
+        i.tick_ay[i.tick_n] = ay;
+        i.tick_n += 1;
     }
 }
 

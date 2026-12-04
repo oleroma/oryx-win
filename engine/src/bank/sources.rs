@@ -192,6 +192,23 @@ pub struct Chirp {
     amp: f32,
 }
 
+impl Chirp {
+    /// Its next sample, rising as it goes, in a raised-cosine window (none once it has ended).
+    fn next(&mut self) -> Option<f32> {
+        if self.left <= 0 {
+            return None;
+        }
+        let t = 1.0 - self.left as f32 / self.len as f32;
+        let win = 0.5 - 0.5 * jm::cos(2.0 * PI * t);
+        self.ph += self.hz * (1.0 + 0.3 * t) / SR;
+        if self.ph >= 1.0 {
+            self.ph -= 1.0;
+        }
+        self.left -= 1;
+        Some(self.amp * win * jm::sin(2.0 * PI * self.ph))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     Modes {
@@ -377,31 +394,9 @@ impl Tone {
         let (gl, gr, send) = (self.gl, self.gr, self.send);
         match &mut self.kind {
             Kind::Modes { src, ph, amp, dt } => {
-                let up = 2f32.powi(src.transpose.clamp(0, 8));
-                let rim_w = jm::min(1.0, src.balance as f32 / 50.0);
-                let core_w = jm::min(1.0, (100 - src.balance) as f32 / 50.0);
                 // A brighter tone takes on its second harmonic.
                 let h2 = jm::coerce((bright - 1.0) * 0.4, 0.0, 0.5);
-                let mut to_amp = [0f32; 5];
-                let mut to_dt = [0f32; 5];
-                for k in 0..5 {
-                    let hz = w.modes[2 * k + 1] * up * bend;
-                    let on = src.modes & (1 << k) != 0 && hz > 20.0 && hz * 2.0 < TOP_HZ;
-                    let weight = if k == 0 { core_w } else { rim_w };
-                    to_amp[k] = if on {
-                        jm::coerce(w.modes[2 * k].abs(), 0.0, 1.0) * weight
-                    } else {
-                        0.0
-                    };
-                    to_dt[k] = if hz > 20.0 {
-                        jm::min(hz, TOP_HZ / 2.0) / SR
-                    } else {
-                        dt[k]
-                    };
-                    if dt[k] <= 0.0 {
-                        dt[k] = to_dt[k];
-                    }
-                }
+                let (to_amp, to_dt) = mode_targets(src, w, bend, dt);
                 for i in s0..frames {
                     let e = self.env.step();
                     gi += g_step;
@@ -453,20 +448,7 @@ impl Tone {
                 let rate =
                     src.bubbles as f32 / 100.0 * 30.0 * (0.15 + jm::coerce(w.eddies, 0.0, 1.0));
                 if self.noise.unit() < rate * frames as f32 / SR {
-                    if let Some(c) = chirps.iter_mut().find(|c| c.left <= 0) {
-                        let size = self.noise.unit();
-                        let len = ((6.0 + 22.0 * size) / 1000.0 * SR) as i32;
-                        let hz0 = (500.0 + 2_600.0 * (1.0 - size)) * bend;
-                        if hz0 * 1.3 < TOP_HZ {
-                            *c = Chirp {
-                                left: len,
-                                len,
-                                ph: 0.0,
-                                hz: hz0,
-                                amp: 0.5 * (0.4 + 0.6 * size),
-                            };
-                        }
-                    }
+                    bubble(&mut self.noise, chirps, bend);
                 }
                 for i in s0..frames {
                     let e = self.env.step();
@@ -476,18 +458,8 @@ impl Tone {
                     let kk = *kf + (to_k - *kf) * f;
                     let n = self.noise.sample();
                     let mut y = lp.low(svf.band(n, gg, kk), NOISE_LP_G, 1.414) * kk * make_up * 3.0;
-                    for c in chirps.iter_mut() {
-                        if c.left <= 0 {
-                            continue;
-                        }
-                        let t = 1.0 - c.left as f32 / c.len as f32;
-                        let win = 0.5 - 0.5 * jm::cos(2.0 * PI * t);
-                        c.ph += c.hz * (1.0 + 0.3 * t) / SR;
-                        if c.ph >= 1.0 {
-                            c.ph -= 1.0;
-                        }
-                        y += c.amp * win * jm::sin(2.0 * PI * c.ph);
-                        c.left -= 1;
+                    for x in chirps.iter_mut().filter_map(Chirp::next) {
+                        y += x;
                     }
                     let v = y * e * gi;
                     l[i] += v * gl;
@@ -602,5 +574,53 @@ impl Grain {
             rev[i] += v * self.send;
             self.pos += 1;
         }
+    }
+}
+
+/// Where each of the modes' five tones heads this block (level, and phase step a sample) from
+/// the body's modes in `w`, bent `bend`; a tone with no step yet (`dt`) starts there.
+fn mode_targets(src: &Modes, w: &World, bend: f32, dt: &mut [f32; 5]) -> ([f32; 5], [f32; 5]) {
+    let up = 2f32.powi(src.transpose.clamp(0, 8));
+    let rim_w = jm::min(1.0, src.balance as f32 / 50.0);
+    let core_w = jm::min(1.0, (100 - src.balance) as f32 / 50.0);
+    let mut to_amp = [0f32; 5];
+    let mut to_dt = [0f32; 5];
+    for k in 0..5 {
+        let hz = w.modes[2 * k + 1] * up * bend;
+        let on = src.modes & (1 << k) != 0 && hz > 20.0 && hz * 2.0 < TOP_HZ;
+        let weight = if k == 0 { core_w } else { rim_w };
+        to_amp[k] = if on {
+            jm::coerce(w.modes[2 * k].abs(), 0.0, 1.0) * weight
+        } else {
+            0.0
+        };
+        to_dt[k] = if hz > 20.0 {
+            jm::min(hz, TOP_HZ / 2.0) / SR
+        } else {
+            dt[k]
+        };
+        if dt[k] <= 0.0 {
+            dt[k] = to_dt[k];
+        }
+    }
+    (to_amp, to_dt)
+}
+
+/// One more bubble in a free chirp, a random size: a bigger one longer and lower.
+fn bubble(noise: &mut Noise, chirps: &mut [Chirp], bend: f32) {
+    let Some(c) = chirps.iter_mut().find(|c| c.left <= 0) else {
+        return;
+    };
+    let size = noise.unit();
+    let len = ((6.0 + 22.0 * size) / 1000.0 * SR) as i32;
+    let hz0 = (500.0 + 2_600.0 * (1.0 - size)) * bend;
+    if hz0 * 1.3 < TOP_HZ {
+        *c = Chirp {
+            left: len,
+            len,
+            ph: 0.0,
+            hz: hz0,
+            amp: 0.5 * (0.4 + 0.6 * size),
+        };
     }
 }

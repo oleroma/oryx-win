@@ -144,6 +144,29 @@ pub struct Shown {
     pub pointer: Option<(f32, f32)>,
 }
 
+/// What the look's uniforms are worked out from, once a frame ([`Host::uniforms`]).
+struct Ready<'a> {
+    /// Device px a CSS px, where the shape is shown (CSS px) and its ripple size.
+    s: f32,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    lamp: Lamp,
+    fx: glow::InnerFx,
+    tau: f32,
+    look: &'a FluidLook,
+    st: &'a Slosh,
+    flow_lit: f32,
+    flow_clr: f32,
+    shoal: f32,
+    skin: f32,
+    skin_reach: f32,
+    fin: (f32, f32),
+    kind: f32,
+    ring: (f32, f32),
+    age: f32,
+}
+
 /// The liquid in its shape and what it needs to be drawn. Settings are by [`S`] in `vals`.
 pub struct Host {
     core: Fluid,
@@ -616,14 +639,9 @@ impl Host {
     /// `b` is the shape, `at` where it's shown and what presses it.
     pub fn uniforms(&self, names: &[&str], b: &Shape, at: &Shown, out: &mut Vec<f32>) {
         let s = self.dpr;
-        let (cx, cy) = (at.x, at.y);
-        let r = self.ripple(b);
         let v = |k: S| self.vals[k as usize];
-        let lamp = self.lamp();
         let fx = self.skin_glow();
         let look = &self.input.look;
-        let st: &Slosh = &self.pushes;
-        let col = |c: i32, sh: u32| ((c as u32 >> sh) & 0xFF) as f32 / 255.0;
         let half = b.half() * s;
         // The skin glow, as `innerGlow` and `put` set it.
         let inner = if fx.strength > 0.0 {
@@ -639,96 +657,129 @@ impl Host {
         } else {
             (0.0, 0.0)
         };
-        let tau = if inner > 0.0 { fx.tau() } else { 0.0 };
-        let flow_lit = if v(S::LIQUID_GLOW) > 0.0 && look.flow_glow {
-            FLOW_GLOW
-        } else {
-            0.0
-        };
-        let flow_clr = if look.flow_clear {
-            v(S::FLOW_CLEAR).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
         let shallow = v(S::SHALLOW);
-        let shoal = if self.text && shallow < 1.0 {
-            1.6 * (1.0 - shallow.clamp(0.15, 1.0))
-        } else {
-            0.0
-        };
         let skin = v(S::SKIN_TIGHT).clamp(0.0, 1.0);
-        let skin_reach = 0.25 * skin / (1.0 - skin).max(0.02);
-        let fin = at.pointer.unwrap_or((0.0, 0.0));
-        let body = self.body();
         // Swipely's surface pattern: none when its strength is 0; rings where the stream presses.
         let kind = if v(S::SURFACE_STRENGTH) > 0.0 {
             v(S::SURFACE).round().clamp(0.0, 7.0)
         } else {
             0.0
         };
-        let ring = match at.pointer {
-            Some(p) if kind > 0.0 && v(S::SURFACE_FINGER) > 0.5 => (p.0 * s, p.1 * s),
-            _ => (-1e5, -1e5),
-        };
         let step = self.step_len();
-        let age = self.left.clamp(0.0, step.min(0.05));
+        let k = Ready {
+            s,
+            cx: at.x,
+            cy: at.y,
+            r: self.ripple(b),
+            lamp: self.lamp(),
+            tau: if inner > 0.0 { fx.tau() } else { 0.0 },
+            fx,
+            look,
+            st: &self.pushes,
+            flow_lit: if v(S::LIQUID_GLOW) > 0.0 && look.flow_glow {
+                FLOW_GLOW
+            } else {
+                0.0
+            },
+            flow_clr: if look.flow_clear {
+                v(S::FLOW_CLEAR).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            shoal: if self.text && shallow < 1.0 {
+                1.6 * (1.0 - shallow.clamp(0.15, 1.0))
+            } else {
+                0.0
+            },
+            skin,
+            skin_reach: 0.25 * skin / (1.0 - skin).max(0.02),
+            fin: at.pointer.unwrap_or((0.0, 0.0)),
+            kind,
+            ring: match at.pointer {
+                Some(p) if kind > 0.0 && v(S::SURFACE_FINGER) > 0.5 => (p.0 * s, p.1 * s),
+                _ => (-1e5, -1e5),
+            },
+            age: self.left.clamp(0.0, step.min(0.05)),
+        };
         out.clear();
         for n in names {
-            let u: [f32; 4] = match *n {
-                "lightCol" => [
-                    col(lamp.color, 16),
-                    col(lamp.color, 8),
-                    col(lamp.color, 0),
-                    lamp.strength,
-                ],
-                "lamp" => [lamp.x, lamp.y, lamp.z, lamp.ambient],
-                "emitCol" => [EMISSION, EMISSION, EMISSION, 0.0],
-                "cloud" => [v(S::CLOUD).clamp(0.0, 1.0), 0.0, 0.0, 0.0],
-                "clr" => [v(S::CLEAR_THIN).clamp(0.0, 3.0), 0.0, 0.0, 0.0],
-                "thk" => [0.0, flow_clr, 0.0, 0.0],
-                "lqG" => [
-                    v(S::LIQUID_GLOW).max(0.0),
-                    fx.thickness.clamp(glow::MIN_SHELL, 1.0),
-                    fx.tau(),
-                    flow_lit,
-                ],
-                "edgeN" => [fx.edge_focus, fx.edge_focus, 0.0, 0.0],
-                "gelM" => [GLOSS, v(S::REFLECT).clamp(0.0, 1.0), 0.0, 0.0],
-                "skinK" => [skin, skin_reach, 0.0, 0.0],
-                "surf" => [
-                    kind,
-                    v(S::SURFACE_STRENGTH),
-                    v(S::SURFACE_SIZE).clamp(0.25, 3.0),
-                    st.time,
-                ],
-                "surfF" => [ring.0, ring.1, 0.0, 0.0],
-                "surfM" => [st.offset_x, st.offset_y, st.warp, 0.0],
-                "surfK" => [st.zoom, st.clock, 0.0, 0.0],
-                "surfD" => [st.m00, st.m01, st.m10, st.m11],
-                "surfW" => [st.w1x, st.w1y, st.w2x, st.w2y],
-                "flowK" => [cx * s, cy * s, r * s, 0.0],
-                "flowS" => [look.brightness, look.size, 0.0, 0.0],
-                // The maps shown are this old (s): each sparkle is drawn carried on along the flow
-                // since, as in swipely, so they glide between the liquid's steps.
-                "flowAge" => [age, 0.0, 0.0, 0.0],
-                "flake" => [look.flake_gloss, look.flake_reflect, look.flake_glow, 0.0],
-                "liqK" => [look.ink, look.pearl, 0.0, 0.0],
-                "hgtK" => [look.surface_from_liquid, look.see_through, 0.0, 0.0],
-                "fullness" => [v(S::FULLNESS).clamp(0.0, 1.0), 0.0, 0.0, 0.0],
-                "fxA" => [tau, fx.bloom, 0.0, 0.0],
-                "fxB" => [0.0; 4],
-                "fxF" => [fin.0 * s, fin.1 * s, 0.0, 0.0],
-                "glowOver" => [0.0; 4],
-                // The maps read smooth: no crease at a cell's edge.
-                "mapSmooth" => [1.0, 0.0, 0.0, 0.0],
-                // Shallows to the pixel: how much thinner the water over the text is, in the
-                // height map's depth (2 · its thickness, which moves 0.8 for each 1 of depth), as
-                // Oryx has it.
-                "shoal" => [shoal, 0.0, 0.0, 0.0],
-                _ => [0.0; 4],
-            };
+            out.extend_from_slice(&self.uniform(n, &k));
+        }
+        for u in self.dot_block(b, &k, half, (sa, ia)) {
             out.extend_from_slice(&u);
         }
+    }
+
+    /// The look's uniform `n`, from what `k` has ready.
+    fn uniform(&self, n: &str, k: &Ready) -> [f32; 4] {
+        let v = |s: S| self.vals[s as usize];
+        let col = |c: i32, sh: u32| ((c as u32 >> sh) & 0xFF) as f32 / 255.0;
+        match n {
+            "lightCol" => [
+                col(k.lamp.color, 16),
+                col(k.lamp.color, 8),
+                col(k.lamp.color, 0),
+                k.lamp.strength,
+            ],
+            "lamp" => [k.lamp.x, k.lamp.y, k.lamp.z, k.lamp.ambient],
+            "emitCol" => [EMISSION, EMISSION, EMISSION, 0.0],
+            "cloud" => [v(S::CLOUD).clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            "clr" => [v(S::CLEAR_THIN).clamp(0.0, 3.0), 0.0, 0.0, 0.0],
+            "thk" => [0.0, k.flow_clr, 0.0, 0.0],
+            "lqG" => [
+                v(S::LIQUID_GLOW).max(0.0),
+                k.fx.thickness.clamp(glow::MIN_SHELL, 1.0),
+                k.fx.tau(),
+                k.flow_lit,
+            ],
+            "edgeN" => [k.fx.edge_focus, k.fx.edge_focus, 0.0, 0.0],
+            "gelM" => [GLOSS, v(S::REFLECT).clamp(0.0, 1.0), 0.0, 0.0],
+            "skinK" => [k.skin, k.skin_reach, 0.0, 0.0],
+            "surf" => [
+                k.kind,
+                v(S::SURFACE_STRENGTH),
+                v(S::SURFACE_SIZE).clamp(0.25, 3.0),
+                k.st.time,
+            ],
+            "surfF" => [k.ring.0, k.ring.1, 0.0, 0.0],
+            "surfM" => [k.st.offset_x, k.st.offset_y, k.st.warp, 0.0],
+            "surfK" => [k.st.zoom, k.st.clock, 0.0, 0.0],
+            "surfD" => [k.st.m00, k.st.m01, k.st.m10, k.st.m11],
+            "surfW" => [k.st.w1x, k.st.w1y, k.st.w2x, k.st.w2y],
+            "flowK" => [k.cx * k.s, k.cy * k.s, k.r * k.s, 0.0],
+            "flowS" => [k.look.brightness, k.look.size, 0.0, 0.0],
+            // The maps shown are this old (s): each sparkle is drawn carried on along the flow
+            // since, as in swipely, so they glide between the liquid's steps.
+            "flowAge" => [k.age, 0.0, 0.0, 0.0],
+            "flake" => [
+                k.look.flake_gloss,
+                k.look.flake_reflect,
+                k.look.flake_glow,
+                0.0,
+            ],
+            "liqK" => [k.look.ink, k.look.pearl, 0.0, 0.0],
+            "hgtK" => [k.look.surface_from_liquid, k.look.see_through, 0.0, 0.0],
+            "fullness" => [v(S::FULLNESS).clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+            "fxA" => [k.tau, k.fx.bloom, 0.0, 0.0],
+            "fxB" => [0.0; 4],
+            "fxF" => [k.fin.0 * k.s, k.fin.1 * k.s, 0.0, 0.0],
+            "glowOver" => [0.0; 4],
+            // The maps read smooth: no crease at a cell's edge.
+            "mapSmooth" => [1.0, 0.0, 0.0, 0.0],
+            // Shallows to the pixel: how much thinner the water over the text is, in the
+            // height map's depth (2 · its thickness, which moves 0.8 for each 1 of depth), as
+            // Oryx has it.
+            "shoal" => [k.shoal, 0.0, 0.0, 0.0],
+            _ => [0.0; 4],
+        }
+    }
+
+    /// The dot's own block of uniforms (host.wgsl's `Dot`): where it is, its grids, its body's
+    /// colour, its skin glow (`glow`: strength and reach), and the page.
+    fn dot_block(&self, b: &Shape, k: &Ready, half: f32, glow: (f32, f32)) -> [[f32; 4]; 8] {
+        let (s, cx, cy) = (k.s, k.cx, k.cy);
+        let (sa, ia) = glow;
+        let body = self.body();
         let o = &self.out;
         let reach = if o.reach_x > 0.0 {
             (o.reach_x, o.reach_y)
@@ -736,7 +787,7 @@ impl Host {
             (o.reach.max(1.0), o.reach.max(1.0))
         };
         let on = if self.steps > 0 { 1.0 } else { 0.0 };
-        let dot: [[f32; 4]; 8] = [
+        [
             [cx * s, cy * s, b.rc * s, 0.0],
             [
                 reach.0,
@@ -755,9 +806,6 @@ impl Host {
             [EMISSION, EMISSION, EMISSION, 1.0],
             [self.back[0], self.back[1], self.back[2], 0.0],
             [b.hx * s, b.hy * s, half, if self.text { 1.0 } else { 0.0 }],
-        ];
-        for u in dot {
-            out.extend_from_slice(&u);
-        }
+        ]
     }
 }
