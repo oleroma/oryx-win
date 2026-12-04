@@ -14,8 +14,8 @@ the chosen pill and the glow are one shape drawn on the graphics card with the g
 the window and draws its next frame out of sight, so the hotkey only lifts the cloak
 (`src/window.rs`). The tray icon opens it, Settings and Answers, rescans apps and quits.
 
-- `src/launcher.rs`: what each key, click and answer does (the GPUI Oryx's rules).
-- `src/view.rs`: how it looks; `src/answers.rs`: the answer page; `src/settings.rs`: Settings.
+- `src/launcher/`: what each key, click and answer does (the GPUI Oryx's rules).
+- `src/view/`: how it looks; `src/answers.rs`: the answer page; `src/settings/`: Settings.
 - `src/store.rs`: the settings file, shared with the GPUI Oryx (a change in one shows in the other).
 
 Settings here has General, Search, AI, Look and Deck; remaps, hotkey taps, start at login, source
