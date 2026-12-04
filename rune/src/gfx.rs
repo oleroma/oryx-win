@@ -713,7 +713,6 @@ impl GooPaint {
     }
 
     /// Sends this frame's textures and numbers to the card; true when there's goo to draw.
-    #[expect(clippy::too_many_lines, reason = "148 lines: split in cleanup step 3")]
     #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,
@@ -742,17 +741,7 @@ impl GooPaint {
         let numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
         let shoal = maps.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t), scale));
         // The rim's light: its layers, how far it reaches, and its flicker.
-        let lights: Vec<raster::Light> = look
-            .glow
-            .layers(Instant::now())
-            .iter()
-            .filter(|l| l.color[3] > 0.0)
-            .map(|l| raster::Light {
-                spread: l.spread * scale,
-                blur: l.blur * scale,
-                color: raster::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
-            })
-            .collect();
+        let lights = lights_of(look, scale);
         let light_reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
         let relief = raster::Relief { amount: look.glow.style.flicker, field: shown.clone(), origin: (l, t), cell };
         let flicker = relief.amount > 0.0 && !lights.is_empty();
@@ -760,33 +749,7 @@ impl GooPaint {
         let mut fresh = false;
         // The maps, when the liquid stepped.
         if self.sent_maps.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &maps)) {
-            let still = oryx_win::gel_shader::STILL;
-            let grid = (maps.cols.max(1), maps.rows.max(1));
-            let glints = (maps.glint_cols.max(1), maps.glint_rows.max(1));
-            let sources: [(&[u32], (u32, u32), u32); 4] = [
-                (&maps.liquid, grid, still),
-                (&maps.ink, grid, 0),
-                (&maps.height, grid, still),
-                (&maps.glints, glints, 0),
-            ];
-            for (k, (data, size, none)) in sources.into_iter().enumerate() {
-                let n = (size.0 * size.1) as usize;
-                let filled;
-                let words: &[u32] = if data.len() >= n {
-                    &data[..n]
-                } else {
-                    filled = vec![none; n];
-                    &filled
-                };
-                fresh |= Card::put(
-                    device,
-                    queue,
-                    &mut card.maps[k],
-                    wgpu::TextureFormat::Bgra8Unorm,
-                    size,
-                    bytemuck::cast_slice(words),
-                );
-            }
+            fresh |= put_maps(device, queue, card, &maps);
             self.sent_maps = Some(maps.clone());
         }
         // The field with Shallows' cover, the depths and the columns' tops, when the frame or
@@ -824,16 +787,7 @@ impl GooPaint {
             );
             // Where the deck's shade falls from down each column: where the shape starts, or the
             // line it falls from below that (`raster::top_shade`).
-            let (w, h) = (pw as usize, ph as usize);
-            let tops: Vec<f32> = (0..w)
-                .flat_map(|x| match (0..h).find(|&y| made.0[y * w + x] > -0.5) {
-                    Some(first) => {
-                        let top = first as f32 + 0.5 - made.0[first * w + x].clamp(-0.5, 1.0);
-                        [top.max(from), first as f32]
-                    }
-                    None => [0.0, -1.0],
-                })
-                .collect();
+            let tops = column_tops(&made.0, (pw as usize, ph as usize), from);
             fresh |= Card::put(
                 device,
                 queue,
@@ -844,20 +798,7 @@ impl GooPaint {
             );
             self.sent_field = Some((made.clone(), shoal.clone(), (pw, ph), from.to_bits()));
         }
-        // The light's flicker every 4 px (`raster::ReliefGrid`), and the deepest it reaches.
-        let (across, down) = (pw as usize / 4 + 2, ph as usize / 4 + 2);
-        let mut deepest = 1.0f32;
-        let relief_px: Vec<f32> = if flicker {
-            (0..across * down)
-                .flat_map(|i| {
-                    let (bright, deep) = relief.at(((i % across) * 4) as f32, ((i / across) * 4) as f32);
-                    deepest = deepest.max(deep);
-                    [bright, deep]
-                })
-                .collect()
-        } else {
-            vec![1.0; across * down * 2]
-        };
+        let ((across, down), relief_px, deepest) = relief_pixels(flicker.then_some(&relief), (pw, ph));
         fresh |= Card::put(
             device,
             queue,
@@ -882,6 +823,75 @@ impl GooPaint {
         queue.write_buffer(&card.frame_buf, 0, bytemuck::cast_slice(&block.floats()));
         card.group.is_some()
     }
+}
+
+/// The rim light's layers now that show, in the picture's pixels.
+fn lights_of(look: &Look, scale: f32) -> Vec<raster::Light> {
+    look.glow
+        .layers(Instant::now())
+        .iter()
+        .filter(|l| l.color[3] > 0.0)
+        .map(|l| raster::Light {
+            spread: l.spread * scale,
+            blur: l.blur * scale,
+            color: raster::Rgba { r: l.color[0], g: l.color[1], b: l.color[2], a: l.color[3] },
+        })
+        .collect()
+}
+
+/// Sends the liquid's maps to the card, an empty one for any that's short; true when a texture
+/// was made anew.
+fn put_maps(device: &wgpu::Device, queue: &wgpu::Queue, card: &mut Card, maps: &oryx_win::liquid::Maps) -> bool {
+    let still = oryx_win::gel_shader::STILL;
+    let grid = (maps.cols.max(1), maps.rows.max(1));
+    let glints = (maps.glint_cols.max(1), maps.glint_rows.max(1));
+    let sources: [(&[u32], (u32, u32), u32); 4] =
+        [(&maps.liquid, grid, still), (&maps.ink, grid, 0), (&maps.height, grid, still), (&maps.glints, glints, 0)];
+    let mut fresh = false;
+    for (k, (data, size, none)) in sources.into_iter().enumerate() {
+        let n = (size.0 * size.1) as usize;
+        let filled;
+        let words: &[u32] = if data.len() >= n {
+            &data[..n]
+        } else {
+            filled = vec![none; n];
+            &filled
+        };
+        fresh |= Card::put(device, queue, &mut card.maps[k], wgpu::TextureFormat::Bgra8Unorm, size, bytemuck::cast_slice(words));
+    }
+    fresh
+}
+
+/// Where the deck's shade falls from down each column of a `w` × `h` field: where the shape
+/// starts, or the line `from` below that (`raster::top_shade`); with the shape's first row, or
+/// 0 and -1 for a column it misses.
+fn column_tops(field: &[f32], (w, h): (usize, usize), from: f32) -> Vec<f32> {
+    (0..w)
+        .flat_map(|x| match (0..h).find(|&y| field[y * w + x] > -0.5) {
+            Some(first) => {
+                let top = first as f32 + 0.5 - field[first * w + x].clamp(-0.5, 1.0);
+                [top.max(from), first as f32]
+            }
+            None => [0.0, -1.0],
+        })
+        .collect()
+}
+
+/// The light's flicker every 4 px (`raster::ReliefGrid`), none when it doesn't flicker: the
+/// grid's size, its brightness and depth pairs, and the deepest it reaches.
+fn relief_pixels(relief: Option<&raster::Relief>, (pw, ph): (u32, u32)) -> ((usize, usize), Vec<f32>, f32) {
+    const STEP: usize = 4;
+    let (across, down) = (pw as usize / STEP + 2, ph as usize / STEP + 2);
+    let Some(relief) = relief else { return ((across, down), vec![1.0; across * down * 2], 1.0) };
+    let mut deepest = 1.0f32;
+    let pixels = (0..across * down)
+        .flat_map(|i| {
+            let (bright, deep) = relief.at(((i % across) * STEP) as f32, ((i / across) * STEP) as f32);
+            deepest = deepest.max(deep);
+            [bright, deep]
+        })
+        .collect();
+    ((across, down), pixels, deepest)
 }
 
 impl<St: 'static> Compositor<St> for GooPaint {
@@ -996,5 +1006,20 @@ impl<St: 'static> Compositor<St> for GooPaint {
         }
         let step = *self.shared.step.lock().unwrap();
         self.shared.drawn.lock().unwrap().is_none_or(|d| d.elapsed() + SLACK >= step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_tops_start_where_the_shape_does() {
+        // A 2 × 3 field: column 0 is inside from row 1 (half a pixel in), column 1 never.
+        let outside = -1.0;
+        let field = [outside, outside, 0.0, outside, 1.0, outside];
+        assert_eq!(column_tops(&field, (2, 3), 0.0), vec![1.5, 1.0, 0.0, -1.0]);
+        // The line the shade falls from is lower: it starts there.
+        assert_eq!(column_tops(&field, (2, 3), 2.0)[0], 2.0);
     }
 }

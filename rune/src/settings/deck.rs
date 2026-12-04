@@ -5,7 +5,7 @@ use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::ai;
 use rune::{Color, Drag, El, FileDialogOptions, Phase, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 use super::{BODY, CONTROL, Dragging, Page, Ui};
 
@@ -286,7 +286,6 @@ fn item_icon(p: &Page, item: &DeckItem) -> El {
 
 /// The deck as the launcher shows it: rows of items, a + at the end of each row for a new item,
 /// and a + under the last row for a new row. Items move by dragging.
-#[expect(clippy::too_many_lines, reason = "112 lines: split in cleanup step 3")]
 fn board(ui: &mut Ui) -> El {
     let k = ui.k;
     let p = ui.p;
@@ -310,53 +309,7 @@ fn board(ui: &mut Ui) -> El {
                 .border_dash(4.0, 3.0),
         );
     }
-    let cell = |index: usize, x: f32, y: f32| -> El {
-        let item = &deck.items[index];
-        let id = item.id.clone();
-        let on = p.selected.as_deref() == Some(item.id.as_str());
-        let mut cell = el()
-            .key(format!("cell-{}", item.id))
-            .absolute(x, y)
-            .size(CELL, CELL)
-            .radius(8.0)
-            .center()
-            .child(item_icon(p, item))
-            .help(item.label.clone())
-            .on_drag(move |p: &mut Page, d: &mut Drag, _: &mut Tx| match d.phase {
-                Phase::Down => {
-                    p.drag = Some(Dragging {
-                        index,
-                        from: (x + d.start_x, y + d.start_y),
-                        cell: (x, y),
-                        moved: (0.0, 0.0),
-                        live: false,
-                        slot: None,
-                    });
-                }
-                Phase::Move => {
-                    let rows = p.deck().rows();
-                    if let Some(g) = &mut p.drag {
-                        g.moved = (d.dx, d.dy);
-                        if !g.live && d.dx.hypot(d.dy) > 4.0 {
-                            g.live = true;
-                            p.open = None;
-                        }
-                        if g.live {
-                            g.slot = Some(slot_at(&rows, g.index, g.from.0 + d.dx, g.from.1 + d.dy));
-                        }
-                    }
-                }
-                Phase::Up => match p.drag.take() {
-                    _ if d.cancelled() => {}
-                    Some(g) if g.live => p.drop_item(g.index, g.slot),
-                    _ => p.select(Some(id.clone())),
-                },
-            });
-        if on {
-            cell = cell.fill(k.c.border_focus.alpha(0.35));
-        }
-        cell
-    };
+    let cell = |index: usize, x: f32, y: f32| board_cell(p, k, &deck.items[index], index, (x, y));
     for &(index, x, y) in &board.cells {
         out = out.child(cell(index, x, y));
     }
@@ -383,24 +336,72 @@ fn board(ui: &mut Ui) -> El {
             );
         }
     }
-    let mut column = col().gap(8.0).child(out);
-    if rows.len() < deck::MAX_ROWS {
-        column = column.child(
-            el().key("add-row")
-                .size(BOARD_W, 36.0)
-                .radius(10.0)
-                .border(1.0, k.c.border_base)
-                .border_dash(4.0, 3.0)
-                .center()
-                .child(text("+ Add a row").font(BODY).color(k.c.text_muted))
-                .on_press(|p: &mut Page| {
-                    let mut deck = p.deck();
-                    deck.set_rows(deck.rows + 1);
-                    p.set_deck(&deck);
-                }),
-        );
+    let column = col().gap(8.0).child(out);
+    if rows.len() < deck::MAX_ROWS { column.child(add_row(k)) } else { column }
+}
+
+/// The + under the last row, for a new row.
+fn add_row(k: &Kit) -> El {
+    el().key("add-row")
+        .size(BOARD_W, 36.0)
+        .radius(10.0)
+        .border(1.0, k.c.border_base)
+        .border_dash(4.0, 3.0)
+        .center()
+        .child(text("+ Add a row").font(BODY).color(k.c.text_muted))
+        .on_press(|p: &mut Page| {
+            let mut deck = p.deck();
+            deck.set_rows(deck.rows + 1);
+            p.set_deck(&deck);
+        })
+}
+
+/// An item on the board: its icon, picked by a click and moved by dragging.
+fn board_cell(p: &Page, k: &Kit, item: &DeckItem, index: usize, (x, y): (f32, f32)) -> El {
+    let id = item.id.clone();
+    let on = p.selected.as_deref() == Some(item.id.as_str());
+    let mut cell = el()
+        .key(format!("cell-{}", item.id))
+        .absolute(x, y)
+        .size(CELL, CELL)
+        .radius(8.0)
+        .center()
+        .child(item_icon(p, item))
+        .help(item.label.clone())
+        .on_drag(move |p: &mut Page, d: &mut Drag, _: &mut Tx| match d.phase {
+            Phase::Down => {
+                p.drag = Some(Dragging {
+                    index,
+                    from: (x + d.start_x, y + d.start_y),
+                    cell: (x, y),
+                    moved: (0.0, 0.0),
+                    live: false,
+                    slot: None,
+                });
+            }
+            Phase::Move => {
+                let rows = p.deck().rows();
+                if let Some(g) = &mut p.drag {
+                    g.moved = (d.dx, d.dy);
+                    if !g.live && d.dx.hypot(d.dy) > 4.0 {
+                        g.live = true;
+                        p.open = None;
+                    }
+                    if g.live {
+                        g.slot = Some(slot_at(&rows, g.index, g.from.0 + d.dx, g.from.1 + d.dy));
+                    }
+                }
+            }
+            Phase::Up => match p.drag.take() {
+                _ if d.cancelled() => {}
+                Some(g) if g.live => p.drop_item(g.index, g.slot),
+                _ => p.select(Some(id.clone())),
+            },
+        });
+    if on {
+        cell = cell.fill(k.c.border_focus.alpha(0.35));
     }
-    column
+    cell
 }
 
 /// One split pill at a row's end: + adds a link, the arrow lists every type to add.
@@ -473,9 +474,7 @@ pub(super) fn page(ui: &mut Ui) -> Vec<El> {
 }
 
 /// The edited item's settings.
-#[expect(clippy::too_many_lines, reason = "209 lines: split in cleanup step 3")]
 fn editor(ui: &mut Ui) -> Option<El> {
-    let k = ui.k;
     let id = ui.p.selected.clone()?;
     let item = ui.p.deck().items.into_iter().find(|item| item.id == id)?;
     let kind = item.kind();
@@ -511,8 +510,15 @@ fn editor(ui: &mut Ui) -> Option<El> {
         );
         items.push(ui.item(title, description, field));
     }
-    let pairs = |list: &[(&str, &str)]| list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect::<Vec<_>>();
-    match kind {
+    items.extend(kind_fields(ui, &item));
+    items.push(item_actions(ui.k));
+    Some(ui.group(&format!("Edit \"{}\"", item.label), "", items))
+}
+
+/// The fields only some types of item have.
+fn kind_fields(ui: &mut Ui, item: &DeckItem) -> Vec<El> {
+    let mut items = Vec::new();
+    match item.kind() {
         Some(ItemKind::App) => {
             let apps =
                 std::iter::once((String::new(), "Pick an app".to_string())).chain(ui.p.apps.iter().cloned()).collect();
@@ -527,49 +533,7 @@ fn editor(ui: &mut Ui) -> Option<El> {
                 |item, v| item.app = v.to_string(),
             ));
         }
-        Some(ItemKind::Link) => {
-            let presets = std::iter::once((String::new(), "Your own link".to_string()))
-                .chain(deck::web_presets().map(|p| (p.name.to_string(), preset_label(p))))
-                .collect();
-            let now = deck::web_preset_of(&item).map(|p| p.name.to_string()).unwrap_or_default();
-            items.push(pick(
-                ui,
-                "item-preset",
-                "Website",
-                "Sites are grouped by company. Picking one fills in the name, icon and link.",
-                presets,
-                &now,
-                |item, v| {
-                    deck::apply_web_preset(item, v);
-                },
-            ));
-            let now = match item.popup() {
-                Some(true) => "popup",
-                Some(false) => "browser",
-                None => "",
-            };
-            items.push(pick(
-                ui,
-                "item-opens",
-                "Opens",
-                "In the answer popup: a light page to look through under the launcher, and what you click there opens \
-                 in the browser. Return on the page opens it in the browser too. \"Like every website\" follows \
-                 Settings → Look.",
-                pairs(&[
-                    ("", "Like every website"),
-                    ("browser", "In the browser"),
-                    ("popup", "In the answer popup first"),
-                ]),
-                now,
-                |item, v| {
-                    item.set_popup(match v {
-                        "popup" => Some(true),
-                        "browser" => Some(false),
-                        _ => None,
-                    })
-                },
-            ));
-        }
+        Some(ItemKind::Link) => link_fields(ui, item, &mut items),
         Some(ItemKind::Text) => {
             items.push(pick(
                 ui,
@@ -599,44 +563,7 @@ fn editor(ui: &mut Ui) -> Option<El> {
             shells.extend(Shell::ALL.iter().map(|s| (s.key().to_string(), s.label().to_string())));
             items.push(pick(ui, "item-shell", "Shell", "", shells, &item.app, |item, v| item.app = v.to_string()));
         }
-        Some(ItemKind::Ask) => {
-            let models = std::iter::once((String::new(), "The popup's model, from Settings → AI".to_string()))
-                .chain(
-                    ai::info()
-                        .models
-                        .iter()
-                        .filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id))
-                        .map(|m| {
-                            let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
-                            (m.id.clone(), format!("{}{memory}", ai::short_name(&m.id)))
-                        }),
-                )
-                .collect();
-            let now = item.model().unwrap_or_default().to_string();
-            items.push(pick(
-                ui,
-                "item-model",
-                "Model",
-                "Which downloaded model this item asks. It keeps the graphics that model runs on in Settings → AI.",
-                models,
-                &now,
-                |item, v| item.set_model(v),
-            ));
-            items.push(pick(
-                ui,
-                "item-sources",
-                "Sources",
-                "Whether this item searches your sources before it answers.",
-                pairs(&[
-                    ("", "As in Settings → Sources"),
-                    ("on", "Use sources, else answer from the model"),
-                    ("only", "Only answer from sources"),
-                    ("off", "The model alone, no sources"),
-                ]),
-                item.sources(),
-                |item, v| item.set_sources(v),
-            ));
-        }
+        Some(ItemKind::Ask) => ask_fields(ui, item, &mut items),
         Some(ItemKind::Settings) => {
             let pages = std::iter::once((String::new(), "Settings home".to_string()))
                 .chain(
@@ -652,7 +579,102 @@ fn editor(ui: &mut Ui) -> Option<El> {
         }
         _ => {}
     }
-    let actions = row()
+    items
+}
+
+/// A dropdown's choices from value and label pairs.
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect()
+}
+
+/// A link's website preset and where it opens.
+fn link_fields(ui: &mut Ui, item: &DeckItem, items: &mut Vec<El>) {
+    let presets = std::iter::once((String::new(), "Your own link".to_string()))
+        .chain(deck::web_presets().map(|p| (p.name.to_string(), preset_label(p))))
+        .collect();
+    let now = deck::web_preset_of(item).map(|p| p.name.to_string()).unwrap_or_default();
+    items.push(pick(
+        ui,
+        "item-preset",
+        "Website",
+        "Sites are grouped by company. Picking one fills in the name, icon and link.",
+        presets,
+        &now,
+        |item, v| {
+            deck::apply_web_preset(item, v);
+        },
+    ));
+    let now = match item.popup() {
+        Some(true) => "popup",
+        Some(false) => "browser",
+        None => "",
+    };
+    items.push(pick(
+        ui,
+        "item-opens",
+        "Opens",
+        "In the answer popup: a light page to look through under the launcher, and what you click there opens \
+         in the browser. Return on the page opens it in the browser too. \"Like every website\" follows \
+         Settings → Look.",
+        pairs(&[
+            ("", "Like every website"),
+            ("browser", "In the browser"),
+            ("popup", "In the answer popup first"),
+        ]),
+        now,
+        |item, v| {
+            item.set_popup(match v {
+                "popup" => Some(true),
+                "browser" => Some(false),
+                _ => None,
+            })
+        },
+    ));
+}
+
+/// An Ask item's model and sources.
+fn ask_fields(ui: &mut Ui, item: &DeckItem, items: &mut Vec<El>) {
+    let models = std::iter::once((String::new(), "The popup's model, from Settings → AI".to_string()))
+        .chain(
+            ai::info()
+                .models
+                .iter()
+                .filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id))
+                .map(|m| {
+                    let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
+                    (m.id.clone(), format!("{}{memory}", ai::short_name(&m.id)))
+                }),
+        )
+        .collect();
+    let now = item.model().unwrap_or_default().to_string();
+    items.push(pick(
+        ui,
+        "item-model",
+        "Model",
+        "Which downloaded model this item asks. It keeps the graphics that model runs on in Settings → AI.",
+        models,
+        &now,
+        |item, v| item.set_model(v),
+    ));
+    items.push(pick(
+        ui,
+        "item-sources",
+        "Sources",
+        "Whether this item searches your sources before it answers.",
+        pairs(&[
+            ("", "As in Settings → Sources"),
+            ("on", "Use sources, else answer from the model"),
+            ("only", "Only answer from sources"),
+            ("off", "The model alone, no sources"),
+        ]),
+        item.sources(),
+        |item, v| item.set_sources(v),
+    ));
+}
+
+/// Duplicate, Remove and Done for the edited item.
+fn item_actions(k: &Kit) -> El {
+    row()
         .gap(8.0)
         .py(8.0)
         .child(
@@ -682,9 +704,7 @@ fn editor(ui: &mut Ui) -> Option<El> {
                 })
                 .build(k),
         )
-        .child(Button::new("Done").variant(ButtonVariant::Contrast).on_press(|p: &mut Page| p.select(None)).build(k));
-    items.push(actions);
-    Some(ui.group(&format!("Edit \"{}\"", item.label), "", items))
+        .child(Button::new("Done").variant(ButtonVariant::Contrast).on_press(|p: &mut Page| p.select(None)).build(k))
 }
 
 /// A setting of the edited item picked from a dropdown.

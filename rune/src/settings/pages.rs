@@ -6,7 +6,7 @@ use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::{paths, rates};
 use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, RadioItem};
+use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
 
 use super::{BODY, CONTROL, Page, SMALL, Ui};
 
@@ -297,7 +297,6 @@ fn key_name(key: &Key, base: Option<char>) -> Option<String> {
 }
 
 /// The remaps as a table: gear, shortcut, what it does, then choose-a-program and delete.
-#[expect(clippy::too_many_lines, reason = "115 lines: split in cleanup step 3")]
 fn remap_table(ui: &mut Ui) -> El {
     let k = ui.k;
     let entries = ui.config().remaps();
@@ -366,41 +365,7 @@ fn remap_table(ui: &mut Ui) -> El {
                 })
                 .build(k),
         );
-        if ui.p.deleting == Some(i) {
-            let what =
-                if entry.from.is_empty() { "this remap".to_string() } else { format!("the {} remap", entry.from) };
-            let from = entry.clone();
-            line = line
-                .child(text(format!("Delete {what}?")).font(SMALL).color(k.c.text_base))
-                .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Danger)
-                        .on_press(move |p: &mut Page| {
-                            p.deleting = None;
-                            p.recording = None;
-                            let mut entries = p.config().remaps();
-                            // Only if the list didn't change while the question was up.
-                            if entries.get(i) == Some(&from) {
-                                entries.remove(i);
-                                p.save(|c| c.set_remaps(&entries));
-                            }
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|p: &mut Page| p.deleting = None)
-                        .build(k),
-                );
-        } else {
-            line = line.child(
-                Button::new("Delete")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(move |p: &mut Page| p.deleting = Some(i))
-                    .build(k),
-            );
-        }
+        line = with_delete(line, k, ui.p.deleting == Some(i), i, entry);
         if broken {
             line = line.child(text("Can't read this one").font(SMALL).color(k.c.danger.fg));
         }
@@ -415,6 +380,46 @@ fn remap_table(ui: &mut Ui) -> El {
         p.remap_note = None;
     });
     table.child(row().child(add))
+}
+
+/// The remap's Delete button, or while it's asked for, the question with Delete and Cancel.
+fn with_delete(mut line: El, k: &Kit, confirming: bool, i: usize, entry: &RemapEntry) -> El {
+    if confirming {
+        let what =
+            if entry.from.is_empty() { "this remap".to_string() } else { format!("the {} remap", entry.from) };
+        let from = entry.clone();
+        line = line
+            .child(text(format!("Delete {what}?")).font(SMALL).color(k.c.text_base))
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Danger)
+                    .on_press(move |p: &mut Page| {
+                        p.deleting = None;
+                        p.recording = None;
+                        let mut entries = p.config().remaps();
+                        // Only if the list didn't change while the question was up.
+                        if entries.get(i) == Some(&from) {
+                            entries.remove(i);
+                            p.save(|c| c.set_remaps(&entries));
+                        }
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|p: &mut Page| p.deleting = None)
+                    .build(k),
+            );
+    } else {
+        line = line.child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |p: &mut Page| p.deleting = Some(i))
+                .build(k),
+        );
+    }
+    line
 }
 
 /// The gear's choices for the app remap at `index`.
@@ -707,9 +712,37 @@ fn own_gap(config: &Config, key: &str) -> u64 {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "197 lines: split in cleanup step 3")]
 pub(super) fn look(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
+    let general = general_look(ui, &config);
+    let popup = popup_items(ui, &config);
+    let keep_bottom = ui.switch(
+        "Moving sets the popup's length",
+        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
+         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
+         to the length its own handle set.",
+        Config::move_sets_height,
+        "moveSetsHeight",
+    );
+    let deck = deck_look(ui);
+    let corners = corners_and_gaps(ui, &config);
+    vec![
+        ui.group("", "", general),
+        ui.group("Answer popup", "", popup),
+        ui.group(
+            "Moving the launcher",
+            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
+             Double-click the handle to put it back.",
+            vec![keep_bottom],
+        ),
+        ui.group("Deck icons", "", deck),
+        ui.group("Corners and gaps", "", corners),
+        glow_group(ui),
+    ]
+}
+
+/// The theme, where the launcher shows, when it closes, and how it takes keys and long prompts.
+fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
     let theme = ui.choice(
         "Theme",
         "",
@@ -772,6 +805,11 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
         Config::wheel_steps,
         "wheelSteps",
     );
+    vec![theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]
+}
+
+/// The answer popup: websites in it, phone pages, the open button, and dragging its handle.
+fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
     let popup = ui.switch(
         "Websites open in the answer popup",
         "Tab to a website item, or click it, and its page shows under the launcher first; what you click there opens \
@@ -823,15 +861,11 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
         Config::side_drag,
         "sideDrag",
     );
-    let keep_bottom = ui.switch(
-        "Moving sets the popup's length",
-        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
-         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
-         to the length its own handle set.",
-        Config::move_sets_height,
-        "moveSetsHeight",
-    );
-    // Deck icons.
+    vec![popup, mobile, open_button, push, side]
+}
+
+/// The deck's names and its pills' corners.
+fn deck_look(ui: &mut Ui) -> Vec<El> {
     let mut deck = vec![
         ui.switch(
             "Names under deck icons",
@@ -847,7 +881,11 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
         ),
     ];
     deck.extend(corner_items(ui, 4, 8));
-    // Corners and gaps.
+    deck
+}
+
+/// The panel's corners, the handles' plates and the gaps between the parts.
+fn corners_and_gaps(ui: &mut Ui, config: &Config) -> Vec<El> {
     let mut corners = vec![ui.switch(
         "Corners rounded by hand",
         "Off: the panel's corners are as round as fits the chosen tab, which nests in them with the same room all the \
@@ -880,14 +918,14 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
         "Room between the panel and the esc and open buttons.",
         "buttonGap",
         &own,
-        own_gap(&config, "buttonGap"),
+        own_gap(config, "buttonGap"),
     ));
     corners.push(ui.number_choice(
         "Handles' gap",
         "Room between the panels and the handles' plates.",
         "handleGap",
         &own,
-        own_gap(&config, "handleGap"),
+        own_gap(config, "handleGap"),
     ));
     corners.push(ui.switch(
         "Square corners where parts meet",
@@ -895,19 +933,7 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
         Config::square_joins,
         "squareJoins",
     ));
-    vec![
-        ui.group("", "", vec![theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]),
-        ui.group("Answer popup", "", vec![popup, mobile, open_button, push, side]),
-        ui.group(
-            "Moving the launcher",
-            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
-             Double-click the handle to put it back.",
-            vec![keep_bottom],
-        ),
-        ui.group("Deck icons", "", deck),
-        ui.group("Corners and gaps", "", corners),
-        glow_group(ui),
-    ]
+    corners
 }
 
 /// The glow's settings. Each is saved once its slider is let go; the launcher shows it as set.

@@ -245,7 +245,6 @@ fn live_turn(live: &answers::Live) -> Turn {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "115 lines: split in cleanup step 3")]
 fn view(page: &Page, cx: &mut Cx<Page>) -> El {
     let _ = cx;
     let k = Kit::neutral(page.dark);
@@ -274,8 +273,26 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
         );
     }
     thread = thread.child(turns).child(el().key("thread-end").h(1.0).w_full());
-    let has = conversation.is_some();
-    let running = !live.is_empty();
+    let bar = ask_bar(page, conversation.is_some(), !live.is_empty(), &k);
+    let main = col()
+        .grow(1.0)
+        .h_full()
+        .child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).child(thread))
+        .child(el().w_full().h(1.0).fill(c.border_muted))
+        .child(bar);
+    row()
+        .w_full()
+        .h_full()
+        .fill(c.page)
+        .child(sidebar(page, &k))
+        .child(el().w(1.0).h_full().fill(c.border_muted))
+        .child(main)
+}
+
+/// The bar under the conversation: the question box, Ask and Deep answer, Stop while it runs,
+/// and Save and Delete for a conversation kept (`has`).
+fn ask_bar(page: &Page, has: bool, running: bool, k: &Kit) -> El {
+    let c = &k.c;
     let placeholder = if page.current.is_some() { "Ask a follow-up" } else { "Ask a question" };
     let input = text_input(&page.input, BODY)
         .key("ask")
@@ -304,14 +321,14 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
             Button::new("Ask")
                 .variant(ButtonVariant::Submit)
                 .on_press_tx(|p: &mut Page, tx: &mut Tx| p.ask(false, tx))
-                .build(&k),
+                .build(k),
         )
         .child(
             Button::new("Deep answer")
                 .variant(ButtonVariant::Outline)
                 .help("Reads many sources in the background")
                 .on_press_tx(|p: &mut Page, tx: &mut Tx| p.ask(true, tx))
-                .build(&k),
+                .build(k),
         );
     if running {
         let id = page.current.clone().unwrap_or_default();
@@ -319,7 +336,7 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
             Button::new("Stop")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |_: &mut Page| answers::stop(&id))
-                .build(&k),
+                .build(k),
         );
     }
     buttons = buttons.child(el().grow(1.0));
@@ -333,7 +350,7 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
                 Button::new("Save as Markdown")
                     .variant(ButtonVariant::Ghost)
                     .on_press(|p: &mut Page| p.save_markdown())
-                    .build(&k),
+                    .build(k),
             )
             .child(
                 Button::new("Delete")
@@ -345,21 +362,8 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
                             p.show(None, tx);
                         }
                     })
-                    .build(&k),
+                    .build(k),
             );
     }
-    let bar = col().w_full().padding(12.0).gap(8.0).child(input).child(buttons);
-    let main = col()
-        .grow(1.0)
-        .h_full()
-        .child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).child(thread))
-        .child(el().w_full().h(1.0).fill(c.border_muted))
-        .child(bar);
-    row()
-        .w_full()
-        .h_full()
-        .fill(c.page)
-        .child(sidebar(page, &k))
-        .child(el().w(1.0).h_full().fill(c.border_muted))
-        .child(main)
+    col().w_full().padding(12.0).gap(8.0).child(input).child(buttons)
 }
