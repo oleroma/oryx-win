@@ -465,10 +465,22 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// A page view's bounds before it has a place: one pixel at the corner.
+const NO_BOUNDS: Bounds = Bounds {
+    x: 0.0,
+    y: 0.0,
+    width: 1.0,
+    height: 1.0,
+    radii: [0.0; 4],
+    smoothing: 0.0,
+    shape_top: 0.0,
+    shape_height: 0.0,
+    holes: [[0.0; 7]; 2],
+};
+
 /// Does what was asked, in order. Making a page view runs Windows' message loop while it
 /// waits, which can deliver the next ask's message: that one waits for the loop below instead
 /// of starting a second page view inside the first, whose state is still borrowed.
-#[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "262 lines, complexity 26: split in cleanup step 3")]
 fn work() {
     thread_local! {
         static WORKING: Cell<bool> = const { Cell::new(false) };
@@ -484,265 +496,291 @@ fn work() {
     }
     let _done = Done;
     while let Some(what) = ASKS.with(|asks| asks.borrow_mut().pop_front()) {
-        match what {
-            Ask::Show { parent, url, local, bounds, background, send } => {
-                untouched();
-                // A new search on a heavy web app shown already, like YouTube, runs inside it,
-                // as typing in its own search box would, instead of loading the whole app again.
-                let in_app = !local
-                    && IN_APP.contains(&origin(&url).as_str())
-                    && CURRENT.with(|c| c.borrow().loaded)
-                    && SHOWN.with(|shown| {
-                        shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && origin(&s.url) == origin(&url))
-                    });
-                if in_app {
-                    cancel_behind();
-                    CURRENT.with(|c| c.borrow_mut().send = Some(send.clone()));
-                    SHOWN.with(|shown| {
-                        if let Some(shown) = shown.borrow_mut().as_mut() {
-                            let script = format!(
-                                "if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};"
-                            );
-                            _ = shown.view.evaluate_script(&script);
-                            shown.url = url.clone();
-                        }
-                    });
-                    log::info!("page: searching inside {}", origin(&url));
-                    continue;
-                }
-                // A page shown already, of a website: the new one loads behind it and swaps in
-                // once it's drawn.
-                let front_shown = SHOWN.with(|shown| {
-                    shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && !s.url.is_empty())
-                });
-                if front_shown && !local {
-                    CURRENT.with(|c| {
-                        *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded: false }
-                    });
-                    load_behind(parent, &url, bounds, background);
-                    continue;
-                }
-                cancel_behind();
-                let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
-                let loaded = again && CURRENT.with(|c| c.borrow().loaded);
-                CURRENT.with(|c| {
-                    *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded }
-                });
-                if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    match make(parent, "about:blank", bounds) {
-                        Ok((view, id)) => {
-                            FRONT.with(|f| f.set(id));
-                            SHOWN.with(|shown| {
-                                *shown.borrow_mut() =
-                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
-                            });
-                        }
-                        Err(err) => {
-                            log::warn!("page: {err}");
-                            send(PageEvent::Failed(url));
-                            continue;
-                        }
-                    }
-                }
-                SHOWN.with(|shown| {
-                    let mut shown = shown.borrow_mut();
-                    let Some(shown) = shown.as_mut() else { return };
-                    _ = shown.view.set_background_color(background);
-                    if !(again && loaded) {
-                        set_agent(&shown.view);
-                        if let Err(err) = shown.view.load_url(&url) {
-                            log::warn!("page: {err}");
-                        }
-                        shown.url = url.clone();
-                    }
-                    shown.bounds = bounds;
-                    _ = shown.view.set_bounds(bounds.rect());
-                    round(&shown.view, bounds);
-                    mute(&shown.view, false);
-                    _ = shown.view.set_visible(true);
-                    shown.visible = true;
-                    log::info!("page: showing {}{}", origin(&url), if again && loaded { " again" } else { "" });
-                });
-            }
-            Ask::Warm { parent } => {
-                if !SHOWN.with(|shown| shown.borrow().is_some()) {
-                    let bounds = Bounds { x: 0.0, y: 0.0, width: 1.0, height: 1.0, radii: [0.0; 4], smoothing: 0.0, shape_top: 0.0, shape_height: 0.0, holes: [[0.0; 7]; 2] };
-                    match make(parent, "about:blank", bounds) {
-                        Ok((view, id)) => {
-                            log::info!("page: page view made ahead");
-                            FRONT.with(|f| f.set(id));
-                            SHOWN.with(|shown| {
-                                *shown.borrow_mut() =
-                                    Some(Shown { view, id, bounds, url: String::new(), visible: false })
-                            });
-                        }
-                        Err(err) => log::warn!("page: {err}"),
-                    }
-                }
-            }
-            Ask::Load(url) => SHOWN.with(|shown| {
-                untouched();
-                if let Some(shown) = shown.borrow_mut().as_mut() {
-                    _ = shown.view.load_url(&url);
-                    shown.url = url;
-                }
-            }),
-            Ask::Place(bounds) => SHOWN.with(|shown| {
-                if let Some(shown) = shown.borrow_mut().as_mut()
-                    && shown.bounds != bounds
-                {
-                    shown.bounds = bounds;
-                    if let Err(err) = shown.view.set_bounds(bounds.rect()) {
-                        log::warn!("page: couldn't move: {err}");
-                    }
-                    round(&shown.view, bounds);
-                }
-            }),
-            Ask::Scroll { x, y, dx, dy } => SHOWN.with(|shown| {
-                if let Some(shown) = shown.borrow().as_ref() {
-                    let scale = SCALE.with(Cell::get).max(0.5);
-                    // From the window's physical pixels to the page's own CSS pixels.
-                    let (x, y) = ((x - shown.bounds.x) / scale, (y - shown.bounds.y) / scale);
-                    let script =
-                        format!("window.__oryxScroll && window.__oryxScroll({x:.0}, {y:.0}, {dx:.1}, {dy:.1})");
-                    _ = shown.view.evaluate_script(&script);
-                }
-            }),
-            Ask::Close => {
-                cancel_behind();
-                hide();
-            }
-            Ask::Swap => {
-                swap();
-                draw_glow();
-            }
-            Ask::Glow => draw_glow(),
-            Ask::Park(key) => {
-                cancel_behind();
-                let front = SHOWN.with(|shown| shown.borrow_mut().take());
-                let Some(front) = front else { continue };
-                if !front.visible || front.url.is_empty() {
-                    SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
-                    continue;
-                }
-                // Out of sight but still playing: a pinned item's music or video goes on in the
-                // background until it's unpinned.
-                _ = front.view.focus_parent();
-                _ = front.view.set_visible(false);
-                let (local, home) = CURRENT.with(|c| {
-                    let mut c = c.borrow_mut();
-                    c.send = None;
-                    (c.local, c.home.clone())
-                });
-                log::info!("page: kept {} for its pin", origin(&front.url));
-                PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, local, home }));
-                // The view behind, if any, shows the next page.
-                let back = BACK.with(|b| b.borrow_mut().take());
-                if let Some(back) = back {
-                    FRONT.with(|f| f.set(back.id));
-                    let bounds = PLACED.with(Cell::get).unwrap_or(Bounds {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 1.0,
-                        height: 1.0,
-                        radii: [0.0; 4],
-                        smoothing: 0.0,
-                        shape_top: 0.0,
-                        shape_height: 0.0,
-                        holes: [[0.0; 7]; 2],
-                    });
-                    SHOWN.with(|shown| {
-                        *shown.borrow_mut() =
-                            Some(Shown { view: back.view, id: back.id, bounds, url: String::new(), visible: false })
-                    });
-                } else {
-                    FRONT.with(|f| f.set(0));
-                }
-            }
-            Ask::Unpark { key, send } => {
-                let Some(parked) = PARKED.with(|p| p.borrow_mut().remove(&key)) else {
-                    log::warn!("page: no page kept for a pin");
-                    continue;
-                };
-                untouched();
-                cancel_behind();
-                hide();
-                // The view shown goes behind, for the next page to load in.
-                if let Some(old) = SHOWN.with(|shown| shown.borrow_mut().take())
-                    && BACK.with(|b| b.borrow().is_none())
-                {
-                    BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
-                }
-                let Parked { shown: mut front, local, home } = parked;
-                CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home, loaded: true });
-                FRONT.with(|f| f.set(front.id));
-                if let Some(bounds) = PLACED.with(Cell::get) {
-                    front.bounds = bounds;
-                }
-                _ = front.view.set_bounds(front.bounds.rect());
-                round(&front.view, front.bounds);
-                mute(&front.view, false);
-                _ = front.view.set_visible(true);
-                front.visible = true;
-                log::info!("page: showing {} again, kept for its pin", origin(&front.url));
-                SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
-                draw_glow();
-            }
-            Ask::Unload(key) => {
-                if PARKED.with(|p| p.borrow_mut().remove(&key)).is_some() {
-                    log::info!("page: let a pinned page go");
-                }
-            }
-            Ask::Agent => {
-                let (width, below) = WIDTH.with(Cell::get);
-                let now = MOBILE.with(Cell::get);
-                let mobile = crate::agent::wants_mobile(width, below, AGENT_SLACK, now);
-                if mobile == now {
-                    continue;
-                }
-                MOBILE.with(|m| m.set(mobile));
-                log::info!("page: {} pages from now", if mobile { "phone" } else { "computer" });
-                SHOWN.with(|shown| {
-                    if let Some(shown) = shown.borrow().as_ref() {
-                        set_agent(&shown.view);
-                        // The page shown loads again as the other kind.
-                        if shown.visible && !shown.url.is_empty() {
-                            _ = shown.view.reload();
-                        }
-                    }
-                });
-                BACK.with(|back| {
-                    if let Some(back) = back.borrow().as_ref() {
-                        set_agent(&back.view);
-                    }
-                });
-            }
-            Ask::Preconnect(urls) => SHOWN.with(|shown| {
-                if let Some(shown) = shown.borrow_mut().as_mut()
-                    && !shown.visible
-                {
-                    let mut sites: Vec<String> = urls.iter().map(|url| origin(url)).collect();
-                    sites.sort();
-                    sites.dedup();
-                    let links: String = sites
-                        .iter()
-                        .filter(|site| site.starts_with("https://") || site.starts_with("http://"))
-                        .filter(|site| !site.contains(['"', '<', '>']))
-                        .map(|site| format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">"))
-                        .collect();
-                    _ = shown.view.load_html(&format!("<!doctype html><html><head>{links}</head></html>"));
-                    // Shown next time, it loads its page anew.
-                    shown.url.clear();
-                }
-            }),
-            Ask::FocusParent => SHOWN.with(|shown| {
-                if let Some(shown) = shown.borrow().as_ref() {
-                    _ = shown.view.focus_parent();
-                }
-            }),
-        }
+        handle(what);
     }
     smooth_edge();
+}
+
+/// Does one ask.
+fn handle(what: Ask) {
+    match what {
+        Ask::Show { parent, url, local, bounds, background, send } => {
+            show_page(parent, url, local, bounds, background, send);
+        }
+        Ask::Warm { parent } => warm_up(parent),
+        Ask::Load(url) => go_to(url),
+        Ask::Place(bounds) => move_to(bounds),
+        Ask::Scroll { x, y, dx, dy } => scroll_page(x, y, dx, dy),
+        Ask::Close => {
+            cancel_behind();
+            hide();
+        }
+        Ask::Swap => {
+            swap();
+            draw_glow();
+        }
+        Ask::Glow => draw_glow(),
+        Ask::Park(key) => park_page(key),
+        Ask::Unpark { key, send } => unpark_page(&key, send),
+        Ask::Unload(key) => {
+            if PARKED.with(|p| p.borrow_mut().remove(&key)).is_some() {
+                log::info!("page: let a pinned page go");
+            }
+        }
+        Ask::Agent => switch_agent(),
+        Ask::Preconnect(urls) => preconnect_sites(&urls),
+        Ask::FocusParent => SHOWN.with(|shown| {
+            if let Some(shown) = shown.borrow().as_ref() {
+                _ = shown.view.focus_parent();
+            }
+        }),
+    }
+}
+
+/// Shows `url` in the popup: inside the web app shown already, behind the page shown already,
+/// or in the front view.
+fn show_page(parent: isize, url: String, local: bool, bounds: Bounds, background: (u8, u8, u8, u8), send: Rc<dyn Fn(PageEvent)>) {
+    untouched();
+    if !local && search_in_app(&url, &send) {
+        return;
+    }
+    // A page shown already, of a website: the new one loads behind it and swaps in once it's
+    // drawn.
+    let front_shown =
+        SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && !s.url.is_empty()));
+    if front_shown && !local {
+        CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home: origin(&url), loaded: false });
+        load_behind(parent, &url, bounds, background);
+        return;
+    }
+    cancel_behind();
+    let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
+    let loaded = again && CURRENT.with(|c| c.borrow().loaded);
+    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded });
+    if !SHOWN.with(|shown| shown.borrow().is_some())
+        && let Err(err) = make_front(parent, bounds)
+    {
+        log::warn!("page: {err}");
+        send(PageEvent::Failed(url));
+        return;
+    }
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        let Some(shown) = shown.as_mut() else { return };
+        _ = shown.view.set_background_color(background);
+        if !(again && loaded) {
+            set_agent(&shown.view);
+            if let Err(err) = shown.view.load_url(&url) {
+                log::warn!("page: {err}");
+            }
+            shown.url = url.clone();
+        }
+        shown.bounds = bounds;
+        _ = shown.view.set_bounds(bounds.rect());
+        round(&shown.view, bounds);
+        mute(&shown.view, false);
+        _ = shown.view.set_visible(true);
+        shown.visible = true;
+        log::info!("page: showing {}{}", origin(&url), if again && loaded { " again" } else { "" });
+    });
+}
+
+/// A new search on a heavy web app shown already, like YouTube, runs inside it, as typing in
+/// its own search box would, instead of loading the whole app again. True when it did.
+fn search_in_app(url: &str, send: &Rc<dyn Fn(PageEvent)>) -> bool {
+    let in_app = IN_APP.contains(&origin(url).as_str())
+        && CURRENT.with(|c| c.borrow().loaded)
+        && SHOWN.with(|shown| {
+            shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && origin(&s.url) == origin(url))
+        });
+    if !in_app {
+        return false;
+    }
+    cancel_behind();
+    CURRENT.with(|c| c.borrow_mut().send = Some(send.clone()));
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow_mut().as_mut() {
+            let script =
+                format!("if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};");
+            _ = shown.view.evaluate_script(&script);
+            shown.url = url.to_string();
+        }
+    });
+    log::info!("page: searching inside {}", origin(url));
+    true
+}
+
+/// Makes the front page view, hidden and blank.
+fn make_front(parent: isize, bounds: Bounds) -> Result<(), String> {
+    let (view, id) = make(parent, "about:blank", bounds)?;
+    FRONT.with(|f| f.set(id));
+    SHOWN.with(|shown| *shown.borrow_mut() = Some(Shown { view, id, bounds, url: String::new(), visible: false }));
+    Ok(())
+}
+
+/// Makes the page view ahead, hidden, so the first page shows quicker.
+fn warm_up(parent: isize) {
+    if SHOWN.with(|shown| shown.borrow().is_some()) {
+        return;
+    }
+    match make_front(parent, NO_BOUNDS) {
+        Ok(()) => log::info!("page: page view made ahead"),
+        Err(err) => log::warn!("page: {err}"),
+    }
+}
+
+/// Goes to a link within an offline book.
+fn go_to(url: String) {
+    untouched();
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow_mut().as_mut() {
+            _ = shown.view.load_url(&url);
+            shown.url = url;
+        }
+    });
+}
+
+fn move_to(bounds: Bounds) {
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow_mut().as_mut()
+            && shown.bounds != bounds
+        {
+            shown.bounds = bounds;
+            if let Err(err) = shown.view.set_bounds(bounds.rect()) {
+                log::warn!("page: couldn't move: {err}");
+            }
+            round(&shown.view, bounds);
+        }
+    });
+}
+
+fn scroll_page(x: f32, y: f32, dx: f32, dy: f32) {
+    /// The smallest page scale, so a bad one can't blow the wheel's place up.
+    const MIN_SCALE: f32 = 0.5;
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow().as_ref() {
+            let scale = SCALE.with(Cell::get).max(MIN_SCALE);
+            // From the window's physical pixels to the page's own CSS pixels.
+            let (x, y) = ((x - shown.bounds.x) / scale, (y - shown.bounds.y) / scale);
+            let script = format!("window.__oryxScroll && window.__oryxScroll({x:.0}, {y:.0}, {dx:.1}, {dy:.1})");
+            _ = shown.view.evaluate_script(&script);
+        }
+    });
+}
+
+/// Keeps the page shown out of sight but still playing: a pinned item's music or video goes on
+/// in the background until it's unpinned.
+fn park_page(key: String) {
+    cancel_behind();
+    let Some(front) = SHOWN.with(|shown| shown.borrow_mut().take()) else { return };
+    if !front.visible || front.url.is_empty() {
+        SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+        return;
+    }
+    _ = front.view.focus_parent();
+    _ = front.view.set_visible(false);
+    let (local, home) = CURRENT.with(|c| {
+        let mut c = c.borrow_mut();
+        c.send = None;
+        (c.local, c.home.clone())
+    });
+    log::info!("page: kept {} for its pin", origin(&front.url));
+    PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, local, home }));
+    // The view behind, if any, shows the next page.
+    let Some(back) = BACK.with(|b| b.borrow_mut().take()) else {
+        FRONT.with(|f| f.set(0));
+        return;
+    };
+    FRONT.with(|f| f.set(back.id));
+    let bounds = PLACED.with(Cell::get).unwrap_or(NO_BOUNDS);
+    SHOWN.with(|shown| {
+        *shown.borrow_mut() = Some(Shown { view: back.view, id: back.id, bounds, url: String::new(), visible: false })
+    });
+}
+
+/// Shows a page kept for a pinned item again, as it was.
+fn unpark_page(key: &str, send: Rc<dyn Fn(PageEvent)>) {
+    let Some(parked) = PARKED.with(|p| p.borrow_mut().remove(key)) else {
+        log::warn!("page: no page kept for a pin");
+        return;
+    };
+    untouched();
+    cancel_behind();
+    hide();
+    // The view shown goes behind, for the next page to load in.
+    if let Some(old) = SHOWN.with(|shown| shown.borrow_mut().take())
+        && BACK.with(|b| b.borrow().is_none())
+    {
+        BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
+    }
+    let Parked { shown: mut front, local, home } = parked;
+    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home, loaded: true });
+    FRONT.with(|f| f.set(front.id));
+    if let Some(bounds) = PLACED.with(Cell::get) {
+        front.bounds = bounds;
+    }
+    _ = front.view.set_bounds(front.bounds.rect());
+    round(&front.view, front.bounds);
+    mute(&front.view, false);
+    _ = front.view.set_visible(true);
+    front.visible = true;
+    log::info!("page: showing {} again, kept for its pin", origin(&front.url));
+    SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
+    draw_glow();
+}
+
+/// The popup's width has rested past the phone line: pages load as a phone's or a computer's
+/// from now on, and the page shown loads again as the other kind.
+fn switch_agent() {
+    let (width, below) = WIDTH.with(Cell::get);
+    let now = MOBILE.with(Cell::get);
+    let mobile = crate::agent::wants_mobile(width, below, AGENT_SLACK, now);
+    if mobile == now {
+        return;
+    }
+    MOBILE.with(|m| m.set(mobile));
+    log::info!("page: {} pages from now", if mobile { "phone" } else { "computer" });
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow().as_ref() {
+            set_agent(&shown.view);
+            if shown.visible && !shown.url.is_empty() {
+                _ = shown.view.reload();
+            }
+        }
+    });
+    BACK.with(|back| {
+        if let Some(back) = back.borrow().as_ref() {
+            set_agent(&back.view);
+        }
+    });
+}
+
+/// Opens connections to these sites ahead, while no page shows.
+fn preconnect_sites(urls: &[String]) {
+    SHOWN.with(|shown| {
+        if let Some(shown) = shown.borrow_mut().as_mut()
+            && !shown.visible
+        {
+            _ = shown.view.load_html(&preconnect_html(urls));
+            // Shown next time, it loads its page anew.
+            shown.url.clear();
+        }
+    });
+}
+
+/// A blank page whose head opens connections to these links' sites: each web site once, and
+/// none whose name could break out of the tag.
+fn preconnect_html(urls: &[String]) -> String {
+    let mut sites: Vec<String> = urls.iter().map(|url| origin(url)).collect();
+    sites.sort();
+    sites.dedup();
+    let links: String = sites
+        .iter()
+        .filter(|site| site.starts_with("https://") || site.starts_with("http://"))
+        .filter(|site| !site.contains(['"', '<', '>']))
+        .map(|site| format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">"))
+        .collect();
+    format!("<!doctype html><html><head>{links}</head></html>")
 }
 
 /// Draws the latest glow over the page shown.
@@ -976,8 +1014,15 @@ impl HasWindowHandle for Parent {
     }
 }
 
+/// wry's own browser arguments, which these replace, and then: a page out of sight, kept for a
+/// pin, plays on as if it showed. Chromium otherwise pauses or slows a hidden page's video,
+/// timers and work, and a pinned item's music or video stops in the background. Unpinned pages
+/// are emptied when hidden, so nothing else runs there.
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+     --disable-background-media-suspend --disable-background-timer-throttling \
+     --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
+
 /// Makes the page view, its handlers going by the page shown now.
-#[expect(clippy::too_many_lines, reason = "111 lines: split in cleanup step 3")]
 fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), String> {
     let id = NEXT_ID.with(|n| {
         let id = n.get();
@@ -987,120 +1032,16 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
     CONTEXT.with(|context| {
         let mut context = context.borrow_mut();
         WebViewBuilder::new_with_web_context(&mut context)
-            // wry's own arguments, which these replace, and then: a page out of sight, kept for
-            // a pin, plays on as if it showed. Chromium otherwise pauses or slows a hidden page's
-            // video, timers and work, and a pinned item's music or video stops in the
-            // background. Unpinned pages are emptied when hidden, so nothing else runs there.
-            .with_additional_browser_args(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
-                 --disable-background-media-suspend --disable-background-timer-throttling \
-                 --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
-            )
+            .with_additional_browser_args(BROWSER_ARGS)
             .with_url(url)
             .with_bounds(bounds.rect())
             .with_visible(false)
             .with_focused(false)
             .with_initialization_script(SCRIPT)
-            .with_ipc_handler(move |request| {
-                let body = request.body();
-                // A page loading behind has drawn its first content: it shows now, without
-                // waiting for the rest of it (pictures, ads, scripts) to finish loading.
-                if body == "painted" {
-                    if !is_front(id)
-                        && BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some()))
-                    {
-                        ask(Ask::Swap);
-                    }
-                    return;
-                }
-                if !is_front(id) {
-                    return;
-                }
-                if body == "gesture" {
-                    GESTURE.with(|g| g.set(Some(std::time::Instant::now())));
-                    return;
-                }
-                if body == "close" {
-                    tell(PageEvent::Close);
-                } else if let Some(href) = body.strip_prefix("tab ") {
-                    tell(PageEvent::OpenBehind(href.to_string()));
-                } else if let Some(href) = body.strip_prefix("link ") {
-                    // A link within an offline book goes there; anything else to the browser.
-                    let stay = CURRENT.with(|c| {
-                        let c = c.borrow();
-                        c.local && origin(href) == c.home
-                    });
-                    if stay {
-                        ask(Ask::Load(href.to_string()));
-                    } else {
-                        tell(PageEvent::Open(href.to_string()));
-                    }
-                }
-            })
-            .with_navigation_handler(move |to| {
-                // Only web pages load in the view; a link to an app is never followed.
-                if !is_web(&to) {
-                    log::info!("page: kept a page from going to an app link");
-                    return false;
-                }
-                // A page loading behind goes where it leads; it's checked once it's in front.
-                if !is_front(id) {
-                    return true;
-                }
-                // Links clicked go through the script; what's left are moves the page makes
-                // itself, which stay when they're on its own site.
-                let (stays, loaded, shown) = CURRENT.with(|c| {
-                    let c = c.borrow();
-                    let stays = if c.local { origin(&to) == c.home } else { site(&to) == site(&c.home) };
-                    (stays, c.loaded, c.send.is_some())
-                });
-                if !shown || !loaded || stays || to.starts_with("about:") {
-                    return true;
-                }
-                // Leaving its site by itself, as a sign-in page does, it stays where it is; what
-                // the person clicked goes there in the popup, and that site is the page's own
-                // from then on.
-                if touched() {
-                    CURRENT.with(|c| c.borrow_mut().home = origin(&to));
-                    return true;
-                }
-                log::info!("page: kept a page from leaving for {} by itself", origin(&to));
-                false
-            })
-            .with_on_page_load_handler(move |event, url| {
-                if let PageLoadEvent::Finished = event
-                    && !url.starts_with("about:")
-                {
-                    if is_front(id) {
-                        CURRENT.with(|c| c.borrow_mut().loaded = true);
-                        // A new page has no glow of its own yet.
-                        ask(Ask::Glow);
-                    } else if BACK.with(|b| match b.borrow_mut().as_mut() {
-                        Some(back) if back.id == id && back.loading.is_some() => {
-                            back.finished = true;
-                            true
-                        }
-                        _ => false,
-                    }) {
-                        ask(Ask::Swap);
-                    }
-                }
-            })
-            .with_new_window_req_handler(move |to, _| {
-                if !is_front(id) {
-                    return NewWindowResponse::Deny;
-                }
-                // Pages that open links in a new window themselves go there in the popup; a
-                // middle click comes through the script instead. Only after a click or key in
-                // the page: passing an item with Tab must never take a page anywhere.
-                if touched() {
-                    CURRENT.with(|c| c.borrow_mut().home = origin(&to));
-                    ask(Ask::Load(to));
-                } else {
-                    log::info!("page: kept a page from opening {} by itself", origin(&to));
-                }
-                NewWindowResponse::Deny
-            })
+            .with_ipc_handler(move |request| on_message(id, request.body()))
+            .with_navigation_handler(move |to| may_navigate(id, &to))
+            .with_on_page_load_handler(move |event, url| on_page_load(id, &event, &url))
+            .with_new_window_req_handler(move |to, _| on_new_window(id, to))
             .build_as_child(&Parent(parent))
             .map(|view| {
                 quiet_dialogs(&view);
@@ -1108,6 +1049,109 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
             })
             .map_err(|err| format!("Couldn't show the page: {err}"))
     })
+}
+
+/// A message from page view `id`'s script.
+fn on_message(id: u32, body: &str) {
+    // A page loading behind has drawn its first content: it shows now, without waiting for
+    // the rest of it (pictures, ads, scripts) to finish loading.
+    if body == "painted" {
+        if !is_front(id) && BACK.with(|b| b.borrow().as_ref().is_some_and(|b| b.id == id && b.loading.is_some())) {
+            ask(Ask::Swap);
+        }
+        return;
+    }
+    if !is_front(id) {
+        return;
+    }
+    if body == "gesture" {
+        GESTURE.with(|g| g.set(Some(std::time::Instant::now())));
+    } else if body == "close" {
+        tell(PageEvent::Close);
+    } else if let Some(href) = body.strip_prefix("tab ") {
+        tell(PageEvent::OpenBehind(href.to_string()));
+    } else if let Some(href) = body.strip_prefix("link ") {
+        // A link within an offline book goes there; anything else to the browser.
+        let stay = CURRENT.with(|c| {
+            let c = c.borrow();
+            c.local && origin(href) == c.home
+        });
+        if stay {
+            ask(Ask::Load(href.to_string()));
+        } else {
+            tell(PageEvent::Open(href.to_string()));
+        }
+    }
+}
+
+/// Whether page view `id` may go to `to`.
+fn may_navigate(id: u32, to: &str) -> bool {
+    // Only web pages load in the view; a link to an app is never followed.
+    if !is_web(to) {
+        log::info!("page: kept a page from going to an app link");
+        return false;
+    }
+    // A page loading behind goes where it leads; it's checked once it's in front.
+    if !is_front(id) {
+        return true;
+    }
+    // Links clicked go through the script; what's left are moves the page makes itself, which
+    // stay when they're on its own site.
+    let (stays, loaded, shown) = CURRENT.with(|c| {
+        let c = c.borrow();
+        let stays = if c.local { origin(to) == c.home } else { site(to) == site(&c.home) };
+        (stays, c.loaded, c.send.is_some())
+    });
+    if !shown || !loaded || stays || to.starts_with("about:") {
+        return true;
+    }
+    // Leaving its site by itself, as a sign-in page does, it stays where it is; what the person
+    // clicked goes there in the popup, and that site is the page's own from then on.
+    if touched() {
+        CURRENT.with(|c| c.borrow_mut().home = origin(to));
+        return true;
+    }
+    log::info!("page: kept a page from leaving for {} by itself", origin(to));
+    false
+}
+
+/// Page view `id` has started or finished loading `url`.
+fn on_page_load(id: u32, event: &PageLoadEvent, url: &str) {
+    if !matches!(event, PageLoadEvent::Finished) || url.starts_with("about:") {
+        return;
+    }
+    if is_front(id) {
+        CURRENT.with(|c| c.borrow_mut().loaded = true);
+        // A new page has no glow of its own yet.
+        ask(Ask::Glow);
+        return;
+    }
+    let behind_done = BACK.with(|b| match b.borrow_mut().as_mut() {
+        Some(back) if back.id == id && back.loading.is_some() => {
+            back.finished = true;
+            true
+        }
+        _ => false,
+    });
+    if behind_done {
+        ask(Ask::Swap);
+    }
+}
+
+/// Page view `id` wants to open `to` in a new window. Pages that open links in a new window
+/// themselves go there in the popup; a middle click comes through the script instead. Only
+/// after a click or key in the page: passing an item with Tab must never take a page anywhere.
+fn on_new_window(id: u32, to: String) -> NewWindowResponse {
+    if !is_front(id) {
+        return NewWindowResponse::Deny;
+    }
+    if touched() {
+        CURRENT.with(|c| c.borrow_mut().home = origin(&to));
+        ask(Ask::Load(to));
+    } else {
+        log::info!("page: kept a page from opening {} by itself", origin(&to));
+    }
+    NewWindowResponse::Deny
 }
 
 /// Loads `url` in the view behind, made the first time, and swaps it in once it has loaded or
@@ -1539,4 +1583,25 @@ fn origin(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preconnects_each_web_site_once() {
+        let urls = ["https://www.google.com/search?q=a", "https://WWW.Google.com/maps", "http://example.org/x"]
+            .map(String::from);
+        let html = preconnect_html(&urls);
+        assert_eq!(html.matches("href=\"https://www.google.com\"").count(), 2, "{html}");
+        assert_eq!(html.matches("href=\"http://example.org\"").count(), 2, "{html}");
+        assert!(html.starts_with("<!doctype html><html><head><link"));
+    }
+
+    #[test]
+    fn preconnect_skips_other_schemes_and_tag_breakers() {
+        let urls = ["file:///C:/x", "kiwix://book/a", "https://evil.com\"><script>"].map(String::from);
+        assert_eq!(preconnect_html(&urls), "<!doctype html><html><head></head></html>");
+    }
 }

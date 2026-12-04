@@ -930,11 +930,28 @@ pub fn ask_with(setup: &Setup, request: &Request, stop: Arc<AtomicBool>, send: i
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "105 lines: split in cleanup step 3")]
+/// How much of the server's answer is kept to read an error from.
+const RAW_KEPT: usize = 64 * 1024;
+
 fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(Event)) -> Result<(), String> {
-    let (question, extra) = (request.question.as_str(), request.extra.as_str());
     let endpoint = server(setup, || send(Event::Waiting("Starting the model server…".into())))?;
-    let list = all_models(&endpoint)?;
+    let (model, shown) = answering_model(setup, &endpoint, send)?;
+    let Some(messages) = messages_with_sources(setup, request, &model, &shown, send)? else { return Ok(()) };
+    if stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    stream_answer(&endpoint, &model.id, &messages, request.quick, stop, send)
+}
+
+/// Whether the model has to load before it answers.
+fn needs_loading(model: &Model) -> bool {
+    model.status != Status::Loaded && model.status != Status::Unknown
+}
+
+/// The model that answers: the one picked, or its twin on the integrated graphics while another
+/// app has the card, and the picked one's short name. Says so when it has to load first.
+fn answering_model(setup: &Setup, endpoint: &Endpoint, send: &impl Fn(Event)) -> Result<(Model, String), String> {
+    let list = all_models(endpoint)?;
     let model =
         ai::pick_model(&list, setup.model.as_deref()).ok_or("No model yet: download one in Settings → AI")?.clone();
     let shown = short_name(&model.id);
@@ -947,10 +964,9 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     if let Some((None, _)) = on {
         return Err(format!(
             "{} runs on the graphics card only, and the card is off now. Let it use the integrated graphics in Settings → AI, or pick another model.",
-            short_name(&model.id)
+            shown
         ));
     }
-    // While another app has the card, the model's twin on the integrated graphics answers.
     let busy = card_busy().filter(|_| endpoint.is_local());
     let twin = busy.as_ref().and_then(|_| twin_of(setup, &model, &list)).cloned();
     let moved = twin.is_some();
@@ -958,85 +974,99 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     if moved {
         log::info!("ai: the graphics card is busy: {} answers", model.id);
     }
-    if model.status != Status::Loaded && model.status != Status::Unknown {
+    if needs_loading(&model) {
         let where_ = match (on, &busy) {
             (_, Some(app)) if moved => format!(" on the integrated graphics: the graphics card is busy with {app}"),
-            (Some((Some(ai::Place::Chip), true)), _) => {
-                " on the integrated graphics: the graphics card is off".to_string()
-            }
+            (Some((Some(ai::Place::Chip), true)), _) => " on the integrated graphics: the graphics card is off".to_string(),
             _ => String::new(),
         };
         send(Event::Waiting(format!("Loading {shown}{where_}…")));
     }
-    let instruction =
-        [setup.instruction.trim(), extra.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
-    let instruction = instruction.join("\n\n");
-    let mut messages = crate::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
-    if !setup.from_memory && super::kiwix::usable(&setup.sources).is_empty() {
+    Ok((model, shown))
+}
+
+/// The messages to send, with passages from the sources when any are on. None when there's
+/// nothing to ask: the answer was given already (no sources, or nothing in them).
+fn messages_with_sources(
+    setup: &Setup,
+    request: &Request,
+    model: &Model,
+    shown: &str,
+    send: &impl Fn(Event),
+) -> Result<Option<Vec<ai::Message>>, String> {
+    let question = request.question.as_str();
+    let instruction = [setup.instruction.trim(), request.extra.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let without = || crate::answers::follow_up_messages(&instruction, &request.earlier, question, &[], true);
+    let sources_on = !super::kiwix::usable(&setup.sources).is_empty();
+    if !sources_on {
+        if setup.from_memory {
+            return Ok(Some(without()));
+        }
         send(Event::Sources(Vec::new()));
         send(Event::Piece(Piece::Text(
             "This answers only from your sources, and none is on: add or turn one on in Settings → Sources.".into(),
         )));
-        return Ok(());
+        return Ok(None);
     }
-    if !super::kiwix::usable(&setup.sources).is_empty() {
-        send(Event::Waiting("Searching your sources…".into()));
-        let passages =
-            match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
-                Ok(passages) => passages,
-                Err(err) => {
-                    log::warn!("kiwix: {err}");
-                    if !setup.from_memory {
-                        return Err(format!("Couldn't search the sources: {err}"));
-                    }
-                    Vec::new()
-                }
-            };
-        send(Event::Sources(passages.clone()));
-        if passages.is_empty() && !setup.from_memory {
-            send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));
-            return Ok(());
+    send(Event::Waiting("Searching your sources…".into()));
+    let passages = match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
+        Ok(passages) => passages,
+        Err(err) => {
+            log::warn!("kiwix: {err}");
+            if !setup.from_memory {
+                return Err(format!("Couldn't search the sources: {err}"));
+            }
+            Vec::new()
         }
-        if !passages.is_empty() {
-            messages = crate::answers::follow_up_messages(
-                &instruction,
-                &request.earlier,
-                question,
-                &passages,
-                setup.from_memory,
-            );
-        }
-        if model.status != Status::Loaded && model.status != Status::Unknown {
-            send(Event::Waiting(format!("Loading {shown}…")));
-        }
+    };
+    send(Event::Sources(passages.clone()));
+    if passages.is_empty() && !setup.from_memory {
+        send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));
+        return Ok(None);
     }
-    if stop.load(Ordering::SeqCst) {
-        return Ok(());
+    if needs_loading(model) {
+        send(Event::Waiting(format!("Loading {shown}…")));
     }
-    let body =
-        if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };
+    if passages.is_empty() {
+        return Ok(Some(without()));
+    }
+    Ok(Some(crate::answers::follow_up_messages(&instruction, &request.earlier, question, &passages, setup.from_memory)))
+}
+
+/// Sends the chat to the server and passes its answer on as it comes, until it ends or `stop`.
+fn stream_answer(
+    endpoint: &Endpoint,
+    model: &str,
+    messages: &[ai::Message],
+    quick: bool,
+    stop: &AtomicBool,
+    send: &impl Fn(Event),
+) -> Result<(), String> {
+    let body = if quick { ai::quick_chat_body(model, messages) } else { ai::chat_body(model, messages) };
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();
     let mut ended = false;
-    let status =
-        http::request(&endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(&body), SLOW, |bytes| {
-            if raw.len() < 64 * 1024 {
-                raw.extend_from_slice(bytes);
+    let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(&body), SLOW, |bytes| {
+        if raw.len() < RAW_KEPT {
+            raw.extend_from_slice(bytes);
+        }
+        for piece in stream.feed(bytes) {
+            match piece {
+                Piece::Done => ended = true,
+                piece => send(Event::Piece(piece)),
             }
-            for piece in stream.feed(bytes) {
-                match piece {
-                    Piece::Done => ended = true,
-                    piece => send(Event::Piece(piece)),
-                }
-            }
-            !ended && !stop.load(Ordering::SeqCst)
-        })?;
+        }
+        !ended && !stop.load(Ordering::SeqCst)
+    })?;
     if status != 200 {
-        let message = ai::error_message(&raw).unwrap_or_else(|| format!("the server answered {status}"));
-        return Err(message);
+        return Err(ai::error_message(&raw).unwrap_or_else(|| format!("the server answered {status}")));
     }
-    log::info!("ai: {} answered in {:.1}s", model.id, started.elapsed().as_secs_f32());
+    log::info!("ai: {model} answered in {:.1}s", started.elapsed().as_secs_f32());
     Ok(())
 }
 

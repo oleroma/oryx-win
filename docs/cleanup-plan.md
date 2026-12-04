@@ -65,6 +65,10 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
      new tests for `fit` (growing keeps the liquid in place, outside the shape is wall). A
      single-threaded run through moves, resizes, a reshape and typing gave the same state to the
      last bit before and after.
+   - ✅ The page popup and AI: `page.rs` `work` is one small function per ask, `make` hands its
+     four page handlers to named functions, `ai.rs` `try_ask` is picking the model, gathering
+     the sources and streaming the answer, and `settings.rs` `hints` is a table. New tests: the
+     preconnect page and the hints table (each names a real page, once).
 4. **Split the huge files** by responsibility while doing step 3 (no file over ~1,500 lines):
    `launcher.rs` first.
 5. **Style pass** per area, alongside step 3: named constants for bare numbers (sizes, colours,
