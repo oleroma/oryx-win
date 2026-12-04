@@ -286,6 +286,7 @@ fn item_icon(p: &Page, item: &DeckItem) -> El {
 
 /// The deck as the launcher shows it: rows of items, a + at the end of each row for a new item,
 /// and a + under the last row for a new row. Items move by dragging.
+#[expect(clippy::too_many_lines, reason = "112 lines: split in cleanup step 3")]
 fn board(ui: &mut Ui) -> El {
     let k = ui.k;
     let p = ui.p;
@@ -472,6 +473,7 @@ pub(super) fn page(ui: &mut Ui) -> Vec<El> {
 }
 
 /// The edited item's settings.
+#[expect(clippy::too_many_lines, reason = "209 lines: split in cleanup step 3")]
 fn editor(ui: &mut Ui) -> Option<El> {
     let k = ui.k;
     let id = ui.p.selected.clone()?;

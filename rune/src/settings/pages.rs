@@ -297,6 +297,7 @@ fn key_name(key: &Key, base: Option<char>) -> Option<String> {
 }
 
 /// The remaps as a table: gear, shortcut, what it does, then choose-a-program and delete.
+#[expect(clippy::too_many_lines, reason = "115 lines: split in cleanup step 3")]
 fn remap_table(ui: &mut Ui) -> El {
     let k = ui.k;
     let entries = ui.config().remaps();
@@ -706,6 +707,7 @@ fn own_gap(config: &Config, key: &str) -> u64 {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "197 lines: split in cleanup step 3")]
 pub(super) fn look(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
     let theme = ui.choice(

@@ -239,6 +239,7 @@ mod app {
         });
     }
 
+    #[expect(clippy::too_many_lines, reason = "114 lines: split in cleanup step 3")]
     pub fn run() {
         if std::env::args().any(|arg| arg == "--scan") {
             logger::init(&crate::log::dir());

@@ -38,7 +38,7 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
    offenders by name (`#[allow]` with a one-line reason) rather than raising the limits for
    everyone. Keep the lints off for `engine/`.
    Done (2026-12-04): limits are cognitive complexity 20 and 100 lines (clippy's own count:
-   code lines only, no blanks or comments). These functions carry `#[expect]` until step 3 splits
+   code lines only, no blanks or comments). These 30 functions carry `#[expect]` until step 3 splits
    them (`expect`, not `allow`, so clippy fails once one is split and the line is left behind):
    - `launcher.rs`: `render_launcher` (772 lines, complexity 30), `render_deck` (207), `new` (170),
      `finish_show` (116)
@@ -47,7 +47,10 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
    - `page.rs`: `work` (262 lines, complexity 26), `make` (111)
    - `goo.rs`: `fit` (161 lines, complexity 31), `flow_step` (144), `make_field` (107)
    - `mod.rs`: `run` (170); `settings.rs`: `hints` (107); `sys/ai.rs`: `try_ask` (105)
-   - `rune/src/gfx.rs`: `upload` (148)
+   - `rune/`: `view.rs` `lay_out` (268 lines, complexity 27), `settings/sources.rs` `ai` (206) and
+     `sources` (180), `settings/deck.rs` `editor` (209) and `board` (112), `settings/pages.rs`
+     `look` (197) and `remap_table` (115), `gfx.rs` `upload` (148), `answers.rs` `view` (115),
+     `main.rs` `run` (114), `launcher.rs` `State::new` (102) and `poll` (101)
    Closest under the limits: complexity `converts` (units.rs, 20), a test in ai.rs (19), `find`
    (kiwix.rs, 18), `refresh_results` (17), `math` (calc.rs, 16); lines `run_item` (99),
    `memory_items` and `main_model_items` (settings_window.rs, 96 and 95), `fields` (shape.rs, 93).
