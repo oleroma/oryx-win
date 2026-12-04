@@ -74,3 +74,8 @@ opt-level = 3
 [profile.release]
 codegen-units = 16
 incremental = true
+
+# Complexity limits (docs/cleanup-plan.md step 2), set in ../clippy.toml.
+[lints.clippy]
+cognitive_complexity = "warn"
+too_many_lines = "warn"

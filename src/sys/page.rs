@@ -468,6 +468,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 /// Does what was asked, in order. Making a page view runs Windows' message loop while it
 /// waits, which can deliver the next ask's message: that one waits for the loop below instead
 /// of starting a second page view inside the first, whose state is still borrowed.
+#[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "262 lines, complexity 26: split in cleanup step 3")]
 fn work() {
     thread_local! {
         static WORKING: Cell<bool> = const { Cell::new(false) };
@@ -976,6 +977,7 @@ impl HasWindowHandle for Parent {
 }
 
 /// Makes the page view, its handlers going by the page shown now.
+#[expect(clippy::too_many_lines, reason = "111 lines: split in cleanup step 3")]
 fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), String> {
     let id = NEXT_ID.with(|n| {
         let id = n.get();

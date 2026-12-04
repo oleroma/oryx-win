@@ -1,0 +1,5 @@
+# Complexity limits for clippy (Cargo.toml [lints.clippy], rune/Cargo.toml too).
+# Loose for now: the functions over them carry #[expect] until cleanup step 3 splits them,
+# then these come down (docs/cleanup-plan.md).
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 100

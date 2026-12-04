@@ -1208,6 +1208,7 @@ impl Goo {
     /// never stretches the liquid: it holds more of it, the liquid already there staying where
     /// it is on screen and running out into the new room, thin at first, flakes and all. A move
     /// sloshes it against the move; a resize stirs it.
+    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "161 lines, complexity 31: split in cleanup step 3")]
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
         let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
         // Square cells as fine as Liquid detail says while the frame fits in Full detail up to; a
@@ -1823,6 +1824,7 @@ impl Goo {
 
     /// The flow carries itself along, slows by its thickness, and is kept from piling up, all
     /// inside the goo's walls.
+    #[expect(clippy::too_many_lines, reason = "144 lines: split in cleanup step 3")]
     fn flow_step(&mut self, dt: f32) {
         let (w, h) = (self.width, self.height);
         // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
@@ -2283,6 +2285,7 @@ impl Goo {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "107 lines: split in cleanup step 3")]
     fn make_field(&mut self) {
         let (w, h) = (self.width, self.height);
         let half = self.half();

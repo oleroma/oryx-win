@@ -48,6 +48,7 @@ use shell::{Shell, ShellEvent};
 use std::time::{Duration, Instant};
 use store::Store;
 
+#[expect(clippy::too_many_lines, reason = "170 lines: split in cleanup step 3")]
 pub fn run() {
     let started = Instant::now();
     if std::env::args().any(|arg| arg == "--scan") {
