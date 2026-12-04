@@ -1,0 +1,187 @@
+//! The liquid's own thread: the launcher hands it what happens and draws the newest field.
+
+use super::*;
+
+impl Default for Runner {
+    fn default() -> Self {
+        // The shared engine's liquid ([`crate::liquid`]); [`Goo`] was oryx-win's own.
+        let goo = crate::liquid::EngineGoo::default();
+        let shared = Arc::new(Shared {
+            inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
+            wake: std::sync::Condvar::new(),
+            field: std::sync::Mutex::new(goo.field()),
+            work_ns: std::sync::atomic::AtomicU64::new(0),
+            costs: std::sync::Mutex::new((Vec::new(), 0.0, 0.0)),
+        });
+        let physics = goo.physics;
+        let work = shared.clone();
+        _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
+        Runner { shared, physics, sent: None, marks: Vec::new() }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.stop = true;
+        }
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Runner {
+    pub(super) fn ask(&self, ask: Ask) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.asks.push(ask);
+        }
+    }
+
+    /// Keeps it moving for a while yet: the launcher calls this every frame it shows.
+    pub fn keep_alive(&self) {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            let was = inbox.until;
+            inbox.until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            if was <= std::time::Instant::now() {
+                self.shared.wake.notify_one();
+            }
+        }
+    }
+
+    /// See [`Goo::fit`]; sent on only when something changed.
+    pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
+        if self.sent.as_ref().is_some_and(|(s, a, h)| s == shape && *a == at && *h == half) {
+            return;
+        }
+        self.sent = Some((shape.to_vec(), at, half));
+        self.ask(Ask::Fit((shape.to_vec(), at, half)));
+    }
+
+    pub fn typed(&self, at: (f32, f32), added: bool) {
+        self.ask(Ask::Typed(at, added));
+    }
+
+    /// What lies on the liquid now (see [`crate::shallows`]); sent on only when it changed.
+    pub fn marks(&mut self, marks: Vec<crate::shallows::Mark>) {
+        if marks != self.marks {
+            self.marks = marks.clone();
+            self.ask(Ask::Marks(marks));
+        }
+    }
+
+    pub fn switch(&self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
+        self.ask(Ask::Switch(forward, at, colour));
+    }
+
+    pub fn keep_stirred(&self, level: f32) {
+        self.ask(Ask::KeepStirred(level));
+    }
+
+    /// The launcher opened: one burst of random swirls (see `EngineGoo::burst`).
+    pub fn burst(&self) {
+        self.ask(Ask::Burst);
+    }
+
+    pub fn set_physics(&mut self, physics: Physics) {
+        if physics != self.physics {
+            self.physics = physics;
+            self.ask(Ask::Physics(physics));
+        }
+    }
+
+    pub fn physics(&self) -> &Physics {
+        &self.physics
+    }
+
+    /// How long its steps took since this was last asked, ms.
+    pub fn take_work_ms(&self) -> f32 {
+        self.shared.work_ns.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6
+    }
+
+    /// What a step takes at `cells` (a grid level), ms, on the shape as it is now: measured once at
+    /// launch, scaled by area since. None until it has been measured.
+    pub fn step_ms(&self, cells: i32) -> Option<f32> {
+        let c = self.shared.costs.lock().ok()?;
+        let (costs, measured, now) = &*c;
+        let ms = costs.iter().find(|&&(level, _)| level == cells)?.1;
+        Some(if *measured > 0.0 { ms * now / measured } else { ms })
+    }
+
+    /// The newest liquid it has stepped to.
+    pub fn field(&self) -> Arc<Field> {
+        self.shared.field.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+}
+
+/// The liquid's thread: takes what was asked, steps it on in real time, hands the launcher
+/// each new state, and sleeps while it isn't shown.
+pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
+    let mut last = std::time::Instant::now();
+    let mut measuring = false;
+    loop {
+        let asks = {
+            let Ok(mut inbox) = shared.inbox.lock() else { return };
+            let mut slept = false;
+            while !inbox.stop && std::time::Instant::now() >= inbox.until {
+                let Ok(woken) = shared.wake.wait(inbox) else { return };
+                inbox = woken;
+                slept = true;
+            }
+            if inbox.stop {
+                return;
+            }
+            if slept {
+                last = std::time::Instant::now();
+            }
+            std::mem::take(&mut inbox.asks)
+        };
+        let asked = !asks.is_empty();
+        let mut fitted = false;
+        for ask in asks {
+            fitted |= matches!(ask, Ask::Fit(_));
+            match ask {
+                Ask::Fit((shape, at, half)) => goo.fit(&shape, at, half),
+                Ask::Typed(at, added) => goo.typed(at, added),
+                Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
+                Ask::Physics(physics) => goo.set_physics(physics),
+                Ask::KeepStirred(level) => goo.keep_stirred(level),
+                Ask::Burst => goo.burst(),
+                Ask::Marks(marks) => goo.set_marks(marks),
+            }
+        }
+        if fitted && let Ok(mut c) = shared.costs.lock() {
+            c.2 = goo.area();
+            if !measuring && let Some(costing) = goo.costing() {
+                // The first shape: time a few steps at each grid level, once, on a thread of its
+                // own (the liquid starts meanwhile), so the launcher picks the grid this PC runs
+                // at (`engine::governor::pick_cells`).
+                measuring = true;
+                let area = c.2;
+                let to = shared.clone();
+                _ = std::thread::Builder::new().name("goo-costs".into()).spawn(move || {
+                    let costs = costing.measure();
+                    if let Ok(mut c) = to.costs.lock() {
+                        (c.0, c.1) = (costs, area);
+                    }
+                });
+            }
+        }
+        let now = std::time::Instant::now();
+        let before = goo.steps;
+        goo.advance((now - last).as_secs_f32());
+        last = now;
+        if asked || goo.steps != before {
+            if asked && goo.steps == before {
+                goo.make_field();
+            }
+            let made = goo.field();
+            if let Ok(mut field) = shared.field.lock() {
+                *field = made;
+            }
+        }
+        shared.work_ns.fetch_add(now.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // Until the next step is due.
+        let step = 1.0 / goo.physics.rate.clamp(15.0, 480.0);
+        let wait = (step - goo.left).max(0.001);
+        std::thread::sleep(std::time::Duration::from_secs_f32(wait));
+    }
+}
