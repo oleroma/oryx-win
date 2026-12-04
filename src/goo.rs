@@ -987,6 +987,18 @@ const SHED_EDDIES: usize = 3;
 /// How hard a frame's wall moving in (or out) pushes the liquid by it, cells a second for each
 /// cell it moved.
 const WALL_PUSH: f32 = 12.0;
+/// The finest cell (DIPs), however high Liquid detail goes.
+const FINEST_CELL: f32 = 0.5;
+/// The least Full detail up to counts as (DIPs), so a tiny setting can't make huge cells.
+const LEAST_FULL_DETAIL: f32 = 10.0;
+/// The fewest cells across or down.
+const FEWEST_CELLS: usize = 3;
+/// How deep the liquid starts in room a growing frame adds: thin, so the liquid runs out into it.
+const NEW_ROOM_DEPTH: f32 = SHALLOWEST * 2.0;
+/// How hard a resize stirs the liquid for each factor of e its area changed by, and the
+/// least and most stir a resize gives.
+const RESIZE_STIR: f32 = 3.0;
+const RESIZE_STIR_RANGE: (f32, f32) = (0.2, 1.0);
 /// How hard a typed character pushes the liquid out from the caret (half widths a second),
 /// and how hard the eddies beside it spin.
 const TYPE_PUSH: f32 = 2.2;
@@ -1208,186 +1220,195 @@ impl Goo {
     /// never stretches the liquid: it holds more of it, the liquid already there staying where
     /// it is on screen and running out into the new room, thin at first, flakes and all. A move
     /// sloshes it against the move; a resize stirs it.
-    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "161 lines, complexity 31: split in cleanup step 3")]
     pub fn fit(&mut self, shape: &[(f32, f32)], at: (f32, f32), half: f32) {
-        let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
-        // Square cells as fine as Liquid detail says while the frame fits in Full detail up to; a
-        // bigger frame gets coarser ones, so the grid never holds more.
-        let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(0.5);
-        let area = (width * height).max(1.0);
-        let cell = fine * (area.sqrt() / self.physics.full_detail.max(10.0)).max(1.0);
-        let (w, h) = (((width / cell).round() as usize).max(3), ((height / cell).round() as usize).max(3));
-        let n = w * h;
+        let (cell, w, h) = self.grid_for(shape);
         self.half_cells = (half / cell).max(1.0);
         let fresh = (w, h) != (self.width, self.height) || cell != self.cell;
         if fresh {
-            let (ow, oh) = (self.width, self.height);
-            match self.place {
-                Some(was) if ow > 0 && oh > 0 => {
-                    // Where each new cell was on the old grid: the same spot on screen.
-                    let old = self.cell;
-                    let map = |x: f32, y: f32| ((x * cell + at.0 - was.0) / old, (y * cell + at.1 - was.1) / old);
-                    let within = |p: (f32, f32)| p.0 >= 0.0 && p.1 >= 0.0 && p.0 < ow as f32 && p.1 < oh as f32;
-                    let scale = old / cell;
-                    let mut flow = (vec![0.0; n], vec![0.0; n]);
-                    let mut depth = vec![1.0; n];
-                    let mut dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
-                    let mut pressure = vec![0.0; n];
-                    for i in 0..n {
-                        let p = map((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-                        if within(p) {
-                            let (sx, sy) = (p.0 - 0.5, p.1 - 0.5);
-                            flow.0[i] = sample(&self.flow.0, ow, oh, sx, sy) / scale;
-                            flow.1[i] = sample(&self.flow.1, ow, oh, sx, sy) / scale;
-                            pressure[i] = sample(&self.pressure, ow, oh, sx, sy);
-                            depth[i] = sample(&self.depth, ow, oh, sx, sy);
-                            dye[i] = std::array::from_fn(|c| sample_dye(&self.dye, c, ow, oh, sx, sy));
-                        } else {
-                            // New room: the liquid runs out into it, so it starts thin.
-                            depth[i] = SHALLOWEST * 2.0;
-                        }
-                    }
-                    // The liquid a shrinking frame's walls passed isn't lost: it's squeezed in with
-                    // them, piling up at the wall that moved in (and a growing frame's new room
-                    // starts thin, so the liquid runs out into it).
-                    let area = (old / cell) * (old / cell);
-                    for oy in 0..oh {
-                        for ox in 0..ow {
-                            let (sx, sy) =
-                                ((ox as f32 + 0.5) * old + was.0 - at.0, (oy as f32 + 0.5) * old + was.1 - at.1);
-                            let (x, y) = (sx / cell, sy / cell);
-                            if x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32 {
-                                continue;
-                            }
-                            let j = (y.clamp(0.0, h as f32 - 1.0) as usize) * w + x.clamp(0.0, w as f32 - 1.0) as usize;
-                            depth[j] += self.depth[oy * ow + ox] * area;
-                        }
-                    }
-                    // What piles past the deepest it gets runs on in, toward the middle.
-                    for _ in 0..w.max(h) {
-                        let mut over = false;
-                        for i in 0..n {
-                            let extra = depth[i] - DEEPEST;
-                            if extra <= 0.0 {
-                                continue;
-                            }
-                            over = true;
-                            let (x, y) = (i % w, i / w);
-                            let (dx, dy) = ((w as f32 / 2.0 - x as f32), (h as f32 / 2.0 - y as f32));
-                            let j = if dx.abs() * h as f32 >= dy.abs() * w as f32 {
-                                y * w + if dx > 0.0 { (x + 1).min(w - 1) } else { x.saturating_sub(1) }
-                            } else {
-                                (if dy > 0.0 { (y + 1).min(h - 1) } else { y.saturating_sub(1) }) * w + x
-                            };
-                            if j == i {
-                                continue;
-                            }
-                            depth[i] = DEEPEST;
-                            depth[j] += extra;
-                        }
-                        if !over {
-                            break;
-                        }
-                    }
-                    for d in &mut depth {
-                        *d = d.min(DEEPEST);
-                    }
-                    (self.flow, self.pressure, self.depth, self.dye) = (flow, pressure, depth, dye);
-                    // Each wall that moved pushes the liquid by it as it goes, or draws it after
-                    // it going out: the cells within a half width of it, fading inward.
-                    let moved_in = [
-                        (at.0 - was.0) / cell,
-                        ((was.0 + ow as f32 * old) - (at.0 + w as f32 * cell)) / cell,
-                        (at.1 - was.1) / cell,
-                        ((was.1 + oh as f32 * old) - (at.1 + h as f32 * cell)) / cell,
-                    ];
-                    let reach = self.half_cells.max(1.0);
-                    let gain = WALL_PUSH * self.physics.carry;
-                    for y in 0..h {
-                        for x in 0..w {
-                            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                            let fade = |d: f32| (-d / reach).exp();
-                            let i = y * w + x;
-                            self.flow.0[i] += gain * (moved_in[0] * fade(fx) - moved_in[1] * fade(w as f32 - fx));
-                            self.flow.1[i] += gain * (moved_in[2] * fade(fy) - moved_in[3] * fade(h as f32 - fy));
-                        }
-                    }
-                    let back = |p: (f32, f32)| ((p.0 * old + was.0 - at.0) / cell, (p.1 * old + was.1 - at.1) / cell);
-                    // Every flake stays where it was on screen: one the frame shrank past is
-                    // pushed in with the wall (`place_flakes`), none is added or taken away.
-                    for f in &mut self.flakes {
-                        f.at = back(f.at);
-                    }
-                    self.tab = self.tab.map(back);
-                    if let Some((p, _)) = &mut self.pour {
-                        *p = back(*p);
-                    }
-                    let change = ((w * h) as f32 / (ow * oh) as f32 * scale * scale).ln().abs() * 3.0;
-                    self.stir(change.clamp(0.2, 1.0));
-                }
-                _ => {
-                    self.flow = (vec![0.0; n], vec![0.0; n]);
-                    self.pressure = vec![0.0; n];
-                    self.depth = vec![1.0; n];
-                    self.dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
-                    self.flakes.clear();
-                }
-            }
-            (self.width, self.height, self.cell) = (w, h, cell);
-            self.still = (vec![0.0; n], vec![0.0; n]);
-            self.surface = vec![0.0; n];
-            self.spare = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-            self.spare_dye = vec![[0.0; 4]; n];
-            self.open = vec![true; n];
+            self.regrid(at, cell, w, h);
         }
-        // The frame is felt where it's shown: a resize that moves its corner moves the liquid
-        // with it (remapped above), so it isn't felt as a move; a jump to another screen isn't
-        // either. Otherwise `carry_step` follows it and the liquid feels its acceleration.
+        self.feel_move(at, fresh);
+        self.place = Some(at);
+        if fresh || shape != self.shape.as_slice() {
+            self.set_walls(shape);
+        }
+        if fresh {
+            self.make_field();
+        }
+    }
+
+    /// The cell size (DIPs) and the cells across and down for a frame of `shape`: square cells
+    /// as fine as Liquid detail says while the frame fits in Full detail up to; a bigger frame
+    /// gets coarser ones, so the grid never holds more.
+    fn grid_for(&self, shape: &[(f32, f32)]) -> (f32, usize, usize) {
+        let (width, height) = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+        let fine = (self.physics.ripple * 2.0 * GRID_REACH / self.physics.detail.max(1.0)).max(FINEST_CELL);
+        let area = (width * height).max(1.0);
+        let cell = fine * (area.sqrt() / self.physics.full_detail.max(LEAST_FULL_DETAIL)).max(1.0);
+        let cells = |across: f32| ((across / cell).round() as usize).max(FEWEST_CELLS);
+        (cell, cells(width), cells(height))
+    }
+
+    /// Moves the liquid onto a grid of `w` by `h` cells of `cell` DIPs whose top left is at `at`:
+    /// carried over from the grid it was on, or filled afresh the first time.
+    fn regrid(&mut self, at: (f32, f32), cell: f32, w: usize, h: usize) {
+        let n = w * h;
+        let (ow, oh) = (self.width, self.height);
+        match self.place {
+            Some(was) if ow > 0 && oh > 0 => self.carry_over(Regrid { was, old: self.cell, ow, oh, at, cell, w, h }),
+            _ => {
+                self.flow = (vec![0.0; n], vec![0.0; n]);
+                self.pressure = vec![0.0; n];
+                self.depth = vec![1.0; n];
+                self.dye = vec![dye_of(BODY_DYE, BODY_ALPHA); n];
+                self.flakes.clear();
+            }
+        }
+        (self.width, self.height, self.cell) = (w, h, cell);
+        self.still = (vec![0.0; n], vec![0.0; n]);
+        self.surface = vec![0.0; n];
+        self.spare = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        self.spare_dye = vec![[0.0; 4]; n];
+        self.open = vec![true; n];
+    }
+
+    /// Carries the liquid from the grid it was on to the new one in `g`, each spot staying
+    /// where it was on screen. The walls that moved push it, and the resize stirs it.
+    fn carry_over(&mut self, g: Regrid) {
+        let Fields { flow, pressure, mut depth, dye } = self.remapped(&g);
+        self.squeeze_in(&mut depth, &g);
+        spill_over(&mut depth, g.w, g.h);
+        (self.flow, self.pressure, self.depth, self.dye) = (flow, pressure, depth, dye);
+        self.push_with_walls(&g);
+        // Every flake stays where it was on screen: one the frame shrank past is pushed in with
+        // the wall (`place_flakes`), none is added or taken away.
+        for f in &mut self.flakes {
+            f.at = g.to_new(f.at);
+        }
+        self.tab = self.tab.map(|p| g.to_new(p));
+        if let Some((p, _)) = &mut self.pour {
+            *p = g.to_new(*p);
+        }
+        let scale = g.old / g.cell;
+        let change = ((g.w * g.h) as f32 / (g.ow * g.oh) as f32 * scale * scale).ln().abs() * RESIZE_STIR;
+        self.stir(change.clamp(RESIZE_STIR_RANGE.0, RESIZE_STIR_RANGE.1));
+    }
+
+    /// The liquid's fields on the new grid in `g`, each cell read from the same spot on screen
+    /// on the old grid. New room starts thin, so the liquid runs out into it.
+    fn remapped(&self, g: &Regrid) -> Fields {
+        let (ow, oh, n) = (g.ow, g.oh, g.w * g.h);
+        let scale = g.old / g.cell;
+        let mut f = Fields {
+            flow: (vec![0.0; n], vec![0.0; n]),
+            pressure: vec![0.0; n],
+            depth: vec![1.0; n],
+            dye: vec![dye_of(BODY_DYE, BODY_ALPHA); n],
+        };
+        for i in 0..n {
+            let p = g.to_old((i % g.w) as f32 + 0.5, (i / g.w) as f32 + 0.5);
+            if !g.on_old(p) {
+                f.depth[i] = NEW_ROOM_DEPTH;
+                continue;
+            }
+            let (sx, sy) = (p.0 - 0.5, p.1 - 0.5);
+            f.flow.0[i] = sample(&self.flow.0, ow, oh, sx, sy) / scale;
+            f.flow.1[i] = sample(&self.flow.1, ow, oh, sx, sy) / scale;
+            f.pressure[i] = sample(&self.pressure, ow, oh, sx, sy);
+            f.depth[i] = sample(&self.depth, ow, oh, sx, sy);
+            f.dye[i] = std::array::from_fn(|c| sample_dye(&self.dye, c, ow, oh, sx, sy));
+        }
+        f
+    }
+
+    /// The liquid a shrinking frame's walls passed isn't lost: it's squeezed in with them, piling
+    /// up at the wall that moved in.
+    fn squeeze_in(&self, depth: &mut [f32], g: &Regrid) {
+        let (w, h) = (g.w, g.h);
+        let area = (g.old / g.cell) * (g.old / g.cell);
+        for oy in 0..g.oh {
+            for ox in 0..g.ow {
+                let (x, y) = g.to_new((ox as f32 + 0.5, oy as f32 + 0.5));
+                if x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32 {
+                    continue;
+                }
+                let j = (y.clamp(0.0, h as f32 - 1.0) as usize) * w + x.clamp(0.0, w as f32 - 1.0) as usize;
+                depth[j] += self.depth[oy * g.ow + ox] * area;
+            }
+        }
+    }
+
+    /// Each wall that moved pushes the liquid by it as it goes, or draws it after it going out:
+    /// the cells within a half width of it, fading inward.
+    fn push_with_walls(&mut self, g: &Regrid) {
+        let (w, h) = (g.w, g.h);
+        let moved_in = [
+            (g.at.0 - g.was.0) / g.cell,
+            ((g.was.0 + g.ow as f32 * g.old) - (g.at.0 + w as f32 * g.cell)) / g.cell,
+            (g.at.1 - g.was.1) / g.cell,
+            ((g.was.1 + g.oh as f32 * g.old) - (g.at.1 + h as f32 * g.cell)) / g.cell,
+        ];
+        let reach = self.half_cells.max(1.0);
+        let gain = WALL_PUSH * self.physics.carry;
+        let fade = |d: f32| (-d / reach).exp();
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let i = y * w + x;
+                self.flow.0[i] += gain * (moved_in[0] * fade(fx) - moved_in[1] * fade(w as f32 - fx));
+                self.flow.1[i] += gain * (moved_in[2] * fade(fy) - moved_in[3] * fade(h as f32 - fy));
+            }
+        }
+    }
+
+    /// The frame is felt where it's shown: a resize that moves its corner moves the liquid with
+    /// it (`carry_over`), so it isn't felt as a move; a jump to another screen isn't either.
+    /// Otherwise `carry_step` follows it and the liquid feels its acceleration.
+    fn feel_move(&mut self, at: (f32, f32), fresh: bool) {
         match (self.place, &mut self.felt) {
             (Some(was), Some((felt, _))) if fresh => *felt = (felt.0 + at.0 - was.0, felt.1 + at.1 - was.1),
             (_, Some((felt, _))) if (at.0 - felt.0).hypot(at.1 - felt.1) < JUMP => {}
             _ => self.felt = Some((at, (0.0, 0.0))),
         }
-        self.place = Some(at);
-        if fresh || shape != self.shape.as_slice() {
-            self.shape = shape.to_vec();
-            for y in 0..h {
-                for x in 0..w {
-                    let i = y * w + x;
-                    let open = inside(shape, ((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell));
-                    if !open {
-                        self.flow.0[i] = 0.0;
-                        self.flow.1[i] = 0.0;
-                        self.depth[i] = 1.0;
-                    }
-                    self.open[i] = open;
+    }
+
+    /// Makes the shape's edge the liquid's wall: the cells outside it hold still, and the cells
+    /// along it know which way is in, where moving the frame sheds eddies.
+    fn set_walls(&mut self, shape: &[(f32, f32)]) {
+        const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        let (w, h, cell) = (self.width, self.height, self.cell);
+        let n = w * h;
+        self.shape = shape.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let open = inside(shape, ((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell));
+                if !open {
+                    self.flow.0[i] = 0.0;
+                    self.flow.1[i] = 0.0;
+                    self.depth[i] = 1.0;
                 }
+                self.open[i] = open;
             }
-            if self.open.iter().all(|&o| !o) {
-                self.open.fill(true);
-            }
-            const SIDES: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-            self.near = (0..n).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d).unwrap_or(i))).collect();
-            // The cells along its walls, with which way is in from each: where moving the frame
-            // sheds eddies.
-            self.rim = (0..n)
-                .filter(|&i| self.open[i])
-                .filter_map(|i| {
-                    let walled = self.near[i].map(|j| j == i);
-                    let normal = SIDES
-                        .iter()
-                        .zip(walled)
-                        .filter(|(_, w)| *w)
-                        .fold((0.0f32, 0.0f32), |n, (d, _)| (n.0 - d.0 as f32, n.1 - d.1 as f32));
-                    let size = normal.0.hypot(normal.1);
-                    (size > 0.0).then(|| (i, (normal.0 / size, normal.1 / size)))
-                })
-                .collect();
-            self.place_flakes(false);
         }
-        if fresh {
-            self.make_field();
+        if self.open.iter().all(|&o| !o) {
+            self.open.fill(true);
         }
+        self.near = (0..n).map(|i| SIDES.map(|d| self.beside(i % w, i / w, d).unwrap_or(i))).collect();
+        self.rim = (0..n)
+            .filter(|&i| self.open[i])
+            .filter_map(|i| {
+                let walled = self.near[i].map(|j| j == i);
+                let normal = SIDES
+                    .iter()
+                    .zip(walled)
+                    .filter(|(_, w)| *w)
+                    .fold((0.0f32, 0.0f32), |n, (d, _)| (n.0 - d.0 as f32, n.1 - d.1 as f32));
+                let size = normal.0.hypot(normal.1);
+                (size > 0.0).then(|| (i, (normal.0 / size, normal.1 / size)))
+            })
+            .collect();
+        self.place_flakes(false);
     }
 
     /// Puts the flakes in the liquid. They are the liquid's own: a frame that grows or shrinks,
@@ -1824,85 +1845,8 @@ impl Goo {
 
     /// The flow carries itself along, slows by its thickness, and is kept from piling up, all
     /// inside the goo's walls.
-    #[expect(clippy::too_many_lines, reason = "144 lines: split in cleanup step 3")]
     fn flow_step(&mut self, dt: f32) {
-        let (w, h) = (self.width, self.height);
-        // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
-        let slow = (-dt * (1.0 + 8.0 * self.physics.curve() * self.energy).max(0.15) / self.physics.settle()).exp();
-        let grip = (-dt * GRIP).exp();
-        let fastest = FASTEST * self.fine();
-        {
-            // Carried along itself, as swipely's `advect` (MacCormack): each cell takes what
-            // flowed to it from where it came, which alone blurs every eddy a little each step;
-            // so that is carried back again and half of what the round trip lost is put back,
-            // kept between the least and most of the four cells it came from, and never with
-            // more energy than it had.
-            let (u, v) = (&self.flow.0, &self.flow.1);
-            let open = &self.open;
-            let back = |of: &[f32], i: usize, sign: f32| {
-                let (x, y) = ((i % w) as f32 - sign * u[i] * dt, (i / w) as f32 - sign * v[i] * dt);
-                sample(of, w, h, x, y)
-            };
-            use rayon::prelude::*;
-            let there = |of: &[f32]| -> Vec<f32> {
-                (0..w * h)
-                    .into_par_iter()
-                    .with_min_len(512)
-                    .map(|i| if open[i] { back(of, i, 1.0) } else { 0.0 })
-                    .collect()
-            };
-            let (u1, v1) = (there(u), there(v));
-            let again = |of: &[f32]| -> Vec<f32> {
-                (0..w * h)
-                    .into_par_iter()
-                    .with_min_len(512)
-                    .map(|i| if open[i] { back(of, i, -1.0) } else { 0.0 })
-                    .collect()
-            };
-            let (u2, v2) = (again(&u1), again(&v1));
-            let bounds = |of: &[f32], i: usize| {
-                let (x, y) = ((i % w) as f32 - u[i] * dt, (i / w) as f32 - v[i] * dt);
-                let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
-                let (gx, gy) = (x as usize, y as usize);
-                let (nx, ny) = ((gx + 1).min(w - 1), (gy + 1).min(h - 1));
-                let four = [of[gy * w + gx], of[gy * w + nx], of[ny * w + gx], of[ny * w + nx]];
-                four.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &c| (lo.min(c), hi.max(c)))
-            };
-            let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
-            let (before, after) = nu
-                .par_iter_mut()
-                .zip(nv.par_iter_mut())
-                .enumerate()
-                .with_min_len(512)
-                .map(|(i, (nu, nv))| {
-                    if !open[i] {
-                        (*nu, *nv) = (0.0, 0.0);
-                        return (0.0, 0.0);
-                    }
-                    let (lu, hu) = bounds(u, i);
-                    let (lv, hv) = bounds(v, i);
-                    let cu = (u1[i] + 0.5 * (u[i] - u2[i])).clamp(lu, hu);
-                    let cv = (v1[i] + 0.5 * (v[i] - v2[i])).clamp(lv, hv);
-                    (*nu, *nv) = (cu, cv);
-                    (u1[i] * u1[i] + v1[i] * v1[i], cu * cu + cv * cv)
-                })
-                .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
-            let scale = if after > before && after > 0.0 { (before / after).sqrt() } else { 1.0 };
-            for i in 0..w * h {
-                if !open[i] {
-                    continue;
-                }
-                let flow = (nu[i] * scale * slow, nv[i] * scale * slow);
-                (nu[i], nv[i]) = limit(flow, fastest);
-            }
-            // The wall's hold (swipely's `grip`): next to it the flow along it dies off; the
-            // flow toward and from it is left to the pressure.
-            for &(i, n) in &self.rim {
-                let across = nu[i] * n.0 + nv[i] * n.1;
-                let along = (nu[i] - across * n.0, nv[i] - across * n.1);
-                (nu[i], nv[i]) = (across * n.0 + along.0 * grip, across * n.1 + along.1 * grip);
-            }
-        }
+        self.carry_flow(dt);
         std::mem::swap(&mut self.flow.0, &mut self.spare.0);
         std::mem::swap(&mut self.flow.1, &mut self.spare.1);
         self.walls();
@@ -1910,6 +1854,93 @@ impl Goo {
             self.damp(SQUEEZE_DAMP * self.physics.compress.clamp(0.0, 1.0));
             self.walls();
         }
+        self.weigh(dt);
+        self.walls();
+        self.find_pressure();
+        self.take_pressure(dt);
+        self.walls();
+        self.pile(dt);
+    }
+
+    /// The flow carried along itself into `spare`, slowed by the liquid's thickness, kept under
+    /// the fastest it goes, and held along the walls.
+    fn carry_flow(&mut self, dt: f32) {
+        let (w, h) = (self.width, self.height);
+        // Calmer liquid is thinner and keeps going; stirred, it thickens and stops sooner.
+        let slow = (-dt * (1.0 + 8.0 * self.physics.curve() * self.energy).max(0.15) / self.physics.settle()).exp();
+        let grip = (-dt * GRIP).exp();
+        let fastest = FASTEST * self.fine();
+        // Carried along itself, as swipely's `advect` (MacCormack): each cell takes what
+        // flowed to it from where it came, which alone blurs every eddy a little each step;
+        // so that is carried back again and half of what the round trip lost is put back,
+        // kept between the least and most of the four cells it came from, and never with
+        // more energy than it had.
+        let (u, v) = (&self.flow.0, &self.flow.1);
+        let open = &self.open;
+        let back = |of: &[f32], i: usize, sign: f32| {
+            let (x, y) = ((i % w) as f32 - sign * u[i] * dt, (i / w) as f32 - sign * v[i] * dt);
+            sample(of, w, h, x, y)
+        };
+        use rayon::prelude::*;
+        let there = |of: &[f32]| -> Vec<f32> {
+            (0..w * h).into_par_iter().with_min_len(512).map(|i| if open[i] { back(of, i, 1.0) } else { 0.0 }).collect()
+        };
+        let (u1, v1) = (there(u), there(v));
+        let again = |of: &[f32]| -> Vec<f32> {
+            (0..w * h)
+                .into_par_iter()
+                .with_min_len(512)
+                .map(|i| if open[i] { back(of, i, -1.0) } else { 0.0 })
+                .collect()
+        };
+        let (u2, v2) = (again(&u1), again(&v1));
+        let bounds = |of: &[f32], i: usize| {
+            let (x, y) = ((i % w) as f32 - u[i] * dt, (i / w) as f32 - v[i] * dt);
+            let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+            let (gx, gy) = (x as usize, y as usize);
+            let (nx, ny) = ((gx + 1).min(w - 1), (gy + 1).min(h - 1));
+            let four = [of[gy * w + gx], of[gy * w + nx], of[ny * w + gx], of[ny * w + nx]];
+            four.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &c| (lo.min(c), hi.max(c)))
+        };
+        let (nu, nv) = (&mut self.spare.0, &mut self.spare.1);
+        let (before, after) = nu
+            .par_iter_mut()
+            .zip(nv.par_iter_mut())
+            .enumerate()
+            .with_min_len(512)
+            .map(|(i, (nu, nv))| {
+                if !open[i] {
+                    (*nu, *nv) = (0.0, 0.0);
+                    return (0.0, 0.0);
+                }
+                let (lu, hu) = bounds(u, i);
+                let (lv, hv) = bounds(v, i);
+                let cu = (u1[i] + 0.5 * (u[i] - u2[i])).clamp(lu, hu);
+                let cv = (v1[i] + 0.5 * (v[i] - v2[i])).clamp(lv, hv);
+                (*nu, *nv) = (cu, cv);
+                (u1[i] * u1[i] + v1[i] * v1[i], cu * cu + cv * cv)
+            })
+            .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let scale = if after > before && after > 0.0 { (before / after).sqrt() } else { 1.0 };
+        for i in 0..w * h {
+            if !open[i] {
+                continue;
+            }
+            let flow = (nu[i] * scale * slow, nv[i] * scale * slow);
+            (nu[i], nv[i]) = limit(flow, fastest);
+        }
+        // The wall's hold (swipely's `grip`): next to it the flow along it dies off; the
+        // flow toward and from it is left to the pressure.
+        for &(i, n) in &self.rim {
+            let across = nu[i] * n.0 + nv[i] * n.1;
+            let along = (nu[i] - across * n.0, nv[i] - across * n.1);
+            (nu[i], nv[i]) = (across * n.0 + along.0 * grip, across * n.1 + along.1 * grip);
+        }
+    }
+
+    /// The liquid's weight in the flow.
+    fn weigh(&mut self, dt: f32) {
+        let (w, h) = (self.width, self.height);
         let near = &self.near;
         // Its weight: deeper liquid pushes out toward shallower (swipely's `weigh`), stiffer
         // the further from even it is, so it never thins through or piles past its walls.
@@ -1926,7 +1957,11 @@ impl Goo {
             self.flow.0[i] -= 0.5 * (d[n[1]] - d[n[0]]) * stiff;
             self.flow.1[i] -= 0.5 * (d[n[3]] - d[n[2]]) * stiff;
         }
-        self.walls();
+    }
+
+    /// Solves for the pressure that makes the flow free of divergence.
+    fn find_pressure(&mut self) {
+        let (w, h) = (self.width, self.height);
         let near = &self.near;
         // Pressure: the flow made free of divergence, from where it was last step. A wall has no
         // flow, and the pressure against it is the liquid's own beside it.
@@ -1974,6 +2009,12 @@ impl Goo {
                 });
             }
         }
+    }
+
+    /// Takes the pressure's push out of the flow: all of it for the flakes' still flow, part of
+    /// it for the liquid, which gives a little.
+    fn take_pressure(&mut self, dt: f32) {
+        let near = &self.near;
         let p = &mut self.pressure;
         // The liquid gives a little (swipely's compress at 1): a step takes only part of the
         // squeeze out of the flow, and what's left thins it where it spreads and piles it where
@@ -1991,8 +2032,6 @@ impl Goo {
             self.flow.0[i] -= take * gx;
             self.flow.1[i] -= take * gy;
         }
-        self.walls();
-        self.pile(dt);
     }
 
     /// The depth rides the flow, thinning where it spreads and piling where it meets
@@ -2285,14 +2324,40 @@ impl Goo {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "107 lines: split in cleanup step 3")]
+    /// Makes the field the goo is drawn from: each cell's colour, depth, slope and stir, and
+    /// each flake's glint.
     fn make_field(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let cells = self.field_cells();
+        let tilts = self.skin_tilts(&cells);
+        let cells = self.soften_stir(&cells, &tilts);
+        let flakes = self.glints();
+        let (u, v) = (&self.flow.0, &self.flow.1);
+        self.field = Arc::new(Field {
+            width: w,
+            height: h,
+            cells,
+            flakes,
+            step: self.steps,
+            physics: self.physics,
+            cell: self.cell,
+            half: self.half_cells.max(1.0),
+            quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
+            push: self.push(),
+            maps: None,
+            churn: [0.0; 5],
+        });
+    }
+
+    /// Each cell's colour, how solid, its depth, the surface's slope and how stirred, as
+    /// swipely's.
+    fn field_cells(&self) -> Vec<Cell> {
         let (w, h) = (self.width, self.height);
         let half = self.half();
         let at = |x: usize, y: usize| y * w + x;
         let (u, v) = (&self.flow.0, &self.flow.1);
         use rayon::prelude::*;
-        let cells = (0..w * h)
+        (0..w * h)
             .into_par_iter()
             .with_min_len(256)
             .map(|i| {
@@ -2325,13 +2390,20 @@ impl Goo {
                 };
                 Cell { colour, amount, depth: self.depth[i], tilt, stir: 0.75 * shear / SHEAR + 0.25 * speed / FAST }
             })
-            .collect::<Vec<Cell>>();
+            .collect()
+    }
+
+    /// The skin's slope over each cell.
+    fn skin_tilts(&self, cells: &[Cell]) -> Vec<(f32, f32)> {
+        let (w, h) = (self.width, self.height);
+        let half = self.half();
+        use rayon::prelude::*;
         // The skin is a membrane over that surface (swipely's skin tightness, 50 %): it takes up
         // the slope averaged over its screening length, a quarter of a half width each way, and
         // of that the share its widest swell keeps.
         let reach = SKIN_REACH * half;
         let keep = 0.2 / (1.0 + (SKIN_REACH * std::f32::consts::PI).powi(2));
-        let tilts: Vec<(f32, f32)> = (0..w * h)
+        (0..w * h)
             .into_par_iter()
             .with_min_len(256)
             .map(|i| {
@@ -2347,10 +2419,16 @@ impl Goo {
                 });
                 (sum.0 * keep, sum.1 * keep)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Each cell with its stir softened over the cells round it and its skin's slope.
+    fn soften_stir(&self, cells: &[Cell], tilts: &[(f32, f32)]) -> Vec<Cell> {
+        let (w, h) = (self.width, self.height);
+        use rayon::prelude::*;
         // The stir softened over the cells round each (swipely samples it in six taps a cell
         // out), so no single cell stands out as a block.
-        let cells = (0..w * h)
+        (0..w * h)
             .into_par_iter()
             .with_min_len(256)
             .map(|i| {
@@ -2363,12 +2441,12 @@ impl Goo {
                         if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                             continue;
                         }
-                        let k = if dx == 0 && dy == 0 {
-                            4.0
-                        } else if dx == 0 || dy == 0 {
-                            2.0
-                        } else {
-                            1.0
+                        // The cell itself counts most, the four beside it half as much and the
+                        // corners a quarter.
+                        let k = match (dx, dy) {
+                            (0, 0) => 4.0,
+                            (0, _) | (_, 0) => 2.0,
+                            _ => 1.0,
                         };
                         sum += cells[ny as usize * w + nx as usize].stir * k;
                         weight += k;
@@ -2376,9 +2454,12 @@ impl Goo {
                 }
                 Cell { stir: sum / weight, tilt: tilts[i], ..cells[i] }
             })
-            .collect();
-        let flakes = self
-            .flakes
+            .collect()
+    }
+
+    /// Each flake's place and how bright its glint is now.
+    fn glints(&self) -> Vec<(f32, f32, f32)> {
+        self.flakes
             .iter()
             .map(|f| {
                 // A tiny flat mirror, rocked by the liquid about its own axis as far from flat as
@@ -2393,21 +2474,7 @@ impl Goo {
                 let lobe = GLINT_A2 * GLINT_A2 / q.max(1e-4);
                 (f.at.0, f.at.1, (lobe * lobe).min(1.0))
             })
-            .collect();
-        self.field = Arc::new(Field {
-            width: w,
-            height: h,
-            cells,
-            flakes,
-            step: self.steps,
-            physics: self.physics,
-            cell: self.cell,
-            half: self.half_cells.max(1.0),
-            quick: u.iter().zip(v).map(|(u, v)| u * u + v * v).fold(0.0, f32::max).sqrt() * self.cell,
-            push: self.push(),
-            maps: None,
-            churn: [0.0; 5],
-        });
+            .collect()
     }
 
     /// A random number from 0 to 1, from a xorshift.
@@ -2479,6 +2546,81 @@ fn solid_share() -> f32 {
 
 /// A colour (sRGB) as dye `alpha` solid: its amount, then that times its absorbance in red,
 /// green and blue, last the amount (swipely's `dyeOf`).
+/// A move of the liquid from the grid it was on to a new one: the old box's top left `was`
+/// (DIPs), cell size `old` (DIPs) and `ow` by `oh` cells; the new box's `at`, `cell` and `w` by `h`.
+#[derive(Clone, Copy, Debug)]
+struct Regrid {
+    was: (f32, f32),
+    old: f32,
+    ow: usize,
+    oh: usize,
+    at: (f32, f32),
+    cell: f32,
+    w: usize,
+    h: usize,
+}
+
+impl Regrid {
+    /// Where the new grid's spot `(x, y)` (cells) was on the old grid: the same spot on screen.
+    fn to_old(self, x: f32, y: f32) -> (f32, f32) {
+        ((x * self.cell + self.at.0 - self.was.0) / self.old, (y * self.cell + self.at.1 - self.was.1) / self.old)
+    }
+
+    /// Where the old grid's spot `p` (cells) is on the new grid.
+    fn to_new(self, p: (f32, f32)) -> (f32, f32) {
+        ((p.0 * self.old + self.was.0 - self.at.0) / self.cell, (p.1 * self.old + self.was.1 - self.at.1) / self.cell)
+    }
+
+    /// Whether the old grid's spot `p` (cells) is on it.
+    fn on_old(&self, p: (f32, f32)) -> bool {
+        p.0 >= 0.0 && p.1 >= 0.0 && p.0 < self.ow as f32 && p.1 < self.oh as f32
+    }
+}
+
+/// The liquid's fields on a grid it moves to.
+struct Fields {
+    flow: (Vec<f32>, Vec<f32>),
+    pressure: Vec<f32>,
+    depth: Vec<f32>,
+    dye: Vec<[f32; 4]>,
+}
+
+/// What piles past the deepest the liquid gets runs on in, toward the middle of the `w` by `h`
+/// grid, until none is over; then every cell is kept to the deepest.
+fn spill_over(depth: &mut [f32], w: usize, h: usize) {
+    for _ in 0..w.max(h) {
+        let mut over = false;
+        for i in 0..w * h {
+            let extra = depth[i] - DEEPEST;
+            if extra <= 0.0 {
+                continue;
+            }
+            over = true;
+            let j = toward_middle(i, w, h);
+            if j == i {
+                continue;
+            }
+            depth[i] = DEEPEST;
+            depth[j] += extra;
+        }
+        if !over {
+            break;
+        }
+    }
+    for d in depth {
+        *d = d.min(DEEPEST);
+    }
+}
+
+/// The cell beside cell `i` of a `w` by `h` grid that is one step nearer its middle, across or
+/// down, whichever way is further off; `i` itself where the grid ends.
+fn toward_middle(i: usize, w: usize, h: usize) -> usize {
+    let (x, y) = (i % w, i / w);
+    let (dx, dy) = ((w as f32 / 2.0 - x as f32), (h as f32 / 2.0 - y as f32));
+    let step = |d: f32, at: usize, last: usize| if d > 0.0 { (at + 1).min(last) } else { at.saturating_sub(1) };
+    if dx.abs() * h as f32 >= dy.abs() * w as f32 { y * w + step(dx, x, w - 1) } else { step(dy, y, h - 1) * w + x }
+}
+
 fn dye_of(colour: [f32; 3], alpha: f32) -> [f32; 4] {
     let q = -(1.0 - alpha.clamp(0.0, 1.0) * solid_share()).ln();
     let absorb = |c: f32| -c.clamp(0.0, 1.0).powf(2.2).max(DARKEST).ln();
@@ -3082,6 +3224,56 @@ mod tests {
         assert!(edge > 1.5, "{edge}");
         let pushed: f32 = (0..rows).map(|y| goo.flow.0[y * cols + cols - 2]).sum::<f32>() / rows as f32;
         assert!(pushed < -1.0, "{pushed}");
+    }
+
+    #[test]
+    fn growing_keeps_the_liquid_where_it_was_on_screen_and_the_new_room_starts_thin() {
+        let mut goo = liquid();
+        goo.stir(1.0);
+        goo.advance(0.5);
+        let (cols, rows, cell) = (goo.width, goo.height, goo.cell);
+        let volume = |goo: &Goo| goo.depth.iter().sum::<f32>() * goo.cell * goo.cell;
+        let before = volume(&goo);
+        let old_depth = goo.depth.clone();
+        // A third taller, from the same corner: small enough to keep the same cells.
+        let (w, h) = (cols as f32 * cell, rows as f32 * cell);
+        goo.fit(&[(0.0, 0.0), (w, 0.0), (w, h * 4.0 / 3.0), (0.0, h * 4.0 / 3.0)], (0.0, 0.0), 30.0);
+        assert_eq!((goo.width, goo.cell), (cols, cell));
+        assert!(goo.height > rows);
+        // Every old cell's liquid is where it was (away from the old bottom wall, which the
+        // remap reads across).
+        for y in 0..rows - 1 {
+            for x in 0..cols {
+                let (was, now) = (old_depth[y * cols + x], goo.depth[y * cols + x]);
+                assert!((was - now).abs() < 1e-4, "({x}, {y}): {was} -> {now}");
+            }
+        }
+        // The new rows start thin, and no liquid was lost.
+        let last = goo.height - 1;
+        assert!((0..cols).all(|x| goo.depth[last * cols + x] < 0.5));
+        assert!(volume(&goo) >= before * 0.99, "{before} {}", volume(&goo));
+    }
+
+    #[test]
+    fn outside_the_shape_is_wall_with_no_flow() {
+        let mut goo = Goo::new(7);
+        // A pill: its four corners are outside the outline.
+        let pill = [(30.0, 0.0), (370.0, 0.0), (400.0, 30.0), (370.0, 60.0), (30.0, 60.0), (0.0, 30.0)];
+        goo.fit(&pill, (0.0, 0.0), 30.0);
+        goo.stir(1.0);
+        goo.advance(0.2);
+        let (w, h) = (goo.width, goo.height);
+        for i in [0, w - 1, (h - 1) * w, h * w - 1] {
+            assert!(!goo.open[i]);
+            assert_eq!((goo.flow.0[i], goo.flow.1[i]), (0.0, 0.0));
+        }
+        assert!(goo.open[(h / 2) * w + w / 2]);
+        // The rim is the open cells along the walls, each with one way in.
+        assert!(!goo.rim.is_empty());
+        for &(i, n) in &goo.rim {
+            assert!(goo.open[i]);
+            assert!((n.0.hypot(n.1) - 1.0).abs() < 1e-4);
+        }
     }
 
     #[test]

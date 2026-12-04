@@ -45,7 +45,7 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
    - `settings_window.rs`: `ai_page` (264), `sources_page` (261), `item_editor` (196),
      `look_page` (173), `deck_board` (148), `new` (101)
    - `page.rs`: `work` (262 lines, complexity 26), `make` (111)
-   - `goo.rs`: `fit` (161 lines, complexity 31), `flow_step` (144), `make_field` (107)
+   - ~~`goo.rs`: `fit` (161 lines, complexity 31), `flow_step` (144), `make_field` (107)~~ split
    - `mod.rs`: `run` (170); `settings.rs`: `hints` (107); `sys/ai.rs`: `try_ask` (105)
    - `rune/`: `view.rs` `lay_out` (268 lines, complexity 27), `settings/sources.rs` `ai` (206) and
      `sources` (180), `settings/deck.rs` `editor` (209) and `board` (112), `settings/pages.rs`
@@ -59,6 +59,12 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
    then `goo.rs fit` and `mod.rs run`. Add tests first where a function has none (pure logic first;
    drawing code can't be unit tested, so split it without changing what it draws). After each,
    remove its `#[allow]` and lower the limits.
+   Order (Olex 2026-12-04): code both Oryx versions share first (the goo, then the page popup and
+   AI), then Rune's own, and the GPUI-only functions last, or never if GPUI Oryx is removed first.
+   - ✅ The goo (`goo.rs`): `fit`, `flow_step` and `make_field` split into named steps, with two
+     new tests for `fit` (growing keeps the liquid in place, outside the shape is wall). A
+     single-threaded run through moves, resizes, a reshape and typing gave the same state to the
+     last bit before and after.
 4. **Split the huge files** by responsibility while doing step 3 (no file over ~1,500 lines):
    `launcher.rs` first.
 5. **Style pass** per area, alongside step 3: named constants for bare numbers (sizes, colours,
