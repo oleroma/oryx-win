@@ -239,7 +239,38 @@ mod app {
         });
     }
 
-    #[expect(clippy::too_many_lines, reason = "114 lines: split in cleanup step 3")]
+    /// How this start was asked for: to quit the running one, hidden, or shown.
+    fn start_kind() -> Start {
+        if std::env::args().any(|arg| arg == "--quit") {
+            Start::Quit
+        } else if std::env::args().any(|arg| arg == "--hidden") {
+            Start::Hidden
+        } else {
+            Start::Show
+        }
+    }
+
+    /// Once the launcher is up: downloads stopped by the last restart go on, and the AI starts
+    /// watching for games and, when asked to, loads its model.
+    fn resume_background_work() {
+        let mut store = crate::store::Store::load();
+        let orphans = kiwix::orphans(&kiwix::sources_dir(&store.config), &store.config.sources());
+        if !orphans.is_empty() {
+            crate::log::line(&format!("kiwix: {} unfinished downloads back on the list", orphans.len()));
+            store.update(|config| {
+                let mut list = config.sources();
+                list.extend(orphans);
+                config.set_sources(&list);
+            });
+        }
+        let config = store.config;
+        kiwix::resume_downloads(&config.sources());
+        ai::watch_games(ai::Setup::from(&config));
+        if config.ai_load() == "start" {
+            ai::preload(ai::Setup::from(&config));
+        }
+    }
+
     pub fn run() {
         if std::env::args().any(|arg| arg == "--scan") {
             logger::init(&crate::log::dir());
@@ -247,13 +278,7 @@ mod app {
             return;
         }
         oryx_win::sys::set_identity(IDENTITY);
-        let start = if std::env::args().any(|arg| arg == "--quit") {
-            Start::Quit
-        } else if std::env::args().any(|arg| arg == "--hidden") {
-            Start::Hidden
-        } else {
-            Start::Show
-        };
+        let start = start_kind();
         // One Oryx (Rune) at a time: a second start shows the running one's launcher.
         let Some(_instance) = instance::acquire(start) else { return };
         let chip = gpu::follow_windows();
@@ -341,23 +366,7 @@ mod app {
                             scans_me.update(move |s, tx| s.scanned(result, tx));
                         }
                     });
-                    // Downloads stopped by the last restart go on.
-                    let mut store = crate::store::Store::load();
-                    let orphans = kiwix::orphans(&kiwix::sources_dir(&store.config), &store.config.sources());
-                    if !orphans.is_empty() {
-                        crate::log::line(&format!("kiwix: {} unfinished downloads back on the list", orphans.len()));
-                        store.update(|config| {
-                            let mut list = config.sources();
-                            list.extend(orphans);
-                            config.set_sources(&list);
-                        });
-                    }
-                    let config = store.config;
-                    kiwix::resume_downloads(&config.sources());
-                    ai::watch_games(ai::Setup::from(&config));
-                    if config.ai_load() == "start" {
-                        ai::preload(ai::Setup::from(&config));
-                    }
+                    resume_background_work();
                     log::line(&format!("ready in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0));
                 }
             });

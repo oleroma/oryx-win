@@ -500,13 +500,10 @@ impl State {
 
     /// Lays the launcher out for this frame (see `Geo`), hands the goo its frame and the window
     /// its cut, and puts the page view in its place.
-    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "268 lines, complexity 27: split in cleanup step 3")]
     pub fn lay_out(&mut self) {
         let config = self.store.config.clone();
         reveal::set_gaps(&config);
         reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
-        let look = self.look;
-        let scale = self.scale.max(0.5);
         let margin = reveal::margin();
         let spot = (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten();
         let window_w = spot.map_or(self.panel_width + margin * 2.0, |spot| spot.width);
@@ -514,6 +511,7 @@ impl State {
         // The prompt's lines, and beside a popup the split's room under them for its bar.
         self.follow_prompt();
         let split = self.split > 0.0;
+        let split_room = if split { SPLIT_ROOM } else { 0.0 };
         // While the deck slides up to a new line it's drawn that much lower, the input row as
         // much shorter, so the line being typed stays put.
         let lag = self.input_lag;
@@ -537,53 +535,135 @@ impl State {
         let round = radius.min(width.min(height) / 2.0).max(0.0);
         let radii = if popup > 0.0 || !popup_open { [radius; 4] } else { [radius, radius, 0.0, 0.0] };
         let local = placed(width, height, radii, smoothing, 24, (0.0, 0.0));
-        let shape: Vec<Point> = local.iter().map(|&(x, y)| (x + left, y + top)).collect();
         let input_row = self.input_row() - lag;
-        let field_extra = (input_row - INPUT_HEIGHT - if split { SPLIT_ROOM } else { 0.0 }).max(0.0);
         // Where the side buttons go: one input row tall, ending where the input's frame does.
         let button_top = deck + input_row - INPUT_HEIGHT - if split { SPLIT_ROOM - 1.0 } else { WELL_INSET };
-        let row_pad = (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(l, r), i| {
-            let y = button_top + INPUT_HEIGHT * i as f32 / 8.0;
-            match shape::span_at(&local, y) {
-                Some((a, b)) => (l.max(a + ROW_CLEAR), r.max(width - b + ROW_CLEAR)),
-                None => (l, r),
-            }
-        });
         let body_top = 1.0 + deck;
         let input_bottom = body_top + input_row;
         let well_top = if deck > 0.0 { body_top + PILL_GAP / 2.0 - DECK_PADDING } else { body_top + WELL_INSET };
         let well_bottom = input_bottom - if split { SPLIT_ROOM } else { WELL_INSET + 1.0 };
         let lift =
             ((body_top + WELL_INSET - well_top + if split { 0.0 } else { 1.0 }) / 2.0).floor().clamp(0.0, INPUT_PAD);
-        // How far the shape's sides are in between two heights in the panel, inside its border.
-        let inside = |from: f32, to: f32| {
-            let (l, r) = (0..=8).fold((0.0f32, width), |(l, r), i| {
-                match shape::span_at(&local, from + (to - from) * i as f32 / 8.0) {
-                    Some((a, b)) => (l.max(a), r.min(b)),
-                    None => (l, r),
-                }
-            });
-            (l + 1.0, r - 1.0)
+        let decked = self.lay_deck(&local, width, (left, top), deck);
+        let (marks, grips) = corner_grips(&local, (width, height), config.bevel_corners(), (left, top));
+        let outline = (width, height, round, smoothing);
+        let (esc, open) = side_buttons(&config, outline, button_top, margin, popup_open, (left, top));
+        let status = if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
+        let geo = Geo {
+            scale: self.scale.max(0.5),
+            root,
+            left,
+            top,
+            width,
+            panel: whole,
+            popup,
+            answer,
+            desired,
+            radius,
+            smoothing,
+            radii,
+            shape: local.iter().map(|&(x, y)| (x + left, y + top)).collect(),
+            deck,
+            split,
+            body_top,
+            input_bottom,
+            lift,
+            field_extra: (input_row - INPUT_HEIGHT - split_room).max(0.0),
+            row_pad: row_pads(&local, width, button_top),
+            pills: decked.pills,
+            tab: decked.tab,
+            cut: decked.cut,
+            fades: decked.fades,
+            marks,
+            grips,
+            esc,
+            open,
+            list: (top + input_bottom, (whole - 1.0 - status - input_bottom).max(0.0)),
+            match_round: (radius - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0),
         };
+        let palette = Palette::of(self);
+        let rim = self.rim(&config, &palette, geo.tab.is_some(), (top + body_top, top + well_top), [left, top, left + width, top + height], round);
+        let chosen = geo.pills.iter().find(|p| p.chosen).map(|p| p.index);
+        let frame = crate::launcher::FrameAt {
+            panel: [left, top, width],
+            well: (well_top, well_bottom),
+            pill: geo.tab,
+            extra: input_row - INPUT_HEIGHT,
+        };
+        self.geo = geo;
+        let (marks, caret) = self.shallow_marks(chosen);
+        self.publish(frame, (marks, caret), rim, &palette);
+        self.clip();
+        self.place_page_view();
+    }
 
-        // The deck: the chosen pill's row a loop, slid just enough to keep it in view.
+    /// The input frame's rim: its line, the shade under the input and, with a tab, the shadow
+    /// around it. `tops` are the shade's and the frame's tops in the window.
+    fn rim(
+        &self,
+        config: &oryx_win::config::Config,
+        palette: &Palette,
+        tab: bool,
+        (shade_top, well_top): (f32, f32),
+        panel: [f32; 4],
+        round: f32,
+    ) -> crate::frame::Rim {
+        crate::frame::Rim {
+            line: [palette.border.r, palette.border.g, palette.border.b, 1.0],
+            shade: (
+                shade_top,
+                config.edge_shadow_depth().max(INPUT_SHADE),
+                if self.input_capped { 1.0 } else { 0.4 },
+            ),
+            outer: if tab {
+                (well_top, config.edge_shadow().max(0.2), config.edge_shadow_depth().min(TAB_SHADOW_MAX))
+            } else {
+                (0.0, 0.0, 0.0)
+            },
+            panel,
+            panel_radius: round,
+        }
+    }
+
+    /// The deck: the chosen pill's row a loop, slid just enough to keep it in view. `at` is the
+    /// panel's top left in the window.
+    fn lay_deck(&mut self, local: &[Point], width: f32, at: (f32, f32), deck: f32) -> DeckLaid {
+        let cell = self.look.cell_height();
+        let sizes = DeckSizes {
+            widths: (0..=self.deck.items.len()).map(|i| self.pill_width(i)).collect(),
+            cell,
+            room: width - 2.0 - DECK_PADDING * 2.0,
+        };
         let rows = if self.deck.items.is_empty() { Vec::new() } else { self.deck_rows() };
-        let pad = DECK_PADDING;
-        let cell = look.cell_height();
-        let deck_room = width - 2.0 - pad * 2.0;
-        let widths: Vec<f32> = (0..=self.deck.items.len()).map(|i| self.pill_width(i)).collect();
-        let w_of = |i: usize| widths.get(i).copied().unwrap_or(cell);
-        let chosen_width = rows.iter().flatten().find(|&&i| self.is_chosen(i)).map(|&i| w_of(i));
+        let chosen_width = rows.iter().flatten().find(|&&i| self.is_chosen(i)).map(|&i| sizes.w(i));
+        let laid = self.slide_rows(rows, &sizes);
+        let tab_x = laid.iter().find_map(|line| Some(sizes.place(line, line.2?).1));
+        let pills_top = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
+        let inner = inside(local, width, pills_top, pills_top + laid.len() as f32 * cell - PILL_GAP);
+        let (pills, tab) = self.place_pills(&laid, &sizes, tab_x, at);
+        // The row fades away into the strip at each end, where the frame ends.
+        let fades = if laid.is_empty() {
+            [None, None]
+        } else {
+            let room_left = tab_x.map_or(f32::MAX, |tab_x| (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0));
+            deck_fades(cell, deck, (inner.0, width - inner.1), width, room_left, at)
+        };
+        DeckLaid { pills, tab, cut: (at.0 + inner.0 + FADE_CLEAR, at.0 + inner.1 - FADE_CLEAR), fades }
+    }
+
+    /// Slides the row with the chosen pill round its loop to keep it in view, remembering where
+    /// it went; the other rows stay as they are.
+    fn slide_rows(&mut self, rows: Vec<Vec<usize>>, sizes: &DeckSizes) -> Vec<DeckLine> {
         let mut view = self.deck_view;
         let tab_was = self.deck_tab_x;
         let mut tab_now = None;
         let mut slid = 0.0;
-        let laid: Vec<(Vec<usize>, f32, Option<usize>)> = rows
+        let laid = rows
             .into_iter()
             .map(|row| {
                 let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else { return (row, 0.0, None) };
-                let ws: Vec<f32> = row.iter().map(|&i| w_of(i)).collect();
-                let Some(l) = oryx_win::deck_row::lay(&ws, at, view, tab_was, deck_room, ROW_PEEK) else {
+                let ws: Vec<f32> = row.iter().map(|&i| sizes.w(i)).collect();
+                let Some(l) = oryx_win::deck_row::lay(&ws, at, view, tab_was, sizes.room, ROW_PEEK) else {
                     return (row, 0.0, None);
                 };
                 view = l.view;
@@ -595,19 +675,18 @@ impl State {
         self.deck_view = view;
         self.deck_tab_x = tab_now;
         self.slid += slid;
-        let place = |(row, cut, chosen): &(Vec<usize>, f32, Option<usize>), at: usize| -> (Option<f32>, f32) {
-            let length: f32 = row.iter().map(|&i| w_of(i)).sum();
-            let before: f32 = row[..at].iter().map(|&i| w_of(i)).sum();
-            let half = w_of(row[at]) / 2.0;
-            if chosen.is_none() && length <= deck_room + 0.5 {
-                return (None, 1.0 + pad + ((deck_room - length) / 2.0).max(0.0) + before + half);
-            }
-            (Some(-cut), 1.0 + pad + before + half - cut)
-        };
-        let tab_x = laid.iter().find_map(|line| Some(place(line, line.2?).1));
-        let pills_top = 1.0 + pad + PILL_GAP / 2.0;
-        let deck_inside = inside(pills_top, pills_top + laid.len() as f32 * cell - PILL_GAP);
-        let cut = (deck_inside.0 + FADE_CLEAR, deck_inside.1 - FADE_CLEAR);
+        laid
+    }
+
+    /// The deck's pills in the window, and the chosen one's box (left, right, top).
+    fn place_pills(
+        &self,
+        laid: &[DeckLine],
+        sizes: &DeckSizes,
+        tab_x: Option<f32>,
+        (left, top): (f32, f32),
+    ) -> (Vec<Pill>, Option<(f32, f32, f32)>) {
+        let cell = sizes.cell;
         let mut pills = Vec::new();
         let mut tab = None;
         for (row_index, line) in laid.iter().enumerate() {
@@ -616,17 +695,16 @@ impl State {
             let mut length = 0.0;
             for &index in row {
                 lefts.push(length);
-                length += w_of(index);
+                length += sizes.w(index);
             }
-            let shift = chosen_at.and_then(|at| place(line, at).0);
-            let start = match shift {
-                Some(shift) => 1.0 + pad + shift,
-                None => 1.0 + pad + ((deck_room - length) / 2.0).max(0.0),
+            let start = match chosen_at.and_then(|at| sizes.place(line, at).0) {
+                Some(shift) => 1.0 + DECK_PADDING + shift,
+                None => 1.0 + DECK_PADDING + ((sizes.room - length) / 2.0).max(0.0),
             };
-            let middle = 1.0 + pad + (row_index as f32 + 0.5) * cell;
+            let middle = 1.0 + DECK_PADDING + (row_index as f32 + 0.5) * cell;
             for (at, &index) in row.iter().enumerate() {
                 let chosen = *chosen_at == Some(at);
-                let w = w_of(index);
+                let w = sizes.w(index);
                 let centre = start + lefts[at] + w / 2.0;
                 let half = w / 2.0 - PILL_GAP / 2.0;
                 let ptop = middle - cell / 2.0 + PILL_GAP / 2.0;
@@ -648,141 +726,11 @@ impl State {
                     h: cell - PILL_GAP,
                     chosen,
                     shown: if chosen { 1.0 } else { near_tab },
-                    copy_x: chosen_at.is_some().then_some(start - 1.0 - pad + lefts[at]),
+                    copy_x: chosen_at.is_some().then_some(start - 1.0 - DECK_PADDING + lefts[at]),
                 });
             }
         }
-        // The row fades away into the strip at each end, where the frame ends.
-        let fades = if laid.is_empty() {
-            [None, None]
-        } else {
-            let (ftop, fh) = (top + 1.0 + pad + PILL_GAP / 2.0, deck - (pad + PILL_GAP / 2.0) * 2.0);
-            let (fl, fr) = (deck_inside.0, width - deck_inside.1);
-            let room_left = match tab_x {
-                Some(tab_x) => (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0),
-                None => f32::MAX,
-            };
-            let lw = (cell * ROW_FADE).min(room_left - fl).max(0.0);
-            let rw = cell * ROW_FADE;
-            [
-                (lw > 0.0).then_some((left + 1.0 + fl, ftop, lw, fh)),
-                Some((left + 1.0 + width - 2.0 - fr - rw, ftop, rw, fh)),
-            ]
-        };
-
-        // The corners' bars and grips: only corners rounded by hand have them.
-        let bevel = config.bevel_corners();
-        let bars = if bevel {
-            shape::corner_marks(&local, width, height, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
-        } else {
-            Default::default()
-        };
-        let mut grips: Vec<((f32, f32), usize)> = Vec::new();
-        if bevel {
-            for (corner, bar) in bars.iter().enumerate() {
-                if bar.len() < 2 {
-                    let point = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)][corner];
-                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
-                    grips.push((
-                        (point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0),
-                        corner,
-                    ));
-                    continue;
-                }
-                for &point in bar {
-                    let far = grips.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
-                        ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
-                    });
-                    if far || Some(&point) == bar.last() {
-                        grips.push((point, corner));
-                    }
-                }
-            }
-        }
-        let marks = bars.map(|bar| bar.into_iter().map(|(x, y)| (x + left, y + top)).collect::<Vec<_>>());
-        let grips = grips.into_iter().map(|((x, y), c)| ((x + left, y + top), c)).collect();
-
-        // The esc and open buttons at the input row's ends.
-        let stick = config.esc_stick_out().min(margin - reveal::button_gap());
-        let side_round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
-        let outline = (width, height, round, smoothing);
-        let piece = |right: bool| {
-            side_piece(outline, button_top, right, stick, side_round, config.corner_smoothing()).map(
-                |(l, t, w, h, polygon)| Side {
-                    left: left + l,
-                    top: top + t,
-                    width: w,
-                    height: h,
-                    outline: polygon.into_iter().map(|(x, y)| (x + left + l, y + top + t)).collect(),
-                    round: side_round,
-                },
-            )
-        };
-        let esc = (config.stay_open() == "always").then(|| piece(false)).flatten();
-        let open = (config.open_button() && popup_open).then(|| piece(true)).flatten();
-
-        let status = if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
-        let list = (top + input_bottom, (whole - 1.0 - status - input_bottom).max(0.0));
-        let geo = Geo {
-            scale,
-            root,
-            left,
-            top,
-            width,
-            panel: whole,
-            popup,
-            answer,
-            desired,
-            radius,
-            smoothing,
-            radii,
-            shape,
-            deck,
-            split,
-            body_top,
-            input_bottom,
-            lift,
-            field_extra,
-            row_pad,
-            pills,
-            tab,
-            cut: (left + cut.0, left + cut.1),
-            fades,
-            marks,
-            grips,
-            esc,
-            open,
-            list,
-            match_round: (radius - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0),
-        };
-        let palette = Palette::of(self);
-        let rim = crate::frame::Rim {
-            line: [palette.border.r, palette.border.g, palette.border.b, 1.0],
-            shade: (
-                top + body_top,
-                config.edge_shadow_depth().max(INPUT_SHADE),
-                if self.input_capped { 1.0 } else { 0.4 },
-            ),
-            outer: if geo.tab.is_some() {
-                (top + well_top, config.edge_shadow().max(0.2), config.edge_shadow_depth().min(TAB_SHADOW_MAX))
-            } else {
-                (0.0, 0.0, 0.0)
-            },
-            panel: [left, top, left + width, top + height],
-            panel_radius: round,
-        };
-        let chosen = geo.pills.iter().find(|p| p.chosen).map(|p| p.index);
-        let frame = crate::launcher::FrameAt {
-            panel: [left, top, width],
-            well: (well_top, well_bottom),
-            pill: geo.tab,
-            extra: input_row - INPUT_HEIGHT,
-        };
-        self.geo = geo;
-        let (marks, caret) = self.shallow_marks(chosen);
-        self.publish(frame, (marks, caret), rim, &palette);
-        self.clip();
-        self.place_page_view();
+        (pills, tab)
     }
 
     /// Cuts the window to the panels' shapes, keeping the side buttons and the launcher's box.
@@ -922,6 +870,140 @@ impl State {
             None => SEARCH_LABEL.to_string(),
         }
     }
+}
+
+/// A deck row as laid: its pills, how far it's cut at the left, and which of them is chosen.
+type DeckLine = (Vec<usize>, f32, Option<usize>);
+
+/// The deck laid out for `Geo`.
+struct DeckLaid {
+    pills: Vec<Pill>,
+    tab: Option<(f32, f32, f32)>,
+    cut: (f32, f32),
+    fades: [Option<(f32, f32, f32, f32)>; 2],
+}
+
+/// The deck's pill widths, its cell height and the room a row has.
+struct DeckSizes {
+    widths: Vec<f32>,
+    cell: f32,
+    room: f32,
+}
+
+impl DeckSizes {
+    fn w(&self, index: usize) -> f32 {
+        self.widths.get(index).copied().unwrap_or(self.cell)
+    }
+
+    /// Where `line`'s pill `at` sits: its row's shift (none for a centred row) and its centre.
+    fn place(&self, (row, cut, chosen): &DeckLine, at: usize) -> (Option<f32>, f32) {
+        let length: f32 = row.iter().map(|&i| self.w(i)).sum();
+        let before: f32 = row[..at].iter().map(|&i| self.w(i)).sum();
+        let half = self.w(row[at]) / 2.0;
+        if chosen.is_none() && length <= self.room + 0.5 {
+            return (None, 1.0 + DECK_PADDING + ((self.room - length) / 2.0).max(0.0) + before + half);
+        }
+        (Some(-cut), 1.0 + DECK_PADDING + before + half - cut)
+    }
+}
+
+/// How far the shape's sides are in between two heights in the panel, inside its border.
+fn inside(local: &[Point], width: f32, from: f32, to: f32) -> (f32, f32) {
+    let (l, r) = (0..=8).fold((0.0f32, width), |(l, r), i| match shape::span_at(local, from + (to - from) * i as f32 / 8.0) {
+        Some((a, b)) => (l.max(a), r.min(b)),
+        None => (l, r),
+    });
+    (l + 1.0, r - 1.0)
+}
+
+/// How far the input row's contents keep from the shape's sides, left and right.
+fn row_pads(local: &[Point], width: f32, button_top: f32) -> (f32, f32) {
+    (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(l, r), i| {
+        let y = button_top + INPUT_HEIGHT * i as f32 / 8.0;
+        match shape::span_at(local, y) {
+            Some((a, b)) => (l.max(a + ROW_CLEAR), r.max(width - b + ROW_CLEAR)),
+            None => (l, r),
+        }
+    })
+}
+
+/// The fades at the deck row's ends (left, top, width, height), where the frame ends: `ends`
+/// are how far the shape is in at each side, `room_left` how much room the left one has before
+/// the chosen pill.
+fn deck_fades(
+    cell: f32,
+    deck: f32,
+    (fl, fr): (f32, f32),
+    width: f32,
+    room_left: f32,
+    (left, top): (f32, f32),
+) -> [Option<(f32, f32, f32, f32)>; 2] {
+    let (ftop, fh) =
+        (top + 1.0 + DECK_PADDING + PILL_GAP / 2.0, deck - (DECK_PADDING + PILL_GAP / 2.0) * 2.0);
+    let lw = (cell * ROW_FADE).min(room_left - fl).max(0.0);
+    let rw = cell * ROW_FADE;
+    [(lw > 0.0).then_some((left + 1.0 + fl, ftop, lw, fh)), Some((left + 1.0 + width - 2.0 - fr - rw, ftop, rw, fh))]
+}
+
+/// The corners' bars and grips, in the window: only corners rounded by hand have them.
+fn corner_grips(
+    local: &[Point],
+    (width, height): (f32, f32),
+    bevel: bool,
+    (left, top): (f32, f32),
+) -> ([Vec<Point>; 4], Vec<(Point, usize)>) {
+    if !bevel {
+        return (Default::default(), Vec::new());
+    }
+    let bars = shape::corner_marks(local, width, height, CORNER_MARK_INSET, CORNER_MARK_LENGTH);
+    let mut grips: Vec<(Point, usize)> = Vec::new();
+    for (corner, bar) in bars.iter().enumerate() {
+        if bar.len() < 2 {
+            let point = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)][corner];
+            let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+            grips.push(((point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0), corner));
+            continue;
+        }
+        for &point in bar {
+            let far = grips.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
+                ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
+            });
+            if far || Some(&point) == bar.last() {
+                grips.push((point, corner));
+            }
+        }
+    }
+    let marks = bars.map(|bar| bar.into_iter().map(|(x, y)| (x + left, y + top)).collect::<Vec<_>>());
+    let grips = grips.into_iter().map(|((x, y), c)| ((x + left, y + top), c)).collect();
+    (marks, grips)
+}
+
+/// The esc and open buttons at the input row's ends, when they show.
+fn side_buttons(
+    config: &oryx_win::config::Config,
+    outline: (f32, f32, f32, f32),
+    button_top: f32,
+    margin: f32,
+    popup_open: bool,
+    (left, top): (f32, f32),
+) -> (Option<Side>, Option<Side>) {
+    let stick = config.esc_stick_out().min(margin - reveal::button_gap());
+    let side_round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+    let piece = |right: bool| {
+        side_piece(outline, button_top, right, stick, side_round, config.corner_smoothing()).map(|(l, t, w, h, polygon)| {
+            Side {
+                left: left + l,
+                top: top + t,
+                width: w,
+                height: h,
+                outline: polygon.into_iter().map(|(x, y)| (x + left + l, y + top + t)).collect(),
+                round: side_round,
+            }
+        })
+    };
+    let esc = (config.stay_open() == "always").then(|| piece(false)).flatten();
+    let open = (config.open_button() && popup_open).then(|| piece(true)).flatten();
+    (esc, open)
 }
 
 /// A side button's place and shape: esc and open are the two ends of one pill as tall as the

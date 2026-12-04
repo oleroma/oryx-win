@@ -314,8 +314,21 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
     if config.currency_conversion() { rates::current() } else { None }
 }
 
+/// The frame governor, starting balanced at 60 frames a second with the liquid's finest cells.
+fn new_governor() -> oryx_win::frame_gov::FrameGov {
+    oryx_win::frame_gov::FrameGov::new(
+        oryx_win::frame_gov::Power::Balanced,
+        60,
+        engine::governor::Base {
+            liquid_cells: engine::governor::CELLS[0],
+            liquid_hz: 60,
+            sparkles: 1.0,
+            rim_lobes: oryx_win::spring::RIM_LOBES,
+        },
+    )
+}
+
 impl State {
-    #[expect(clippy::too_many_lines, reason = "102 lines: split in cleanup step 3")]
     pub fn new(shared: Arc<Shared>, cached: Option<Vec<AppEntry>>, icons: HashMap<String, IconPixels>) -> State {
         let store = Store::load();
         let loaded = cached.is_some();
@@ -324,16 +337,6 @@ impl State {
         let look = DeckLook::from(&store.config);
         let mut query = TextEdit::new("");
         query.focused = true;
-        let gov = oryx_win::frame_gov::FrameGov::new(
-            oryx_win::frame_gov::Power::Balanced,
-            60,
-            engine::governor::Base {
-                liquid_cells: engine::governor::CELLS[0],
-                liquid_hz: 60,
-                sparkles: 1.0,
-                rim_lobes: oryx_win::spring::RIM_LOBES,
-            },
-        );
         let mut s = State {
             me: None,
             hwnd: 0,
@@ -401,7 +404,7 @@ impl State {
             out: false,
             opened: None,
             parked: None,
-            gov,
+            gov: new_governor(),
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
             gov_written: Instant::now(),
@@ -1975,7 +1978,32 @@ impl State {
     }
 
     /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
-    #[expect(clippy::too_many_lines, reason = "101 lines: split in cleanup step 3")]
+    /// The frame record, kept always, written once a second.
+    fn write_frame_record(&mut self) {
+        if self.gov_written.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let Some(csv) = self.gov.recorder.take_csv() else { return };
+        self.gov_written = Instant::now();
+        std::thread::spawn(move || {
+            let path = oryx_win::sys::paths::engine_frames();
+            if let Some(dir) = path.parent() {
+                _ = std::fs::create_dir_all(dir);
+            }
+            _ = std::fs::write(path, csv);
+        });
+    }
+
+    /// The engine's debug line (Settings → Animation → Debug), as the GPUI Oryx has it.
+    fn engine_debug_line(&self, clock: f64) -> String {
+        let mut line = format!("{}   {}", self.gov.line(), self.gov.recorder.countdown(clock));
+        let tune = engine::tune::status();
+        if !tune.is_empty() && !tune.contains("no file") {
+            line = format!("{line}   {tune}");
+        }
+        format!("{line}   {}", engine::link::status())
+    }
+
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.boot(tx);
         if let Some(at) = self.tighten_at {
@@ -2057,28 +2085,8 @@ impl State {
         let clock = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
         self.gov.frame(clock, work, liquid);
         self.last_frame = Some(now);
-        // The frame record, kept always, written once a second.
-        if self.gov_written.elapsed() >= Duration::from_secs(1)
-            && let Some(csv) = self.gov.recorder.take_csv()
-        {
-            self.gov_written = Instant::now();
-            std::thread::spawn(move || {
-                let path = oryx_win::sys::paths::engine_frames();
-                if let Some(dir) = path.parent() {
-                    _ = std::fs::create_dir_all(dir);
-                }
-                _ = std::fs::write(path, csv);
-            });
-        }
-        // The engine's debug line (Settings → Animation → Debug), as the GPUI Oryx has it.
-        let line = self.store.config.engine_debug().then(|| {
-            let mut line = format!("{}   {}", self.gov.line(), self.gov.recorder.countdown(clock));
-            let tune = engine::tune::status();
-            if !tune.is_empty() && !tune.contains("no file") {
-                line = format!("{line}   {tune}");
-            }
-            format!("{line}   {}", engine::link::status())
-        });
+        self.write_frame_record();
+        let line = self.store.config.engine_debug().then(|| self.engine_debug_line(clock));
         let debug_changed = line != self.debug_line;
         self.debug_line = line;
         tx.wake_after(step);
