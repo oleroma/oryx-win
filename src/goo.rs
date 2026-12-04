@@ -3085,6 +3085,56 @@ mod tests {
     }
 
     #[test]
+    fn growing_keeps_the_liquid_where_it_was_on_screen_and_the_new_room_starts_thin() {
+        let mut goo = liquid();
+        goo.stir(1.0);
+        goo.advance(0.5);
+        let (cols, rows, cell) = (goo.width, goo.height, goo.cell);
+        let volume = |goo: &Goo| goo.depth.iter().sum::<f32>() * goo.cell * goo.cell;
+        let before = volume(&goo);
+        let old_depth = goo.depth.clone();
+        // A third taller, from the same corner: small enough to keep the same cells.
+        let (w, h) = (cols as f32 * cell, rows as f32 * cell);
+        goo.fit(&[(0.0, 0.0), (w, 0.0), (w, h * 4.0 / 3.0), (0.0, h * 4.0 / 3.0)], (0.0, 0.0), 30.0);
+        assert_eq!((goo.width, goo.cell), (cols, cell));
+        assert!(goo.height > rows);
+        // Every old cell's liquid is where it was (away from the old bottom wall, which the
+        // remap reads across).
+        for y in 0..rows - 1 {
+            for x in 0..cols {
+                let (was, now) = (old_depth[y * cols + x], goo.depth[y * cols + x]);
+                assert!((was - now).abs() < 1e-4, "({x}, {y}): {was} -> {now}");
+            }
+        }
+        // The new rows start thin, and no liquid was lost.
+        let last = goo.height - 1;
+        assert!((0..cols).all(|x| goo.depth[last * cols + x] < 0.5));
+        assert!(volume(&goo) >= before * 0.99, "{before} {}", volume(&goo));
+    }
+
+    #[test]
+    fn outside_the_shape_is_wall_with_no_flow() {
+        let mut goo = Goo::new(7);
+        // A pill: its four corners are outside the outline.
+        let pill = [(30.0, 0.0), (370.0, 0.0), (400.0, 30.0), (370.0, 60.0), (30.0, 60.0), (0.0, 30.0)];
+        goo.fit(&pill, (0.0, 0.0), 30.0);
+        goo.stir(1.0);
+        goo.advance(0.2);
+        let (w, h) = (goo.width, goo.height);
+        for i in [0, w - 1, (h - 1) * w, h * w - 1] {
+            assert!(!goo.open[i]);
+            assert_eq!((goo.flow.0[i], goo.flow.1[i]), (0.0, 0.0));
+        }
+        assert!(goo.open[(h / 2) * w + w / 2]);
+        // The rim is the open cells along the walls, each with one way in.
+        assert!(!goo.rim.is_empty());
+        for &(i, n) in &goo.rim {
+            assert!(goo.open[i]);
+            assert!((n.0.hypot(n.1) - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn the_liquid_steps_on_its_own_thread_while_shown() {
         let mut runner = Runner::default();
         runner.fit(&[(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)], (0.0, 0.0), 30.0);
