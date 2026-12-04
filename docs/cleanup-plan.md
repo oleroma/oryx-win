@@ -24,8 +24,13 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
   `cargo clippy --all-targets -D warnings` and the tests. Run them on the PC first.
 
 ## Plan
-1. **Baseline.** Run quick-test and full-check on the PC on main and note the result (test count
+1. ✅ **Baseline.** Run quick-test and full-check on the PC on main and note the result (test count
    too), so later steps can show nothing broke.
+   Result (PC, main at 882194d, 2026-12-04): all pass, 0 clippy warnings.
+   - quick-test (`cargo test --lib`): 236 passed, 0 failed, 2 ignored.
+   - full-check: clippy clean; `cargo test --bins` 4 passed; `rune` clippy clean and 5 passed.
+   - Total 245 passed + 2 ignored = all 247 `#[test]`s in `src/` and `rune/`.
+   - Full-check took about a minute (light build, warm caches).
 2. **Complexity limits in full-check** (a Cargo.toml change, but it changes what full-check fails
    on: Olex tests it himself). Turn on `cognitive_complexity` and `too_many_lines` as warnings in
    Cargo.toml `[lints.clippy]` (clippy already runs with `-D warnings`), with loose limits in
