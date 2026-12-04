@@ -434,71 +434,9 @@ impl GelBody {
             self.left = n as f32 * Self::STEP;
         }
         if n > 0 {
-            self.fixed.set_ring(self.wd, self.sigma, Self::STEP);
-            // Flat rings as the core does until surface tension tightens it.
-            let tense = self.tension > 0.0;
-            if tense {
-                let (a, d) = self.spring_n(2);
-                Self::spring(a, d, &mut self.rim_fixed[0], Self::STEP);
-            }
-            for _ in 0..n {
-                let f = &self.fixed;
-                let nx = f.x(self.x, self.v);
-                self.v = f.v(self.x, self.v);
-                self.x = nx;
-                let f2 = if tense {
-                    &self.rim_fixed[0]
-                } else {
-                    &self.fixed
-                };
-                let nq = f2.x(self.q, self.qv);
-                self.qv = f2.v(self.q, self.qv);
-                self.q = nq;
-            }
-            if self.rim_live {
-                for k in 0..Self::RIMS {
-                    // The two of a pair share a spring.
-                    if k == Self::RIM3 + 1 || k == Self::RIM4 + 1 {
-                        continue;
-                    }
-                    let slot = if k == Self::BREATH {
-                        3
-                    } else if k == Self::RIM3 {
-                        1
-                    } else {
-                        2
-                    };
-                    let pair = k != Self::BREATH;
-                    let (a, d) = self.spring_n(Self::shape_of(k));
-                    Self::spring(a, d, &mut self.rim_fixed[slot], Self::STEP);
-                    let o = &self.rim_fixed[slot];
-                    for _ in 0..n {
-                        let nx = o.x(self.rx[k], self.rv[k]);
-                        self.rv[k] = o.v(self.rx[k], self.rv[k]);
-                        self.rx[k] = nx;
-                        if pair {
-                            let ny = o.x(self.rx[k + 1], self.rv[k + 1]);
-                            self.rv[k + 1] = o.v(self.rx[k + 1], self.rv[k + 1]);
-                            self.rx[k + 1] = ny;
-                        }
-                    }
-                }
-            }
-            self.left = (self.left - n as f32 * Self::STEP).max(0.0);
+            self.steps(n);
         }
-        if self.rim_live {
-            let mut e = 0.0f32;
-            for k in 0..Self::RIMS {
-                e = e.max(self.left2(self.rx[k], self.rv[k], Self::shape_of(k)));
-            }
-            if e < Self::REST * Self::REST {
-                self.rx = [0.0; Self::RIMS];
-                self.rv = [0.0; Self::RIMS];
-                self.rim = [0.0; Self::RIMS];
-                self.rim_vel = [0.0; Self::RIMS];
-                self.rim_live = false;
-            }
-        }
+        self.rims_rest();
         if !self.rim_live
             && self.amp2(self.x, self.v) < Self::REST * Self::REST
             && self.flat2(self.q, self.qv) < Self::REST * Self::REST
@@ -506,6 +444,87 @@ impl GelBody {
             self.reset();
             return;
         }
+        self.show_between();
+    }
+
+    /// `n` fixed steps of the core, the surface and the rim's lobes.
+    fn steps(&mut self, n: i32) {
+        self.fixed.set_ring(self.wd, self.sigma, Self::STEP);
+        // Flat rings as the core does until surface tension tightens it.
+        let tense = self.tension > 0.0;
+        if tense {
+            let (a, d) = self.spring_n(2);
+            Self::spring(a, d, &mut self.rim_fixed[0], Self::STEP);
+        }
+        for _ in 0..n {
+            let f = &self.fixed;
+            let nx = f.x(self.x, self.v);
+            self.v = f.v(self.x, self.v);
+            self.x = nx;
+            let f2 = if tense {
+                &self.rim_fixed[0]
+            } else {
+                &self.fixed
+            };
+            let nq = f2.x(self.q, self.qv);
+            self.qv = f2.v(self.q, self.qv);
+            self.q = nq;
+        }
+        if self.rim_live {
+            self.step_rims(n);
+        }
+        self.left = (self.left - n as f32 * Self::STEP).max(0.0);
+    }
+
+    /// `n` fixed steps of the rim's lobes, each on its shape's spring.
+    fn step_rims(&mut self, n: i32) {
+        for k in 0..Self::RIMS {
+            // The two of a pair share a spring.
+            if k == Self::RIM3 + 1 || k == Self::RIM4 + 1 {
+                continue;
+            }
+            let slot = match k {
+                Self::BREATH => 3,
+                Self::RIM3 => 1,
+                _ => 2,
+            };
+            let pair = k != Self::BREATH;
+            let (a, d) = self.spring_n(Self::shape_of(k));
+            Self::spring(a, d, &mut self.rim_fixed[slot], Self::STEP);
+            let o = &self.rim_fixed[slot];
+            for _ in 0..n {
+                let nx = o.x(self.rx[k], self.rv[k]);
+                self.rv[k] = o.v(self.rx[k], self.rv[k]);
+                self.rx[k] = nx;
+                if pair {
+                    let ny = o.x(self.rx[k + 1], self.rv[k + 1]);
+                    self.rv[k + 1] = o.v(self.rx[k + 1], self.rv[k + 1]);
+                    self.rx[k + 1] = ny;
+                }
+            }
+        }
+    }
+
+    /// The rim's lobes stopped once all of them are still.
+    fn rims_rest(&mut self) {
+        if !self.rim_live {
+            return;
+        }
+        let mut e = 0.0f32;
+        for k in 0..Self::RIMS {
+            e = e.max(self.left2(self.rx[k], self.rv[k], Self::shape_of(k)));
+        }
+        if e < Self::REST * Self::REST {
+            self.rx = [0.0; Self::RIMS];
+            self.rv = [0.0; Self::RIMS];
+            self.rim = [0.0; Self::RIMS];
+            self.rim_vel = [0.0; Self::RIMS];
+            self.rim_live = false;
+        }
+    }
+
+    /// What's shown: where the body is the time left over past its last step.
+    fn show_between(&mut self) {
         if self.left > 1e-5 {
             let left = self.left;
             self.part.set_ring(self.wd, self.sigma, left);

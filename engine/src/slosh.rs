@@ -212,12 +212,28 @@ impl Slosh {
         flat: f32,
         angle: f32,
     ) {
+        // The grid's measures count only while it's on.
+        let on = grid.filter(|g| g.on);
+        self.carry(m, (vx, vy), (fx, fy), dt, on);
+        self.stir(m, vx, vy, dt, on);
+        self.turn(m, vx, vy, switched, dt, on);
+        self.warp_surface(m, flat, angle, dt);
+    }
+
+    /// The liquid lagging the body (`v`) and pushed by the finger (`f`), and its flow.
+    fn carry(
+        &mut self,
+        m: &SurfaceMotion,
+        v: (f32, f32),
+        f: (f32, f32),
+        dt: f32,
+        on: Option<&Grid>,
+    ) {
         let lp = Self::lp;
         let g = m.slosh;
         let tau = jm::max(m.settle_ms, 50.0) / 1000.0;
-        let br = m.drift;
-        let tb = m.turbulence;
-
+        let (vx, vy) = v;
+        let (fx, fy) = f;
         let d_x = vx - self.wx;
         let d_y = vy - self.wy;
         let rate = 1.0 / tau + jm::hypot(d_x, d_y) / 2.0;
@@ -235,13 +251,12 @@ impl Slosh {
         self.by = lp(self.by, vsy, tau_b, dt);
         self.pfx = lp(self.pfx, self.fvx * fk, tau_b, dt);
         self.pfy = lp(self.pfy, self.fvy * fk, tau_b, dt);
-        let has = grid.is_some_and(|g| g.on);
-        self.live = lp(self.live, if has { 1.0 } else { 0.0 }, 0.12, dt);
+        self.live = lp(self.live, if on.is_some() { 1.0 } else { 0.0 }, 0.12, dt);
         let mut cx = self.bx;
         let mut cy = self.by;
         let mut px = self.pfx;
         let mut py = self.pfy;
-        if let (true, Some(gr)) = (has, grid) {
+        if let Some(gr) = on {
             cx += (vsx + gr.flow_x * Self::GRID_FLOW - self.bx) * self.live;
             cy += (vsy + gr.flow_y * Self::GRID_FLOW - self.by) * self.live;
             px *= 1.0 - self.live;
@@ -252,7 +267,16 @@ impl Slosh {
         let kf = Self::soft(jm::hypot(rx, ry), 6.0);
         self.flow_x = rx * kf;
         self.flow_y = ry * kf;
+    }
 
+    /// How stirred the liquid is (its energy, from slipping against the body and the grid's
+    /// flow), and its random drift, faster the more stirred.
+    fn stir(&mut self, m: &SurfaceMotion, vx: f32, vy: f32, dt: f32, on: Option<&Grid>) {
+        let lp = Self::lp;
+        let g = m.slosh;
+        let tau = jm::max(m.settle_ms, 50.0) / 1000.0;
+        let br = m.drift;
+        let tb = m.turbulence;
         self.slip_x = g * (self.wx - vx);
         self.slip_y = g * (self.wy - vy);
         let sl = g * jm::hypot(self.wx - vx, self.wy - vy);
@@ -266,7 +290,7 @@ impl Slosh {
         } else {
             decayed
         };
-        if let (true, Some(gr)) = (has, grid) {
+        if let Some(gr) = on {
             let k = gr.kinetic * Self::GRID_ENERGY;
             self.energy += (k / (k + 1.0) - self.energy) * self.live;
         }
@@ -282,15 +306,30 @@ impl Slosh {
         self.drift_x = self.nx;
         self.drift_y = self.ny;
         self.drift_way = jm::atan2(self.nty, self.ntx);
+    }
 
+    /// The liquid's turning: the grid's spin, and a kick round on a switch.
+    fn turn(
+        &mut self,
+        m: &SurfaceMotion,
+        vx: f32,
+        vy: f32,
+        switched: bool,
+        dt: f32,
+        on: Option<&Grid>,
+    ) {
+        let lp = Self::lp;
+        let g = m.slosh;
+        let tau = jm::max(m.settle_ms, 50.0) / 1000.0;
+        let tb = m.turbulence;
         let mut om_t = 0.0;
-        if let (true, Some(gr)) = (has, grid) {
+        if let Some(gr) = on {
             om_t = gr.spin * Self::GRID_SPIN * tb * self.live;
         }
         if switched {
             let cross = self.vel_x * vy - self.vel_y * vx;
-            let turn = match grid {
-                Some(gr) if has && gr.spin.abs() > 1e-4 => {
+            let turn = match on {
+                Some(gr) if gr.spin.abs() > 1e-4 => {
                     if gr.spin > 0.0 {
                         1.0
                     } else {
@@ -310,7 +349,14 @@ impl Slosh {
             self.om += turn * 2.5 * tb * g;
         }
         self.om = coerce(lp(self.om, om_t, 0.25 + 0.3 * tau, dt), -3.0, 3.0);
+    }
 
+    /// The surface's pattern moved by the flow and drift: its strain, turn and zoom, and the
+    /// warp layers' offsets.
+    fn warp_surface(&mut self, m: &SurfaceMotion, flat: f32, angle: f32, dt: f32) {
+        let lp = Self::lp;
+        let br = m.drift;
+        let tb = m.turbulence;
         let kfx = self.flow_x;
         let kfy = self.flow_y;
         let knx = self.nx;

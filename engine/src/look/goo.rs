@@ -1,5 +1,5 @@
 // Made by engine/shader/gen from engine/shader/goo.look: don't edit it, edit that and run the generator.
-#![allow(non_snake_case, unused_parens, unused_mut, unused_variables, unused_assignments, clippy::all)]
+#![allow(non_snake_case, unused_parens, unused_mut, unused_variables, unused_assignments, clippy::all, clippy::cognitive_complexity, clippy::too_many_lines)]
 
 use super::rt::*;
 
