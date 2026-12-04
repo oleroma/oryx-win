@@ -54,6 +54,15 @@ saved at once. Pages:
 | Files | Open the settings or logs folder, export settings |
 | Deck | The deck editor: each item's type, name, icon, what it opens and what happens to the text |
 
+## Oryx (Rune)
+
+A second launcher, growing beside this one so the two can be compared: the same search, deck,
+answers as you type, Ask items, page popup and calculator, on the same library and the same
+settings file, drawn on the graphics card with the goo. Ctrl+Alt+Space shows it. Its Settings
+has General, Search, AI, Look and Deck for now; the rest stays in this Oryx's Settings. It is
+built and installed with Oryx (Start menu "Oryx (Rune)"), and logs to
+`%LOCALAPPDATA%\Oryx (Rune)\oryx-rune.log`. More in [`rune/README.md`](rune/README.md).
+
 ## Files
 
 - Settings: `%APPDATA%\Oryx\config.json`, one hand-editable JSON file; unknown fields are kept.
