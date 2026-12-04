@@ -69,7 +69,20 @@ is in modules' own plan and arrives through the engine sync PRs. The numbers bel
      four page handlers to named functions, `ai.rs` `try_ask` is picking the model, gathering
      the sources and streaming the answer, and `settings.rs` `hints` is a table. New tests: the
      preconnect page and the hints table (each names a real page, once).
-4. **Split the huge files** by responsibility while doing step 3 (no file over ~1,500 lines):
-   `launcher.rs` first.
+   - ✅ Rune (PR #104): `view.rs` `lay_out` is the rim, the deck's rows and its pills; `run`,
+     `State::new`, `poll`, `upload` and the answers view hand their parts to named functions;
+     the settings pages (`ai`, `sources`, `editor`, `board`, `look`, `remap_table`) build each
+     group in its own function. New test: `column_tops`.
+   - ✅ GPUI Oryx (PR #104): `run` is a `Listener` for the shell's events; the settings window's
+     pages build each group in its own function; the launcher's ~100 fields are grouped
+     (`Drags`, `Hold`, `Pinning`, `PromptFit`, `DeckSpots`, `Liquid`, `Governor`, `GlowClock`) so
+     `new` fits, and `render_launcher` is the frame's geometry, the input's frame and its liquid,
+     the handles, the results and the panel, each made by its own function in the same order.
+   No `#[expect]` for these limits is left anywhere.
+4. ✅ **Split the huge files** by responsibility while doing step 3 (no file over ~1,500 lines):
+   `src/win/launcher/` (deck_pills, drag, glow, layout, render, replies, results),
+   `src/win/settings_window/` (one file per big page), `src/goo/` (physics, sim, grid, runner,
+   tests), `rune/src/view/` (layout, parts, drag) and `rune/src/launcher/` (deck_pills, glow,
+   replies, results). The longest left: `sys/page.rs` (1,607), `win/launcher/mod.rs` (1,467).
 5. **Style pass** per area, alongside step 3: named constants for bare numbers (sizes, colours,
    timings), `match` for nested ifs, early returns. Don't churn code you aren't otherwise touching.
