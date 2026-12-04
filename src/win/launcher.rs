@@ -332,96 +332,24 @@ pub struct Launcher {
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
     max_height: f32,
-    /// A drag of the answer's handle.
-    resizing: Option<Drag>,
-    /// Follows the mouse while the handle is dragged.
-    /// Counts the drags followed, so a new one takes over from the one before.
-    drag_run: u64,
-    /// How far dragging the handle has lifted the launcher above its place, until it shows again.
-    lift: f32,
-    /// A drag of the handle above the panel, which moves the whole launcher.
-    moving: Option<Move>,
-    /// A drag of one of the panel's sides, which widens or narrows it about its middle.
-    widening: Option<Widen>,
-    /// A drag of one of the corners, changing how round they all are.
-    rounding: Option<Round>,
-    /// The corner grips the cursor is over, each as (grip, corner): their corner's mark lights.
-    corner_hover: std::collections::HashSet<(usize, usize)>,
-    /// While a handle is dragged, the window stays put, as tall as the launcher could reach,
-    /// and the launcher is drawn inside it from `frame_top`: moving and resizing are then only
-    /// drawing, with no window moved or resized a frame before it's drawn again, which made
-    /// the bottom jump. The window's top, in DIPs from the work area's top.
-    frame: Option<f32>,
-    /// The chip is pinned (right-click it): hiding keeps it, its text, and its page or answer,
-    /// and they come back after a restart.
-    pinned: bool,
-    /// Every pinned item, by id, with what it keeps while another has the chip: Tab back to
-    /// it and it's as it was left.
-    pins: HashMap<String, Pin>,
-    /// A frame is on its way in or out: drags only note where they are until it's there.
-    framing: bool,
-    /// The pinned chip from the settings has been put back since Oryx started.
-    pin_restored: bool,
-    /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
-    frame_top: f32,
-    /// The frame's top from when it's asked for until it's let go, while `frame` may still be
-    /// on its way.
-    held: Option<f32>,
-    /// How tall the prompt's text box is with one line, as laid out: what the text needs is
-    /// worked out from it and the text's lines before each frame, never a frame behind.
-    input_one: std::rc::Rc<std::cell::Cell<f32>>,
-    /// How much taller than one line the prompt's text wants the input row now.
-    input_wanted: f32,
-    /// How much taller than one line the input row is: a wrapped prompt grows the launcher
-    /// upward.
-    input_extra: f32,
-    /// How far the launcher has gone up for the prompt's extra lines.
-    input_raised: f32,
-    /// How far the panel's top still lags below where a new line of the prompt put it, in
-    /// DIPs: it slides up to it, and the deck with it, uncovering the new line from under the
-    /// deck's shade. 0 when settled.
-    input_lag: f32,
-    /// Whether the window was opened tall, from the push zone's line near the screen's top to
-    /// the one near its bottom, and holds still around the launcher until it hides: it grows,
-    /// shrinks and moves up and down only drawn inside it.
-    tall: bool,
-    /// The part of the window its cut keeps, top and bottom in DIPs, and since when: it takes
-    /// in more at once, but lets go of room only a moment later, once the launcher is drawn
-    /// where it went.
-    clip_span: std::cell::Cell<((f32, f32), std::time::Instant)>,
-    clip_span_task: Option<Task<()>>,
-    /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
-    /// in DIPs from the panel's top-left. Its tab rises from the input to there.
-    tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
-    /// The last Tab went back (Shift+Tab): a long row then shows the chosen pill at its right.
-    cycled_back: bool,
-    /// Where a long deck row is seen from, round its loop: its length along from its first
-    /// item's start to the panel's left end, in DIPs.
-    deck_view: std::cell::Cell<f32>,
-    /// How far the chosen pill's row slid in the last frame drawn, DIPs (right positive).
-    deck_slid: std::cell::Cell<f32>,
-    /// Where the chosen pill's left end was in the last frame drawn, DIPs from the row's start
-    /// in the panel: the next pill is the copy round the loop beside it.
-    deck_tab_x: std::cell::Cell<Option<f32>>,
-    /// Where the pinned items' pills other than the chosen one are, the same way.
-    pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
+    /// The drags under way: the popup's handle, the launcher, its sides and corners, and the split.
+    drags: Drags,
+    /// The window held still while a handle is dragged, the launcher drawn inside it.
+    hold: Hold,
+    /// Pinned deck items.
+    pinning: Pinning,
+    /// How the prompt's lines fit: the input row's height, the launcher raised for it, and the window's cut.
+    prompt_fit: PromptFit,
+    /// Where the deck's rows and the chosen pill were last drawn.
+    deck_spots: DeckSpots,
     /// The shape the last frame was planned with, and how many times a frame came out
     /// otherwise, for the log.
     planned: Outline,
     missed: u32,
-    /// The lag the deck started sliding up from, and when.
-    lag_from: Option<(f32, std::time::Instant)>,
-    /// Whether the prompt has more lines than the row has room for, the first ones under the
-    /// deck.
-    input_capped: bool,
-    /// The prompt's row as last noted in the log.
-    prompt_logged: (usize, oryx_win::prompt::Rows),
     /// How tall the input row is while a popup shows, in DIPs: set as the popup opens to what
     /// the prompt took then, and by dragging the split between them; the prompt scrolls inside
     /// it instead of taking room from the popup. 0 while no popup shows.
     split: f32,
-    /// A drag of the split between the input and the popup.
-    split_drag: Option<SplitDrag>,
     /// The wheel's movement counted out into item steps.
     wheel_steps: oryx_win::wheel::Steps,
     /// The answer's height its handle was dragged to, from the settings; 0 fits the text.
@@ -452,13 +380,147 @@ pub struct Launcher {
     card: Option<Card>,
     /// The text whose card Esc took away, so it doesn't come back for the same text.
     card_dismissed: Option<String>,
-    /// When the glow's loops began, so each frame knows how far along they are.
-    glow_since: std::time::Instant,
+    /// The glow's clock and the glow shown now and before.
+    glow: GlowClock,
     /// The liquid filling the chosen tab's frame, and how far it has run, in the glow's steps
     /// since `goo_since`.
     goo: oryx_win::goo::Runner,
     /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth.
     sound: oryx_win::sound::Sound,
+    /// The liquid's clock and what it is still to feel, and the chosen tab's spring.
+    liquid: Liquid,
+    /// The frame-time governor and what it follows.
+    gov: Governor,
+    tab_top: Option<f32>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The drags under way: the popup's handle, the launcher, its sides and corners, and the split.
+#[derive(Default)]
+struct Drags {
+    /// A drag of the answer's handle.
+    resizing: Option<Drag>,
+    /// Follows the mouse while the handle is dragged.
+    /// Counts the drags followed, so a new one takes over from the one before.
+    drag_run: u64,
+    /// How far dragging the handle has lifted the launcher above its place, until it shows again.
+    lift: f32,
+    /// A drag of the handle above the panel, which moves the whole launcher.
+    moving: Option<Move>,
+    /// A drag of one of the panel's sides, which widens or narrows it about its middle.
+    widening: Option<Widen>,
+    /// A drag of one of the corners, changing how round they all are.
+    rounding: Option<Round>,
+    /// The corner grips the cursor is over, each as (grip, corner): their corner's mark lights.
+    corner_hover: std::collections::HashSet<(usize, usize)>,
+    /// A drag of the split between the input and the popup.
+    split_drag: Option<SplitDrag>,
+}
+
+/// The window held still while a handle is dragged, the launcher drawn inside it.
+#[derive(Default)]
+struct Hold {
+    /// While a handle is dragged, the window stays put, as tall as the launcher could reach,
+    /// and the launcher is drawn inside it from `frame_top`: moving and resizing are then only
+    /// drawing, with no window moved or resized a frame before it's drawn again, which made
+    /// the bottom jump. The window's top, in DIPs from the work area's top.
+    frame: Option<f32>,
+    /// A frame is on its way in or out: drags only note where they are until it's there.
+    framing: bool,
+    /// Where the launcher's top is drawn while the frame holds, in the same DIPs.
+    frame_top: f32,
+    /// The frame's top from when it's asked for until it's let go, while `frame` may still be
+    /// on its way.
+    held: Option<f32>,
+}
+
+/// Pinned deck items.
+#[derive(Default)]
+struct Pinning {
+    /// The chip is pinned (right-click it): hiding keeps it, its text, and its page or answer,
+    /// and they come back after a restart.
+    pinned: bool,
+    /// Every pinned item, by id, with what it keeps while another has the chip: Tab back to
+    /// it and it's as it was left.
+    pins: HashMap<String, Pin>,
+    /// The pinned chip from the settings has been put back since Oryx started.
+    pin_restored: bool,
+    /// Where the pinned items' pills other than the chosen one are, the same way.
+    pin_spots: std::cell::RefCell<Vec<(f32, f32, f32)>>,
+}
+
+/// How the prompt's lines fit: the input row's height, the launcher raised for it, and the window's cut.
+struct PromptFit {
+    /// How tall the prompt's text box is with one line, as laid out: what the text needs is
+    /// worked out from it and the text's lines before each frame, never a frame behind.
+    input_one: std::rc::Rc<std::cell::Cell<f32>>,
+    /// How much taller than one line the prompt's text wants the input row now.
+    input_wanted: f32,
+    /// How much taller than one line the input row is: a wrapped prompt grows the launcher
+    /// upward.
+    input_extra: f32,
+    /// How far the launcher has gone up for the prompt's extra lines.
+    input_raised: f32,
+    /// How far the panel's top still lags below where a new line of the prompt put it, in
+    /// DIPs: it slides up to it, and the deck with it, uncovering the new line from under the
+    /// deck's shade. 0 when settled.
+    input_lag: f32,
+    /// Whether the prompt has more lines than the row has room for, the first ones under the
+    /// deck.
+    input_capped: bool,
+    /// Whether the window was opened tall, from the push zone's line near the screen's top to
+    /// the one near its bottom, and holds still around the launcher until it hides: it grows,
+    /// shrinks and moves up and down only drawn inside it.
+    tall: bool,
+    /// The part of the window its cut keeps, top and bottom in DIPs, and since when: it takes
+    /// in more at once, but lets go of room only a moment later, once the launcher is drawn
+    /// where it went.
+    clip_span: std::cell::Cell<((f32, f32), std::time::Instant)>,
+    clip_span_task: Option<Task<()>>,
+    /// The lag the deck started sliding up from, and when.
+    lag_from: Option<(f32, std::time::Instant)>,
+    /// The prompt's row as last noted in the log.
+    prompt_logged: (usize, oryx_win::prompt::Rows),
+}
+
+impl Default for PromptFit {
+    fn default() -> Self {
+        PromptFit {
+        input_one: Default::default(),
+        input_wanted: 0.0,
+        input_extra: 0.0,
+        input_raised: 0.0,
+        input_lag: 0.0,
+        input_capped: false,
+        tall: false,
+        clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
+        clip_span_task: None,
+        lag_from: None,
+        prompt_logged: Default::default(),
+        }
+    }
+}
+
+/// Where the deck's rows and the chosen pill were last drawn.
+#[derive(Default)]
+struct DeckSpots {
+    /// Where the chosen item's pill is in the panel, as last laid out: its left, right and top,
+    /// in DIPs from the panel's top-left. Its tab rises from the input to there.
+    tab_at: std::cell::Cell<Option<(f32, f32, f32)>>,
+    /// The last Tab went back (Shift+Tab): a long row then shows the chosen pill at its right.
+    cycled_back: bool,
+    /// Where a long deck row is seen from, round its loop: its length along from its first
+    /// item's start to the panel's left end, in DIPs.
+    deck_view: std::cell::Cell<f32>,
+    /// How far the chosen pill's row slid in the last frame drawn, DIPs (right positive).
+    deck_slid: std::cell::Cell<f32>,
+    /// Where the chosen pill's left end was in the last frame drawn, DIPs from the row's start
+    /// in the panel: the next pill is the copy round the loop beside it.
+    deck_tab_x: std::cell::Cell<Option<f32>>,
+}
+
+/// The liquid's clock and what it is still to feel, and the chosen tab's spring.
+struct Liquid {
     /// The liquid as drawn now: the newest the goo's thread had when it was last due.
     goo_shown: std::sync::Arc<oryx_win::goo::Field>,
     goo_secs: f32,
@@ -474,18 +536,60 @@ pub struct Launcher {
     /// The chosen tab's way from pill to pill, when it last moved on, and the row it's on.
     tab_spring: oryx_win::spring::TabSpring,
     tab_spring_at: std::time::Instant,
-    /// The shared engine's frame-time governor, what it follows (Windows' power mode, the
-    /// screen's rate), how long the last render took, ms, and the clock its frames are timed on.
-    frame_gov: oryx_win::frame_gov::FrameGov,
     /// The liquid grid picked for this PC, and the settings it was picked for (Liquid detail and
     /// rate, power mode, screen Hz).
     goo_cells: Option<(GridKey, i32)>,
+    typed_len: usize,
+}
+
+impl Default for Liquid {
+    fn default() -> Self {
+        Liquid {
+        goo_shown: Default::default(),
+        goo_secs: 0.0,
+        goo_since: std::time::Instant::now(),
+        goo_switch: None,
+        sound_epoch: std::time::Instant::now(),
+        goo_typed: Vec::new(),
+        tab_spring: Default::default(),
+        tab_spring_at: std::time::Instant::now(),
+        goo_cells: None,
+        typed_len: 0,
+        }
+    }
+}
+
+/// The frame-time governor and what it follows.
+struct Governor {
+    /// The shared engine's frame-time governor, what it follows (Windows' power mode, the
+    /// screen's rate), how long the last render took, ms, and the clock its frames are timed on.
+    frame_gov: oryx_win::frame_gov::FrameGov,
     power_watch: super::power::Watch,
     render_ms: f32,
     gov_clock: std::time::Instant,
     gov_written: std::time::Instant,
-    tab_top: Option<f32>,
-    typed_len: usize,
+}
+
+impl Default for Governor {
+    fn default() -> Self {
+        Governor {
+        frame_gov: oryx_win::frame_gov::FrameGov::new(
+            oryx_win::frame_gov::Power::Balanced,
+            60,
+            engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
+        ),
+        power_watch: Default::default(),
+        render_ms: 0.0,
+        gov_clock: std::time::Instant::now(),
+        gov_written: std::time::Instant::now(),
+        }
+    }
+}
+
+/// The glow's clock and the glow shown now and before.
+struct GlowClock {
+    /// When the glow's loops began, so each frame knows how far along they are.
+    glow_since: std::time::Instant,
     /// The glow shown now and the one before it, and when it changed, so one eases into the other.
     glow_now: Glow,
     glow_was: Glow,
@@ -493,7 +597,18 @@ pub struct Launcher {
     /// Draws a frame every 16 ms while the glow shows, so it moves smoothly.
     /// Whether the glow shows, its frames following the display's.
     glow_running: bool,
-    _subscriptions: Vec<Subscription>,
+}
+
+impl Default for GlowClock {
+    fn default() -> Self {
+        GlowClock {
+        glow_since: std::time::Instant::now(),
+        glow_now: Glow::Off,
+        glow_was: Glow::Off,
+        glow_changed: std::time::Instant::now(),
+        glow_running: false,
+        }
+    }
 }
 
 impl Launcher {
@@ -555,7 +670,6 @@ impl Launcher {
         Ok((handle, launcher.expect("the window builds its view")))
     }
 
-    #[expect(clippy::too_many_lines, reason = "170 lines: split in cleanup step 3")]
     fn new(
         cached_apps: Option<Vec<AppEntry>>,
         cached_icons: HashMap<String, IconPixels>,
@@ -566,58 +680,9 @@ impl Launcher {
         reveal::round_corners(HWND(hwnd as _));
         reveal::clear_accent(HWND(hwnd as _));
         store::apply_theme(Some(window), cx);
-        let wrap = Store::get(cx).config.wrap_prompts();
-        // A text area that sends on Return, one line tall, or growing a line at a time as a long
-        // prompt wraps (Settings → Look).
-        let input = cx.new(|cx| {
-            let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
-            let mut input = if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) };
-            // No scrollbar: a long prompt scrolls under the deck's shadow instead.
-            input.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
-            input
-        });
-        let subscriptions = vec![
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    // Each character typed or taken away pushes the liquid at the caret, once
-                    // it's laid out (see `frame_goo`); a few at a time, as a paste is one push.
-                    let len = this.input.read(cx).value().chars().count();
-                    let added = len >= this.typed_len;
-                    let count = len.abs_diff(this.typed_len).clamp(1, 3);
-                    this.typed_len = len;
-                    this.goo_typed.extend(std::iter::repeat_n(added, count));
-                    this.refresh_results(window, cx)
-                }
-                InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
-                InputEvent::PressEnter { .. } => this.submit(window, cx),
-                _ => {}
-            }),
-            // Clicking anywhere else hides it, unless the settings keep it open: always (Esc
-            // closes it), or when the click is on another display.
-            cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
-                    return;
-                }
-                let keep = match Store::get(cx).config.stay_open() {
-                    "always" => true,
-                    "display" => reveal::cursor_on_other_monitor(this.hwnd()),
-                    _ => false,
-                };
-                if !keep {
-                    this.hide(window, cx);
-                }
-            }),
-            cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
-        ];
-        let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(url) = page_asked.next().await {
-                if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        let input = Self::new_input(window, cx);
+        let subscriptions = Self::subscribe(&input, window, cx);
+        let page_requests = Self::listen_for_pages(window, cx);
         let loaded = cached_apps.is_some();
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
         let mut this = Launcher {
@@ -652,41 +717,14 @@ impl Launcher {
             status: None,
             status_timer: None,
             max_height: 600.0,
-            resizing: None,
-            drag_run: 0,
-            lift: 0.0,
-            moving: None,
-            widening: None,
-            rounding: None,
-            corner_hover: Default::default(),
-            frame: None,
-            pinned: false,
-            pins: HashMap::new(),
-            framing: false,
-            pin_restored: false,
-            frame_top: 0.0,
-            held: None,
-            input_one: Default::default(),
-            input_wanted: 0.0,
-            input_extra: 0.0,
-            input_raised: 0.0,
-            input_lag: 0.0,
-            tall: false,
-            clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
-            clip_span_task: None,
-            tab_at: Default::default(),
-            cycled_back: false,
-            deck_view: Default::default(),
-            deck_slid: Default::default(),
-            deck_tab_x: Default::default(),
-            pin_spots: Default::default(),
+            drags: Drags::default(),
+            hold: Hold::default(),
+            pinning: Pinning::default(),
+            prompt_fit: PromptFit::default(),
+            deck_spots: DeckSpots::default(),
             planned: Outline::default(),
             missed: 0,
-            lag_from: None,
-            prompt_logged: Default::default(),
-            input_capped: false,
             split: 0.0,
-            split_drag: None,
             wheel_steps: Default::default(),
             answer_size: 0.0,
             answer_hold: 0.0,
@@ -704,33 +742,12 @@ impl Launcher {
             reply: None,
             card: None,
             card_dismissed: None,
-            glow_since: std::time::Instant::now(),
+            glow: GlowClock::default(),
             goo: Default::default(),
             sound: oryx_win::sound::Sound::new(super::audio::start()),
-            goo_shown: Default::default(),
-            goo_secs: 0.0,
-            goo_since: std::time::Instant::now(),
-            goo_switch: None,
-            sound_epoch: std::time::Instant::now(),
-            goo_typed: Vec::new(),
-            tab_spring: Default::default(),
-            tab_spring_at: std::time::Instant::now(),
-            frame_gov: oryx_win::frame_gov::FrameGov::new(
-                oryx_win::frame_gov::Power::Balanced,
-                60,
-                engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
-            ),
-            goo_cells: None,
-            power_watch: Default::default(),
-            render_ms: 0.0,
-            gov_clock: std::time::Instant::now(),
-            gov_written: std::time::Instant::now(),
+            liquid: Liquid::default(),
+            gov: Governor::default(),
             tab_top: None,
-            typed_len: 0,
-            glow_now: Glow::Off,
-            glow_was: Glow::Off,
-            glow_changed: std::time::Instant::now(),
-            glow_running: false,
             _subscriptions: subscriptions,
         };
         this.load_deck(cx);
@@ -739,6 +756,70 @@ impl Launcher {
         this.config_version = Store::get(cx).version;
         this.refresh_results(window, cx);
         this
+    }
+
+    /// A text area that sends on Return, one line tall, or growing a line at a time as a long
+    /// prompt wraps (Settings → Look).
+    fn new_input(window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        let wrap = Store::get(cx).config.wrap_prompts();
+    cx.new(|cx| {
+        let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
+        let mut input = if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) };
+        // No scrollbar: a long prompt scrolls under the deck's shadow instead.
+        input.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
+        input
+    })
+    }
+
+    /// Typing, Return, the window losing focus and the theme changing.
+    fn subscribe(input: &Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+    vec![
+        cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                // Each character typed or taken away pushes the liquid at the caret, once
+                // it's laid out (see `frame_goo`); a few at a time, as a paste is one push.
+                let len = this.input.read(cx).value().chars().count();
+                let added = len >= this.liquid.typed_len;
+                let count = len.abs_diff(this.liquid.typed_len).clamp(1, 3);
+                this.liquid.typed_len = len;
+                this.liquid.goo_typed.extend(std::iter::repeat_n(added, count));
+                this.refresh_results(window, cx)
+            }
+            InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            _ => {}
+        }),
+        // Clicking anywhere else hides it, unless the settings keep it open: always (Esc
+        // closes it), or when the click is on another display.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                return;
+            }
+            let keep = match Store::get(cx).config.stay_open() {
+                "always" => true,
+                "display" => reveal::cursor_on_other_monitor(this.hwnd()),
+                _ => false,
+            };
+            if !keep {
+                this.hide(window, cx);
+            }
+        }),
+        cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
+    ]
+    }
+
+    /// Asks from the answer's source links to show an article in the page view.
+    fn listen_for_pages(window: &mut Window, cx: &mut Context<Self>) -> futures::channel::mpsc::UnboundedSender<String> {
+    let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
+    cx.spawn_in(window, async move |this, cx| {
+        while let Some(url) = page_asked.next().await {
+            if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+        page_requests
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -810,21 +891,21 @@ impl Launcher {
         }
         drag.last = pointer;
         drag.last_x = spot.cursor_x;
-        self.resizing = Some(drag);
+        self.drags.resizing = Some(drag);
         let top = drag.top - push.lift;
         self.max_height = drag.max_height + push.lift;
-        self.lift = push.lift;
+        self.drags.lift = push.lift;
         self.answer_size = (drag.height + push.cursor - drag.from + push.lift - drag.lift_from).max(ANSWER_MIN);
         // Less than a pixel is nothing to move for.
         let pixel = 0.5 / spot.scale;
         // The launcher lifted grows upward, which the window can't follow without a frame
         // drawn where it was: from then on the window holds still around it.
-        if self.held.is_none() && push.lift > 0.0 {
+        if self.hold.held.is_none() && push.lift > 0.0 {
             self.open_frame(&spot, top, true, cx);
         }
-        if self.held.is_some() {
+        if self.hold.held.is_some() {
             // Only drawn: the window holds still around it.
-            self.frame_top = top;
+            self.hold.frame_top = top;
             if (left - spot.left).abs() > pixel {
                 self.slide_to(left, cx);
             }
@@ -862,7 +943,7 @@ impl Launcher {
         let top =
             reveal::keep_top(moving.top + spot.cursor - moving.from.1, self.panel_height(), spot.work_height, zone);
         // Where it is now is its place: nothing is lifted, and the answer has the room below it.
-        self.lift = 0.0;
+        self.drags.lift = 0.0;
         let was = self.desired_height();
         self.max_height = reveal::max_height_for(top, spot.work_height, zone);
         // Squeezed at the bottom margin, the popup keeps the shorter length when moving sets it,
@@ -874,7 +955,7 @@ impl Launcher {
                 moving.answer = Some(self.answer_size);
             }
         }
-        self.moving = Some(moving);
+        self.drags.moving = Some(moving);
         // Moving alone moves the window as it is. Only where the length changes, squeezed at
         // the bottom margin, does the window hold still from its top down to the margin while
         // the launcher is drawn inside it; and once the launcher is back up at that top, the
@@ -882,21 +963,21 @@ impl Launcher {
         // where Windows keeps the last frame drawn until the next one comes: grown or shrunk
         // upward instead, the launcher showed for a frame at the screen's top.
         let pixel = 0.5 / spot.scale;
-        if let Some(held) = self.held {
-            if top < held - pixel && !self.framing {
-                self.frame_top = top;
-                self.held = None;
-                self.tall = false;
+        if let Some(held) = self.hold.held {
+            if top < held - pixel && !self.hold.framing {
+                self.hold.frame_top = top;
+                self.hold.held = None;
+                self.prompt_fit.tall = false;
                 self.reframe(None, left, top, self.desired_height(), cx);
             } else {
-                self.frame_top = top.max(held);
+                self.hold.frame_top = top.max(held);
                 if (left - spot.left).abs() > pixel {
                     self.slide_to(left, cx);
                 }
             }
         } else if (self.desired_height() - was).abs() > pixel && top >= spot.top - pixel {
             self.open_frame(&spot, spot.top, false, cx);
-            self.frame_top = top.max(spot.top);
+            self.hold.frame_top = top.max(spot.top);
             if (left - spot.left).abs() > pixel {
                 self.slide_to(left, cx);
             }
@@ -953,7 +1034,7 @@ impl Launcher {
     /// input row. The text is wrapped as it's typed, so this is known before the frame that
     /// shows it is laid out.
     fn prompt_wanted(&self, cx: &App) -> (usize, f32) {
-        let one = self.input_one.get();
+        let one = self.prompt_fit.input_one.get();
         if one <= 0.0 || !Store::get(cx).config.wrap_prompts() {
             return (1, 0.0);
         }
@@ -973,59 +1054,59 @@ impl Launcher {
     fn follow_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use oryx_win::prompt::Rows;
         let sizes = self.prompt_sizes(cx);
-        if let Some((from, since)) = self.lag_from {
-            self.input_lag = Rows::slide(from, since.elapsed().as_secs_f32(), INPUT_SLIDE.as_secs_f32());
-            if self.input_lag > 0.0 {
+        if let Some((from, since)) = self.prompt_fit.lag_from {
+            self.prompt_fit.input_lag = Rows::slide(from, since.elapsed().as_secs_f32(), INPUT_SLIDE.as_secs_f32());
+            if self.prompt_fit.input_lag > 0.0 {
                 window.request_animation_frame();
             } else {
-                self.lag_from = None;
+                self.prompt_fit.lag_from = None;
             }
         }
         let mut rows =
-            Rows { extra: self.input_extra, split: self.split, raised: self.input_raised, lag: self.input_lag };
+            Rows { extra: self.prompt_fit.input_extra, split: self.split, raised: self.prompt_fit.input_raised, lag: self.prompt_fit.input_lag };
         if self.popup_open() {
             rows.open_split(sizes);
-        } else if self.split_drag.is_none() {
+        } else if self.drags.split_drag.is_none() {
             rows.close_split(sizes);
         }
         let (lines, wanted) = self.prompt_wanted(cx);
-        let grew = wanted > self.input_wanted + 0.5;
-        self.input_wanted = wanted;
+        let grew = wanted > self.prompt_fit.input_wanted + 0.5;
+        self.prompt_fit.input_wanted = wanted;
         let grow = wanted - rows.room(sizes);
-        let busy = self.moving.is_some() || self.resizing.is_some() || self.split_drag.is_some();
+        let busy = self.drags.moving.is_some() || self.drags.resizing.is_some() || self.drags.split_drag.is_some();
         // Beside a popup the row follows the text only as it grows, so a split dragged up over
         // the prompt's first lines stays where it was put.
         if !self.visible() || busy || (rows.split > 0.0 && !grew) || grow.abs() <= 0.5 {
-            self.input_capped = grow > 0.5;
+            self.prompt_fit.input_capped = grow > 0.5;
         } else {
             // The launcher only moves where the window stands still around it.
-            let held = self.tall && self.held.is_some() && self.frame.is_some() && !self.framing;
+            let held = self.prompt_fit.tall && self.hold.held.is_some() && self.hold.frame.is_some() && !self.hold.framing;
             let spot = self.spot().filter(|_| held);
-            let above = spot.as_ref().map_or(0.0, |spot| self.room_above(self.frame_top, spot, cx));
+            let above = spot.as_ref().map_or(0.0, |spot| self.room_above(self.hold.frame_top, spot, cx));
             let lag = rows.lag;
             let followed = rows.follow(wanted, above, sizes);
-            self.input_capped = followed.capped;
+            self.prompt_fit.input_capped = followed.capped;
             if followed.up != 0.0 {
-                self.frame_top -= followed.up;
+                self.hold.frame_top -= followed.up;
                 if let Some(spot) = spot {
                     let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
                     self.max_height =
-                        reveal::max_height_for(self.frame_top - self.lift, spot.work_height, zone) + self.lift;
+                        reveal::max_height_for(self.hold.frame_top - self.drags.lift, spot.work_height, zone) + self.drags.lift;
                 }
             }
             if rows.lag != lag {
-                self.lag_from = (rows.lag > 0.0).then(|| (rows.lag, std::time::Instant::now()));
+                self.prompt_fit.lag_from = (rows.lag > 0.0).then(|| (rows.lag, std::time::Instant::now()));
                 if rows.lag > 0.0 {
                     window.request_animation_frame();
                 }
             }
         }
-        (self.input_extra, self.split, self.input_raised, self.input_lag) =
+        (self.prompt_fit.input_extra, self.split, self.prompt_fit.input_raised, self.prompt_fit.input_lag) =
             (rows.extra, rows.split, rows.raised, rows.lag);
         // Each change of the row's room, to tell from the log how a new line was followed.
         let settled = Rows { lag: 0.0, ..rows };
-        if self.prompt_logged != (lines, settled) {
-            self.prompt_logged = (lines, settled);
+        if self.prompt_fit.prompt_logged != (lines, settled) {
+            self.prompt_fit.prompt_logged = (lines, settled);
             log::info!(
                 target: "oryx::prompt",
                 "{lines} lines want {wanted}: row +{} split {} raised {} lag {} top {} capped {}",
@@ -1033,8 +1114,8 @@ impl Launcher {
                 rows.split,
                 rows.raised,
                 rows.lag,
-                self.frame_top,
-                self.input_capped,
+                self.hold.frame_top,
+                self.prompt_fit.input_capped,
             );
         }
     }
@@ -1044,30 +1125,30 @@ impl Launcher {
     /// cut takes effect before the frame drawn for it shows, which would cut that frame short.
     fn clip_span(&mut self, cx: &mut Context<Self>) -> (f32, f32) {
         const SETTLE: Duration = Duration::from_millis(150);
-        let span = match self.frame {
+        let span = match self.hold.frame {
             Some(_) => {
                 let top = self.root_y();
                 (top, top + self.desired_height())
             }
             None => (0.0, f32::MAX),
         };
-        let (was, since) = self.clip_span.get();
+        let (was, since) = self.prompt_fit.clip_span.get();
         if span == was {
             return span;
         }
         if (span.0 <= was.0 && span.1 >= was.1) || since.elapsed() >= SETTLE {
-            self.clip_span.set((span, std::time::Instant::now()));
-            self.clip_span_task = None;
+            self.prompt_fit.clip_span.set((span, std::time::Instant::now()));
+            self.prompt_fit.clip_span_task = None;
             return span;
         }
         // Until it settles, both.
         let both = (span.0.min(was.0), span.1.max(was.1));
-        self.clip_span.set((both, since));
-        if self.clip_span_task.is_none() {
-            self.clip_span_task = Some(cx.spawn(async move |this, cx| {
+        self.prompt_fit.clip_span.set((both, since));
+        if self.prompt_fit.clip_span_task.is_none() {
+            self.prompt_fit.clip_span_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SETTLE).await;
                 _ = this.update(cx, |this, cx| {
-                    this.clip_span_task = None;
+                    this.prompt_fit.clip_span_task = None;
                     cx.notify();
                 });
             }));
@@ -1079,8 +1160,8 @@ impl Launcher {
     /// window is tall: everything that moves the launcher goes by its own top.
     fn spot(&self) -> Option<reveal::Spot> {
         let mut spot = reveal::spot(self.hwnd())?;
-        if self.tall && self.held.is_some() {
-            spot.top = self.frame_top;
+        if self.prompt_fit.tall && self.hold.held.is_some() {
+            spot.top = self.hold.frame_top;
         }
         Some(spot)
     }
@@ -1113,7 +1194,7 @@ impl Launcher {
     /// popup.
     fn input_row(&self) -> f32 {
         let least = INPUT_HEIGHT;
-        if self.split > 0.0 { self.split.max(least) } else { least + self.input_extra }
+        if self.split > 0.0 { self.split.max(least) } else { least + self.prompt_fit.input_extra }
     }
 
     /// Follows a drag of the split between the input and the popup: the split follows the
@@ -1138,8 +1219,8 @@ impl Launcher {
     /// kept their old size, clipped or short of the window, until something else drew them.
     fn put(&mut self, left: f32, top: f32, cx: &App) {
         // In a tall window the launcher only moves inside it.
-        if self.tall && self.held.is_some() {
-            self.frame_top = top;
+        if self.prompt_fit.tall && self.hold.held.is_some() {
+            self.hold.frame_top = top;
             if let Some(spot) = self.spot()
                 && (left - spot.left).abs() > 0.5 / spot.scale
             {
@@ -1167,7 +1248,7 @@ impl Launcher {
             return;
         }
         widen.last = spot.cursor_x;
-        self.widening = Some(widen);
+        self.drags.widening = Some(widen);
         let most = (spot.work_width - reveal::margin() * 2.0).max(reveal::WIDTH_MIN);
         let panel = (widen.width + 2.0 * widen.side * (spot.cursor_x - widen.from)).clamp(reveal::WIDTH_MIN, most);
         let width = panel + reveal::margin() * 2.0;
@@ -1185,22 +1266,22 @@ impl Launcher {
             if up { reveal::keep_top(f32::MIN / 4.0, self.panel_height(), spot.work_height, zone) } else { spot.top };
         let frame = highest.min(top);
         let height = reveal::max_height_for(frame, spot.work_height, zone);
-        self.frame_top = top;
-        self.held = Some(frame);
+        self.hold.frame_top = top;
+        self.hold.held = Some(frame);
         self.reframe(Some(frame), spot.left, frame, height, cx);
     }
 
     /// Lets the window go back to the launcher's own size, where it was drawn.
     fn close_frame(&mut self, cx: &mut Context<Self>) {
         // A tall window keeps holding still.
-        if self.tall {
+        if self.prompt_fit.tall {
             return;
         }
-        if self.held.take().is_some()
+        if self.hold.held.take().is_some()
             && let Some(spot) = self.spot()
         {
             let height = self.desired_height();
-            self.reframe(None, spot.left, self.frame_top, height, cx);
+            self.reframe(None, spot.left, self.hold.frame_top, height, cx);
         }
     }
 
@@ -1209,12 +1290,12 @@ impl Launcher {
     /// switched, so the launcher never shows a frame where it was drawn for the other size.
     fn reframe(&mut self, frame: Option<f32>, left: f32, top: f32, height: f32, cx: &mut Context<Self>) {
         let hwnd = self.hwnd;
-        self.framing = true;
+        self.hold.framing = true;
         cx.spawn(async move |this, cx| {
             if this
                 .update(cx, |this, cx| {
-                    this.frame = frame;
-                    this.framing = false;
+                    this.hold.frame = frame;
+                    this.hold.framing = false;
                     cx.notify();
                 })
                 .is_ok()
@@ -1240,7 +1321,7 @@ impl Launcher {
         let [left, top, width, panel, popup_top, popup_height] = self.laid_out.get();
         let room = self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM;
         let whole = self.panel_height().min(room);
-        let lag = self.input_lag;
+        let lag = self.prompt_fit.input_lag;
         let mut outline = Outline {
             left: reveal::margin(),
             top: reveal::MARGIN_TOP + self.root_y() + lag,
@@ -1264,7 +1345,7 @@ impl Launcher {
         // What the last frame was planned as, against how it came out.
         let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
         let was = self.planned;
-        let as_planned = self.frame.is_some()
+        let as_planned = self.hold.frame.is_some()
             && near(was.left, left)
             && near(was.top, top)
             && near(was.width, width)
@@ -1274,7 +1355,7 @@ impl Launcher {
         if as_planned {
             return outline;
         }
-        if self.frame.is_some() && width > 0.0 && self.missed < 40 {
+        if self.hold.frame.is_some() && width > 0.0 && self.missed < 40 {
             self.missed += 1;
             log::info!(
                 target: "oryx::outline",
@@ -1295,7 +1376,7 @@ impl Launcher {
     /// How round the panels' corners are now: as a corner is being dragged, or as set.
     fn corner_radius(&self, cx: &App) -> f32 {
         let config = &Store::get(cx).config;
-        match self.rounding {
+        match self.drags.rounding {
             Some(round) => round.now,
             None if config.bevel_corners() => config.panel_radius(),
             // As round as nests the chosen tab: its corner and the panel's share one centre.
@@ -1317,22 +1398,22 @@ impl Launcher {
         let most = if pill > 0.0 { pill } else { spot.work_height.min(spot.work_width) / 2.0 }
             .max(oryx_win::config::PANEL_RADIUS_MIN as f32);
         round.now = (round.radius + inward / 2.0).clamp(oryx_win::config::PANEL_RADIUS_MIN as f32, most);
-        self.rounding = Some(round);
+        self.drags.rounding = Some(round);
         cx.notify();
     }
 
     /// Ends a drag of a corner, keeping the radius.
     fn end_round(&mut self, cx: &mut Context<Self>) {
         // Grips come and go as the corners change, so one left under the cursor isn't lit.
-        self.corner_hover.clear();
-        if let Some(round) = self.rounding.take() {
+        self.drags.corner_hover.clear();
+        if let Some(round) = self.drags.rounding.take() {
             Store::update_config(cx, |config| config.set_number("panelRadius", round.now.round() as u64));
         }
     }
 
     /// Ends a drag of a side, keeping the width for the next time it opens.
     fn end_widen(&mut self, cx: &mut Context<Self>) {
-        if self.widening.take().is_some()
+        if self.drags.widening.take().is_some()
             && let Some(spot) = self.spot()
         {
             let width = (spot.width - reveal::margin() * 2.0).round().max(reveal::WIDTH_MIN) as u64;
@@ -1345,7 +1426,7 @@ impl Launcher {
 
     /// Ends a move of the whole launcher, keeping where it went for the next time it opens.
     fn end_move(&mut self, cx: &mut Context<Self>) {
-        if let Some(moving) = self.moving.take()
+        if let Some(moving) = self.drags.moving.take()
             && let Some(spot) = self.spot()
         {
             // A length changed by the move is kept, as a drag of the bottom handle's is.
@@ -1355,7 +1436,7 @@ impl Launcher {
             if let Some(height) = height {
                 self.answer_size = height as f32;
             }
-            let top = if self.held.is_some() { self.frame_top } else { spot.top };
+            let top = if self.hold.held.is_some() { self.hold.frame_top } else { spot.top };
             Store::update_config(cx, |config| {
                 config.set_side_shift(spot.left - spot.middle());
                 config.set_top_shift(top - spot.home_top());
@@ -1374,8 +1455,8 @@ impl Launcher {
     /// outruns the window or crosses a page in the popup, which left the drag stuck.
     fn follow_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A drag started again takes over from the one before.
-        self.drag_run += 1;
-        self.follow_drag_frame(self.drag_run, window, cx);
+        self.drags.drag_run += 1;
+        self.follow_drag_frame(self.drags.drag_run, window, cx);
     }
 
     /// One step of the drag before each of the display's frames, so what's dragged moves once
@@ -1384,7 +1465,7 @@ impl Launcher {
         let this = cx.entity().downgrade();
         window.on_next_frame(move |window, cx| {
             _ = this.update(cx, |this, cx| {
-                if this.drag_run == run && this.drag_step(window, cx) {
+                if this.drags.drag_run == run && this.drag_step(window, cx) {
                     this.follow_drag_frame(run, window, cx);
                 }
             });
@@ -1398,18 +1479,18 @@ impl Launcher {
             self.end_move(cx);
             self.end_widen(cx);
             self.end_round(cx);
-            self.split_drag = None;
+            self.drags.split_drag = None;
             return false;
         }
-        if let Some(round) = self.rounding {
+        if let Some(round) = self.drags.rounding {
             self.round_corners(round, cx);
-        } else if let Some(widen) = self.widening {
+        } else if let Some(widen) = self.drags.widening {
             self.widen(widen, cx);
-        } else if let Some(moving) = self.moving {
+        } else if let Some(moving) = self.drags.moving {
             self.move_launcher(moving, cx);
-        } else if let Some(drag) = self.resizing {
+        } else if let Some(drag) = self.drags.resizing {
             self.drag_answer(drag, window, cx);
-        } else if let Some(split) = self.split_drag {
+        } else if let Some(split) = self.drags.split_drag {
             self.drag_split(split, cx);
         } else {
             return false;
@@ -1419,7 +1500,7 @@ impl Launcher {
 
     /// Ends a drag of the answer's handle, keeping the height it was dragged to.
     fn end_resize(&mut self, cx: &mut Context<Self>) {
-        if self.resizing.take().is_some() {
+        if self.drags.resizing.take().is_some() {
             hold::stop();
             let height = self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round() as u64;
             self.answer_size = height as f32;
@@ -1496,7 +1577,7 @@ impl Launcher {
     /// How far down the window the launcher's own box starts: moved while a drag holds the
     /// window still. What's placed in the box goes by it; what's measured is in the window.
     fn root_y(&self) -> f32 {
-        self.frame.map_or(0.0, |frame| self.frame_top - frame)
+        self.hold.frame.map_or(0.0, |frame| self.hold.frame_top - frame)
     }
 
     /// A side button's outline in the window, from where it's placed in the launcher's box.
@@ -1510,7 +1591,7 @@ impl Launcher {
     /// border is counted above it), and the frame's bottom is set in from there.
     fn side_button_top(&self) -> f32 {
         let inset = if self.split > 0.0 { SPLIT_ROOM - 1.0 } else { INPUT_WELL_INSET };
-        self.outline.top + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.input_lag - inset
+        self.outline.top + self.deck_height() + self.input_row() - INPUT_HEIGHT - self.prompt_fit.input_lag - inset
     }
 
     /// Where a side button goes and its shape: esc and open are the two ends of one pill as
@@ -1648,7 +1729,7 @@ impl Launcher {
 
     /// One to three dots, stepping every 400 ms while the answer is on its way.
     fn dots(&self) -> &'static str {
-        match (self.glow_since.elapsed().as_millis() / 400) % 3 {
+        match (self.glow.glow_since.elapsed().as_millis() / 400) % 3 {
             0 => ".",
             1 => "..",
             _ => "...",
@@ -1658,12 +1739,12 @@ impl Launcher {
     /// Notes the glow for this frame and keeps frames coming with the display's own while it
     /// shows; they stop once it's off.
     fn tick_glow(&mut self, glow: Glow, window: &mut Window) {
-        if std::mem::discriminant(&glow) != std::mem::discriminant(&self.glow_now) {
+        if std::mem::discriminant(&glow) != std::mem::discriminant(&self.glow.glow_now) {
             // Ending to Off needs no easing: the fade has already gone to nothing.
-            self.glow_was = if matches!(glow, Glow::Off) { Glow::Off } else { self.glow_now };
-            self.glow_changed = std::time::Instant::now();
+            self.glow.glow_was = if matches!(glow, Glow::Off) { Glow::Off } else { self.glow.glow_now };
+            self.glow.glow_changed = std::time::Instant::now();
         }
-        self.glow_now = glow;
+        self.glow.glow_now = glow;
         // The goo in the tab's frame is never quite still: it moves on all the while the
         // launcher shows, in the glow's own steps, so it's drawn no more often than that.
         match glow {
@@ -1671,43 +1752,43 @@ impl Launcher {
             Glow::Waiting => self.goo.keep_stirred(0.15),
             _ => {}
         }
-        if self.goo_secs > 3600.0 {
+        if self.liquid.goo_secs > 3600.0 {
             // Kept small, so its steps stay exact however long Oryx runs.
-            self.goo_since = std::time::Instant::now();
-            self.goo_secs = 0.0;
+            self.liquid.goo_since = std::time::Instant::now();
+            self.liquid.goo_secs = 0.0;
         }
         // The liquid steps on its own thread; it's drawn anew at its Frame rate while it runs
         // fast, so a shake or a swirl is smooth, and no more than the glow while it only drifts.
         self.goo.keep_alive();
         let fps = self.goo.physics().fps.max(GLOW_RATE);
-        let rate = if self.goo_shown.quick > GOO_QUICK { fps } else { GLOW_RATE };
-        let secs = (self.goo_since.elapsed().as_secs_f32() * rate).floor() / rate;
+        let rate = if self.liquid.goo_shown.quick > GOO_QUICK { fps } else { GLOW_RATE };
+        let secs = (self.liquid.goo_since.elapsed().as_secs_f32() * rate).floor() / rate;
         let newest = self.goo.field();
         // A new grid (the frame grew or shrank) is taken at once, so the liquid fits its frame.
         let regrid = (newest.width, newest.height, newest.cell)
-            != (self.goo_shown.width, self.goo_shown.height, self.goo_shown.cell);
-        if secs > self.goo_secs || regrid {
-            self.goo_shown = newest;
-            self.goo_secs = secs;
+            != (self.liquid.goo_shown.width, self.liquid.goo_shown.height, self.liquid.goo_shown.cell);
+        if secs > self.liquid.goo_secs || regrid {
+            self.liquid.goo_shown = newest;
+            self.liquid.goo_secs = secs;
             // The sound follows how the liquid churns (a click held on by its eddies).
-            let [energy, fx, fy, curl, shear] = self.goo_shown.churn;
+            let [energy, fx, fy, curl, shear] = self.liquid.goo_shown.churn;
             self.sound.liquid(energy, (fx, fy), curl, shear);
             self.governor_frame(rate >= fps);
         }
         window.request_animation_frame();
         if glow == Glow::Off {
-            self.glow_running = false;
+            self.glow.glow_running = false;
             return;
         }
-        if !std::mem::replace(&mut self.glow_running, true) {
-            self.glow_since = std::time::Instant::now();
+        if !std::mem::replace(&mut self.glow.glow_running, true) {
+            self.glow.glow_since = std::time::Instant::now();
         }
     }
 
     /// The Animation settings `physics` as the frame-time governor lets them run now: its frame
     /// rate, liquid cells, liquid rate, sparkles and rim lobes (see `oryx_win::frame_gov`).
     fn governed(&mut self, mut physics: oryx_win::goo::Physics) -> oryx_win::goo::Physics {
-        let (power, screen_hz) = self.power_watch.now(self.hwnd());
+        let (power, screen_hz) = self.gov.power_watch.now(self.hwnd());
         // The grid this PC runs at, picked from the liquid's measured steps (once they are): the
         // finest level at or under Liquid detail that fits the frame. The governor only ever
         // brakes it one level lower.
@@ -1718,7 +1799,7 @@ impl Launcher {
         let detail = detail.round() as i32;
         let rate = rate.round() as i32;
         let key = (detail, rate, power, screen_hz, fps.unwrap_or(0));
-        let cells = match self.goo_cells {
+        let cells = match self.liquid.goo_cells {
             Some((k, cells)) if k == key => cells,
             _ if self.goo.step_ms(engine::governor::CELLS[0]).is_some() => {
                 let goo = &self.goo;
@@ -1727,7 +1808,7 @@ impl Launcher {
                 log::info!(
                     "Goo grid: {cells} cells (Liquid detail {detail}, rate {rate}, {power:?}, {mode:?}, {screen_hz} Hz)"
                 );
-                self.goo_cells = Some((key, cells));
+                self.liquid.goo_cells = Some((key, cells));
                 cells
             }
             _ => detail,
@@ -1738,15 +1819,15 @@ impl Launcher {
             sparkles: 1.0,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        self.frame_gov.set(power, fps, screen_hz, base);
-        let plan = self.frame_gov.plan();
+        self.gov.frame_gov.set(power, fps, screen_hz, base);
+        let plan = self.gov.frame_gov.plan();
         physics.fps = plan.fps as f32;
         physics.rate = plan.liquid_hz as f32;
         // The grid stays at the level picked for this PC: a busy PC slows the frame rate only, it
         // never makes the liquid coarser (Olex: no busy-PC brake).
         physics.detail = cells as f32;
         physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
-        self.tab_spring.set_rim_lobes(plan.rim_lobes);
+        self.liquid.tab_spring.set_rim_lobes(plan.rim_lobes);
         physics
     }
 
@@ -1754,18 +1835,18 @@ impl Launcher {
     /// the glow's slow drift, which the governor doesn't judge. Its record is written at most
     /// once a second.
     fn governor_frame(&mut self, animated: bool) {
-        let work = self.render_ms + super::shape::take_goo_ms();
+        let work = self.gov.render_ms + super::shape::take_goo_ms();
         let liquid = self.goo.take_work_ms();
         if !animated {
-            self.frame_gov.pause();
+            self.gov.frame_gov.pause();
             return;
         }
-        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
-        self.frame_gov.frame(now, work, liquid);
-        if self.gov_written.elapsed() >= std::time::Duration::from_secs(1)
-            && let Some(csv) = self.frame_gov.recorder.take_csv()
+        let now = self.gov.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        self.gov.frame_gov.frame(now, work, liquid);
+        if self.gov.gov_written.elapsed() >= std::time::Duration::from_secs(1)
+            && let Some(csv) = self.gov.frame_gov.recorder.take_csv()
         {
-            self.gov_written = std::time::Instant::now();
+            self.gov.gov_written = std::time::Instant::now();
             std::thread::spawn(move || {
                 let path = super::paths::engine_frames();
                 if let Some(dir) = path.parent() {
@@ -1781,8 +1862,8 @@ impl Launcher {
         if !Store::get(cx).config.engine_debug() {
             return None;
         }
-        let now = self.gov_clock.elapsed().as_secs_f64() * 1000.0;
-        let mut text = format!("{}   {}", self.frame_gov.line(), self.frame_gov.recorder.countdown(now));
+        let now = self.gov.gov_clock.elapsed().as_secs_f64() * 1000.0;
+        let mut text = format!("{}   {}", self.gov.frame_gov.line(), self.gov.frame_gov.recorder.countdown(now));
         // What the last look at tune.json found, once there is a file.
         let tune = engine::tune::status();
         if !tune.is_empty() && !tune.contains("no file") {
@@ -1806,7 +1887,7 @@ impl Launcher {
     fn glow(&self) -> Glow {
         let glow = self.answer_glow();
         // A pinned item glows all the time it's chosen, under any answer's own light.
-        let glow = if glow == Glow::Off && self.pinned { Glow::Pinned } else { glow };
+        let glow = if glow == Glow::Off && self.pinning.pinned { Glow::Pinned } else { glow };
         // Any chosen item's tab glows white all the while it's chosen; a pinned one in rainbow.
         let glow = if glow == Glow::Off && self.chip.is_some() { Glow::Chosen } else { glow };
         match self.pulse_at {
@@ -1847,7 +1928,7 @@ impl Launcher {
     /// Resizes the window to fit, when it shows. GPUI applies it before the next frame.
     fn fit(&self, window: &mut Window) {
         // While a drag holds the window still, the launcher is only drawn inside it.
-        if !self.visible() || self.frame.is_some() || self.held.is_some() || self.framing {
+        if !self.visible() || self.hold.frame.is_some() || self.hold.held.is_some() || self.hold.framing {
             return;
         }
         let height = px(self.desired_height());
@@ -1991,7 +2072,7 @@ impl Launcher {
                 marks.extend(glyph(ch, left, right, middle, size));
             }
         }
-        if let Some((left, right, top)) = self.tab_at.get() {
+        if let Some((left, right, top)) = self.deck_spots.tab_at.get() {
             let label = self.chip_item().map_or(SEARCH_LABEL, |item| item.label.as_str());
             let look = self.deck_look;
             let middle = top + (look.cell_height() - PILL_GAP) / 2.0 - from_tab.1;
@@ -2085,10 +2166,10 @@ impl Launcher {
             self.pulse_at = Some(std::time::Instant::now());
             // Switching stirs the liquid in the tab's frame and swirls it: forward one way,
             // back the other.
-            self.goo_switch = Some(!self.cycled_back);
+            self.liquid.goo_switch = Some(!self.deck_spots.cycled_back);
         }
         let changed = chip != self.chip;
-        if changed && self.pinned {
+        if changed && self.pinning.pinned {
             self.stash_pin(window, cx);
         }
         if chip != self.chip {
@@ -2108,8 +2189,8 @@ impl Launcher {
             }
         }
         self.chip = chip;
-        self.pinned = self.chip.as_ref().is_some_and(|id| self.pins.contains_key(id));
-        if changed && self.pinned {
+        self.pinning.pinned = self.chip.as_ref().is_some_and(|id| self.pinning.pins.contains_key(id));
+        if changed && self.pinning.pinned {
             self.unstash_pin(window, cx);
         }
         self.scroll_to_chip();
@@ -2696,7 +2777,7 @@ impl Launcher {
     /// A click on the Oryx pill: the text goes to Oryx's own search, as before any Tab.
     fn click_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chip.is_some() {
-            self.cycled_back = true;
+            self.deck_spots.cycled_back = true;
             self.set_chip(None, window, cx);
         }
     }
@@ -3102,7 +3183,7 @@ impl Launcher {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
         // Tab goes through every item, the first too, so its page shows like the others'.
         let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
-        self.cycled_back = !forward;
+        self.deck_spots.cycled_back = !forward;
         self.set_chip(next, window, cx);
         self.preview_chip(window, cx);
     }
@@ -3148,11 +3229,11 @@ impl Launcher {
     /// another item takes the chip, as for any item.
     fn toggle_chip_pin(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.chip.clone() else { return };
-        self.pinned = !self.pinned;
-        if self.pinned {
-            self.pins.insert(id, Pin { text: String::new(), reply: None, page: None });
+        self.pinning.pinned = !self.pinning.pinned;
+        if self.pinning.pinned {
+            self.pinning.pins.insert(id, Pin { text: String::new(), reply: None, page: None });
         } else {
-            self.pins.remove(&id);
+            self.pinning.pins.remove(&id);
             super::page::unload(&id);
         }
         self.save_pin(cx);
@@ -3172,7 +3253,7 @@ impl Launcher {
             self.page_task = None;
             super::page::park(&id);
         }
-        self.pins.insert(id, Pin { text, reply, page });
+        self.pinning.pins.insert(id, Pin { text, reply, page });
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.save_pin(cx);
     }
@@ -3180,7 +3261,7 @@ impl Launcher {
     /// Brings back what a pinned item kept, now it has the chip again.
     fn unstash_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.chip.clone() else { return };
-        let Some(pin) = self.pins.get_mut(&id) else { return };
+        let Some(pin) = self.pinning.pins.get_mut(&id) else { return };
         let (text, reply, page) = (pin.text.clone(), pin.reply.take(), pin.page.take());
         self.answer_hold = 0.0;
         if reply.is_some() {
@@ -3202,7 +3283,7 @@ impl Launcher {
     fn save_pin(&self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let mut pins: Vec<(String, String)> = self
-            .pins
+            .pinning.pins
             .iter()
             .map(|(id, pin)| {
                 let text = if self.chip.as_ref() == Some(id) { text.clone() } else { pin.text.clone() };
@@ -3210,7 +3291,7 @@ impl Launcher {
             })
             .collect();
         pins.sort();
-        let shown = self.chip.clone().filter(|_| self.pinned).map(|id| (id, text.clone()));
+        let shown = self.chip.clone().filter(|_| self.pinning.pinned).map(|id| (id, text.clone()));
         let config = &Store::get(cx).config;
         if config.pinned_chips() != pins || config.pinned_chip() != shown {
             Store::update_config(cx, |config| {
@@ -3223,7 +3304,7 @@ impl Launcher {
     /// After a restart, puts the pinned items back with their text, and the one that had the
     /// chip back in it, showing its page or answer again.
     fn restore_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.pin_restored, true) {
+        if std::mem::replace(&mut self.pinning.pin_restored, true) {
             return;
         }
         let config = &Store::get(cx).config;
@@ -3235,10 +3316,10 @@ impl Launcher {
         }
         for (id, text) in pins {
             if self.deck.items.iter().any(|item| item.id == id) {
-                self.pins.insert(id, Pin { text, reply: None, page: None });
+                self.pinning.pins.insert(id, Pin { text, reply: None, page: None });
             }
         }
-        if let Some((id, _)) = shown.filter(|(id, _)| self.pins.contains_key(id)) {
+        if let Some((id, _)) = shown.filter(|(id, _)| self.pinning.pins.contains_key(id)) {
             self.set_chip(Some(id), window, cx);
             self.preview_chip(window, cx);
         }
@@ -3343,35 +3424,35 @@ impl Launcher {
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         super::shell::launcher_shown(Store::get(cx).config.esc_anywhere());
         self.max_height = shown.max_height;
-        self.lift = 0.0;
-        self.moving = None;
+        self.drags.lift = 0.0;
+        self.drags.moving = None;
         match shown.frame {
             // Shown from hidden: the window stands tall around the launcher until it hides.
             Some((frame, top)) => {
-                self.frame = Some(frame);
-                self.held = Some(frame);
-                self.frame_top = top;
-                self.tall = true;
-                self.framing = false;
+                self.hold.frame = Some(frame);
+                self.hold.held = Some(frame);
+                self.hold.frame_top = top;
+                self.prompt_fit.tall = true;
+                self.hold.framing = false;
             }
             // Shown again while open: a tall window stays as it is, with the launcher where it is.
-            None if self.tall && self.held.is_some() => {
+            None if self.prompt_fit.tall && self.hold.held.is_some() => {
                 if let Some(spot) = self.spot() {
                     let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
-                    self.max_height = reveal::max_height_for(self.frame_top, spot.work_height, zone);
+                    self.max_height = reveal::max_height_for(self.hold.frame_top, spot.work_height, zone);
                 }
             }
             None => {
-                self.frame = None;
-                self.held = None;
-                self.tall = false;
+                self.hold.frame = None;
+                self.hold.held = None;
+                self.prompt_fit.tall = false;
             }
         }
-        self.widening = None;
-        self.input_raised = 0.0;
-        self.input_lag = 0.0;
-        self.lag_from = None;
-        if self.resizing.take().is_some() {
+        self.drags.widening = None;
+        self.prompt_fit.input_raised = 0.0;
+        self.prompt_fit.input_lag = 0.0;
+        self.prompt_fit.lag_from = None;
+        if self.drags.resizing.take().is_some() {
             hold::stop();
         }
         self.answer_size = Store::get(cx).config.answer_height() as f32;
@@ -3496,8 +3577,8 @@ impl Launcher {
         }
         reveal::hide(self.hwnd());
         super::shell::launcher_shown(false);
-        self.glow_running = false;
-        if self.pinned {
+        self.glow.glow_running = false;
+        if self.pinning.pinned {
             // Pinned: everything stays as it is for the next show; the text is kept for a restart.
             self.save_pin(cx);
             return;
@@ -3622,7 +3703,7 @@ impl Launcher {
 
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         // A pinned chip keeps its page or answer: Esc only hides the launcher.
-        if self.pinned {
+        if self.pinning.pinned {
             return self.hide(window, cx);
         }
         let page = self.page.is_some();
@@ -3648,7 +3729,7 @@ impl Launcher {
             Some((_, version)) if !version.is_empty() => badged(icon, version, size, cx),
             _ => icon,
         };
-        if self.pins.contains_key(&item.id) { pin_badged(icon, size, cx) } else { icon }
+        if self.pinning.pins.contains_key(&item.id) { pin_badged(icon, size, cx) } else { icon }
     }
 
     fn item_face(&self, item: &DeckItem, size: f32, round: f32, cx: &App) -> gpui::AnyElement {
@@ -3728,9 +3809,9 @@ impl Launcher {
         // past the last item it goes on to the first, the next pill along: the tab never jumps
         // back across the panel. Shift+Tab the same the other way.
         let room = outline.width - 2.0 - pad * 2.0;
-        let mut view = self.deck_view.get();
+        let mut view = self.deck_spots.deck_view.get();
         let mut slid = 0.0;
-        let tab_was = self.deck_tab_x.get();
+        let tab_was = self.deck_spots.deck_tab_x.get();
         let mut tab_now = None;
         // Each row's pills from the one at the panel's left end on, how far that one is cut
         // off at the left, and which of them is the chosen pill (in its row only).
@@ -3751,9 +3832,9 @@ impl Launcher {
                 (laid, cut, chosen)
             })
             .collect();
-        self.deck_view.set(view);
-        self.deck_slid.set(slid);
-        self.deck_tab_x.set(tab_now);
+        self.deck_spots.deck_view.set(view);
+        self.deck_spots.deck_slid.set(slid);
+        self.deck_spots.deck_tab_x.set(tab_now);
         let place = |(row, cut, chosen): &(Vec<usize>, f32, Option<usize>), at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
@@ -3764,8 +3845,8 @@ impl Launcher {
             (Some(-cut), 1.0 + pad + before + half - cut)
         };
         let tab_x = rows.iter().find_map(|line| Some(place(line, line.2?).1));
-        self.tab_at.set(None);
-        self.pin_spots.borrow_mut().clear();
+        self.deck_spots.tab_at.set(None);
+        self.pinning.pin_spots.borrow_mut().clear();
         // Where a corner curves in beside the pills, they and the fade at the row's end stop
         // short of the curve; the chosen pill stands clear of it as it is.
         let inside = {
@@ -3815,9 +3896,9 @@ impl Launcher {
                 let half = cell / 2.0 - PILL_GAP / 2.0;
                 let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
                 if chosen {
-                    self.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
-                } else if item.is_some_and(|item| self.pins.contains_key(&item.id)) {
-                    self.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
+                    self.deck_spots.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
+                } else if item.is_some_and(|item| self.pinning.pins.contains_key(&item.id)) {
+                    self.pinning.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
                 }
                 let near_tab = tab_x.map_or(1.0, |tab_x| {
                     // Pills away from the tab: counted along its row, else by how far off.
@@ -3884,7 +3965,7 @@ impl Launcher {
                             cx.listener(move |this, _, window, cx| {
                                 // The tab goes to the copy clicked, not another round the loop.
                                 if copy_x.is_some() {
-                                    this.deck_tab_x.set(copy_x);
+                                    this.deck_spots.deck_tab_x.set(copy_x);
                                 }
                                 if index == this.search_index() {
                                     this.click_search(window, cx);
@@ -3992,7 +4073,7 @@ impl Render for Launcher {
         // Timed for the frame-time governor: the next animated frame hands it in.
         let started = std::time::Instant::now();
         let element = self.render_launcher(window, cx);
-        self.render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.gov.render_ms = started.elapsed().as_secs_f32() * 1000.0;
         element
     }
 }
@@ -4018,9 +4099,9 @@ impl Launcher {
         let tint = self.chip_tint(cx);
         let glow = GlowFrame {
             now: glow,
-            was: self.glow_was,
-            changed: self.glow_changed,
-            since: self.glow_since,
+            was: self.glow.glow_was,
+            changed: self.glow.glow_changed,
+            since: self.glow.glow_since,
             style,
             tint,
             on_light: !cx.theme().mode.is_dark(),
@@ -4054,7 +4135,7 @@ impl Launcher {
             oryx_win::shape::points(start, &segments, 24)
         };
         let round = outline.round();
-        let lag = self.input_lag;
+        let lag = self.prompt_fit.input_lag;
         // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
         let input_shade = Store::get(cx).config.edge_shadow_depth().max(INPUT_SHADE);
         let split_room = self.split > 0.0;
@@ -4125,22 +4206,22 @@ impl Launcher {
             // The tab goes from pill to pill as swipely's goo dot does: see `oryx_win::spring`.
             let liquid = Store::get(cx).config.goo_physics();
             let body = liquid.body;
-            let pill = self.tab_at.get();
+            let pill = self.deck_spots.tab_at.get();
             let top = pill.map(|(_, _, top)| top);
-            self.tab_spring.aim(
+            self.liquid.tab_spring.aim(
                 pill.map(|(left, right, _)| (left, right)),
-                self.goo_switch.is_some(),
+                self.liquid.goo_switch.is_some(),
                 top == self.tab_top,
-                self.deck_slid.get(),
+                self.deck_spots.deck_slid.get(),
             );
             self.tab_top = top;
             let now = std::time::Instant::now();
-            let dt = (now - std::mem::replace(&mut self.tab_spring_at, now)).as_secs_f32();
+            let dt = (now - std::mem::replace(&mut self.liquid.tab_spring_at, now)).as_secs_f32();
             // The liquid inside pushes the tab back as it sloshes.
             let pill_height = self.deck_look.cell_height() - PILL_GAP;
-            let (along, flat) = self.goo_shown.push;
-            self.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
-            self.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
+            let (along, flat) = self.liquid.goo_shown.push;
+            self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
+            self.liquid.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
             let tab = pill.and_then(|(left, right, top)| {
                 // A tab clear of the frame's corner stays clear of it, so its curve into the
                 // frame never flips to a flush side and back as it lands.
@@ -4151,7 +4232,7 @@ impl Launcher {
                     if high - right >= clear { high - clear } else { high },
                 );
                 let height = self.deck_look.cell_height() - PILL_GAP;
-                let (left, right) = self.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
+                let (left, right) = self.liquid.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
                 Some((left, right, top))
             });
             oryx_win::shape::inset_tab_frame(
@@ -4185,20 +4266,20 @@ impl Launcher {
                 // What lies on the liquid: the water under it runs shallow (Shallows).
                 let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
                 self.goo.marks(marks);
-                if !self.goo_typed.is_empty() {
+                if !self.liquid.goo_typed.is_empty() {
                     // Where the caret is, in the frame: the input's caret is in the window's DIPs.
                     let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
                         let middle = caret.center();
                         (f32::from(middle.x) - outline.left - l, f32::from(middle.y) - outline.top - t)
                     });
                     let at = caret.unwrap_or(((r - l) / 2.0, (b - t) * 0.7));
-                    for added in std::mem::take(&mut self.goo_typed) {
+                    for added in std::mem::take(&mut self.liquid.goo_typed) {
                         self.goo.typed(at, added);
                     }
                 }
-                if let Some(forward) = self.goo_switch.take() {
+                if let Some(forward) = self.liquid.goo_switch.take() {
                     let pill = self.deck_look.cell_height() - PILL_GAP;
-                    let at = self.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {
+                    let at = self.deck_spots.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {
                         ((left + right) / 2.0, top + pill / 2.0)
                     });
                     let tint = self.chip_tint(cx);
@@ -4212,17 +4293,17 @@ impl Launcher {
                         .unwrap_or(0);
                     let liquid = Store::get(cx).config.goo_physics();
                     let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
-                    let now = self.sound_epoch.elapsed().as_millis() as i64;
+                    let now = self.liquid.sound_epoch.elapsed().as_millis() as i64;
                     self.sound.switch(index, count, 1.0, None, physics, now);
                 }
             }
             (
-                super::shape::polygon_goo(placed.clone(), self.goo_shown.clone()),
+                super::shape::polygon_goo(placed.clone(), self.liquid.goo_shown.clone()),
                 super::shape::polygon_glow(
                     placed,
                     None,
                     glow.light_layers(),
-                    (glow.style.flicker, self.goo_shown.clone()),
+                    (glow.style.flicker, self.liquid.goo_shown.clone()),
                 ),
             )
         };
@@ -4239,7 +4320,7 @@ impl Launcher {
                 oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
             };
             // Inside each pinned pill, as the tab's own glow is: rainbow, as it keeps its page.
-            let spots = self.pin_spots.borrow().clone();
+            let spots = self.pinning.pin_spots.borrow().clone();
             div().absolute().inset_0().children(spots.into_iter().map(|spot| {
                 let layers = oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style);
                 super::shape::polygon_glow(pill(spot), None, layers, (0.0, Default::default()))
@@ -4348,7 +4429,7 @@ impl Launcher {
         let keep: Vec<Vec<(f32, f32)>> = open_shape.into_iter().chain(esc_shape).collect();
         // The text box's height with one line, from how it's laid out with the lines it has.
         let input_measure = {
-            let (one, input) = (self.input_one.clone(), self.input.clone());
+            let (one, input) = (self.prompt_fit.input_one.clone(), self.input.clone());
             gpui::canvas(
                 move |bounds, window, cx| {
                     let input = input.read(cx);
@@ -4367,7 +4448,7 @@ impl Launcher {
             .left_0()
             .size_full()
         };
-        let input_below = input_below(self.input_one.get());
+        let input_below = input_below(self.prompt_fit.input_one.get());
         // Along the panel and the popup under it both, so either side widens the whole shape.
         let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
         let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
@@ -4447,7 +4528,7 @@ impl Launcher {
                 .enumerate()
                 .filter(|(_, mark)| mark.len() >= 2)
                 .map(|(corner, mark)| {
-                    let on = self.rounding.is_some() || self.corner_hover.iter().any(|&(_, c)| c == corner);
+                    let on = self.drags.rounding.is_some() || self.drags.corner_hover.iter().any(|&(_, c)| c == corner);
                     (mark.into_iter().map(|(x, y)| (x + left, y + shift)).collect(), if on { lit } else { dim })
                 })
                 .collect::<Vec<_>>();
@@ -4646,8 +4727,8 @@ impl Launcher {
             .child(move_handle)
             .relative()
             .w_full()
-            .when_some(self.frame, |this, frame| this.mt(px(self.frame_top - frame)).h(px(self.desired_height())))
-            .when(self.frame.is_none(), |this| this.h_full())
+            .when_some(self.hold.frame, |this, frame| this.mt(px(self.hold.frame_top - frame)).h(px(self.desired_height())))
+            .when(self.hold.frame.is_none(), |this| this.h_full())
             .flex()
             .flex_col()
             .pt(px(reveal::MARGIN_TOP + lag))
@@ -4676,13 +4757,13 @@ impl Launcher {
                         well.clone(),
                         gpui::transparent_black(),
                         // From the input's top, under the deck: the tab rising above it stays clear.
-                        Some((if lag > 0.0 || self.input_capped { 1.0 } else { 0.4 }, input_shade, body_top)),
+                        Some((if lag > 0.0 || self.prompt_fit.input_capped { 1.0 } else { 0.4 }, input_shade, body_top)),
                     ))
                     // The deck sits above the input; results and the answer come right under it.
                     .children(deck)
                     .child(halos)
                     // The chosen tab's shadow on the pills beside it.
-                    .when(self.tab_at.get().is_some(), |this| {
+                    .when(self.deck_spots.tab_at.get().is_some(), |this| {
                         let config = &Store::get(cx).config;
                         this.child(super::shape::outer_shadow(
                             well.clone(),
@@ -4807,7 +4888,7 @@ impl Launcher {
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             if event.click_count >= 2 {
-                                if this.resizing.take().is_some() {
+                                if this.drags.resizing.take().is_some() {
                                     hold::stop();
                                 }
                                 this.answer_size = 0.0;
@@ -4816,7 +4897,7 @@ impl Launcher {
                                     config.set_side_shift(0.0);
                                 });
                                 // Back to its place too, if dragging lifted or moved it.
-                                let lift = std::mem::take(&mut this.lift);
+                                let lift = std::mem::take(&mut this.drags.lift);
                                 this.max_height -= lift;
                                 if let Some(spot) = this.spot() {
                                     this.put(spot.middle(), spot.top + lift, cx);
@@ -4828,19 +4909,19 @@ impl Launcher {
                                 let drag = Drag {
                                     from: spot.cursor,
                                     height: this.answer_height() - HANDLE_HEIGHT,
-                                    top: spot.top + this.lift,
-                                    max_height: this.max_height - this.lift,
-                                    lift_from: this.lift,
+                                    top: spot.top + this.drags.lift,
+                                    max_height: this.max_height - this.drags.lift,
+                                    lift_from: this.drags.lift,
                                     // Not where the cursor is, so the first look sets the line.
                                     last: f32::MIN,
                                     from_x: spot.cursor_x,
                                     left: spot.left,
                                     last_x: spot.cursor_x,
                                 };
-                                hold::start((this.lift * spot.scale).round() as i32);
-                                this.resizing = Some(drag);
+                                hold::start((this.drags.lift * spot.scale).round() as i32);
+                                this.drags.resizing = Some(drag);
                                 // Lifted already, it's lowered as it's dragged: held from the start.
-                                if this.lift > 0.0 {
+                                if this.drags.lift > 0.0 {
                                     this.open_frame(&spot, spot.top, true, cx);
                                 }
                                 this.drag_answer(drag, window, cx);
@@ -5342,8 +5423,8 @@ fn move_handle(
                 cx.stop_propagation();
                 let Some(spot) = this.spot() else { return };
                 if event.click_count >= 2 {
-                    this.moving = None;
-                    this.lift = 0.0;
+                    this.drags.moving = None;
+                    this.drags.lift = 0.0;
                     Store::update_config(cx, |config| {
                         config.set_side_shift(0.0);
                         config.set_top_shift(0.0);
@@ -5355,10 +5436,10 @@ fn move_handle(
                     cx.notify();
                     return;
                 }
-                if this.resizing.take().is_some() {
+                if this.drags.resizing.take().is_some() {
                     hold::stop();
                 }
-                this.moving = Some(Move {
+                this.drags.moving = Some(Move {
                     from: (spot.cursor_x, spot.cursor),
                     left: spot.left,
                     top: spot.top,
@@ -5389,7 +5470,7 @@ fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> 
                 cx.stop_propagation();
                 let Some(spot) = this.spot() else { return };
                 if event.click_count >= 2 {
-                    this.widening = None;
+                    this.drags.widening = None;
                     Store::update_config(cx, |config| config.set_number("panelWidth", reveal::WIDTH as u64));
                     let width = reveal::WIDTH + reveal::margin() * 2.0;
                     let left = oryx_win::drag::keep_in(
@@ -5402,7 +5483,7 @@ fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Launcher>) -> 
                     cx.notify();
                     return;
                 }
-                this.widening = Some(Widen {
+                this.drags.widening = Some(Widen {
                     from: spot.cursor_x,
                     last: spot.cursor_x,
                     width: spot.width - reveal::margin() * 2.0,
@@ -5479,9 +5560,9 @@ fn split_handle(
                 cx.stop_propagation();
                 let popup = this.answer_height() - HANDLE_HEIGHT;
                 if event.click_count >= 2 {
-                    this.split_drag = None;
+                    this.drags.split_drag = None;
                     let least = INPUT_HEIGHT + SPLIT_ROOM;
-                    let room = least + this.input_wanted;
+                    let room = least + this.prompt_fit.input_wanted;
                     let most = (this.split + popup - ANSWER_MIN).max(least);
                     let room = room.min(most);
                     this.answer_size = (popup - (room - this.split)).max(ANSWER_MIN);
@@ -5490,7 +5571,7 @@ fn split_handle(
                     return;
                 }
                 let Some(spot) = this.spot() else { return };
-                this.split_drag = Some(SplitDrag { from: spot.cursor, room: this.input_row(), popup });
+                this.drags.split_drag = Some(SplitDrag { from: spot.cursor, room: this.input_row(), popup });
                 this.follow_drag(window, cx);
             }),
         )
@@ -5545,7 +5626,7 @@ fn corner_handle(
         .cursor(cursor)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             let changed =
-                if *hovered { this.corner_hover.insert((n, corner)) } else { this.corner_hover.remove(&(n, corner)) };
+                if *hovered { this.drags.corner_hover.insert((n, corner)) } else { this.drags.corner_hover.remove(&(n, corner)) };
             if changed {
                 cx.notify();
             }
@@ -5555,14 +5636,14 @@ fn corner_handle(
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 if event.click_count >= 2 {
-                    this.rounding = None;
+                    this.drags.rounding = None;
                     Store::update_config(cx, |config| config.set_number("panelRadius", PANEL_RADIUS as u64));
                     cx.notify();
                     return;
                 }
                 let Some(spot) = this.spot() else { return };
                 let radius = this.corner_radius(cx);
-                this.rounding = Some(Round {
+                this.drags.rounding = Some(Round {
                     from: (spot.cursor_x, spot.cursor),
                     last: (spot.cursor_x, spot.cursor),
                     radius,
