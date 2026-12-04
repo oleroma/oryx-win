@@ -3420,13 +3420,52 @@ impl Launcher {
     /// Finishes a show that `reveal::begin_show` started outside any GPUI update: focuses the
     /// input and, when the window was shown cloaked, uncloaks it with the first frame drawn for
     /// this show, so the old frame never flashes.
-    #[expect(clippy::too_many_lines, reason = "116 lines: split in cleanup step 3")]
     pub fn finish_show(&mut self, shown: reveal::Shown, window: &mut Window, cx: &mut Context<Self>) {
         super::shell::launcher_shown(Store::get(cx).config.esc_anywhere());
         self.max_height = shown.max_height;
         self.drags.lift = 0.0;
         self.drags.moving = None;
-        match shown.frame {
+        self.place_in_frame(shown.frame, cx);
+        self.drags.widening = None;
+        self.prompt_fit.input_raised = 0.0;
+        self.prompt_fit.input_lag = 0.0;
+        self.prompt_fit.lag_from = None;
+        if self.drags.resizing.take().is_some() {
+            hold::stop();
+        }
+        self.answer_size = Store::get(cx).config.answer_height() as f32;
+        self.answer_hold = 0.0;
+        self.pick_up_config(window, cx);
+        self.restore_pin(window, cx);
+        self.warm_up(cx);
+        // Opening it stirs the liquid: one burst of random swirls.
+        self.goo.burst();
+        self.fit(window);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        if !shown.cloaked {
+            return;
+        }
+        self.cloaked = true;
+        let this = cx.entity().downgrade();
+        window.refresh();
+        // The next frame's callbacks run before that frame is drawn: the one after it comes
+        // once this show's first frame, and the window's cut for it, are on the screen.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, cx| {
+                _ = this.update(cx, |this, _| this.uncloak(shown, "first frame"));
+            });
+        });
+        // Never stay invisible if no frame comes.
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            _ = this.update(cx, |this, _| this.uncloak(shown, "fallback timer"));
+        })
+        .detach();
+    }
+
+    /// Where the launcher is drawn in the window: a window shown from hidden stands tall around it.
+    fn place_in_frame(&mut self, frame: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        match frame {
             // Shown from hidden: the window stands tall around the launcher until it hides.
             Some((frame, top)) => {
                 self.hold.frame = Some(frame);
@@ -3448,15 +3487,10 @@ impl Launcher {
                 self.prompt_fit.tall = false;
             }
         }
-        self.drags.widening = None;
-        self.prompt_fit.input_raised = 0.0;
-        self.prompt_fit.input_lag = 0.0;
-        self.prompt_fit.lag_from = None;
-        if self.drags.resizing.take().is_some() {
-            hold::stop();
-        }
-        self.answer_size = Store::get(cx).config.answer_height() as f32;
-        self.answer_hold = 0.0;
+    }
+
+    /// Takes in the config file's changes, by hand or in the settings window, since the last show.
+    fn pick_up_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match Store::reload_if_changed(cx) {
             Ok(true) => {
                 super::remapper::set(Store::get(cx).config.active_remaps());
@@ -3490,7 +3524,11 @@ impl Launcher {
             store::apply_theme(Some(window), cx);
             self.refresh_results(window, cx);
         }
-        self.restore_pin(window, cx);
+    }
+
+    /// Rates, the model list, website icons, the page view, meanings and the model, made ready
+    /// while the text is typed.
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
         if Store::get(cx).config.currency_conversion() {
             rates::refresh_if_stale();
         }
@@ -3528,29 +3566,6 @@ impl Launcher {
         if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
             ai::preload(ai::Setup::from(config));
         }
-        // Opening it stirs the liquid: one burst of random swirls.
-        self.goo.burst();
-        self.fit(window);
-        self.input.update(cx, |input, cx| input.focus(window, cx));
-        if !shown.cloaked {
-            return;
-        }
-        self.cloaked = true;
-        let this = cx.entity().downgrade();
-        window.refresh();
-        // The next frame's callbacks run before that frame is drawn: the one after it comes
-        // once this show's first frame, and the window's cut for it, are on the screen.
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |_, cx| {
-                _ = this.update(cx, |this, _| this.uncloak(shown, "first frame"));
-            });
-        });
-        // Never stay invisible if no frame comes.
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            _ = this.update(cx, |this, _| this.uncloak(shown, "fallback timer"));
-        })
-        .detach();
     }
 
     fn uncloak(&mut self, shown: reveal::Shown, by: &str) {
@@ -3787,7 +3802,6 @@ impl Launcher {
             .collect()
     }
 
-    #[expect(clippy::too_many_lines, reason = "207 lines: split in cleanup step 3")]
     fn render_deck(&self, widths: &[f32], cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let rows = self.deck_rows();
         if rows.is_empty() {
@@ -3795,7 +3809,6 @@ impl Launcher {
         }
         let theme = cx.theme().clone();
         let look = self.deck_look;
-        let labels = look.labels;
         let pad = look.pad;
         let outline = self.outline;
         // Pills further from the chosen tab fade, so the eye stays on it; at the panel's edge
@@ -3809,33 +3822,8 @@ impl Launcher {
         // past the last item it goes on to the first, the next pill along: the tab never jumps
         // back across the panel. Shift+Tab the same the other way.
         let room = outline.width - 2.0 - pad * 2.0;
-        let mut view = self.deck_spots.deck_view.get();
-        let mut slid = 0.0;
-        let tab_was = self.deck_spots.deck_tab_x.get();
-        let mut tab_now = None;
-        // Each row's pills from the one at the panel's left end on, how far that one is cut
-        // off at the left, and which of them is the chosen pill (in its row only).
-        let rows: Vec<(Vec<usize>, f32, Option<usize>)> = rows
-            .into_iter()
-            .map(|row| {
-                let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else {
-                    return (row, 0.0, None);
-                };
-                let widths: Vec<f32> = row.iter().map(|&i| width(i)).collect();
-                let Some(laid) = oryx_win::deck_row::lay(&widths, at, view, tab_was, room, ROW_PEEK) else {
-                    return (row, 0.0, None);
-                };
-                view = laid.view;
-                slid = laid.slid;
-                tab_now = Some(laid.x);
-                let (laid, cut, chosen) = (laid.pills.iter().map(|&k| row[k]).collect(), laid.cut, laid.chosen);
-                (laid, cut, chosen)
-            })
-            .collect();
-        self.deck_spots.deck_view.set(view);
-        self.deck_spots.deck_slid.set(slid);
-        self.deck_spots.deck_tab_x.set(tab_now);
-        let place = |(row, cut, chosen): &(Vec<usize>, f32, Option<usize>), at: usize| -> (Option<f32>, f32) {
+        let rows = self.slide_rows(rows, &width, room);
+        let place = |(row, cut, chosen): &DeckLine, at: usize| -> (Option<f32>, f32) {
             let length: f32 = row.iter().map(|&i| width(i)).sum();
             let before: f32 = row[..at].iter().map(|&i| width(i)).sum();
             let half = width(row[at]) / 2.0;
@@ -3888,112 +3876,17 @@ impl Launcher {
                 None => cells.mx_auto(),
             };
             let cells = cells.children(row.into_iter().enumerate().map(|(at, index)| {
-                // None for the Oryx pill.
-                let item = self.deck.items.get(index);
-                let chosen = chosen_at == Some(at);
                 let cell = width(index);
-                let centre = (start + lefts[at] + cell / 2.0, middle);
-                let half = cell / 2.0 - PILL_GAP / 2.0;
-                let top = middle - look.cell_height() / 2.0 + PILL_GAP / 2.0;
-                if chosen {
-                    self.deck_spots.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
-                } else if item.is_some_and(|item| self.pinning.pins.contains_key(&item.id)) {
-                    self.pinning.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
-                }
-                let near_tab = tab_x.map_or(1.0, |tab_x| {
-                    // Pills away from the tab: counted along its row, else by how far off.
-                    let away = match chosen_at {
-                        Some(chosen) => (at.abs_diff(chosen).max(1) - 1) as f32,
-                        None => ((centre.0 - tab_x).abs() / look.cell_height()).round().max(1.0) - 1.0,
-                    };
-                    (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
-                });
-                let shown = if chosen { 1.0 } else { near_tab };
-                // Cut well inside where the end fades start: a fade's first screen pixels are
-                // only partly covered, and so is a pill's last one at its cut, and where the
-                // two met a pill showed through as a thin line.
-                let cut = (inside.0 + FADE_CLEAR, inside.1 - FADE_CLEAR);
-                let clear =
-                    chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
-                // A pill: the icon, its label to the right; the chosen one filled, and ringed
-                // while pinned.
-                // The chosen one is the tab's top, filled by the tab.
-                let pill = super::shape::fill(
-                    [look.pill_round(); 4],
-                    look.smoothing,
-                    if chosen { gpui::transparent_black() } else { theme.secondary },
-                );
-                let cell = div()
-                    .id(("deck", index))
-                    .opacity(shown)
-                    .relative()
-                    .w(px(cell))
-                    .h(px(look.cell_height()))
-                    .flex_none()
-                    .p(px(PILL_GAP / 2.0))
-                    .child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(look.room))
-                            .px(px(look.room - PILL_GAP / 2.0))
-                            .child(pill)
-                            .child(match item {
-                                Some(item) => self.item_icon(item, look.tile, look.tile_round(), cx),
-                                None => search_icon(look.tile),
-                            })
-                            .when(labels, |this| {
-                                let label = item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone());
-                                this.child(div().flex_1().min_w_0().text_sm().truncate().child(label))
-                            }),
-                    )
-                    .when(!labels, |cell| {
-                        let label =
-                            SharedString::from(item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone()));
-                        cell.tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-                        })
-                    })
-                    .when(shown > 0.05, |cell| {
-                        // Where this pill (this copy of it, round the loop) starts in its row.
-                        let copy_x = (chosen_at.is_some()).then_some(start - 1.0 - pad + lefts[at]);
-                        cell.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                // The tab goes to the copy clicked, not another round the loop.
-                                if copy_x.is_some() {
-                                    this.deck_spots.deck_tab_x.set(copy_x);
-                                }
-                                if index == this.search_index() {
-                                    this.click_search(window, cx);
-                                } else {
-                                    this.click_item(index, window, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                // On the chosen pill it pins it, as the chip's did; elsewhere it
-                                // edits the item.
-                                if index == this.search_index() {
-                                    // The Oryx pill isn't an item: nothing to pin or edit.
-                                } else if this.chip.as_ref() == Some(&this.deck.items[index].id) {
-                                    this.toggle_chip_pin(cx);
-                                } else {
-                                    this.edit_item(index, window, cx);
-                                }
-                            }),
-                        )
-                    });
-                if clear {
-                    cell.into_any_element()
-                } else {
-                    super::shape::between(cut.0, cut.1, cell).into_any_element()
-                }
+                let spot = PillSpot {
+                    index,
+                    chosen: chosen_at == Some(at),
+                    away: chosen_at.map(|chosen| at.abs_diff(chosen)),
+                    centre: (start + lefts[at] + cell / 2.0, middle),
+                    width: cell,
+                    // Where this pill (this copy of it, round the loop) starts in its row.
+                    copy_x: chosen_at.is_some().then_some(start - 1.0 - pad + lefts[at]),
+                };
+                self.deck_pill(&spot, tab_x, inside, &theme, cx)
             }));
             line.child(cells)
         });
@@ -4033,6 +3926,171 @@ impl Launcher {
                 }))
                 .children(wheel_catcher(cx, Wheel::Deck))
                 .into_any_element(),
+        )
+    }
+
+    /// Lays the deck's rows out: the chosen pill's row slides as `deck_row::lay` says, the
+    /// others start at their first pill.
+    fn slide_rows(&self, rows: Vec<Vec<usize>>, width: &impl Fn(usize) -> f32, room: f32) -> Vec<DeckLine> {
+        let mut view = self.deck_spots.deck_view.get();
+        let mut slid = 0.0;
+        let tab_was = self.deck_spots.deck_tab_x.get();
+        let mut tab_now = None;
+        let rows: Vec<DeckLine> = rows
+            .into_iter()
+            .map(|row| {
+                let Some(at) = row.iter().position(|&i| self.is_chosen(i)) else {
+                    return (row, 0.0, None);
+                };
+                let widths: Vec<f32> = row.iter().map(|&i| width(i)).collect();
+                let Some(laid) = oryx_win::deck_row::lay(&widths, at, view, tab_was, room, ROW_PEEK) else {
+                    return (row, 0.0, None);
+                };
+                view = laid.view;
+                slid = laid.slid;
+                tab_now = Some(laid.x);
+                let (laid, cut, chosen) = (laid.pills.iter().map(|&k| row[k]).collect(), laid.cut, laid.chosen);
+                (laid, cut, chosen)
+            })
+            .collect();
+        self.deck_spots.deck_view.set(view);
+        self.deck_spots.deck_slid.set(slid);
+        self.deck_spots.deck_tab_x.set(tab_now);
+        rows
+    }
+
+    /// One pill on the deck: faded by how far it is from the tab, cut where a corner curves in,
+    /// and noting where the chosen and pinned pills are.
+    fn deck_pill(
+        &self,
+        spot: &PillSpot,
+        tab_x: Option<f32>,
+        inside: (f32, f32),
+        theme: &gpui_component::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let look = self.deck_look;
+        let outline = self.outline;
+        // None for the Oryx pill.
+        let item = self.deck.items.get(spot.index);
+        let centre = spot.centre;
+        let half = spot.width / 2.0 - PILL_GAP / 2.0;
+        let top = centre.1 - look.cell_height() / 2.0 + PILL_GAP / 2.0;
+        if spot.chosen {
+            self.deck_spots.tab_at.set(Some((centre.0 - half, centre.0 + half, top)));
+        } else if item.is_some_and(|item| self.pinning.pins.contains_key(&item.id)) {
+            self.pinning.pin_spots.borrow_mut().push((centre.0 - half, centre.0 + half, top));
+        }
+        let near_tab = tab_x.map_or(1.0, |tab_x| {
+            // Pills away from the tab: counted along its row, else by how far off.
+            let away = match spot.away {
+                Some(away) => (away.max(1) - 1) as f32,
+                None => ((centre.0 - tab_x).abs() / look.cell_height()).round().max(1.0) - 1.0,
+            };
+            (1.0 - PILL_FADE_STEP * away).max(PILL_FADE_LEAST)
+        });
+        let shown = if spot.chosen { 1.0 } else { near_tab };
+        // Cut well inside where the end fades start: a fade's first screen pixels are
+        // only partly covered, and so is a pill's last one at its cut, and where the
+        // two met a pill showed through as a thin line.
+        let cut = (inside.0 + FADE_CLEAR, inside.1 - FADE_CLEAR);
+        let clear =
+            spot.chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
+        let (index, copy_x) = (spot.index, spot.copy_x);
+        let cell = self
+            .pill_face(item, spot, shown, theme, cx)
+            .when(shown > 0.05, |cell| Self::pill_clicks(cell, index, copy_x, cx));
+        if clear {
+            cell.into_any_element()
+        } else {
+            super::shape::between(cut.0, cut.1, cell).into_any_element()
+        }
+    }
+
+    /// A pill: the icon, its label to the right; the chosen one is the tab's top, filled by the
+    /// tab.
+    fn pill_face(
+        &self,
+        item: Option<&DeckItem>,
+        spot: &PillSpot,
+        shown: f32,
+        theme: &gpui_component::Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let look = self.deck_look;
+        let labels = look.labels;
+        let pill = super::shape::fill(
+            [look.pill_round(); 4],
+            look.smoothing,
+            if spot.chosen { gpui::transparent_black() } else { theme.secondary },
+        );
+        div()
+            .id(("deck", spot.index))
+            .opacity(shown)
+            .relative()
+            .w(px(spot.width))
+            .h(px(look.cell_height()))
+            .flex_none()
+            .p(px(PILL_GAP / 2.0))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(look.room))
+                    .px(px(look.room - PILL_GAP / 2.0))
+                    .child(pill)
+                    .child(match item {
+                        Some(item) => self.item_icon(item, look.tile, look.tile_round(), cx),
+                        None => search_icon(look.tile),
+                    })
+                    .when(labels, |this| {
+                        let label = item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone());
+                        this.child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                    }),
+            )
+            .when(!labels, |cell| {
+                let label = SharedString::from(item.map_or(SEARCH_LABEL.to_string(), |item| item.label.clone()));
+                cell.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(window, cx))
+            })
+    }
+
+    /// A pill's clicks: left picks it, right pins the chosen one or edits another.
+    fn pill_clicks(
+        cell: gpui::Stateful<gpui::Div>,
+        index: usize,
+        copy_x: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        cell.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                // The tab goes to the copy clicked, not another round the loop.
+                if copy_x.is_some() {
+                    this.deck_spots.deck_tab_x.set(copy_x);
+                }
+                if index == this.search_index() {
+                    this.click_search(window, cx);
+                } else {
+                    this.click_item(index, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, _, window, cx| {
+                // On the chosen pill it pins it, as the chip's did; elsewhere it
+                // edits the item.
+                if index == this.search_index() {
+                    // The Oryx pill isn't an item: nothing to pin or edit.
+                } else if this.chip.as_ref() == Some(&this.deck.items[index].id) {
+                    this.toggle_chip_pin(cx);
+                } else {
+                    this.edit_item(index, window, cx);
+                }
+            }),
         )
     }
 
@@ -5770,4 +5828,21 @@ fn hwnd_of(window: &Window) -> isize {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
         _ => panic!("the launcher window has no Win32 handle"),
     }
+}
+
+/// Each row's pills from the one at the panel's left end on, how far that one is cut off at
+/// the left, and which of them is the chosen pill (in its row only).
+type DeckLine = (Vec<usize>, f32, Option<usize>);
+
+/// Where one deck pill is drawn, for `Launcher::deck_pill`.
+struct PillSpot {
+    index: usize,
+    chosen: bool,
+    /// How many pills along its row the chosen one is, when the row has it.
+    away: Option<usize>,
+    /// Its middle, in DIPs from the panel's top-left.
+    centre: (f32, f32),
+    width: f32,
+    /// Where this copy of it round the loop starts in its row, in the chosen pill's row.
+    copy_x: Option<f32>,
 }
