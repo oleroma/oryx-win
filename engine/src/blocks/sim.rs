@@ -402,26 +402,7 @@ impl Sim {
         if dims != 2 {
             return Err(format!("dims {dims}: only 2 for now"));
         }
-        let num =
-            |o: &Json, k: &str, def: f32| o.get(k).and_then(Json::num).map_or(def, |v| v as f32);
-        let shape = match j.get("shape") {
-            None => Shape::Box {
-                hx: 1.0,
-                hy: 1.0,
-                round: 0.0,
-            },
-            Some(s) => match s.str_or("kind", "box") {
-                "circle" => Shape::Circle {
-                    r: num(s, "r", 1.0).max(0.05),
-                },
-                "box" => Shape::Box {
-                    hx: num(s, "hx", 1.0).max(0.05),
-                    hy: num(s, "hy", 1.0).max(0.05),
-                    round: num(s, "round", 0.0),
-                },
-                k => return Err(format!("shape kind {k}")),
-            },
-        };
+        let shape = shape_of(j.get("shape"))?;
         let names: Vec<String> = j
             .get("fields")
             .and_then(Json::arr)
@@ -432,95 +413,13 @@ impl Sim {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let cells = j.int_or("cells", 96, 8, 512) as usize;
         let mut sim = Sim::new(shape, cells, &refs);
-        let field = |b: &Json| -> Result<usize, String> {
-            let n = b.str_or("field", "");
-            names
-                .iter()
-                .position(|f| f == n)
-                .ok_or(format!("no field named \"{n}\""))
-        };
         for b in j.get("blocks").and_then(Json::arr).unwrap_or(&[]) {
-            let name = b.str_or("block", "");
-            let info = info(name).ok_or(format!("block \"{name}\""))?;
-            // Each setting as written, kept inside its range; missing ones take their default.
-            let v = |k: &str| {
-                let st = info.settings.iter().find(|st| st.name == k).unwrap();
-                num(b, k, st.default).clamp(st.min, st.max)
-            };
-            let block = match name {
-                "swirl" => Block::Swirl {
-                    strength: v("strength"),
-                    share: v("share"),
-                },
-                "grip" => Block::Grip { rate: v("rate") },
-                "squeeze" => Block::Squeeze {
-                    sweeps: v("sweeps") as usize,
-                    give: v("give"),
-                },
-                "carry" => Block::Carry,
-                "calm" => Block::Calm { rate: v("rate") },
-                "carry_field" => Block::CarryField { field: field(b)? },
-                "spread" => Block::Spread {
-                    field: field(b)?,
-                    rate: v("rate"),
-                },
-                "fade" => Block::Fade {
-                    field: field(b)?,
-                    rate: v("rate"),
-                    to: v("to"),
-                },
-                "buoyancy" => Block::Buoyancy {
-                    field: field(b)?,
-                    lift: v("lift"),
-                    ambient: v("ambient"),
-                },
-                _ => unreachable!("every block in BLOCKS is read here"),
-            };
-            sim.blocks.push(block);
+            sim.blocks.push(block_of(b, &names)?);
         }
         sim.base = sim.blocks.clone();
         for w in j.get("wires").and_then(Json::arr).unwrap_or(&[]) {
-            let r = w.str_or("reading", "");
-            let field_of = |n: &str| {
-                names
-                    .iter()
-                    .position(|f| f == n)
-                    .ok_or(format!("no field named \"{n}\""))
-            };
-            let reading = match r.split_once(':') {
-                None if r == "speed" => Reading::Speed,
-                None if r == "swirl" => Reading::Swirl,
-                None if r == "squeeze" => Reading::Squeeze,
-                Some(("total", f)) => Reading::Total(field_of(f)?),
-                Some(("top", f)) => Reading::Top(field_of(f)?),
-                _ => return Err(format!("reading \"{r}\"")),
-            };
-            let block = w.int_or("block", -1, -1, i32::MAX);
-            let b = sim
-                .base
-                .get(block.max(0) as usize)
-                .filter(|_| block >= 0)
-                .ok_or(format!(
-                    "wire to block {block}: the recipe has {}",
-                    sim.base.len()
-                ))?;
-            let name = w.str_or("setting", "");
-            let setting = info(b.name())
-                .and_then(|i| i.settings.iter().find(|st| st.name == name))
-                .ok_or(format!("block \"{}\" has no setting \"{name}\"", b.name()))?
-                .name;
-            sim.wires.push(Wire {
-                reading,
-                block: block as usize,
-                setting,
-                full: num(w, "full", 1.0).max(1e-6),
-                drive: Drive {
-                    d: 0,
-                    amt: w.int_or("amount", 100, -100, 100),
-                    from: w.int_or("from", 0, 0, 100),
-                    to: w.int_or("to", 100, 0, 100),
-                },
-            });
+            let wire = wire_of(w, &names, &sim.base)?;
+            sim.wires.push(wire);
         }
         Ok(sim)
     }
@@ -717,4 +616,118 @@ fn spread(g: &Grid, f: &mut [f32], x: &mut [f32], y: &mut [f32], a: f32) {
         x.copy_from_slice(y);
     }
     f.copy_from_slice(x);
+}
+
+/// Setting `k` of `o`, or `def` when it has none.
+fn num(o: &Json, k: &str, def: f32) -> f32 {
+    o.get(k).and_then(Json::num).map_or(def, |v| v as f32)
+}
+
+/// The place of the field named `n` among `names`.
+fn field_named(names: &[String], n: &str) -> Result<usize, String> {
+    names
+        .iter()
+        .position(|f| f == n)
+        .ok_or(format!("no field named \"{n}\""))
+}
+
+/// A recipe's shape: a box 1 by 1 when it has none.
+fn shape_of(s: Option<&Json>) -> Result<Shape, String> {
+    let Some(s) = s else {
+        return Ok(Shape::Box {
+            hx: 1.0,
+            hy: 1.0,
+            round: 0.0,
+        });
+    };
+    match s.str_or("kind", "box") {
+        "circle" => Ok(Shape::Circle {
+            r: num(s, "r", 1.0).max(0.05),
+        }),
+        "box" => Ok(Shape::Box {
+            hx: num(s, "hx", 1.0).max(0.05),
+            hy: num(s, "hy", 1.0).max(0.05),
+            round: num(s, "round", 0.0),
+        }),
+        k => Err(format!("shape kind {k}")),
+    }
+}
+
+/// One block of a recipe, on the fields `names`.
+fn block_of(b: &Json, names: &[String]) -> Result<Block, String> {
+    let name = b.str_or("block", "");
+    let info = info(name).ok_or(format!("block \"{name}\""))?;
+    // Each setting as written, kept inside its range; missing ones take their default.
+    let v = |k: &str| {
+        let st = info.settings.iter().find(|st| st.name == k).unwrap();
+        num(b, k, st.default).clamp(st.min, st.max)
+    };
+    let field = || field_named(names, b.str_or("field", ""));
+    Ok(match name {
+        "swirl" => Block::Swirl {
+            strength: v("strength"),
+            share: v("share"),
+        },
+        "grip" => Block::Grip { rate: v("rate") },
+        "squeeze" => Block::Squeeze {
+            sweeps: v("sweeps") as usize,
+            give: v("give"),
+        },
+        "carry" => Block::Carry,
+        "calm" => Block::Calm { rate: v("rate") },
+        "carry_field" => Block::CarryField { field: field()? },
+        "spread" => Block::Spread {
+            field: field()?,
+            rate: v("rate"),
+        },
+        "fade" => Block::Fade {
+            field: field()?,
+            rate: v("rate"),
+            to: v("to"),
+        },
+        "buoyancy" => Block::Buoyancy {
+            field: field()?,
+            lift: v("lift"),
+            ambient: v("ambient"),
+        },
+        _ => unreachable!("every block in BLOCKS is read here"),
+    })
+}
+
+/// One wire of a recipe: a reading of the fields `names` driving a setting of one of `blocks`.
+fn wire_of(w: &Json, names: &[String], blocks: &[Block]) -> Result<Wire, String> {
+    let r = w.str_or("reading", "");
+    let reading = match r.split_once(':') {
+        None if r == "speed" => Reading::Speed,
+        None if r == "swirl" => Reading::Swirl,
+        None if r == "squeeze" => Reading::Squeeze,
+        Some(("total", f)) => Reading::Total(field_named(names, f)?),
+        Some(("top", f)) => Reading::Top(field_named(names, f)?),
+        _ => return Err(format!("reading \"{r}\"")),
+    };
+    let block = w.int_or("block", -1, -1, i32::MAX);
+    let b = blocks
+        .get(block.max(0) as usize)
+        .filter(|_| block >= 0)
+        .ok_or(format!(
+            "wire to block {block}: the recipe has {}",
+            blocks.len()
+        ))?;
+    let name = w.str_or("setting", "");
+    let setting = info(b.name())
+        .and_then(|i| i.settings.iter().find(|st| st.name == name))
+        .ok_or(format!("block \"{}\" has no setting \"{name}\"", b.name()))?
+        .name;
+    Ok(Wire {
+        reading,
+        block: block as usize,
+        setting,
+        full: num(w, "full", 1.0).max(1e-6),
+        drive: Drive {
+            d: 0,
+            amt: w.int_or("amount", 100, -100, 100),
+            from: w.int_or("from", 0, 0, 100),
+            to: w.int_or("to", 100, 0, 100),
+        },
+    })
 }

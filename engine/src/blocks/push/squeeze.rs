@@ -10,6 +10,22 @@ pub const SQUEEZE_S: f32 = 0.1;
 
 /// Takes the squeeze out of the flow, all of it or, with `compress`, part of it this step.
 pub fn squeeze(g: &Grid, fl: &mut Liquid, sweeps: usize, omega: f32, compress: f32, dt: f32) {
+    spread(g, fl);
+    for _ in 0..sweeps {
+        sweep(g, fl, omega);
+    }
+    let soft = coerce(compress, 0.0, 1.0);
+    let keep = if soft > 0.0 {
+        jm::exp(-0.5 * dt / (soft * SQUEEZE_S))
+    } else {
+        0.0
+    };
+    push_back(g, fl, soft, keep);
+}
+
+/// How much the flow spreads out of each open cell (`div`), walls turning it back; pressure
+/// starts at 0.
+fn spread(g: &Grid, fl: &mut Liquid) {
     let (nx, ny, w) = (g.nx, g.ny, g.w);
     let h = g.h;
     for j in 1..=ny {
@@ -28,66 +44,64 @@ pub fn squeeze(g: &Grid, fl: &mut Liquid, sweeps: usize, omega: f32, compress: f
             fl.div[k] = -0.5 * h * (ur - ul + vu - vd);
         }
     }
-    for _ in 0..sweeps {
-        for j in 1..=ny {
-            for i in 1..=nx {
-                let k = j * w + i;
-                let (solid, p) = (&g.solid, &fl.p);
-                if solid[k] {
-                    continue;
-                }
-                let mut cnt = 0i32;
-                let mut sum = 0f32;
-                let l = !solid[k - 1];
-                let r = !solid[k + 1];
-                let d = !solid[k - w];
-                let t = !solid[k + w];
-                if l {
-                    sum += if solid[k - 2] { p[k - 1] } else { p[k - 2] };
-                }
-                if r {
-                    sum += if solid[k + 2] { p[k + 1] } else { p[k + 2] };
-                }
-                if l != r {
-                    sum += if l { p[k - 1] } else { p[k + 1] };
-                }
-                if l || r {
-                    cnt += 2;
-                }
-                if d {
-                    sum += if solid[k - 2 * w] {
-                        p[k - w]
-                    } else {
-                        p[k - 2 * w]
-                    };
-                }
-                if t {
-                    sum += if solid[k + 2 * w] {
-                        p[k + w]
-                    } else {
-                        p[k + 2 * w]
-                    };
-                }
-                if d != t {
-                    sum += if d { p[k - w] } else { p[k + w] };
-                }
-                if d || t {
-                    cnt += 2;
-                }
-                if cnt == 0 {
-                    continue;
-                }
-                let gs = (4.0 * fl.div[k] + sum) / cnt as f32;
-                fl.p[k] += omega * (gs - fl.p[k]);
+}
+
+/// One over-relaxed Gauss-Seidel round over the pressure.
+fn sweep(g: &Grid, fl: &mut Liquid, omega: f32) {
+    let (nx, ny, w) = (g.nx, g.ny, g.w);
+    for j in 1..=ny {
+        for i in 1..=nx {
+            let k = j * w + i;
+            if g.solid[k] {
+                continue;
             }
+            let mut sum = 0f32;
+            let mut cnt = 0i32;
+            if neighbours(&g.solid, &fl.p, k, 1, &mut sum) {
+                cnt += 2;
+            }
+            if neighbours(&g.solid, &fl.p, k, w, &mut sum) {
+                cnt += 2;
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let gs = (4.0 * fl.div[k] + sum) / cnt as f32;
+            fl.p[k] += omega * (gs - fl.p[k]);
         }
     }
-    let soft = coerce(compress, 0.0, 1.0);
-    let keep = if soft > 0.0 {
-        jm::exp(-0.5 * dt / (soft * SQUEEZE_S))
-    } else {
-        0.0
-    };
+}
+
+/// Adds to `sum` what cell `k`'s neighbours `s` cells away on one axis (1: across, the grid's
+/// width: up and down) give its round, a wall's side mirrored; whether either neighbour is open.
+fn neighbours(solid: &[bool], p: &[f32], k: usize, s: usize, sum: &mut f32) -> bool {
+    let lo = !solid[k - s];
+    let hi = !solid[k + s];
+    if lo {
+        *sum += if solid[k - 2 * s] {
+            p[k - s]
+        } else {
+            p[k - 2 * s]
+        };
+    }
+    if hi {
+        *sum += if solid[k + 2 * s] {
+            p[k + s]
+        } else {
+            p[k + 2 * s]
+        };
+    }
+    if lo != hi {
+        *sum += if lo { p[k - s] } else { p[k + s] };
+    }
+    lo || hi
+}
+
+/// The pressure's push taken off the flow, all but `keep` of it; a squeezable liquid (`soft`)
+/// keeps the flow it would have had with none (`su`, `sv`).
+fn push_back(g: &Grid, fl: &mut Liquid, soft: f32, keep: f32) {
+    let (nx, ny, w) = (g.nx, g.ny, g.w);
+    let h = g.h;
     for j in 1..=ny {
         for i in 1..=nx {
             let k = j * w + i;

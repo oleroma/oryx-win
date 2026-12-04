@@ -29,7 +29,7 @@ pub const FLOOR_FPS: i32 = 24;
 /// The frame rates the ladder uses between the top and the floor.
 pub const RATES: [i32; 11] = [240, 165, 144, 120, 90, 72, 60, 45, 40, 30, 24];
 /// The liquid grid's levels (cells across), each twice the area of the next: the levels a liquid
-/// shape runs at (`fluid.rs`). A base between levels steps down to the next one.
+/// shape runs at (`fluid/`). A base between levels steps down to the next one.
 pub const CELLS: [i32; 4] = [28, 40, 56, 80];
 /// The share of the kept frame period the liquid may take at launch ([pick_cells]).
 pub const LIQUID_SHARE: f32 = 0.35;
@@ -393,6 +393,40 @@ impl Governor {
             self.learn = None;
             return Step::Stay;
         }
+        self.average(work_ms, interval_ms);
+        if self.fixed {
+            return Step::Stay;
+        }
+        if self.settle > 0 {
+            self.settle -= 1;
+            if self.settle == 0 {
+                // The new rung's cost starts from here.
+                self.fast = 0.0;
+                self.slow = 0.0;
+            }
+            return Step::Stay;
+        }
+        self.learnt();
+
+        let p = self.rungs[self.rung];
+        let budget = p.budget_ms();
+        let late = interval_ms > p.period_ms() * LATE;
+        let over = work_ms > budget || late;
+        self.over_run = if over { self.over_run + 1 } else { 0 };
+
+        if self.over_run >= DOWN_FRAMES && self.rung + 1 < self.rungs.len() {
+            return self.down(budget, late);
+        }
+        if self.rung == 0 || over {
+            self.calm_ms = 0.0;
+            return Step::Stay;
+        }
+        self.up(interval_ms)
+    }
+
+    /// The frame's work into the fast and slow averages, and the time since the last step up
+    /// and down (the hold before stepping up again halves once settled).
+    fn average(&mut self, work_ms: f32, interval_ms: f32) {
         self.frames += 1;
         if self.fast == 0.0 {
             self.fast = work_ms;
@@ -409,87 +443,74 @@ impl Governor {
             self.hold_ms = (self.hold_ms * 0.5).max(UP_HOLD_MS);
             self.since_down_ms = 0.0;
         }
-        if self.fixed {
-            return Step::Stay;
-        }
-        if self.settle > 0 {
-            self.settle -= 1;
-            if self.settle == 0 {
-                // The new rung's cost starts from here.
-                self.fast = 0.0;
-                self.slow = 0.0;
-            }
-            return Step::Stay;
-        }
-        if let Some((upper, was, left, down)) = self.learn {
-            if left > 1 {
-                self.learn = Some((upper, was, left - 1, down));
-            } else {
-                self.learn = None;
-                // Down: `was` is the upper rung's work, now the lower's is read. Up: the reverse.
-                let r = if down {
-                    was / self.fast
-                } else {
-                    self.fast / was
-                };
-                if r.is_finite() && r > 0.0 {
-                    let r = r.clamp(1.0, 8.0);
-                    self.ratio[upper] = 0.5 * (self.ratio[upper] + r);
-                }
-            }
-        }
+    }
 
-        let p = self.rungs[self.rung];
-        let budget = p.budget_ms();
-        let late = interval_ms > p.period_ms() * LATE;
-        let over = work_ms > budget || late;
-        self.over_run = if over { self.over_run + 1 } else { 0 };
-
-        if self.over_run >= DOWN_FRAMES && self.rung + 1 < self.rungs.len() {
-            let n = if self.fast > budget * FAR_OVER { 2 } else { 1 };
-            let from = self.rung;
-            self.rung = (self.rung + n).min(self.rungs.len() - 1);
-            let braked_now = !self.braked
-                && (from + 1..=self.rung)
-                    .any(|r| self.rungs[r].liquid_cells < self.rungs[r - 1].liquid_cells);
-            if self.since_up_ms < BOUNCE_MS {
-                self.hold_ms = (self.hold_ms * 2.0).min(UP_HOLD_MAX_MS);
-            }
-            // A frame that was only late (the GPU, the system) says nothing about the work's ratio.
-            self.learn =
-                (self.rung == from + 1 && !late).then_some((from, self.fast, LEARN_FRAMES, true));
-            self.over_run = 0;
-            self.calm_ms = 0.0;
-            self.settle = SETTLE_FRAMES;
-            self.since_down_ms = 0.0;
-            self.downs += 1;
-            if braked_now {
-                self.brake();
-            }
-            return Step::Down;
+    /// After a step, once LEARN_FRAMES have passed: how much the two rungs' work differs.
+    fn learnt(&mut self) {
+        let Some((upper, was, left, down)) = self.learn else {
+            return;
+        };
+        if left > 1 {
+            self.learn = Some((upper, was, left - 1, down));
+            return;
         }
+        self.learn = None;
+        // Down: `was` is the upper rung's work, now the lower's is read. Up: the reverse.
+        let r = if down {
+            was / self.fast
+        } else {
+            self.fast / was
+        };
+        if r.is_finite() && r > 0.0 {
+            let r = r.clamp(1.0, 8.0);
+            self.ratio[upper] = 0.5 * (self.ratio[upper] + r);
+        }
+    }
 
-        if self.rung > 0 && !over {
-            let up = self.rungs[self.rung - 1];
-            let ratio = self.ratio[self.rung - 1];
-            let fits = up.budget_ms() * UP_SHARE;
-            if self.slow * ratio < fits && self.fast * ratio < up.budget_ms() {
-                self.calm_ms += interval_ms;
-            } else {
-                self.calm_ms = 0.0;
-            }
-            if self.calm_ms >= self.hold_ms {
-                self.learn = Some((self.rung - 1, self.fast, LEARN_FRAMES, false));
-                self.rung -= 1;
-                self.calm_ms = 0.0;
-                self.since_up_ms = 0.0;
-                self.settle = SETTLE_FRAMES;
-                self.ups += 1;
-                return Step::Up;
-            }
+    /// Down a rung, or two when far over `budget`.
+    fn down(&mut self, budget: f32, late: bool) -> Step {
+        let n = if self.fast > budget * FAR_OVER { 2 } else { 1 };
+        let from = self.rung;
+        self.rung = (self.rung + n).min(self.rungs.len() - 1);
+        let braked_now = !self.braked
+            && (from + 1..=self.rung)
+                .any(|r| self.rungs[r].liquid_cells < self.rungs[r - 1].liquid_cells);
+        if self.since_up_ms < BOUNCE_MS {
+            self.hold_ms = (self.hold_ms * 2.0).min(UP_HOLD_MAX_MS);
+        }
+        // A frame that was only late (the GPU, the system) says nothing about the work's ratio.
+        self.learn =
+            (self.rung == from + 1 && !late).then_some((from, self.fast, LEARN_FRAMES, true));
+        self.over_run = 0;
+        self.calm_ms = 0.0;
+        self.settle = SETTLE_FRAMES;
+        self.since_down_ms = 0.0;
+        self.downs += 1;
+        if braked_now {
+            self.brake();
+        }
+        Step::Down
+    }
+
+    /// Up a rung once the work would have fit the rung above for the hold time.
+    fn up(&mut self, interval_ms: f32) -> Step {
+        let up = self.rungs[self.rung - 1];
+        let ratio = self.ratio[self.rung - 1];
+        let fits = up.budget_ms() * UP_SHARE;
+        if self.slow * ratio < fits && self.fast * ratio < up.budget_ms() {
+            self.calm_ms += interval_ms;
         } else {
             self.calm_ms = 0.0;
         }
-        Step::Stay
+        if self.calm_ms < self.hold_ms {
+            return Step::Stay;
+        }
+        self.learn = Some((self.rung - 1, self.fast, LEARN_FRAMES, false));
+        self.rung -= 1;
+        self.calm_ms = 0.0;
+        self.since_up_ms = 0.0;
+        self.settle = SETTLE_FRAMES;
+        self.ups += 1;
+        Step::Up
     }
 }

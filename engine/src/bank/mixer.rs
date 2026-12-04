@@ -573,7 +573,7 @@ impl BankMixer {
         let level = s.level.clamp(0, 100) as f32 / 100.0
             * crate::tune::get(crate::tune::K::GOO_LEVEL)
             * self.volume;
-        let mut p = Patch {
+        let p = Patch {
             source: i as i32,
             delay_ms: delay_ms.max(0.0),
             size: jm::coerce(size, 0.0, 1.5),
@@ -584,147 +584,192 @@ impl BankMixer {
             ..Patch::default()
         };
         match s.source {
-            Source::Synth(syn) => {
-                if syn.instrument == Synth::CLICK {
-                    return false;
-                }
-                let v1 = crate::sound::Sound {
-                    on: true,
-                    trigger: 0,
-                    instrument: syn.instrument,
-                    hz: syn.hz,
-                    sharp_pct: syn.sharp,
-                    ring_level: syn.ring,
-                    body_pct: syn.body,
-                    attack_ms: env.a,
-                    release_ms: env.r,
-                    glide_pct: syn.glide,
-                    glide_ms: syn.glide_ms,
-                    level_pct: s.level,
-                    reverb_pct: s.reverb,
-                    vary_pct: syn.vary,
-                    pentatonic: syn.penta,
-                    chance_pct: 100,
-                    gap_ms: 0,
-                    effects: Vec::new(),
-                    gate_pct: 3,
-                };
-                let keep = p;
-                fill_patch(&mut p, &v1, r);
-                p.source = keep.source;
-                p.delay_ms = keep.delay_ms;
-                p.size = keep.size;
-                p.kick = keep.kick;
-                p.place = keep.place;
-                p.viscosity = keep.viscosity;
-                p.settle_ms = keep.settle_ms;
-                p.level *= self.volume;
-                if env.d > 0 {
-                    p.ring_k = env.d as f32 / crate::sound::main_decay_ms(syn.instrument, syn.ring);
-                }
-                if held {
-                    p.hold = env.s.clamp(0, 100) as f32 / 100.0;
-                    p.attack_ms = jm::max(p.attack_ms, SynthMixer::DRONE_ATTACK_MS);
-                    p.release_ms = jm::max(p.release_ms, SynthMixer::DRONE_ATTACK_MS);
-                }
-                match self.start_synth(&mut p, i) {
-                    Some(v) => {
-                        self.voices[v].drone = held;
-                        if held {
-                            self.drones[i] = Some((true, v, self.voices[v].order));
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            }
-            Source::Particles(src) => {
-                if held {
-                    return false;
-                }
-                // Grains a second, at most: a bucket that fills at the density.
-                if self.grain_tokens[i] < 1.0 {
-                    return false;
-                }
-                self.grain_tokens[i] -= 1.0;
-                p.level = level;
-                p.hz = src.hz as f32;
-                p.pan = 0.0;
-                p.reverb = s.reverb as f32 / 100.0;
-                self.shape_strike(&mut p, i);
-                let m = self.live_mods(i);
-                let hz = p.hz * 2f32.powf(m[1] / 1200.0);
-                let lv = p.level * jm::coerce(m[0], 0.0, 2.0);
-                let seed = (r * 65_536.0) as u32 + 1;
-                match self.grains.iter_mut().find(|g| !g.active) {
-                    Some(g) => g.start(&src, hz, lv, p.pan, p.reverb, delay_ms, seed),
-                    None => false,
-                }
-            }
+            Source::Synth(syn) => self.play_synth(p, i, syn, &s, env, r, held),
+            Source::Particles(src) => self.play_grain(p, i, src, &s, (level, delay_ms), r, held),
             Source::Modes(_) | Source::Liquid(_) => {
-                p.level = level;
-                p.hz = 1.0;
-                p.sharp = 0.5;
-                p.pan = 0.0;
-                p.reverb = s.reverb as f32 / 100.0;
-                self.shape_strike(&mut p, i);
-                let kind = match s.source {
-                    Source::Modes(m) => Kind::Modes {
-                        src: m,
-                        ph: [0.0; 5],
-                        amp: [0.0; 5],
-                        dt: [0.0; 5],
-                    },
-                    Source::Liquid(l) => Kind::Liquid {
-                        src: l,
-                        svf: Default::default(),
-                        lp: Default::default(),
-                        g: 0.0,
-                        k: 1.0,
-                        chirps: Default::default(),
-                    },
-                    _ => unreachable!(),
-                };
-                let decay = if env.d > 0 {
-                    env.d as f32
-                } else {
-                    super::sources::DEFAULT_DECAY_MS
-                } * p.ring_k;
-                let sustain = if held {
-                    env.s.clamp(0, 100) as f32 / 100.0
-                } else {
-                    0.0
-                };
-                let carry = p.liquid_hold / fx::HOLD_K;
-                let Some(t) = self.free_tone() else {
-                    return false;
-                };
-                self.order += 1;
-                let order = self.order;
-                let tone = &mut self.tones[t];
-                tone.start(
-                    kind,
-                    order,
-                    i as i32,
-                    p.level,
-                    p.pan,
-                    p.reverb,
-                    p.hz,
-                    1.0 + (p.sharp - 0.5) * 2.0,
-                    (env.a as f32, decay, sustain, env.r as f32),
-                    held,
-                    delay_ms,
-                    (r * 65_536.0) as u32 + 7,
-                );
-                if !held {
-                    tone.env.sustain = jm::coerce(carry, 0.0, 1.0);
-                }
+                self.play_tone(p, i, &s, env, (level, delay_ms), r, held)
+            }
+        }
+    }
+
+    /// Sound `i` as a synth voice (v1's): `p` filled from its settings, and its drone held.
+    #[allow(clippy::too_many_arguments)]
+    fn play_synth(
+        &mut self,
+        mut p: Patch,
+        i: usize,
+        syn: Synth,
+        s: &Lite,
+        env: Env,
+        r: f32,
+        held: bool,
+    ) -> bool {
+        if syn.instrument == Synth::CLICK {
+            return false;
+        }
+        let v1 = crate::sound::Sound {
+            on: true,
+            trigger: 0,
+            instrument: syn.instrument,
+            hz: syn.hz,
+            sharp_pct: syn.sharp,
+            ring_level: syn.ring,
+            body_pct: syn.body,
+            attack_ms: env.a,
+            release_ms: env.r,
+            glide_pct: syn.glide,
+            glide_ms: syn.glide_ms,
+            level_pct: s.level,
+            reverb_pct: s.reverb,
+            vary_pct: syn.vary,
+            pentatonic: syn.penta,
+            chance_pct: 100,
+            gap_ms: 0,
+            effects: Vec::new(),
+            gate_pct: 3,
+        };
+        let keep = p;
+        fill_patch(&mut p, &v1, r);
+        p.source = keep.source;
+        p.delay_ms = keep.delay_ms;
+        p.size = keep.size;
+        p.kick = keep.kick;
+        p.place = keep.place;
+        p.viscosity = keep.viscosity;
+        p.settle_ms = keep.settle_ms;
+        p.level *= self.volume;
+        if env.d > 0 {
+            p.ring_k = env.d as f32 / crate::sound::main_decay_ms(syn.instrument, syn.ring);
+        }
+        if held {
+            p.hold = env.s.clamp(0, 100) as f32 / 100.0;
+            p.attack_ms = jm::max(p.attack_ms, SynthMixer::DRONE_ATTACK_MS);
+            p.release_ms = jm::max(p.release_ms, SynthMixer::DRONE_ATTACK_MS);
+        }
+        match self.start_synth(&mut p, i) {
+            Some(v) => {
+                self.voices[v].drone = held;
                 if held {
-                    self.drones[i] = Some((false, t, order));
+                    self.drones[i] = Some((true, v, self.voices[v].order));
                 }
                 true
             }
+            None => false,
         }
+    }
+
+    /// Sound `i` as grains, at most as many a second as its density; `level_delay`: how loud,
+    /// and how long after now (ms).
+    #[allow(clippy::too_many_arguments)]
+    fn play_grain(
+        &mut self,
+        mut p: Patch,
+        i: usize,
+        src: Particles,
+        s: &Lite,
+        level_delay: (f32, f32),
+        r: f32,
+        held: bool,
+    ) -> bool {
+        let (level, delay_ms) = level_delay;
+        if held {
+            return false;
+        }
+        // Grains a second, at most: a bucket that fills at the density.
+        if self.grain_tokens[i] < 1.0 {
+            return false;
+        }
+        self.grain_tokens[i] -= 1.0;
+        p.level = level;
+        p.hz = src.hz as f32;
+        p.pan = 0.0;
+        p.reverb = s.reverb as f32 / 100.0;
+        self.shape_strike(&mut p, i);
+        let m = self.live_mods(i);
+        let hz = p.hz * 2f32.powf(m[1] / 1200.0);
+        let lv = p.level * jm::coerce(m[0], 0.0, 2.0);
+        let seed = (r * 65_536.0) as u32 + 1;
+        match self.grains.iter_mut().find(|g| !g.active) {
+            Some(g) => g.start(&src, hz, lv, p.pan, p.reverb, delay_ms, seed),
+            None => false,
+        }
+    }
+
+    /// Sound `i` as a tone (modes or liquid), struck or held as a drone; `level_delay`: how
+    /// loud, and how long after now (ms).
+    #[allow(clippy::too_many_arguments)]
+    fn play_tone(
+        &mut self,
+        mut p: Patch,
+        i: usize,
+        s: &Lite,
+        env: Env,
+        level_delay: (f32, f32),
+        r: f32,
+        held: bool,
+    ) -> bool {
+        let (level, delay_ms) = level_delay;
+        p.level = level;
+        p.hz = 1.0;
+        p.sharp = 0.5;
+        p.pan = 0.0;
+        p.reverb = s.reverb as f32 / 100.0;
+        self.shape_strike(&mut p, i);
+        let kind = match s.source {
+            Source::Modes(m) => Kind::Modes {
+                src: m,
+                ph: [0.0; 5],
+                amp: [0.0; 5],
+                dt: [0.0; 5],
+            },
+            Source::Liquid(l) => Kind::Liquid {
+                src: l,
+                svf: Default::default(),
+                lp: Default::default(),
+                g: 0.0,
+                k: 1.0,
+                chirps: Default::default(),
+            },
+            _ => unreachable!(),
+        };
+        let decay = if env.d > 0 {
+            env.d as f32
+        } else {
+            super::sources::DEFAULT_DECAY_MS
+        } * p.ring_k;
+        let sustain = if held {
+            env.s.clamp(0, 100) as f32 / 100.0
+        } else {
+            0.0
+        };
+        let carry = p.liquid_hold / fx::HOLD_K;
+        let Some(t) = self.free_tone() else {
+            return false;
+        };
+        self.order += 1;
+        let order = self.order;
+        let tone = &mut self.tones[t];
+        tone.start(
+            kind,
+            order,
+            i as i32,
+            p.level,
+            p.pan,
+            p.reverb,
+            p.hz,
+            1.0 + (p.sharp - 0.5) * 2.0,
+            (env.a as f32, decay, sustain, env.r as f32),
+            held,
+            delay_ms,
+            (r * 65_536.0) as u32 + 7,
+        );
+        if !held {
+            tone.env.sustain = jm::coerce(carry, 0.0, 1.0);
+        }
+        if held {
+            self.drones[i] = Some((false, t, order));
+        }
+        true
     }
 
     /// A tone to start: a free one, else the faintest fading one, else the oldest struck one.
@@ -988,6 +1033,51 @@ impl BankMixer {
     /// Mixes one block into [`out`](Self::out), the synth voices' brightness opened `filter_k` of
     /// the way; true while anything sounds.
     pub fn render(&mut self, filter_k: f32) -> bool {
+        self.ease();
+        self.holds();
+        self.edges();
+        self.bubbles();
+        self.make_room();
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.send.fill(0.0);
+        self.wobble.shape();
+        let mut any = false;
+        let block = self.block;
+        for i in 0..Self::VOICES {
+            if self.voices[i].active {
+                self.render_voice(i, filter_k);
+                any = true;
+            }
+        }
+        let world = World {
+            modes: self.modes,
+            eddies: self.eddies,
+            shear: self.shear,
+            flow: self.flow,
+        };
+        for i in 0..Self::TONES {
+            if self.tones[i].active {
+                self.render_tone(i, &world);
+                any = true;
+            }
+        }
+        for g in self.grains.iter_mut() {
+            if g.active {
+                g.render(
+                    &mut self.left[..block],
+                    &mut self.right[..block],
+                    &mut self.send[..block],
+                );
+                any = true;
+            }
+        }
+        self.finish(any)
+    }
+
+    /// The liquid's and the body's signals eased toward where they head, and the grains'
+    /// buckets filled.
+    fn ease(&mut self) {
         let k = self.liquid_k;
         self.stir += (self.stir_to - self.stir) * k;
         self.flow += (self.flow_to - self.flow) * k;
@@ -1019,96 +1109,76 @@ impl BankMixer {
                 self.grain_tokens[i] = jm::min(self.grain_tokens[i] + cap * dt_s, 1.0 + cap / 10.0);
             }
         }
-        self.holds();
-        self.edges();
-        self.bubbles();
-        self.make_room();
-        self.left.fill(0.0);
-        self.right.fill(0.0);
-        self.send.fill(0.0);
-        self.wobble.shape();
-        let mut any = false;
+    }
+
+    /// What a drone of sound `source` is at now (its hold's level), into its `mods`.
+    fn drone_mods(&self, source: i32, mods: &mut [f32; 4]) {
+        if let Some(h) = self.bank.sounds.get(source as usize).and_then(|s| s.hold) {
+            let x = self.hold_value(h.d);
+            mods[0] *= x * jm::sqrt(x);
+        }
+    }
+
+    /// Synth voice `i` into the block, as its sound's live settings move it.
+    fn render_voice(&mut self, i: usize, filter_k: f32) {
         let block = self.block;
-        for i in 0..Self::VOICES {
-            if !self.voices[i].active {
-                continue;
-            }
-            let source = self.voices[i].source;
-            let mut mods = if source >= 0 {
-                self.live_mods(source as usize)
-            } else {
-                [1.0, 0.0, 1.0, 0.0]
-            };
-            if self.voices[i].drone && source >= 0 {
-                if let Some(h) = self.bank.sounds.get(source as usize).and_then(|s| s.hold) {
-                    let x = self.hold_value(h.d);
-                    mods[0] *= x * jm::sqrt(x);
-                }
-            }
-            let v = &mut self.voices[i];
-            // Never bent past the top: a plain wave there would fold back down (partials fade).
-            let room = 1200.0 * (Self::TOP_HZ / jm::max(v.top_hz(), 1.0)).log2();
-            v.mod_level = mods[0];
-            v.mod_cents = jm::coerce(mods[1], -2_400.0, jm::max(jm::min(2_400.0, room), 0.0));
-            v.filter_k = filter_k * mods[2];
-            v.liquid_hold = mods[3];
-            v.render(
-                &mut self.left,
-                &mut self.right,
-                &mut self.send,
-                0,
-                block,
-                Some(&self.wobble),
-            );
-            any = true;
-        }
-        let world = World {
-            modes: self.modes,
-            eddies: self.eddies,
-            shear: self.shear,
-            flow: self.flow,
+        let source = self.voices[i].source;
+        let mut mods = if source >= 0 {
+            self.live_mods(source as usize)
+        } else {
+            [1.0, 0.0, 1.0, 0.0]
         };
-        for i in 0..Self::TONES {
-            if !self.tones[i].active {
-                continue;
-            }
-            let source = self.tones[i].source;
-            let mut mods = self.live_mods(source.max(0) as usize);
-            let drone = self.tones[i].drone;
-            if drone {
-                if let Some(h) = self.bank.sounds.get(source as usize).and_then(|s| s.hold) {
-                    let x = self.hold_value(h.d);
-                    mods[0] *= x * jm::sqrt(x);
-                }
-            }
-            let t = &mut self.tones[i];
-            t.mod_level = mods[0];
-            t.mod_cents = mods[1];
-            t.mod_bright = mods[2];
-            if !drone && !t.env.released() && mods[3] != 0.0 {
-                t.env.sustain = jm::coerce(t.env.sustain + mods[3] / fx::HOLD_K, 0.0, 1.0);
-            }
-            t.render(
-                &world,
-                &mut self.left[..block],
-                &mut self.right[..block],
-                &mut self.send[..block],
-            );
-            if !drone && mods[3] != 0.0 {
-                t.env.sustain = jm::coerce(t.env.sustain - mods[3] / fx::HOLD_K, 0.0, 1.0);
-            }
-            any = true;
+        if self.voices[i].drone && source >= 0 {
+            self.drone_mods(source, &mut mods);
         }
-        for g in self.grains.iter_mut() {
-            if g.active {
-                g.render(
-                    &mut self.left[..block],
-                    &mut self.right[..block],
-                    &mut self.send[..block],
-                );
-                any = true;
-            }
+        let v = &mut self.voices[i];
+        // Never bent past the top: a plain wave there would fold back down (partials fade).
+        let room = 1200.0 * (Self::TOP_HZ / jm::max(v.top_hz(), 1.0)).log2();
+        v.mod_level = mods[0];
+        v.mod_cents = jm::coerce(mods[1], -2_400.0, jm::max(jm::min(2_400.0, room), 0.0));
+        v.filter_k = filter_k * mods[2];
+        v.liquid_hold = mods[3];
+        v.render(
+            &mut self.left,
+            &mut self.right,
+            &mut self.send,
+            0,
+            block,
+            Some(&self.wobble),
+        );
+    }
+
+    /// Tone `i` into the block, as its sound's live settings move it.
+    fn render_tone(&mut self, i: usize, world: &World) {
+        let block = self.block;
+        let source = self.tones[i].source;
+        let mut mods = self.live_mods(source.max(0) as usize);
+        let drone = self.tones[i].drone;
+        if drone {
+            self.drone_mods(source, &mut mods);
         }
+        let t = &mut self.tones[i];
+        t.mod_level = mods[0];
+        t.mod_cents = mods[1];
+        t.mod_bright = mods[2];
+        if !drone && !t.env.released() && mods[3] != 0.0 {
+            t.env.sustain = jm::coerce(t.env.sustain + mods[3] / fx::HOLD_K, 0.0, 1.0);
+        }
+        t.render(
+            world,
+            &mut self.left[..block],
+            &mut self.right[..block],
+            &mut self.send[..block],
+        );
+        if !drone && mods[3] != 0.0 {
+            t.env.sustain = jm::coerce(t.env.sustain - mods[3] / fx::HOLD_K, 0.0, 1.0);
+        }
+    }
+
+    /// The block finished: reverb, low cut, the limiter. Whether anything still sounds (`any`
+    /// played, or the reverb's tail rings); a block gone bad (not finite) resets it all.
+    fn finish(&mut self, mut any: bool) -> bool {
+        let block = self.block;
         self.wobble.advance();
         self.lean();
         self.reverb.room = self.room;
