@@ -16,10 +16,42 @@ fn setup(p: &Page) -> ai::Setup {
     ai::Setup::from(p.config())
 }
 
-#[expect(clippy::too_many_lines, reason = "206 lines: split in cleanup step 3")]
 pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
     let info = ai::info();
     let config = ui.config().clone();
+    let general = server_items(ui, &info, &config);
+    let models = installed_models(ui, &info, &config);
+    let open = ui.p.show_downloads || info.models.is_empty();
+    let downloads = download_items(ui, &info);
+    let mut out = vec![
+        ui.group(
+            "",
+            "Answers from a model on this PC. Type a question, then click the Ask item on the deck (or Tab to it).",
+            general,
+        ),
+        ui.group("Models", info.problem.as_deref().unwrap_or(""), models),
+    ];
+    if open {
+        out.push(ui.group(
+            "Download a model",
+            "Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.",
+            downloads,
+        ));
+    }
+    let memory = memory_items(ui, &info, &config);
+    out.push(ui.group("Memory", "", memory));
+    let meaning = meaning_items(ui, &info, &config);
+    out.push(ui.group("Search by meaning", "A small model that finds by meaning, on this PC.", meaning));
+    let as_you_type = as_you_type_items(ui, &config);
+    out.push(ui.group("Answers as you type", "", as_you_type));
+    let instruction = instruction_items(ui);
+    out.push(ui.group("Instruction", "", instruction));
+    out
+}
+
+/// The server: whether it runs, llama.cpp, its address, the models folder, when the model
+/// loads, and the Ask item.
+fn server_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
     let running = match info.running {
         Some(true) => {
             "Running: models load when a question needs them. Stop closes llama-server and frees every GPU; it starts \
@@ -118,7 +150,13 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
         p.save(|c| c.set_deck(&deck));
     }));
 
-    let mut models = main_models(ui, &info, &config);
+    vec![state, llama, server, run, models_dir, load, show_version, add]
+}
+
+/// The models the server has, each with where it runs and Unload while it's loaded, and the
+/// button that shows the ones to download.
+fn installed_models(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
+    let mut models = main_models(ui, info, config);
     if info.models.is_empty() {
         models.push(ui.note(if info.running == Some(true) {
             "The server has no models yet: download one with +."
@@ -149,6 +187,11 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
             p.show_downloads = !p.show_downloads
         }),
     ));
+    models
+}
+
+/// The starter models not downloaded yet, and a box for any other.
+fn download_items(ui: &mut Ui, info: &ai::Info) -> Vec<El> {
     let mut downloads = Vec::new();
     for starter in STARTERS.iter().filter(|s| !info.models.iter().any(|m| m.id == s.name)) {
         let name = starter.name;
@@ -183,6 +226,11 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
         ),
     );
 
+    downloads
+}
+
+/// The instruction told to the model before every question.
+fn instruction_items(ui: &mut Ui) -> Vec<El> {
     let instruction_on = ui.switch(
         "Instruction",
         "Told to the model before every question. Off sends just the question.",
@@ -205,29 +253,7 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
             },
         ),
     );
-    let mut out = vec![
-        ui.group(
-            "",
-            "Answers from a model on this PC. Type a question, then click the Ask item on the deck (or Tab to it).",
-            vec![state, llama, server, run, models_dir, load, show_version, add],
-        ),
-        ui.group("Models", info.problem.as_deref().unwrap_or(""), models),
-    ];
-    if open {
-        out.push(ui.group(
-            "Download a model",
-            "Each of these runs whole on an 8 GB graphics card. Text only, at 4 bits.",
-            downloads,
-        ));
-    }
-    let memory = memory_items(ui, &info, &config);
-    out.push(ui.group("Memory", "", memory));
-    let meaning = meaning_items(ui, &info, &config);
-    out.push(ui.group("Search by meaning", "A small model that finds by meaning, on this PC.", meaning));
-    let as_you_type = as_you_type_items(ui, &config);
-    out.push(ui.group("Answers as you type", "", as_you_type));
-    out.push(ui.group("Instruction", "", vec![instruction_on, instruction]));
-    out
+    vec![instruction_on, instruction]
 }
 
 /// The two models that answer, the popup's and the answer window's, each with the graphics it
@@ -567,11 +593,26 @@ fn choose_zim_files(tx: &mut Tx) {
     });
 }
 
-#[expect(clippy::too_many_lines, reason = "180 lines: split in cleanup step 3")]
 pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
-    let k = ui.k;
     let state = kiwix::state();
     let config = ui.config().clone();
+    let sources = config.sources();
+    let first = setup_items(ui, &state, &config);
+    let yours = your_sources(ui, &state, &sources);
+    let catalog = catalog_items(ui, &state, &config, &sources);
+    let about = "Answers search these offline books first and cite them like [1]; clicking a source opens the article. \
+                 Without sources the model answers from what it knows. The books come from the Kiwix library: \
+                 Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.";
+    let first_words = state.problem.clone().unwrap_or_else(|| about.to_string());
+    vec![
+        ui.group("", &first_words, first),
+        ui.group("Your sources", "Searched in this order; the first one leads.", yours),
+        ui.group("Get sources", "", catalog),
+    ]
+}
+
+/// kiwix-tools, the sources folder, and whether answers use the sources.
+fn setup_items(ui: &mut Ui, state: &kiwix::State, config: &Config) -> Vec<El> {
     let tools_text = match (&state.busy, &state.tools) {
         (Some(busy), _) => busy.clone(),
         (None, Some(version)) => format!("Oryx has kiwix-tools {version}, which searches the books on this PC."),
@@ -579,7 +620,7 @@ pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
     };
     let get = if state.tools.is_some() { "Update kiwix-tools" } else { "Get kiwix-tools" };
     let tools = ui.item("kiwix-tools", &tools_text, ui.button(get, |_, _| kiwix::install_tools()));
-    let folder = kiwix::sources_dir(&config).display().to_string();
+    let folder = kiwix::sources_dir(config).display().to_string();
     let dir = ui.item(
         "Sources folder",
         &format!("{folder}\nDownloads go here."),
@@ -607,7 +648,12 @@ pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
         |p, on| p.save(|c| c.set_flag("aiFromMemory", !on)),
     );
 
-    let sources = config.sources();
+    vec![tools, dir, use_sources, only_sources]
+}
+
+/// The sources on the list, in the order they're searched, each with how it is and its controls.
+fn your_sources(ui: &mut Ui, state: &kiwix::State, sources: &[Source]) -> Vec<El> {
+    let k = ui.k;
     let count = sources.len();
     let mut yours = Vec::new();
     if sources.is_empty() {
@@ -678,6 +724,11 @@ pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
     }
     yours.push(row().py(8.0).child(ui.button("Add a .zim file", |_, tx| choose_zim_files(tx))));
 
+    yours
+}
+
+/// The Kiwix library search: its box, language and button, and the books it found.
+fn catalog_items(ui: &mut Ui, state: &kiwix::State, config: &Config, sources: &[Source]) -> Vec<El> {
     let search_box = ui.item(
         "Search the Kiwix library",
         "Like wikipedia, medicine, dictionary, cooking, stack exchange. Empty lists the newest.",
@@ -713,7 +764,7 @@ pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
         } else {
             format!("{total} found; showing {}.", books.len())
         }));
-        let dir = kiwix::sources_dir(&config);
+        let dir = kiwix::sources_dir(config);
         for book in books {
             let to = dir.join(book.file_name());
             let to_text = to.to_string_lossy().to_string();
@@ -742,13 +793,5 @@ pub(super) fn sources(ui: &mut Ui) -> Vec<El> {
             catalog.push(ui.item(&title, &words, get));
         }
     }
-    let about = "Answers search these offline books first and cite them like [1]; clicking a source opens the article. \
-                 Without sources the model answers from what it knows. The books come from the Kiwix library: \
-                 Wikipedia, medicine, dictionaries, recipes, Q&A sites and more.";
-    let first_words = state.problem.clone().unwrap_or_else(|| about.to_string());
-    vec![
-        ui.group("", &first_words, vec![tools, dir, use_sources, only_sources]),
-        ui.group("Your sources", "Searched in this order; the first one leads.", yours),
-        ui.group("Get sources", "", catalog),
-    ]
+    catalog
 }
