@@ -355,17 +355,14 @@ impl State {
     /// The prompt's lines as wrapped in its field: each one's text, at most `INPUT_LINES`.
     fn prompt_lines(&self, width: f32) -> Vec<std::ops::Range<usize>> {
         let text = &self.query.text;
-        let mut lines: Vec<_> =
-            rune::text::measure_lines(text, INPUT_STYLE, Some(width)).into_iter().map(|(r, _)| r).collect();
-        // A line break at the end starts a line with nothing on it yet.
-        if text.ends_with('\n') && lines.last().is_none_or(|r| r.start < text.len()) {
-            lines.push(text.len()..text.len());
+        if let Some((was, at, lines)) = &*self.prompt_cache.borrow()
+            && was == text
+            && *at == width
+        {
+            return lines.clone();
         }
-        if lines.is_empty() {
-            lines.push(0..0);
-        }
-        let skip = lines.len().saturating_sub(INPUT_LINES);
-        lines.drain(..skip);
+        let lines = wrap_prompt(text, width);
+        *self.prompt_cache.borrow_mut() = Some((text.clone(), width, lines.clone()));
         lines
     }
 
@@ -429,8 +426,16 @@ impl State {
                 self.lag_from = (rows.lag > 0.0).then(|| (rows.lag, std::time::Instant::now()));
             }
         }
+        // Each change of the row's room, to tell from the log how a new line was followed.
+        let was = (self.input_extra, self.split, self.input_raised, self.input_capped);
         (self.input_extra, self.split, self.input_raised, self.input_lag) =
             (rows.extra, rows.split, rows.raised, rows.lag);
+        if was != (rows.extra, rows.split, rows.raised, self.input_capped) || grew {
+            crate::log::line(&format!(
+                "prompt: wants {wanted}: row +{} split {} raised {} lag {} top {} window {} capped {}",
+                rows.extra, rows.split, rows.raised, rows.lag, self.frame_top, self.frame, self.input_capped
+            ));
+        }
     }
 
     /// The main panel's height: the deck, the input and the results.
@@ -1240,6 +1245,7 @@ fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
     let field = text_input(&s.query, style)
         .key("query")
         .label("Search")
+        .wrap_anywhere()
         .w(w)
         .h(line + g.field_extra)
         .color(p.text)
@@ -1259,6 +1265,35 @@ fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
         let at = if after + width + 24.0 < x + w { after } else { x + w - width };
         out.push(text(label).font(style).color(p.muted).absolute(at, middle - line / 2.0));
     }
+}
+
+/// The prompt's lines in a field `width` wide, as the field wraps them: at spaces, and inside a
+/// word only where the word alone is wider than the line. At most `INPUT_LINES`, the last ones.
+fn wrap_prompt(text: &str, width: f32) -> Vec<std::ops::Range<usize>> {
+    let wide = |range: std::ops::Range<usize>| rune::text::measure(&text[range], &[], INPUT_STYLE, None).0;
+    let mut lines = Vec::new();
+    for (line, _) in rune::text::measure_lines(text, INPUT_STYLE, Some(width)) {
+        // A word wider than the line breaks where it reaches the line's end.
+        let mut start = line.start;
+        while start < line.end && wide(start..line.end) > width + 0.5 {
+            let cuts: Vec<usize> = text[start..line.end].char_indices().skip(1).map(|(i, _)| start + i).collect();
+            let fits = cuts.partition_point(|&cut| wide(start..cut) <= width + 0.5);
+            let cut = if fits == 0 { cuts.first().copied().unwrap_or(line.end) } else { cuts[fits - 1] };
+            lines.push(start..cut);
+            start = cut;
+        }
+        lines.push(start..line.end);
+    }
+    // A line break at the end starts a line with nothing on it yet.
+    if text.ends_with('\n') && lines.last().is_none_or(|r| r.start < text.len()) {
+        lines.push(text.len()..text.len());
+    }
+    if lines.is_empty() {
+        lines.push(0..0);
+    }
+    let skip = lines.len().saturating_sub(INPUT_LINES);
+    lines.drain(..skip);
+    lines
 }
 
 /// The results, under the input: rows that open on a click and pin on a right click.

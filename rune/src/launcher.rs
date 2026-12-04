@@ -121,6 +121,9 @@ pub enum CardEvent {
     Done,
 }
 
+/// A prompt's wrapped lines, with the text and the field's width they were worked out for.
+pub type PromptLines = (String, f32, Vec<std::ops::Range<usize>>);
+
 /// What a pinned item keeps while another item has the chip: its text, its finished answer,
 /// and its page, kept loaded out of sight.
 pub struct Pin {
@@ -247,6 +250,8 @@ pub struct State {
     pub input_lag: f32,
     pub lag_from: Option<(f32, Instant)>,
     pub input_wanted: f32,
+    /// The prompt's wrapped lines, for the text and the field's width they were worked out for.
+    pub prompt_cache: std::cell::RefCell<Option<PromptLines>>,
     /// When the window's cut, loose while the shapes change, is tightened.
     pub tighten_at: Option<Instant>,
     pub page_placed: Option<[f32; 7]>,
@@ -389,6 +394,7 @@ impl State {
             input_lag: 0.0,
             lag_from: None,
             input_wanted: 0.0,
+            prompt_cache: Default::default(),
             tighten_at: None,
             page_placed: None,
             out: false,
