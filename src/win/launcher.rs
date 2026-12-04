@@ -4137,8 +4137,93 @@ impl Render for Launcher {
 }
 
 impl Launcher {
-    #[expect(clippy::too_many_lines, clippy::cognitive_complexity, reason = "772 lines, complexity 30: split in cleanup step 3")]
     fn render_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (deck, reply, glow) = self.prepare_frame(window, cx);
+        let geo = self.frame_geometry(window, cx);
+        let outline = self.outline;
+        let well = self.input_well(&geo, cx);
+        let (frame_goo, frame_glow) = self.frame_liquid(&well, glow, window, cx);
+        let halos = self.pin_halos(glow, geo.smoothing, cx);
+        if self.page.is_some() {
+            // No light over the page: only the tab and the input glow.
+            let none = oryx_win::glow::css(&[]);
+            super::page::glow(none.clone(), none, geo.answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
+        }
+        let bevel = Store::get(cx).config.bevel_corners();
+        let page = self.page_view(&geo, bevel);
+        // The glow shines in from the frame's edge, drawn over both panels as one, so the
+        // panels' own lights stay off.
+        let panel_glow = glow.off();
+        let card = match &self.card {
+            Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
+            _ => None,
+        };
+        let handles = self.handles(&geo, bevel, cx);
+        let results_wheel = wheel_catcher(cx, Wheel::Results);
+        let rows = self.result_rows(window, cx);
+        let (answer_after_text, answer_beside) = self.typed_answer(window, cx);
+        let input_row = self.input_row_element(&geo, answer_beside);
+        let panel = self.panel_element(&geo, &well, deck, halos, input_row, cx);
+        let panel = self.panel_bottom(panel, rows, results_wheel, cx);
+        let theme = cx.theme();
+        let root = self.with_actions(div(), cx)
+            .children(answer_after_text)
+            .child(handles.move_handle)
+            .relative()
+            .w_full()
+            .when_some(self.hold.frame, |this, frame| this.mt(px(self.hold.frame_top - frame)).h(px(self.desired_height())))
+            .when(self.hold.frame.is_none(), |this| this.h_full())
+            .flex()
+            .flex_col()
+            .pt(px(reveal::MARGIN_TOP + geo.lag))
+            .pb(px(reveal::MARGIN_BOTTOM))
+            .px(px(reveal::margin()))
+            .text_color(theme.foreground)
+            .child(panel_with_glow(
+                panel,
+                panel_glow,
+                geo.light_radii,
+                self.edge_shade(&geo, outline.panel_cut(), cx),
+                measure(self.laid_out.clone(), 0),
+            ));
+        let answer = page.or(card).or(reply).map(|answer| {
+            // The launcher draws over the page view's window, so its panel stays see-through.
+            let background = if self.page.is_some() { gpui::transparent_black() } else { cx.theme().background };
+            // Over a page the page draws the light itself; drawn here too, it showed as a
+            // second ring around the page's edge.
+            answer_panel(
+                answer,
+                glow.off(),
+                background,
+                cx.theme().border,
+                answer_handle(handles.bottom_plate, cx),
+                (geo.shape_radii, geo.answer_radii),
+                geo.smoothing,
+                outline.popup_cut(),
+                self.edge_shade(&geo, outline.popup_cut(), cx),
+                measure(self.laid_out.clone(), 4),
+            )
+        });
+        root.children(answer)
+            .child(frame_goo)
+            .child(frame_glow)
+            .children(self.engine_debug_line(cx))
+            .children(handles.open_button)
+            .children(handles.esc_button)
+            // Over the panels, which would otherwise take the clicks on the grips' inner halves.
+            .children(handles.sides)
+            .children(handles.split)
+            .children(handles.corners)
+            .into_any_element()
+    }
+
+    /// Takes in the settings for this frame and steps the glow: the deck, the reply and the
+    /// glow as they'll be drawn.
+    fn prepare_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>, GlowFrame) {
         // Gaps changed in Settings show at once.
         reveal::set_gaps(&Store::get(cx).config);
         self.deck_look = DeckLook::from(&Store::get(cx).config);
@@ -4164,12 +4249,15 @@ impl Launcher {
             tint,
             on_light: !cx.theme().mode.is_dark(),
         };
+        (deck, reply, glow)
+    }
+
+    /// The shape's corners and where the input's frame goes, for this frame.
+    fn frame_geometry(&self, window: &Window, cx: &App) -> FrameGeometry {
         // The glow lights the bottom panel from inside: the answer's when one shows. Over a web
         // page, which GPUI can't draw on, the page draws the same light itself.
-        // Where the answer sits right under the panel, the two meet square.
-        let answer_below = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
         // The popup is one shape with the panel, so they always meet square.
-        let popup_joins = answer_below;
+        let popup_joins = self.reply.is_some() || self.page.is_some() || self.card_height() > 0.0;
         let r = self.corner_radius(cx);
         let smoothing = Store::get(cx).config.panel_smoothing();
         // A narrow popup asks sites for their phone pages, if set to.
@@ -4194,44 +4282,8 @@ impl Launcher {
         };
         let round = outline.round();
         let lag = self.prompt_fit.input_lag;
-        // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
-        let input_shade = Store::get(cx).config.edge_shadow_depth().max(INPUT_SHADE);
         let split_room = self.split > 0.0;
-        // Room at the input row's ends: enough that the chip and the text clear the curve beside
-        // the line they sit on, however round the corners are.
-        let row_pad = {
-            let (w, h) = (outline.width, outline.height());
-            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
-            let polygon = oryx_win::shape::points(start, &segments, 24);
-            let from = self.side_button_top() - outline.top;
-            (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(left, right), i| {
-                let y = from + INPUT_HEIGHT * i as f32 / 8.0;
-                match oryx_win::shape::span_at(&polygon, y) {
-                    Some((a, b)) => (left.max(a + ROW_CLEAR), right.max(w - b + ROW_CLEAR)),
-                    None => (left, right),
-                }
-            })
-        };
-        let answer_radii = [0.0, 0.0, round, round];
         let light_radii = if popup_shows { [round, round, 0.0, 0.0] } else { panel_radii.map(|x| x.min(round)) };
-        let shade = {
-            let config = &Store::get(cx).config;
-            let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
-            let border = cx.theme().border;
-            // The border is drawn again over what's in the panel, so pills going on past the
-            // edge go under it.
-            move |cut: super::shape::Cut| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .child(super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black()))
-                    .child(super::shape::part(shape_radii, smoothing, gpui::transparent_black(), border, cut))
-                    .into_any_element()
-            }
-        };
-        let strip = deck_strip(cx);
         // The chosen tab and the input under it: one frame set in from the panel's edges, every
         // corner alike, lit from within along its whole edge; under it, the panel in the
         // frame's colour for the results.
@@ -4252,195 +4304,244 @@ impl Launcher {
         let input_lift = ((body_top + INPUT_WELL_INSET - well_top + if split_room { 0.0 } else { 1.0 }) / 2.0)
             .floor()
             .clamp(0.0, INPUT_PAD);
-        let well = {
-            // The tab is the chosen pill's own shape at its top, round as the pill.
-            let round = self.deck_look.pill_round();
-            // The frame's other corners nest in the panel's the same way, never rounder than
-            // the tab.
-            let radius = (self.corner_radius(cx) - INPUT_WELL_INSET).clamp(2.0, round);
-            // Where the tab meets the frame it bends round the pill beside it, the same gap
-            // from it all the way: one centre with that pill's end.
-            let fillet = round + PILL_GAP;
-            // The tab goes from pill to pill as swipely's goo dot does: see `oryx_win::spring`.
-            let liquid = Store::get(cx).config.goo_physics();
-            let body = liquid.body;
-            let pill = self.deck_spots.tab_at.get();
-            let top = pill.map(|(_, _, top)| top);
-            self.liquid.tab_spring.aim(
-                pill.map(|(left, right, _)| (left, right)),
-                self.liquid.goo_switch.is_some(),
-                top == self.tab_top,
-                self.deck_spots.deck_slid.get(),
-            );
-            self.tab_top = top;
-            let now = std::time::Instant::now();
-            let dt = (now - std::mem::replace(&mut self.liquid.tab_spring_at, now)).as_secs_f32();
-            // The liquid inside pushes the tab back as it sloshes.
-            let pill_height = self.deck_look.cell_height() - PILL_GAP;
-            let (along, flat) = self.liquid.goo_shown.push;
-            self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
-            self.liquid.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
-            let tab = pill.and_then(|(left, right, top)| {
-                // A tab clear of the frame's corner stays clear of it, so its curve into the
-                // frame never flips to a flush side and back as it lands.
-                let clear = radius.min((well_bottom - well_top) / 2.0).max(0.0) + fillet;
-                let (low, high) = (INPUT_WELL_INSET, outline.width - INPUT_WELL_INSET);
-                let bounds = (
-                    if left - low >= clear { low + clear } else { low },
-                    if high - right >= clear { high - clear } else { high },
-                );
-                let height = self.deck_look.cell_height() - PILL_GAP;
-                let (left, right) = self.liquid.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
-                Some((left, right, top))
-            });
-            oryx_win::shape::inset_tab_frame(
-                outline.width,
-                (well_top, well_bottom),
-                tab,
-                (radius, fillet),
-                round,
-                INPUT_WELL_INSET,
-            )
-        };
-        let below = self.below_input(shape_radii, smoothing, input_bottom);
-        // The chosen tab and the input under it are one frame, lit from within along its whole
-        // edge; the popup and the tab's outside get none.
-        // The frame is filled with goo, as swipely's goo dot: see `oryx_win::goo`.
-        let (frame_goo, frame_glow) = {
-            let shift = (outline.left, outline.top - self.root_y());
-            let placed: Vec<_> = well.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
-            let (l, t, r, b) = well.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
-                (l.min(x), t.min(y), r.max(x), b.max(y))
-            });
-            if r > l && b > t {
-                let shape: Vec<(f32, f32)> = well.iter().map(|&(x, y)| (x - l, y - t)).collect();
-                // Placed on screen, so moving the frame (dragging the panel or the window)
-                // sloshes the liquid, and growing it gives the liquid room without stretching
-                // it. Its thickness is the frame's at one line.
-                let origin = window.bounds().origin;
-                let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
-                let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
-                self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
-                // What lies on the liquid: the water under it runs shallow (Shallows).
-                let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
-                self.goo.marks(marks);
-                if !self.liquid.goo_typed.is_empty() {
-                    // Where the caret is, in the frame: the input's caret is in the window's DIPs.
-                    let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
-                        let middle = caret.center();
-                        (f32::from(middle.x) - outline.left - l, f32::from(middle.y) - outline.top - t)
-                    });
-                    let at = caret.unwrap_or(((r - l) / 2.0, (b - t) * 0.7));
-                    for added in std::mem::take(&mut self.liquid.goo_typed) {
-                        self.goo.typed(at, added);
-                    }
-                }
-                if let Some(forward) = self.liquid.goo_switch.take() {
-                    let pill = self.deck_look.cell_height() - PILL_GAP;
-                    let at = self.deck_spots.tab_at.get().map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| {
-                        ((left + right) / 2.0, top + pill / 2.0)
-                    });
-                    let tint = self.chip_tint(cx);
-                    self.goo.switch(forward, (at.0 - l, at.1 - t), tint);
-                    // The click, on the pill's own note of the tune.
-                    let count = self.deck.items.len();
-                    let index = self
-                        .chip
-                        .as_ref()
-                        .and_then(|id| self.deck.items.iter().position(|item| &item.id == id))
-                        .unwrap_or(0);
-                    let liquid = Store::get(cx).config.goo_physics();
-                    let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
-                    let now = self.liquid.sound_epoch.elapsed().as_millis() as i64;
-                    self.sound.switch(index, count, 1.0, None, physics, now);
-                }
-            }
-            (
-                super::shape::polygon_goo(placed.clone(), self.liquid.goo_shown.clone()),
-                super::shape::polygon_glow(
-                    placed,
-                    None,
-                    glow.light_layers(),
-                    (glow.style.flicker, self.liquid.goo_shown.clone()),
-                ),
-            )
-        };
-        // Neon light from behind pinned pills, where
-        // something is kept going. It moves with the glow while that's on, else stands still.
-        let halos = {
-            let config = &Store::get(cx).config;
-            let style = config.glow_style();
-            let secs = if glow.now == Glow::Off { 0.0 } else { glow_secs(glow.since) };
-            let height = self.deck_look.cell_height() - PILL_GAP;
-            let round = self.deck_look.pill_round();
-            let pill = |(left, right, top): (f32, f32, f32)| {
-                let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
-                oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
-            };
-            // Inside each pinned pill, as the tab's own glow is: rainbow, as it keeps its page.
-            let spots = self.pinning.pin_spots.borrow().clone();
-            div().absolute().inset_0().children(spots.into_iter().map(|spot| {
-                let layers = oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style);
-                super::shape::polygon_glow(pill(spot), None, layers, (0.0, Default::default()))
-            }))
-        };
-        if self.page.is_some() {
-            // No light over the page: only the tab and the input glow.
-            let none = oryx_win::glow::css(&[]);
-            super::page::glow(none.clone(), none, answer_radii.map(|r| (r - PAGE_INSET).max(0.0)));
+        FrameGeometry {
+            smoothing,
+            shape_radii,
+            answer_radii: [0.0, 0.0, round, round],
+            light_radii,
+            shape_polygon,
+            popup_shows,
+            lag,
+            split_room,
+            row_pad: self.row_pad(shape_radii, smoothing),
+            body_top,
+            input_bottom,
+            well: (well_top, well_bottom),
+            input_lift,
         }
-        // Where the bottom corners' handles' bars are, in the window: the page leaves them to
-        // the launcher. Start, middle and end of each.
-        let bevel = Store::get(cx).config.bevel_corners();
-        let bottom_bars: [Option<[(f32, f32); 3]>; 2] = {
-            let (w, h) = (outline.width, outline.height());
-            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
-            let polygon = oryx_win::shape::points(start, &segments, 24);
-            // Only corners rounded by hand have handles.
-            let bars = if bevel {
-                oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
-            } else {
-                Default::default()
-            };
-            [&bars[3], &bars[2]].map(|bar| {
-                let at = |p: (f32, f32)| (p.0 + outline.left, p.1 + outline.top);
-                match bar.as_slice() {
-                    [first, .., last] => Some([at(*first), at(bar[bar.len() / 2]), at(*last)]),
-                    _ => None,
-                }
-            })
-        };
-        // The page view's window goes exactly where GPUI lays out the answer panel's inside.
-        let page = self.page.as_ref().map(|_| {
-            gpui::canvas(
-                move |bounds, window, _| {
-                    let scale = window.scale_factor();
-                    let inset = PAGE_INSET;
-                    super::page::place(super::page::Bounds {
-                        x: f32::from(bounds.origin.x) * scale,
-                        y: f32::from(bounds.origin.y) * scale,
-                        width: f32::from(bounds.size.width) * scale,
-                        height: f32::from(bounds.size.height) * scale,
-                        radii: shape_radii.map(|r| (r - inset).max(0.0) * scale),
-                        smoothing,
-                        shape_top: (outline.panel + outline.gap - inset) * scale,
-                        shape_height: (outline.height() - inset * 2.0) * scale,
-                        holes: bottom_bars.map(|bar| {
-                            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                            let Some([a, b, c]) = bar else { return [0.0; 7] };
-                            let to = |p: (f32, f32)| ((p.0 - x) * scale, (p.1 - y) * scale);
-                            let (a, b, c) = (to(a), to(b), to(c));
-                            [a.0, a.1, b.0, b.1, c.0, c.1, CORNER_MARK_WIDTH / 2.0 * scale]
-                        }),
-                    });
-                },
-                |_, _, _, _| {},
-            )
+    }
+
+    /// Room at the input row's ends: enough that the chip and the text clear the curve beside
+    /// the line they sit on, however round the corners are.
+    fn row_pad(&self, shape_radii: [f32; 4], smoothing: f32) -> (f32, f32) {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+        let polygon = oryx_win::shape::points(start, &segments, 24);
+        let from = self.side_button_top() - outline.top;
+        (0..=8).fold((ROW_END_PAD, ROW_END_PAD), |(left, right), i| {
+            let y = from + INPUT_HEIGHT * i as f32 / 8.0;
+            match oryx_win::shape::span_at(&polygon, y) {
+                Some((a, b)) => (left.max(a + ROW_CLEAR), right.max(w - b + ROW_CLEAR)),
+                None => (left, right),
+            }
+        })
+    }
+
+    /// The shadow along the shape's edges, and its border drawn again over what's in the panel,
+    /// so pills going on past the edge go under it.
+    fn edge_shade(&self, geo: &FrameGeometry, cut: super::shape::Cut, cx: &App) -> gpui::AnyElement {
+        let config = &Store::get(cx).config;
+        let (strength, depth) = (config.edge_shadow(), config.edge_shadow_depth());
+        let border = cx.theme().border;
+        let (shape_radii, smoothing) = (geo.shape_radii, geo.smoothing);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
             .size_full()
+            .child(super::shape::shade(shape_radii, smoothing, cut, strength, depth, gpui::black()))
+            .child(super::shape::part(shape_radii, smoothing, gpui::transparent_black(), border, cut))
             .into_any_element()
+    }
+
+    /// The input's frame with the chosen pill's tab rising from it, the tab stepped along its
+    /// spring as swipely's goo dot is: see `oryx_win::spring`.
+    fn input_well(&mut self, geo: &FrameGeometry, cx: &App) -> Vec<(f32, f32)> {
+        let outline = self.outline;
+        let (well_top, well_bottom) = geo.well;
+        // The tab is the chosen pill's own shape at its top, round as the pill.
+        let round = self.deck_look.pill_round();
+        // The frame's other corners nest in the panel's the same way, never rounder than
+        // the tab.
+        let radius = (self.corner_radius(cx) - INPUT_WELL_INSET).clamp(2.0, round);
+        // Where the tab meets the frame it bends round the pill beside it, the same gap
+        // from it all the way: one centre with that pill's end.
+        let fillet = round + PILL_GAP;
+        let liquid = Store::get(cx).config.goo_physics();
+        let body = liquid.body;
+        let pill = self.deck_spots.tab_at.get();
+        let top = pill.map(|(_, _, top)| top);
+        self.liquid.tab_spring.aim(
+            pill.map(|(left, right, _)| (left, right)),
+            self.liquid.goo_switch.is_some(),
+            top == self.tab_top,
+            self.deck_spots.deck_slid.get(),
+        );
+        self.tab_top = top;
+        let now = std::time::Instant::now();
+        let dt = (now - std::mem::replace(&mut self.liquid.tab_spring_at, now)).as_secs_f32();
+        // The liquid inside pushes the tab back as it sloshes.
+        let pill_height = self.deck_look.cell_height() - PILL_GAP;
+        let (along, flat) = self.liquid.goo_shown.push;
+        self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
+        self.liquid.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
+        let tab = pill.and_then(|(left, right, top)| {
+            // A tab clear of the frame's corner stays clear of it, so its curve into the
+            // frame never flips to a flush side and back as it lands.
+            let clear = radius.min((well_bottom - well_top) / 2.0).max(0.0) + fillet;
+            let (low, high) = (INPUT_WELL_INSET, outline.width - INPUT_WELL_INSET);
+            let bounds = (
+                if left - low >= clear { low + clear } else { low },
+                if high - right >= clear { high - clear } else { high },
+            );
+            let height = self.deck_look.cell_height() - PILL_GAP;
+            let (left, right) = self.liquid.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
+            Some((left, right, top))
         });
-        // The wheel comes to the launcher, which keeps the keyboard; it goes on to the page.
-        let page = page.map(|canvas| {
+        oryx_win::shape::inset_tab_frame(
+            outline.width,
+            (well_top, well_bottom),
+            tab,
+            (radius, fillet),
+            round,
+            INPUT_WELL_INSET,
+        )
+    }
+
+    /// The chosen tab and the input under it are one frame, lit from within along its whole
+    /// edge; the popup and the tab's outside get none. The frame is filled with goo, as
+    /// swipely's goo dot: see `oryx_win::goo`.
+    fn frame_liquid(
+        &mut self,
+        well: &[(f32, f32)],
+        glow: GlowFrame,
+        window: &Window,
+        cx: &App,
+    ) -> (gpui::AnyElement, gpui::AnyElement) {
+        let outline = self.outline;
+        let shift = (outline.left, outline.top - self.root_y());
+        let placed: Vec<_> = well.iter().map(|&(x, y)| (x + shift.0, y + shift.1)).collect();
+        let (l, t, r, b) = well.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), &(x, y)| {
+            (l.min(x), t.min(y), r.max(x), b.max(y))
+        });
+        if r > l && b > t {
+            let shape: Vec<(f32, f32)> = well.iter().map(|&(x, y)| (x - l, y - t)).collect();
+            // Placed on screen, so moving the frame (dragging the panel or the window)
+            // sloshes the liquid, and growing it gives the liquid room without stretching
+            // it. Its thickness is the frame's at one line.
+            let origin = window.bounds().origin;
+            let at = (f32::from(origin.x) + outline.left + l, f32::from(origin.y) + outline.top + t);
+            let one_line = (b - t) - (self.input_row() - INPUT_HEIGHT);
+            self.goo.fit(&shape, at, (one_line / 2.0).max(4.0));
+            // What lies on the liquid: the water under it runs shallow (Shallows).
+            let marks = self.shallow_marks((outline.left + l, outline.top + t), (l, t), window, cx);
+            self.goo.marks(marks);
+            self.feel_typing((l, t, r, b), cx);
+            self.feel_switch((l, t, r, b), cx);
+        }
+        (
+            super::shape::polygon_goo(placed.clone(), self.liquid.goo_shown.clone()),
+            super::shape::polygon_glow(
+                placed,
+                None,
+                glow.light_layers(),
+                (glow.style.flicker, self.liquid.goo_shown.clone()),
+            ),
+        )
+    }
+
+    /// The liquid feels what was typed, at the caret: the input's caret is in the window's DIPs.
+    fn feel_typing(&mut self, (l, t, r, b): (f32, f32, f32, f32), cx: &App) {
+        if self.liquid.goo_typed.is_empty() {
+            return;
+        }
+        let outline = self.outline;
+        let caret = self.input.read(cx).cursor_layout().map(|(caret, _)| {
+            let middle = caret.center();
+            (f32::from(middle.x) - outline.left - l, f32::from(middle.y) - outline.top - t)
+        });
+        let at = caret.unwrap_or(((r - l) / 2.0, (b - t) * 0.7));
+        for added in std::mem::take(&mut self.liquid.goo_typed) {
+            self.goo.typed(at, added);
+        }
+    }
+
+    /// The liquid feels a switch to another tab, and it clicks on the pill's own note of the tune.
+    fn feel_switch(&mut self, (l, t, r, b): (f32, f32, f32, f32), cx: &App) {
+        let Some(forward) = self.liquid.goo_switch.take() else { return };
+        let pill = self.deck_look.cell_height() - PILL_GAP;
+        let at = self
+            .deck_spots
+            .tab_at
+            .get()
+            .map_or(((l + r) / 2.0, (t + b) / 2.0), |(left, right, top)| ((left + right) / 2.0, top + pill / 2.0));
+        let tint = self.chip_tint(cx);
+        self.goo.switch(forward, (at.0 - l, at.1 - t), tint);
+        let count = self.deck.items.len();
+        let index =
+            self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id)).unwrap_or(0);
+        let liquid = Store::get(cx).config.goo_physics();
+        let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+        let now = self.liquid.sound_epoch.elapsed().as_millis() as i64;
+        self.sound.switch(index, count, 1.0, None, physics, now);
+    }
+
+    /// Neon light from behind pinned pills, where something is kept going: rainbow inside each,
+    /// as the tab's own glow is, as it keeps its page. It moves with the glow while that's on,
+    /// else stands still.
+    fn pin_halos(&self, glow: GlowFrame, smoothing: f32, cx: &App) -> gpui::Div {
+        let config = &Store::get(cx).config;
+        let style = config.glow_style();
+        let secs = if glow.now == Glow::Off { 0.0 } else { glow_secs(glow.since) };
+        let height = self.deck_look.cell_height() - PILL_GAP;
+        let round = self.deck_look.pill_round();
+        let pill = |(left, right, top): (f32, f32, f32)| {
+            let (start, segments) = oryx_win::shape::outline(right - left, height, round, smoothing);
+            oryx_win::shape::points(start, &segments, 12).into_iter().map(|(x, y)| (x + left, y + top)).collect()
+        };
+        let spots = self.pinning.pin_spots.borrow().clone();
+        div().absolute().inset_0().children(spots.into_iter().map(|spot| {
+            let layers = oryx_win::glow::layers(oryx_win::glow::Light::Writing, secs, PIN_HALO, style);
+            super::shape::polygon_glow(pill(spot), None, layers, (0.0, Default::default()))
+        }))
+    }
+
+    /// The page view's window goes exactly where GPUI lays out the answer panel's inside, with
+    /// holes for the bottom corners' handles. The wheel comes to the launcher, which keeps the
+    /// keyboard; it goes on to the page.
+    fn page_view(&self, geo: &FrameGeometry, bevel: bool) -> Option<gpui::AnyElement> {
+        self.page.as_ref()?;
+        let outline = self.outline;
+        let (shape_radii, smoothing) = (geo.shape_radii, geo.smoothing);
+        let bottom_bars = bottom_bars(outline, shape_radii, smoothing, bevel);
+        let canvas = gpui::canvas(
+            move |bounds, window, _| {
+                let scale = window.scale_factor();
+                let inset = PAGE_INSET;
+                super::page::place(super::page::Bounds {
+                    x: f32::from(bounds.origin.x) * scale,
+                    y: f32::from(bounds.origin.y) * scale,
+                    width: f32::from(bounds.size.width) * scale,
+                    height: f32::from(bounds.size.height) * scale,
+                    radii: shape_radii.map(|r| (r - inset).max(0.0) * scale),
+                    smoothing,
+                    shape_top: (outline.panel + outline.gap - inset) * scale,
+                    shape_height: (outline.height() - inset * 2.0) * scale,
+                    holes: bottom_bars.map(|bar| {
+                        let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                        let Some([a, b, c]) = bar else { return [0.0; 7] };
+                        let to = |p: (f32, f32)| ((p.0 - x) * scale, (p.1 - y) * scale);
+                        let (a, b, c) = (to(a), to(b), to(c));
+                        [a.0, a.1, b.0, b.1, c.0, c.1, CORNER_MARK_WIDTH / 2.0 * scale]
+                    }),
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+        .into_any_element();
+        Some(
             div()
                 .size_full()
                 .on_scroll(|event, window, _| {
@@ -4452,15 +4553,14 @@ impl Launcher {
                     );
                 })
                 .child(canvas)
-                .into_any_element()
-        });
-        // The glow shines in from the frame's edge, drawn over both panels as one, so the
-        // panels' own lights stay off.
-        let panel_glow = glow.off();
-        let card = match &self.card {
-            Some(card) if self.reply.is_none() && self.card_height() > 0.0 => Some(self.render_card(card, cx)),
-            _ => None,
-        };
+                .into_any_element(),
+        )
+    }
+
+    /// The handles around the launcher: moving it, the split, the side buttons, its sides and
+    /// its corners (which also cut the window to the shape).
+    fn handles(&mut self, geo: &FrameGeometry, bevel: bool, cx: &mut Context<Self>) -> Handles {
+        let outline = self.outline;
         // Made first: it takes the context, which the theme borrows from here on.
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let plate = |cx: &App, radii: [f32; 4]| {
@@ -4474,8 +4574,8 @@ impl Launcher {
         };
         let top_plate = plate(cx, [f32::MAX, f32::MAX, 0.0, 0.0]);
         let bottom_plate = plate(cx, [0.0, 0.0, f32::MAX, f32::MAX]);
-        let move_handle = move_handle(border, muted, top_plate, lag, cx);
-        let split = (split_room && outline.popup > 0.0).then(|| {
+        let move_handle = move_handle(border, muted, top_plate, geo.lag, cx);
+        let split = (geo.split_room && outline.popup > 0.0).then(|| {
             let middle =
                 (outline.left + outline.width / 2.0, outline.top + outline.panel - SPLIT_ROOM / 2.0 - self.root_y());
             split_handle(middle, border, muted, cx)
@@ -4485,137 +4585,102 @@ impl Launcher {
         let (open_button, open_shape) = self.open_button(cx).unzip();
         let (esc_button, esc_shape) = self.esc_button(cx).unzip();
         let keep: Vec<Vec<(f32, f32)>> = open_shape.into_iter().chain(esc_shape).collect();
-        // The text box's height with one line, from how it's laid out with the lines it has.
-        let input_measure = {
-            let (one, input) = (self.prompt_fit.input_one.clone(), self.input.clone());
-            gpui::canvas(
-                move |bounds, window, cx| {
-                    let input = input.read(cx);
-                    let Some(line) = input.line_height().map(f32::from) else { return };
-                    let rows = input.display_map().wrap_row_count().clamp(1, INPUT_LINES);
-                    let height = f32::from(bounds.size.height) - (rows - 1) as f32 * line;
-                    if (one.get() - height).abs() > 0.5 {
-                        one.set(height);
-                        window.refresh();
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-        };
-        let input_below = input_below(self.prompt_fit.input_one.get());
         // Along the panel and the popup under it both, so either side widens the whole shape.
         let (side_top, side_height) = (outline.top - self.root_y(), outline.height());
         let sides = [side_handle(-1.0, side_top, side_height, cx), side_handle(1.0, side_top, side_height, cx)];
-        // Each round corner is dragged by the bar drawn along its curve, and only there; a square
-        // corner has a grip on its point.
-        let corners = {
-            let (w, h) = (outline.width, outline.height());
-            let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
-            let polygon = oryx_win::shape::points(start, &segments, 24);
-            // Only corners rounded by hand have handles.
-            let bars = if bevel {
-                oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
-            } else {
-                Default::default()
-            };
-            let mut along: Vec<((f32, f32), usize)> = Vec::new();
-            for (corner, bar) in bars.iter().enumerate() {
-                if bar.len() < 2 {
-                    let point = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)][corner];
-                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
-                    along.push((
-                        (point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0),
-                        corner,
-                    ));
-                    continue;
-                }
-                for &point in bar {
-                    let far = along.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
-                        ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
-                    });
-                    if far || Some(&point) == bar.last() {
-                        along.push((point, corner));
-                    }
-                }
-            }
-            if !bevel {
-                along.clear();
-            }
-            // The window is cut to the panels' shape, so what's in them ends at the curve; the
-            // grips stay whole.
-            let (top, left) = (outline.top, outline.left);
-            let placed: Vec<(f32, f32)> = polygon.iter().map(|&(x, y)| (x + left, y + top)).collect();
-            let mut parts = vec![reveal::Clipped {
+        let corners = self.corner_handles(geo, bevel, &keep, cx);
+        Handles { move_handle, bottom_plate, split, open_button, esc_button, sides, corners }
+    }
+
+    /// Each round corner is dragged by the bar drawn along its curve, and only there; a square
+    /// corner has a grip on its point. The window is cut to the panels' shape here too.
+    fn corner_handles(
+        &mut self,
+        geo: &FrameGeometry,
+        bevel: bool,
+        keep: &[Vec<(f32, f32)>],
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let outline = self.outline;
+        let (w, h) = (outline.width, outline.height());
+        let (start, segments) = oryx_win::shape::outline_corners(w, h, geo.shape_radii, geo.smoothing);
+        let polygon = oryx_win::shape::points(start, &segments, 24);
+        // Only corners rounded by hand have handles.
+        let bars = if bevel {
+            oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+        } else {
+            Default::default()
+        };
+        let along = if bevel { corner_grips(&bars, (w, h)) } else { Vec::new() };
+        self.clip_to_shape(&polygon, geo.popup_shows, keep.to_vec(), cx);
+        // A bar along the middle of each curve, as the other handles have: lit while the
+        // cursor is on that corner's grips, or a corner is being dragged.
+        let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
+        let (top, left) = (outline.top, outline.left);
+        let shift = top - self.root_y();
+        let marks = bars
+            .into_iter()
+            .enumerate()
+            .filter(|(_, mark)| mark.len() >= 2)
+            .map(|(corner, mark)| {
+                let on = self.drags.rounding.is_some() || self.drags.corner_hover.iter().any(|&(_, c)| c == corner);
+                (mark.into_iter().map(|(x, y)| (x + left, y + shift)).collect(), if on { lit } else { dim })
+            })
+            .collect::<Vec<_>>();
+        std::iter::once(super::shape::lines(marks, CORNER_MARK_WIDTH))
+            .chain(along.into_iter().enumerate().map(|(n, (at, corner))| {
+                let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+                corner_handle(inward, (at.0 + left, at.1 + shift), (n, corner), cx)
+            }))
+            .collect::<Vec<_>>()
+    }
+
+    /// The window is cut to the panels' shape, so what's in them ends at the curve; the grips
+    /// and the side buttons' shapes in `keep` stay whole.
+    fn clip_to_shape(
+        &mut self,
+        polygon: &[(f32, f32)],
+        popup_shows: bool,
+        keep: Vec<Vec<(f32, f32)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let outline = self.outline;
+        let (top, left, w, h) = (outline.top, outline.left, outline.width, outline.height());
+        let placed: Vec<(f32, f32)> = polygon.iter().map(|&(x, y)| (x + left, y + top)).collect();
+        let mut parts = vec![reveal::Clipped {
+            left,
+            top,
+            width: w,
+            height: outline.panel,
+            outline: oryx_win::shape::band(&placed, top, top + outline.panel),
+        }];
+        if popup_shows {
+            let from = top + outline.panel + outline.gap;
+            parts.push(reveal::Clipped {
                 left,
-                top,
+                top: from,
                 width: w,
-                height: outline.panel,
-                outline: oryx_win::shape::band(&placed, top, top + outline.panel),
-            }];
-            if popup_shows {
-                let from = top + outline.panel + outline.gap;
-                parts.push(reveal::Clipped {
-                    left,
-                    top: from,
-                    width: w,
-                    height: outline.popup,
-                    outline: oryx_win::shape::band(&placed, from, top + h),
-                });
-            }
-            let hwnd = self.hwnd;
-            let span = self.clip_span(cx);
-            let timers = cx.background_executor().clone();
-            cx.foreground_executor()
-                .spawn(async move {
-                    if reveal::clip(HWND(hwnd as _), &parts, &keep, span) {
-                        timers.timer(reveal::CLIP_SETTLE + Duration::from_millis(10)).await;
-                        reveal::tighten(HWND(hwnd as _));
-                    }
-                })
-                .detach();
-            // A bar along the middle of each curve, as the other handles have: lit while the
-            // cursor is on that corner's grips, or a corner is being dragged.
-            let (dim, lit) = (cx.theme().border, cx.theme().muted_foreground);
-            let shift = top - self.root_y();
-            let marks = bars
-                .into_iter()
-                .enumerate()
-                .filter(|(_, mark)| mark.len() >= 2)
-                .map(|(corner, mark)| {
-                    let on = self.drags.rounding.is_some() || self.drags.corner_hover.iter().any(|&(_, c)| c == corner);
-                    (mark.into_iter().map(|(x, y)| (x + left, y + shift)).collect(), if on { lit } else { dim })
-                })
-                .collect::<Vec<_>>();
-            std::iter::once(super::shape::lines(marks, CORNER_MARK_WIDTH))
-                .chain(along.into_iter().enumerate().map(|(n, (at, corner))| {
-                    let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
-                    corner_handle(inward, (at.0 + left, at.1 + shift), (n, corner), cx)
-                }))
-                .collect::<Vec<_>>()
-        };
-        let results_wheel = wheel_catcher(cx, Wheel::Results);
-        let theme = cx.theme();
-        let highlighted = self.highlighted(cx);
-        let pins = Store::get(cx).config.pins();
-        let query = self.query(cx);
-        let glyph = |text: String| {
-            div()
-                .size(px(ICON))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .bg(theme.border)
-                .child(text)
-                .into_any_element()
-        };
-        // A row beside a round corner is cut along the curve, in slices (see `shape::slice`):
-        // which rows, by where the list was last laid out; every row until it has been.
+                height: outline.popup,
+                outline: oryx_win::shape::band(&placed, from, top + h),
+            });
+        }
+        let hwnd = self.hwnd;
+        let span = self.clip_span(cx);
+        let timers = cx.background_executor().clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                if reveal::clip(HWND(hwnd as _), &parts, &keep, span) {
+                    timers.timer(reveal::CLIP_SETTLE + Duration::from_millis(10)).await;
+                    reveal::tighten(HWND(hwnd as _));
+                }
+            })
+            .detach();
+    }
+
+    /// The results' rows. A row beside a round corner is cut along the curve, in slices (see
+    /// `shape::slice`): which rows, by where the list was last laid out; every row until it
+    /// has been.
+    fn result_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let list = self.scroll.bounds();
         let list_top = f32::from(list.top() + self.scroll.offset().y) - self.outline.top + LIST_PADDING;
         let row_slices: Vec<bool> = (0..self.rows.len())
@@ -4653,106 +4718,129 @@ impl Launcher {
                     .collect::<Vec<_>>(),
             )
         };
-        // A match's background nests in the panel's corner: one centre, as far in as the list's
-        // padding and the border put it.
-        let match_round = (self.corner_radius(cx) - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0);
         let slices = (ROW_HEIGHT * window.scale_factor()).ceil() as usize;
-        let rows = self.rows.iter().enumerate().map(|(row, &kind)| {
-            let on = highlighted == Some(row);
-            let (image, sign, label, pinned) = match kind {
-                Row::Entry(index) | Row::Meaning(index) => {
-                    let entry = self.catalog.entry(index).expect("rows point into the catalog");
-                    let image = self.icons.get(&entry.id).cloned();
-                    let sign = if entry.id.starts_with("shortcut:") {
-                        "⚡".to_string()
-                    } else if self.catalog.is_setting(index) {
-                        "⚙".to_string()
-                    } else {
-                        entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
-                    };
-                    (image, sign, entry.name.clone(), pins.contains(&entry.id))
-                }
-                Row::SearchSettings => (None, "⚙".to_string(), format!("Search Settings for \"{query}\""), false),
-                Row::Suggestion(i) => (None, "🔍".to_string(), self.suggestions[i].clone(), false),
-            };
-            let shown = || {
-                let icon = match &image {
-                    Some(image) => img(image.clone()).size(px(ICON)).flex_none().into_any_element(),
-                    None => glyph(sign.clone()),
+        let look = RowLook {
+            highlighted: self.highlighted(cx),
+            pins: Store::get(cx).config.pins(),
+            query: self.query(cx),
+            // A match's background nests in the panel's corner: one centre, as far in as the
+            // list's padding and the border put it.
+            round: (self.corner_radius(cx) - LIST_PADDING - 1.0).clamp(4.0, ROW_HEIGHT / 2.0),
+        };
+        (0..self.rows.len())
+            .map(|row| {
+                let shown = || self.row_face(row, &look, cx);
+                let line = div().id(row).h(px(ROW_HEIGHT)).flex_none().relative();
+                let line = if row_slices[row] {
+                    line.children((0..slices).map(|slice| {
+                        super::shape::slice(row_shape.clone(), 1.0, slice, slices, shown().absolute().top_0().left_0())
+                    }))
+                } else {
+                    line.child(shown())
                 };
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .rounded(px(match_round))
-                    .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
-                    .child(icon)
-                    .child(div().flex_1().truncate().child(label.clone()))
-                    .when(matches!(kind, Row::Meaning(_)), |row| {
-                        row.child(div().text_xs().opacity(0.6).child("by meaning"))
-                    })
-                    .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
-            };
-            let line = div().id(row).h(px(ROW_HEIGHT)).flex_none().relative();
-            let line = if row_slices[row] {
-                line.children((0..slices).map(|slice| {
-                    super::shape::slice(row_shape.clone(), 1.0, slice, slices, shown().absolute().top_0().left_0())
-                }))
-            } else {
-                line.child(shown())
-            };
-            line.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| this.open_row(row, window, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
-            )
-        });
-        let input = Textarea::new(&self.input).appearance(false).large();
-        let mut answer_beside = None;
-        // The answer sits right after the typed text, where the last frame laid its end out; at
-        // the input's right edge when the text runs too long for it to fit.
-        let mut answer_after_text = None;
-        if let Some(answer) = &self.answer {
-            let label = format!(" = {answer}");
-            let state = self.input.read(cx);
-            let end = state.value().len();
-            let room = px(label.chars().count() as f32 * 11.0 + 24.0);
-            match state.range_to_bounds(&(end..end)) {
-                Some(at) if at.right() + room < state.input_bounds().right() => {
-                    answer_after_text = Some(
-                        deferred(
-                            anchored().position(point(at.right(), at.top())).child(
-                                div()
-                                    .h(at.size.height)
-                                    .flex()
-                                    .items_center()
-                                    .text_color(theme.muted_foreground)
-                                    .child(label),
-                            ),
-                        )
-                        .into_any_element(),
-                    );
-                    if self.answer_at.replace(Some(at.right())) != Some(at.right()) {
-                        // The text's end moved since the last frame: draw again where it is now.
-                        window.refresh();
-                    }
-                }
-                _ => {
-                    answer_beside = Some(
-                        div().flex_none().text_lg().text_color(theme.muted_foreground).child(label).into_any_element(),
-                    )
-                }
+                line.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| this.open_row(row, window, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| this.toggle_pin_row(row, window, cx)),
+                )
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    /// One result: its icon or sign, its name, and whether it was found by meaning or is pinned.
+    fn row_face(&self, row: usize, look: &RowLook, cx: &App) -> gpui::Div {
+        let theme = cx.theme();
+        let kind = self.rows[row];
+        let on = look.highlighted == Some(row);
+        let (image, sign, label, pinned) = match kind {
+            Row::Entry(index) | Row::Meaning(index) => {
+                let entry = self.catalog.entry(index).expect("rows point into the catalog");
+                let image = self.icons.get(&entry.id).cloned();
+                let sign = if entry.id.starts_with("shortcut:") {
+                    "⚡".to_string()
+                } else if self.catalog.is_setting(index) {
+                    "⚙".to_string()
+                } else {
+                    entry.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()
+                };
+                (image, sign, entry.name.clone(), look.pins.contains(&entry.id))
             }
-        } else {
-            self.answer_at.set(None);
-        }
+            Row::SearchSettings => (None, "⚙".to_string(), format!("Search Settings for \"{}\"", look.query), false),
+            Row::Suggestion(i) => (None, "🔍".to_string(), self.suggestions[i].clone(), false),
+        };
+        let icon = match image {
+            Some(image) => img(image).size(px(ICON)).flex_none().into_any_element(),
+            None => div()
+                .size(px(ICON))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .bg(theme.border)
+                .child(sign)
+                .into_any_element(),
+        };
         div()
-            .key_context(CONTEXT)
+            .size_full()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .rounded(px(look.round))
+            .when(on, |row| row.bg(theme.accent).text_color(theme.accent_foreground))
+            .child(icon)
+            .child(div().flex_1().truncate().child(label))
+            .when(matches!(kind, Row::Meaning(_)), |row| row.child(div().text_xs().opacity(0.6).child("by meaning")))
+            .when(pinned, |row| row.child(div().text_xs().opacity(0.7).child("📌")))
+    }
+
+    /// The math answer: right after the typed text, where the last frame laid its end out, or
+    /// at the input's right edge when the text runs too long for it to fit. Returns it after the
+    /// text, else beside the input.
+    fn typed_answer(
+        &self,
+        window: &mut Window,
+        cx: &App,
+    ) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
+        let Some(answer) = &self.answer else {
+            self.answer_at.set(None);
+            return (None, None);
+        };
+        let theme = cx.theme();
+        let label = format!(" = {answer}");
+        let state = self.input.read(cx);
+        let end = state.value().len();
+        let room = px(label.chars().count() as f32 * 11.0 + 24.0);
+        match state.range_to_bounds(&(end..end)) {
+            Some(at) if at.right() + room < state.input_bounds().right() => {
+                let after = deferred(
+                    anchored().position(point(at.right(), at.top())).child(
+                        div().h(at.size.height).flex().items_center().text_color(theme.muted_foreground).child(label),
+                    ),
+                )
+                .into_any_element();
+                if self.answer_at.replace(Some(at.right())) != Some(at.right()) {
+                    // The text's end moved since the last frame: draw again where it is now.
+                    window.refresh();
+                }
+                (Some(after), None)
+            }
+            _ => (
+                None,
+                Some(div().flex_none().text_lg().text_color(theme.muted_foreground).child(label).into_any_element()),
+            ),
+        }
+    }
+
+    /// The launcher's keys: Esc, the deck's shortcuts and Tab, moving through the results,
+    /// pinning, and Settings; a click takes the keyboard back from the page.
+    fn with_actions(&self, root: gpui::Div, cx: &Context<Self>) -> gpui::Div {
+        root.key_context(CONTEXT)
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::toggle_deck))
             .on_action(cx.listener(Self::backspace_chip))
@@ -4781,239 +4869,242 @@ impl Launcher {
                     }
                 }),
             )
-            .children(answer_after_text)
-            .child(move_handle)
-            .relative()
-            .w_full()
-            .when_some(self.hold.frame, |this, frame| this.mt(px(self.hold.frame_top - frame)).h(px(self.desired_height())))
-            .when(self.hold.frame.is_none(), |this| this.h_full())
+    }
+
+    /// The panel: the deck's strip, the input's frame with the tab, the deck, the pinned pills'
+    /// halos and the input row.
+    fn panel_element(
+        &self,
+        geo: &FrameGeometry,
+        well: &[(f32, f32)],
+        deck: Option<gpui::AnyElement>,
+        halos: gpui::Div,
+        input_row: gpui::Div,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.theme();
+        let (lag, outline) = (geo.lag, self.outline);
+        // The deck's shadow over the prompt's top, as deep as the edges' (Settings → Look).
+        let input_shade = Store::get(cx).config.edge_shadow_depth().max(INPUT_SHADE);
+        div()
+            .id("panel")
+            .flex_none()
+            .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM) - lag))
             .flex()
             .flex_col()
-            .pt(px(reveal::MARGIN_TOP + lag))
-            .pb(px(reveal::MARGIN_BOTTOM))
-            .px(px(reveal::margin()))
-            .text_color(theme.foreground)
-            .child(panel_with_glow(
+            .overflow_hidden()
+            .relative()
+            .p(px(1.0))
+            .child(super::shape::part(geo.shape_radii, geo.smoothing, deck_strip(cx), theme.border, outline.panel_cut()))
+            // Under the input, the results in the frame's colour.
+            .child(super::shape::polygon_part(
+                self.below_input(geo.shape_radii, geo.smoothing, geo.input_bottom),
+                theme.background,
+                theme.border,
+            ))
+            // The chosen item's tab with the input under it: one frame, set in from the
+            // panel's edges, standing out of the deck's strip, the deck's shadow falling
+            // into it from its top: deeper while a new line slides out from under the
+            // deck or the prompt scrolls under it.
+            .child(super::shape::polygon_part(well.to_vec(), theme.background, theme.border))
+            .child(super::shape::polygon_well(
+                well.to_vec(),
+                gpui::transparent_black(),
+                // From the input's top, under the deck: the tab rising above it stays clear.
+                Some((if lag > 0.0 || self.prompt_fit.input_capped { 1.0 } else { 0.4 }, input_shade, geo.body_top)),
+            ))
+            // The deck sits above the input; results and the answer come right under it.
+            .children(deck)
+            .child(halos)
+            // The chosen tab's shadow on the pills beside it.
+            .when(self.deck_spots.tab_at.get().is_some(), |this| {
+                let config = &Store::get(cx).config;
+                this.child(super::shape::outer_shadow(
+                    well.to_vec(),
+                    geo.well.0,
+                    config.edge_shadow().max(0.2),
+                    config.edge_shadow_depth().min(TAB_SHADOW_MAX),
+                    geo.shape_polygon.clone(),
+                ))
+            })
+            .child(input_row)
+    }
+
+    /// The input row: the prompt, held to the bottom as a console's is, and the math answer
+    /// beside it when it doesn't fit after the text.
+    fn input_row_element(&self, geo: &FrameGeometry, answer_beside: Option<gpui::AnyElement>) -> gpui::Div {
+        let input = Textarea::new(&self.input).appearance(false).large();
+        let input_below = input_below(self.prompt_fit.input_one.get());
+        let (lag, input_lift, row_pad) = (geo.lag, geo.input_lift, geo.row_pad);
+        div()
+            .relative()
+            .min_h(px(INPUT_HEIGHT))
+            .flex_none()
+            .flex()
+            // Held to the bottom, as a console's prompt is: the line being typed
+            // stays put and the lines before it go up, under the deck.
+            .items_end()
+            .gap_2()
+            .px_3()
+            .pt(px(INPUT_PAD - input_lift))
+            .pb(px(INPUT_PAD + input_lift))
+            .pl(px(row_pad.0))
+            .pr(px(row_pad.1))
+            // Beside a popup, the split's bar has room of its own under the text.
+            .when(geo.split_room, |row| row.pb(px(INPUT_PAD + input_lift + SPLIT_ROOM)))
+            // Fixed to the lines it has room for, less what the deck still
+            // covers while it slides up to a new line: the row's bottom, and
+            // the line being typed on it, stay where they are, and a line there's
+            // no room for goes up under the deck's shadow.
+            .h(px(self.input_row() - lag))
+            .overflow_hidden()
+            .child(
                 div()
-                    .id("panel")
-                    .flex_none()
-                    .h(px(self.panel_height().min(self.max_height - reveal::MARGIN_TOP - reveal::MARGIN_BOTTOM) - lag))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
                     .relative()
-                    .p(px(1.0))
-                    .child(super::shape::part(shape_radii, smoothing, strip, theme.border, outline.panel_cut()))
-                    // Under the input, the results in the frame's colour.
-                    .child(super::shape::polygon_part(below, theme.background, theme.border))
-                    // The chosen item's tab with the input under it: one frame, set in from the
-                    // panel's edges, standing out of the deck's strip, the deck's shadow falling
-                    // into it from its top: deeper while a new line slides out from under the
-                    // deck or the prompt scrolls under it.
-                    .child(super::shape::polygon_part(well.clone(), theme.background, theme.border))
-                    .child(super::shape::polygon_well(
-                        well.clone(),
-                        gpui::transparent_black(),
-                        // From the input's top, under the deck: the tab rising above it stays clear.
-                        Some((if lag > 0.0 || self.prompt_fit.input_capped { 1.0 } else { 0.4 }, input_shade, body_top)),
-                    ))
-                    // The deck sits above the input; results and the answer come right under it.
-                    .children(deck)
-                    .child(halos)
-                    // The chosen tab's shadow on the pills beside it.
-                    .when(self.deck_spots.tab_at.get().is_some(), |this| {
-                        let config = &Store::get(cx).config;
-                        this.child(super::shape::outer_shadow(
-                            well.clone(),
-                            well_top,
-                            config.edge_shadow().max(0.2),
-                            config.edge_shadow_depth().min(TAB_SHADOW_MAX),
-                            shape_polygon.clone(),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .min_h(px(INPUT_HEIGHT))
-                            .flex_none()
-                            .flex()
-                            // Held to the bottom, as a console's prompt is: the line being typed
-                            // stays put and the lines before it go up, under the deck.
-                            .items_end()
-                            .gap_2()
-                            .px_3()
-                            .pt(px(INPUT_PAD - input_lift))
-                            .pb(px(INPUT_PAD + input_lift))
-                            .pl(px(row_pad.0))
-                            .pr(px(row_pad.1))
-                            // Beside a popup, the split's bar has room of its own under the text.
-                            .when(split_room, |row| row.pb(px(INPUT_PAD + input_lift + SPLIT_ROOM)))
-                            // Fixed to the lines it has room for, less what the deck still
-                            // covers while it slides up to a new line: the row's bottom, and
-                            // the line being typed on it, stay where they are, and a line there's
-                            // no room for goes up under the deck's shadow.
-                            .h(px(self.input_row() - lag))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
-                                    .flex()
-                                    // One line sits in the row's middle; with more, the last
-                                    // keeps that place and the others stack above it.
-                                    .items_end()
-                                    .pb(px(input_below))
-                                    .child(div().relative().w_full().child(input).child(input_measure)),
-                            )
-                            .children(answer_beside.map(first_line)),
-                    )
-                    .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
-                        this.child(
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(INPUT_HEIGHT - INPUT_PAD * 2.0))
+                    .flex()
+                    // One line sits in the row's middle; with more, the last
+                    // keeps that place and the others stack above it.
+                    .items_end()
+                    .pb(px(input_below))
+                    .child(div().relative().w_full().child(input).child(self.input_measure())),
+            )
+            .children(answer_beside.map(first_line))
+    }
+
+    /// The text box's height with one line, from how it's laid out with the lines it has.
+    fn input_measure(&self) -> impl IntoElement {
+        let (one, input) = (self.prompt_fit.input_one.clone(), self.input.clone());
+        gpui::canvas(
+            move |bounds, window, cx| {
+                let input = input.read(cx);
+                let Some(line) = input.line_height().map(f32::from) else { return };
+                let rows = input.display_map().wrap_row_count().clamp(1, INPUT_LINES);
+                let height = f32::from(bounds.size.height) - (rows - 1) as f32 * line;
+                if (one.get() - height).abs() > 0.5 {
+                    one.set(height);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// The panel's bottom: the results, a `!cmd` hint, or a status line.
+    fn panel_bottom(
+        &self,
+        panel: gpui::Stateful<gpui::Div>,
+        rows: Vec<gpui::AnyElement>,
+        results_wheel: Option<gpui::AnyElement>,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = cx.theme();
+        panel
+            .when(!self.rows.is_empty() && self.reply.is_none(), |this| {
+                this.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
                             div()
-                                .relative()
+                                .id("results")
+                                .border_t_1()
+                                .border_color(theme.border)
                                 .flex_1()
                                 .min_h_0()
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    div()
-                                        .id("results")
-                                        .border_t_1()
-                                        .border_color(theme.border)
-                                        .flex_1()
-                                        .min_h_0()
-                                        .flex()
-                                        .flex_col()
-                                        .px(px(LIST_PADDING))
-                                        .py(px(LIST_PADDING))
-                                        .overflow_y_scroll()
-                                        .track_scroll(&self.scroll)
-                                        .children(rows),
-                                )
-                                .children(results_wheel),
+                                .px(px(LIST_PADDING))
+                                .py(px(LIST_PADDING))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children(rows),
                         )
-                    })
-                    .when_some(self.hint.clone(), |this, hint| {
-                        this.child(
-                            div()
-                                .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .px_4()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .text_color(theme.muted_foreground)
-                                .child(hint),
-                        )
-                    })
-                    .when_some(self.status.clone(), |this, status| {
-                        this.child(
-                            div()
-                                .h(px(STATUS_HEIGHT))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .px_4()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(status),
-                        )
-                    }),
-                panel_glow,
-                light_radii,
-                shade(outline.panel_cut()),
-                measure(self.laid_out.clone(), 0),
-            ))
-            .when_some(page.or(card).or(reply), |this, answer| {
-                // The launcher draws over the page view's window, so its panel stays see-through.
-                let background = if self.page.is_some() { gpui::transparent_black() } else { theme.background };
-                // Dragging the handle under the answer sets its height; a double click fits it
-                // to the text again.
-                let handle = div()
-                    .id("answer-handle")
-                    .group("answer-handle")
-                    .h(px(HANDLE_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .items_end()
-                    .cursor(gpui::CursorStyle::ResizeUpDown)
-                    .child(handle_bar("answer-handle", theme.border, theme.muted_foreground, bottom_plate))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                            if event.click_count >= 2 {
-                                if this.drags.resizing.take().is_some() {
-                                    hold::stop();
-                                }
-                                this.answer_size = 0.0;
-                                Store::update_config(cx, |config| {
-                                    config.set_number("answerHeight", 0);
-                                    config.set_side_shift(0.0);
-                                });
-                                // Back to its place too, if dragging lifted or moved it.
-                                let lift = std::mem::take(&mut this.drags.lift);
-                                this.max_height -= lift;
-                                if let Some(spot) = this.spot() {
-                                    this.put(spot.middle(), spot.top + lift, cx);
-                                } else {
-                                    this.fit(window);
-                                }
-                                cx.notify();
-                            } else if let Some(spot) = this.spot() {
-                                let drag = Drag {
-                                    from: spot.cursor,
-                                    height: this.answer_height() - HANDLE_HEIGHT,
-                                    top: spot.top + this.drags.lift,
-                                    max_height: this.max_height - this.drags.lift,
-                                    lift_from: this.drags.lift,
-                                    // Not where the cursor is, so the first look sets the line.
-                                    last: f32::MIN,
-                                    from_x: spot.cursor_x,
-                                    left: spot.left,
-                                    last_x: spot.cursor_x,
-                                };
-                                hold::start((this.drags.lift * spot.scale).round() as i32);
-                                this.drags.resizing = Some(drag);
-                                // Lifted already, it's lowered as it's dragged: held from the start.
-                                if this.drags.lift > 0.0 {
-                                    this.open_frame(&spot, spot.top, true, cx);
-                                }
-                                this.drag_answer(drag, window, cx);
-                                this.follow_drag(window, cx);
-                            }
-                        }),
-                    )
-                    .into_any_element();
-                // Over a page the page draws the light itself; drawn here too, it showed as a
-                // second ring around the page's edge.
-                let glow = glow.off();
-                this.child(answer_panel(
-                    answer,
-                    glow,
-                    background,
-                    theme.border,
-                    handle,
-                    (shape_radii, answer_radii),
-                    smoothing,
-                    outline.popup_cut(),
-                    shade(outline.popup_cut()),
-                    measure(self.laid_out.clone(), 4),
-                ))
+                        .children(results_wheel),
+                )
             })
-            .child(frame_goo)
-            .child(frame_glow)
-            .children(self.engine_debug_line(cx))
-            .children(open_button)
-            .children(esc_button)
-            // Over the panels, which would otherwise take the clicks on the grips' inner halves.
-            .children(sides)
-            .children(split)
-            .children(corners)
-            .into_any_element()
+            .when_some(self.hint.clone(), |this, hint| {
+                this.child(
+                    div()
+                        .h(px(ROW_HEIGHT + LIST_PADDING * 2.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
+                )
+            })
+            .when_some(self.status.clone(), |this, status| {
+                this.child(
+                    div()
+                        .h(px(STATUS_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(status),
+                )
+            })
+    }
+
+    /// A double click on the answer's handle: the answer fits its text again, and the launcher
+    /// goes back to its place if dragging lifted or moved it.
+    fn fit_answer_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drags.resizing.take().is_some() {
+            hold::stop();
+        }
+        self.answer_size = 0.0;
+        Store::update_config(cx, |config| {
+            config.set_number("answerHeight", 0);
+            config.set_side_shift(0.0);
+        });
+        let lift = std::mem::take(&mut self.drags.lift);
+        self.max_height -= lift;
+        if let Some(spot) = self.spot() {
+            self.put(spot.middle(), spot.top + lift, cx);
+        } else {
+            self.fit(window);
+        }
+        cx.notify();
+    }
+
+    /// Starts a drag of the answer's handle.
+    fn start_answer_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spot) = self.spot() else { return };
+        let drag = Drag {
+            from: spot.cursor,
+            height: self.answer_height() - HANDLE_HEIGHT,
+            top: spot.top + self.drags.lift,
+            max_height: self.max_height - self.drags.lift,
+            lift_from: self.drags.lift,
+            // Not where the cursor is, so the first look sets the line.
+            last: f32::MIN,
+            from_x: spot.cursor_x,
+            left: spot.left,
+            last_x: spot.cursor_x,
+        };
+        hold::start((self.drags.lift * spot.scale).round() as i32);
+        self.drags.resizing = Some(drag);
+        // Lifted already, it's lowered as it's dragged: held from the start.
+        if self.drags.lift > 0.0 {
+            self.open_frame(&spot, spot.top, true, cx);
+        }
+        self.drag_answer(drag, window, cx);
+        self.follow_drag(window, cx);
     }
 }
 
@@ -5845,4 +5936,121 @@ struct PillSpot {
     width: f32,
     /// Where this copy of it round the loop starts in its row, in the chosen pill's row.
     copy_x: Option<f32>,
+}
+
+/// The shape's corners and where the input's frame goes, worked out once per frame.
+struct FrameGeometry {
+    smoothing: f32,
+    /// The whole shape's corners, and the answer panel's and the panel's light's.
+    shape_radii: [f32; 4],
+    answer_radii: [f32; 4],
+    light_radii: [f32; 4],
+    /// The whole shape from the panel's top left: light and shadow drawn in the panel end at it.
+    shape_polygon: Vec<(f32, f32)>,
+    popup_shows: bool,
+    /// How far the panel's top still lags below a new line of the prompt.
+    lag: f32,
+    /// The input row has room under it for the split's bar.
+    split_room: bool,
+    /// Room at the input row's ends, left and right.
+    row_pad: (f32, f32),
+    /// The panel's body under the deck, and the input row's bottom.
+    body_top: f32,
+    input_bottom: f32,
+    /// The input's frame's top and bottom.
+    well: (f32, f32),
+    /// How far the text is raised to stay in the frame's middle.
+    input_lift: f32,
+}
+
+/// The handles around the launcher, made for one frame.
+struct Handles {
+    move_handle: gpui::AnyElement,
+    /// The plate under the answer's handle, when handles have plates.
+    bottom_plate: Option<Plate>,
+    split: Option<gpui::AnyElement>,
+    open_button: Option<gpui::AnyElement>,
+    esc_button: Option<gpui::AnyElement>,
+    sides: [gpui::AnyElement; 2],
+    corners: Vec<gpui::AnyElement>,
+}
+
+/// What every result row is drawn with.
+struct RowLook {
+    highlighted: Option<usize>,
+    pins: Vec<String>,
+    query: String,
+    /// How round a match's background is.
+    round: f32,
+}
+
+/// Where the bottom corners' handles' bars are, in the window: the page leaves them to the
+/// launcher. Start, middle and end of each.
+fn bottom_bars(outline: Outline, shape_radii: [f32; 4], smoothing: f32, bevel: bool) -> [Option<[(f32, f32); 3]>; 2] {
+    let (w, h) = (outline.width, outline.height());
+    let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
+    let polygon = oryx_win::shape::points(start, &segments, 24);
+    // Only corners rounded by hand have handles.
+    let bars = if bevel {
+        oryx_win::shape::corner_marks(&polygon, w, h, CORNER_MARK_INSET, CORNER_MARK_LENGTH)
+    } else {
+        Default::default()
+    };
+    [&bars[3], &bars[2]].map(|bar| {
+        let at = |p: (f32, f32)| (p.0 + outline.left, p.1 + outline.top);
+        match bar.as_slice() {
+            [first, .., last] => Some([at(*first), at(bar[bar.len() / 2]), at(*last)]),
+            _ => None,
+        }
+    })
+}
+
+/// The corners' grips, each with its corner: along a round corner's bar, a grip's width apart
+/// and one at its end; on a square corner's point, a little in.
+fn corner_grips(bars: &[Vec<(f32, f32)>; 4], (w, h): (f32, f32)) -> Vec<((f32, f32), usize)> {
+    let mut along: Vec<((f32, f32), usize)> = Vec::new();
+    for (corner, bar) in bars.iter().enumerate() {
+        if bar.len() < 2 {
+            let point = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)][corner];
+            let inward = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][corner];
+            along.push(((point.0 + inward.0 * CORNER_GRIP / 4.0, point.1 + inward.1 * CORNER_GRIP / 4.0), corner));
+            continue;
+        }
+        for &point in bar {
+            let far = along.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
+                ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
+            });
+            if far || Some(&point) == bar.last() {
+                along.push((point, corner));
+            }
+        }
+    }
+    along
+}
+
+/// The handle under the answer: dragging it sets the answer's height; a double click fits it to
+/// the text again.
+fn answer_handle(plate: Option<Plate>, cx: &Context<Launcher>) -> gpui::AnyElement {
+    let theme = cx.theme();
+    div()
+        .id("answer-handle")
+        .group("answer-handle")
+        .h(px(HANDLE_HEIGHT))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .items_end()
+        .cursor(gpui::CursorStyle::ResizeUpDown)
+        .child(handle_bar("answer-handle", theme.border, theme.muted_foreground, plate))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                if event.click_count >= 2 {
+                    this.fit_answer_again(window, cx);
+                } else {
+                    this.start_answer_drag(window, cx);
+                }
+            }),
+        )
+        .into_any_element()
 }
