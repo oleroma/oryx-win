@@ -1,4 +1,4 @@
-//! How the launcher looks: the GPUI Oryx's launcher (`src/win/launcher.rs`, `render_launcher`),
+//! How the launcher looks: the GPUI Oryx's launcher (`src/win/launcher/render.rs`, `render_launcher`),
 //! copied part for part. The window is held tall around the launcher, which is drawn inside it
 //! at `State::frame_top`: the move handle and its plate above the panel; the panel, one shape
 //! with the popup under it, its deck's strip with the pills, the input's frame (the goo, its tab
