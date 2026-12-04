@@ -17,9 +17,12 @@ rayon = "1"
 # The app itself is Windows only. Everything that can be tested on Linux lives in the
 # platform-neutral library (src/lib.rs), so the Linux checks never build GPUI.
 [features]
+default = ["app"]
+# The GPUI app (src/win). Oryx (Rune) (rune/) uses the library without it, so it never builds GPUI.
+app = ["dep:gpui", "dep:gpui_platform", "dep:gpui-component", "dep:gpui-kit-assets"]
 # A build that can draw the launcher's states into pictures (`--snapshot <folder>`), to check how
 # it looks without showing it. Not in the builds that ship.
-snapshot = ["gpui/test-support", "dep:gpui_windows", "gpui_windows/test-support"]
+snapshot = ["app", "gpui/test-support", "dep:gpui_windows", "gpui_windows/test-support"]
 
 [target.'cfg(windows)'.dependencies]
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.10", optional = true }
@@ -27,10 +30,10 @@ anyhow = "1"
 futures = "0.3"
 log = "0.4"
 # GPUI comes in incompatible builds; gpui-component pins gpui-pre exactly, so pin all three.
-gpui = { package = "gpui-pre", version = "=0.3.10" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", default-features = false }
-gpui-component = "=0.8.1"
-gpui-kit-assets = "=0.8.1"
+gpui = { package = "gpui-pre", version = "=0.3.10", optional = true }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", default-features = false, optional = true }
+gpui-component = { version = "=0.8.1", optional = true }
+gpui-kit-assets = { version = "=0.8.1", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
 # The page view in the answer popup: a WebView2 child window.
@@ -81,6 +84,11 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[[bin]]
+name = "oryx-win"
+path = "src/main.rs"
+required-features = ["app"]
 
 [build-dependencies]
 embed-resource = "3"

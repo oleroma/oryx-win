@@ -13,3 +13,7 @@ cargo clippy --release --locked --all-targets -- -D warnings
 
 # The Windows part's own tests (src/win), which the quick tests skip so each build compiles the app once.
 cargo test --release --locked --bins
+
+# Oryx (Rune), its own workspace: clippy and its tests (the goo shader validates, the box, the profile).
+(cd rune && CARGO_TARGET_DIR=../build/rune-target cargo clippy --release --locked --all-targets -- -D warnings)
+(cd rune && CARGO_TARGET_DIR=../build/rune-target cargo test --release --locked)

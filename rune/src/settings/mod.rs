@@ -1,0 +1,530 @@
+//! Oryx (Rune)'s Settings, as the GPUI Oryx's Settings window has them: the same pages, in the
+//! same order, with the same settings. They save to the same settings file, so a change in either
+//! shows in both.
+//!
+//! Some settings act in the GPUI Oryx's process, which owns the keyboard hook: shortcut remaps,
+//! hotkey taps, start at login and the tray. Oryx (Rune) saves them, and the GPUI Oryx takes them
+//! up when its launcher next shows, as it does for a change made to the file by hand.
+
+mod deck;
+mod pages;
+mod sources;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use oryx_win::config::Config;
+use oryx_win::sys::{ai, kiwix};
+use rune::{
+    App, AppHandle, AppSpec, Cx, El, KeyEvent, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, WindowSpec, col, el, row,
+    text, text_input,
+};
+use rune_kit::{Button, ButtonVariant, Kit, Placement, Select, SelectAppearance, Slider, Switch, popover};
+
+use crate::store::Store;
+
+thread_local! {
+    static OPEN: RefCell<Option<(AppHandle<Page>, rune::WindowHandle)>> = const { RefCell::new(None) };
+}
+
+/// The launcher's icons, for the deck board: apps' by id and websites' by host.
+#[derive(Clone, Default)]
+pub struct Icons {
+    pub apps: HashMap<String, Pixels>,
+    pub sites: HashMap<String, Pixels>,
+}
+
+/// Opens Settings, or brings them to front; `item` opens that deck item's editor.
+pub fn open(item: Option<String>, icons: Icons) {
+    if let Some((me, window)) = OPEN.with(|o| o.borrow().clone()) {
+        me.update(move |page, _| {
+            page.store.reload_if_changed();
+            page.icons = icons;
+            if item.is_some() {
+                page.tab = Tab::Deck;
+                page.select(item);
+            }
+        });
+        window.focus();
+        return;
+    }
+    let mut spec = AppSpec::new("Oryx (Rune) settings", (900.0, 660.0), || unreachable!(), view);
+    spec.poll = Some(poll);
+    let app = App::new(spec);
+    let me = app.handle();
+    let app = app
+        .init(move || {
+            let mut page = Page::new(icons.clone());
+            page.select(item.clone());
+            page
+        })
+        .on_window_released(|_| OPEN.with(|o| *o.borrow_mut() = None));
+    let window = rune::open_window(WindowSpec::from_app("settings", app));
+    window.focus();
+    OPEN.with(|o| *o.borrow_mut() = Some((me, window)));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Deck,
+    General,
+    Search,
+    Keyboard,
+    Ai,
+    Sources,
+    Look,
+    Animation,
+    Files,
+}
+
+/// The deck first: it's what Settings are opened for most, and right-click on an item lands there.
+const TABS: [(Tab, &str); 9] = [
+    (Tab::Deck, "Deck"),
+    (Tab::General, "General"),
+    (Tab::Search, "Search"),
+    (Tab::Keyboard, "Keyboard"),
+    (Tab::Ai, "AI"),
+    (Tab::Sources, "Sources"),
+    (Tab::Look, "Look"),
+    (Tab::Animation, "Animation"),
+    (Tab::Files, "Files"),
+];
+
+/// A deck item being dragged on the board: which, where the pointer took hold of it on the board,
+/// how far it has moved, whether it has moved enough to be a drag, and the gap it would drop into
+/// (row, place among the row's other items).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Dragging {
+    pub index: usize,
+    pub from: (f32, f32),
+    pub cell: (f32, f32),
+    pub moved: (f32, f32),
+    pub live: bool,
+    pub slot: Option<(usize, usize)>,
+}
+
+pub struct Page {
+    pub(crate) store: Store,
+    pub(crate) tab: Tab,
+    pub(crate) icons: Icons,
+    /// The apps as the launcher found them: (id, name), by name.
+    pub(crate) apps: Vec<(String, String)>,
+    /// The deck item being edited, by id.
+    pub(crate) selected: Option<String>,
+    /// The dropdown or popover that's open, by key.
+    pub(crate) open: Option<String>,
+    /// The hotkey as typed so far; saved once it reads as a hotkey.
+    pub(crate) hotkey: TextEdit,
+    pub(crate) server: TextEdit,
+    pub(crate) instruction: TextEdit,
+    /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
+    pub(crate) model_draft: TextEdit,
+    /// The AI page's list of models to download, opened with its + button.
+    pub(crate) show_downloads: bool,
+    /// What's typed to search the Kiwix catalog, and the language to search in ("" for all).
+    pub(crate) source_query: TextEdit,
+    pub(crate) source_lang: String,
+    /// The edited item's fields.
+    pub(crate) label: TextEdit,
+    pub(crate) template: TextEdit,
+    pub(crate) glyph: TextEdit,
+    /// The liquid's settings typed as exact numbers.
+    pub(crate) exact: HashMap<&'static str, TextEdit>,
+    /// The search box of the remap app checklist that's open.
+    pub(crate) app_search: TextEdit,
+    /// The remap side waiting for a shortcut to be pressed: (place in the list, the "to" side).
+    pub(crate) recording: Option<(usize, bool)>,
+    /// Says why the last recorded shortcut wasn't taken.
+    pub(crate) remap_note: Option<&'static str>,
+    /// The remap whose Delete is waiting to be confirmed.
+    pub(crate) deleting: Option<usize>,
+    /// A slider being moved whose setting is saved once it's let go: its key and value.
+    pub(crate) sliding: Option<(&'static str, f32)>,
+    pub(crate) drag: Option<Dragging>,
+    /// The model server's, the sources' and the file icons' versions last drawn.
+    seen: (u64, u64, u64),
+    looked: Option<Instant>,
+}
+
+impl Page {
+    fn new(icons: Icons) -> Page {
+        let mut apps: Vec<(String, String)> = oryx_win::sys::catalog::load_cached()
+            .0
+            .map(|apps| apps.into_iter().map(|a| (a.id, a.name)).collect())
+            .unwrap_or_default();
+        apps.sort_by_key(|(_, name)| name.to_lowercase());
+        let store = Store::load();
+        // The Sources page opens on the newest English books, until something else is searched.
+        if kiwix::state().catalog.is_none() {
+            kiwix::search_catalog(String::new(), "eng".into());
+        }
+        let exact = oryx_win::goo::KNOBS
+            .iter()
+            .filter(|knob| knob.exact)
+            .map(|knob| (knob.key, TextEdit::new(format!("{:.0}", (knob.get)(&store.config.goo_physics())))))
+            .collect();
+        Page {
+            hotkey: TextEdit::new(store.config.hotkey_text()),
+            server: TextEdit::new(store.config.ai_server()),
+            instruction: TextEdit::new(store.config.ai_instruction_text()),
+            store,
+            tab: Tab::Deck,
+            icons,
+            apps,
+            selected: None,
+            open: None,
+            model_draft: TextEdit::new(""),
+            show_downloads: false,
+            source_query: TextEdit::new(""),
+            source_lang: "eng".into(),
+            label: TextEdit::new(""),
+            template: TextEdit::new(""),
+            glyph: TextEdit::new(""),
+            exact,
+            app_search: TextEdit::new(""),
+            recording: None,
+            remap_note: None,
+            deleting: None,
+            sliding: None,
+            drag: None,
+            seen: (0, 0, 0),
+            looked: None,
+        }
+    }
+
+    /// Saves a change to the settings, over any change the GPUI Oryx made meanwhile.
+    pub(crate) fn save(&mut self, f: impl FnOnce(&mut Config)) {
+        self.store.reload_if_changed();
+        self.store.update(f);
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.store.config
+    }
+
+    pub(crate) fn dark(&self) -> bool {
+        match self.store.config.theme() {
+            "light" => false,
+            "dark" => true,
+            _ => crate::window::system_dark(),
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, key: &str) {
+        self.open = if self.open.as_deref() == Some(key) { None } else { Some(key.to_string()) };
+    }
+}
+
+/// Settings follow the model server, the sources' downloads and the settings file as they change.
+fn poll(page: &mut Page, _: f64, tx: &mut Tx) -> bool {
+    tx.wake_after(Duration::from_millis(250));
+    let mut changed = page.store.reload_if_changed();
+    if page.looked.is_none_or(|at| at.elapsed() >= Duration::from_millis(1500)) {
+        page.looked = Some(Instant::now());
+        ai::look(ai::Setup::from(&page.store.config));
+    }
+    let now = (ai::version(), kiwix::version(), crate::file_icon::version());
+    if now != page.seen {
+        page.seen = now;
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
+pub(crate) const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
+const HEADING: TextStyle = TextStyle::new(20.0, 600.0);
+const GROUP: TextStyle = TextStyle::new(13.0, 600.0);
+/// How wide the controls on the right are.
+pub(crate) const CONTROL: f32 = 280.0;
+
+/// What a page is built with: the page, the kit, and the popups that open over it.
+pub(crate) struct Ui<'a> {
+    pub p: &'a Page,
+    pub k: &'a Kit,
+    pub layer: Vec<El>,
+}
+
+impl Ui<'_> {
+    pub fn config(&self) -> &Config {
+        &self.p.store.config
+    }
+
+    /// One setting: its name and what it does on the left, its control on the right.
+    pub fn item(&self, title: &str, description: &str, control: El) -> El {
+        let k = self.k;
+        let mut words = col().grow(1.0).gap(2.0).child(text(title.to_string()).font(BODY).color(k.c.text_base));
+        if !description.is_empty() {
+            words = words.child(text(description.to_string()).font(SMALL).color(k.c.text_muted).wrap());
+        }
+        row().w_full().py(10.0).gap(24.0).items_center().child(words).child(control)
+    }
+
+    /// Muted text across the page.
+    pub fn note(&self, words: &str) -> El {
+        text(words.to_string()).font(SMALL).color(self.k.c.text_muted).wrap().py(6.0)
+    }
+
+    /// Settings under a title and what they're about, with a line between each.
+    pub fn group(&self, title: &str, description: &str, items: Vec<El>) -> El {
+        let k = self.k;
+        let mut out = col().w_full();
+        if !title.is_empty() {
+            out = out.child(text(title.to_string()).font(GROUP).color(k.c.text_base).pt(12.0).pb(2.0));
+        }
+        if !description.is_empty() {
+            out = out.child(text(description.to_string()).font(SMALL).color(k.c.text_muted).wrap().pb(4.0));
+        }
+        for (n, item) in items.into_iter().enumerate() {
+            if n > 0 {
+                out = out.child(el().w_full().h(1.0).fill(k.c.border_muted));
+            }
+            out = out.child(item);
+        }
+        out.pb(12.0)
+    }
+
+    pub fn switch(&self, title: &str, description: &str, get: fn(&Config) -> bool, key: &'static str) -> El {
+        let on = get(self.config());
+        let control = Switch::new(on)
+            .label(title.to_string())
+            .hide_label()
+            .on_toggle(move |p: &mut Page| p.save(|c| c.set_flag(key, !on)))
+            .build(self.k);
+        self.item(title, description, control)
+    }
+
+    /// A switch that does more than save its setting.
+    pub fn switch_with(&self, title: &str, description: &str, on: bool, set: impl Fn(&mut Page, bool) + 'static) -> El {
+        let control = Switch::new(on)
+            .label(title.to_string())
+            .hide_label()
+            .on_toggle(move |p: &mut Page| set(p, !on))
+            .build(self.k);
+        self.item(title, description, control)
+    }
+
+    /// A dropdown of `choices` (value, label), showing `now`'s label; `set` gets the value picked.
+    pub fn dropdown(
+        &mut self,
+        key: &str,
+        choices: Vec<(String, String)>,
+        now: &str,
+        set: impl Fn(&mut Page, &str) + Clone + 'static,
+    ) -> El {
+        self.dropdown_tx(key, choices, now, move |p, v, _| set(p, v))
+    }
+
+    /// A dropdown whose choice can open a file picker or the like.
+    pub fn dropdown_tx(
+        &mut self,
+        key: &str,
+        choices: Vec<(String, String)>,
+        now: &str,
+        set: impl Fn(&mut Page, &str, &mut Tx) + Clone + 'static,
+    ) -> El {
+        let labels: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+        let current = choices.iter().find(|(v, _)| v == now).map(|(_, l)| l.as_str());
+        let open = self.p.open.as_deref() == Some(key);
+        let toggle_key = key.to_string();
+        let pick = choices.clone();
+        Select::new(key.to_string(), &labels)
+            .appearance(SelectAppearance::Field)
+            .width(CONTROL)
+            .current(current)
+            .placeholder(now.to_string())
+            .open(open)
+            .on_toggle(move |p: &mut Page| p.toggle(&toggle_key))
+            .on_close(|p: &mut Page| p.open = None)
+            .on_choose(move |p: &mut Page, label: &str, tx: &mut Tx| {
+                p.open = None;
+                if let Some((value, _)) = pick.iter().find(|(_, l)| l == label) {
+                    set(p, value, tx);
+                }
+            })
+            .build(self.k, &mut self.layer)
+    }
+
+    /// A setting picked from a dropdown.
+    pub fn choice(
+        &mut self,
+        title: &str,
+        description: &str,
+        key: &str,
+        choices: &[(&str, &str)],
+        now: &str,
+        set: impl Fn(&mut Page, &str) + Clone + 'static,
+    ) -> El {
+        let choices = choices.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+        let control = self.dropdown(key, choices, now, set);
+        self.item(title, description, control)
+    }
+
+    /// A text setting saved as it's typed.
+    pub fn text_choice(
+        &mut self,
+        title: &str,
+        description: &str,
+        key: &'static str,
+        choices: &[(&str, &str)],
+        now: &str,
+    ) -> El {
+        self.choice(title, description, key, choices, now, move |p, v| p.save(|c| c.set_text(key, v)))
+    }
+
+    /// A number setting picked from a dropdown.
+    pub fn number_choice(
+        &mut self,
+        title: &str,
+        description: &str,
+        key: &'static str,
+        choices: &[(&str, &str)],
+        now: u64,
+    ) -> El {
+        self.choice(title, description, key, choices, &now.to_string(), move |p, v| {
+            if let Ok(v) = v.parse() {
+                p.save(|c| c.set_number(key, v));
+            }
+        })
+    }
+
+    pub fn button(&self, label: &str, f: impl Fn(&mut Page, &mut Tx) + 'static) -> El {
+        Button::new(label.to_string()).variant(ButtonVariant::Outline).on_press_tx(f).build(self.k)
+    }
+
+    pub fn button_off(&self, label: &str, off: bool, f: impl Fn(&mut Page, &mut Tx) + 'static) -> El {
+        Button::new(label.to_string()).variant(ButtonVariant::Outline).disabled(off).on_press_tx(f).build(self.k)
+    }
+
+    /// A text field: `pick` finds its text, `changed` runs as it's typed.
+    pub fn field(
+        &self,
+        edit: &TextEdit,
+        key: &str,
+        placeholder: &str,
+        width: f32,
+        pick: fn(&mut Page) -> &mut TextEdit,
+        changed: fn(&mut Page),
+    ) -> El {
+        let k = self.k;
+        text_input(edit, BODY)
+            .key(key.to_string())
+            .label(placeholder.to_string())
+            .single_line()
+            .w(width)
+            .px(8.0)
+            .py(6.0)
+            .radius(6.0)
+            .border(1.0, k.c.border_base)
+            .color(k.c.text_base)
+            .placeholder(placeholder.to_string(), k.c.text_faint)
+            .on_edit(pick)
+            .on_input_change(move |p: &mut Page, _| changed(p))
+    }
+
+    /// A slider with its value beside it. `save` runs as it moves (`done` once it's let go).
+    #[allow(clippy::too_many_arguments)]
+    pub fn slider(
+        &self,
+        key: &'static str,
+        now: f32,
+        min: f32,
+        max: f32,
+        show: &dyn Fn(f32) -> String,
+        width: f32,
+        save: impl Fn(&mut Page, f32, bool) + 'static,
+    ) -> El {
+        let k = self.k;
+        let value = match self.p.sliding {
+            Some((sliding, value)) if sliding == key => value,
+            _ => now.round(),
+        };
+        let shown = show(value);
+        let slider = Slider::new(format!("slider-{key}"), value)
+            .range(min..=max)
+            .step(1.0)
+            .label(key.to_string())
+            .hide_label()
+            .value_text(shown.clone())
+            .width(width)
+            .on_change(move |p: &mut Page, v: f32, done: bool| save(p, v.round(), done))
+            .build(k);
+        row().gap(12.0).items_center().child(slider).child(text(shown).font(SMALL).color(k.c.text_muted).w(132.0))
+    }
+
+    /// A popover under the element keyed `anchor`, closed by a press outside it.
+    pub fn popover(&mut self, anchor: &str, content: El) {
+        let k = self.k;
+        self.layer.push(rune_kit::scrim(format!("{anchor}-scrim"), |p: &mut Page| p.open = None));
+        let surface = popover::raised(k, content.padding(8.0), k.radius.md);
+        self.layer.push(popover::anchored(k, surface, anchor, Placement::BottomStart, 4.0));
+    }
+}
+
+fn view(page: &Page, cx: &mut Cx<Page>) -> El {
+    let _ = cx;
+    let k = Kit::neutral(page.dark());
+    let c = &k.c;
+    let mut tabs = col().w(200.0).h_full().padding(8.0).gap(2.0);
+    for (tab, name) in TABS {
+        let on = page.tab == tab;
+        let mut line = el()
+            .key(format!("tab-{name}"))
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(6.0)
+            .child(text(name).font(BODY).color(if on { c.text_base } else { c.text_muted }))
+            .on_press(move |p: &mut Page| {
+                p.tab = tab;
+                p.open = None;
+                p.recording = None;
+                p.deleting = None;
+            });
+        if on {
+            line = line.fill(c.surface_hover);
+        }
+        tabs = tabs.child(line);
+    }
+    let mut ui = Ui { p: page, k: &k, layer: Vec::new() };
+    let (title, parts) = match page.tab {
+        Tab::Deck => ("Deck", deck::page(&mut ui)),
+        Tab::General => ("General", pages::general(&mut ui)),
+        Tab::Search => ("Search", pages::search(&mut ui)),
+        Tab::Keyboard => ("Keyboard", pages::keyboard(&mut ui)),
+        Tab::Ai => ("AI", sources::ai(&mut ui)),
+        Tab::Sources => ("Sources", sources::sources(&mut ui)),
+        Tab::Look => ("Look", pages::look(&mut ui)),
+        Tab::Animation => ("Animation", pages::animation(&mut ui)),
+        Tab::Files => ("Files", pages::files(&mut ui)),
+    };
+    let mut body = col().w_full().px(28.0).py(20.0).gap(4.0).child(text(title).font(HEADING).color(c.text_base));
+    for part in parts {
+        body = body.child(part);
+    }
+    let mut layer = std::mem::take(&mut ui.layer);
+    // While a shortcut is recorded, keys go to it first, whatever has focus.
+    if page.recording.is_some() {
+        layer.push(el().key("recorder").absolute(0.0, 0.0).size(1.0, 1.0).key_layer(pages::record_key));
+    }
+    let base = row()
+        .w_full()
+        .h_full()
+        .fill(c.page)
+        .key_layer(|p: &mut Page, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.is_command('w') {
+                tx.close_window();
+                return true;
+            }
+            if ev.key == rune::Key::Escape && p.open.is_some() {
+                p.open = None;
+                return true;
+            }
+            false
+        })
+        .child(tabs)
+        .child(el().w(1.0).h_full().fill(c.border_muted))
+        .child(col().key(format!("page-{title}")).grow(1.0).h_full().scroll(ScrollSpec::default()).child(body));
+    rune_kit::root(base, layer)
+}

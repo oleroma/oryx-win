@@ -1,0 +1,76 @@
+[package]
+name = "oryx-rune"
+version = "0.1.0"
+edition = "2024"
+description = "Oryx (Rune): Oryx's launcher on Rune, beside the GPUI Oryx while it grows"
+license = "UNLICENSED"
+publish = false
+
+# Its own workspace, so Rune's patched crates (below) never touch the GPUI Oryx's build.
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+ab_glyph = "0.2"
+# The shared engine's copy in ../engine (never edited here): the liquid, its host part, the look.
+engine = { path = "../engine" }
+# Oryx's library (search, deck, answers, settings, the Windows parts that draw nothing), without GPUI.
+oryx-win = { path = "..", default-features = false }
+
+[features]
+# Pictures without a screen (`--snap <png> --at <secs>`), for checks in the cloud; not in shipped builds.
+snap = ["rune/tooling"]
+
+[dev-dependencies]
+# Checks the spliced goo shader the way wgpu reads it.
+naga = { version = "30", features = ["wgsl-in"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
+# Rune's ready-made parts: the answers' Markdown, buttons and switches in Settings.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00", features = ["markdown"] }
+# Notes as Windows toasts (a timer that ended, "Copied …").
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+# Settings' folder, file and save pickers.
+rune = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00", features = ["native-file-dialog"] }
+futures = { version = "0.3", features = ["executor"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+windows = { version = "0.62", features = [
+    "ApplicationModel_DataTransfer",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
+
+# Rune builds against patched copies of these; a dependency's patches don't carry over, so repeat them.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "675da8c0a7cdec93e57387a1016eb53d5ec38a00" }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 16
+incremental = true

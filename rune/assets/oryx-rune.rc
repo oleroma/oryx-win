@@ -1,0 +1,4 @@
+1 ICON "oryx.ico"
+// The GPUI Oryx's manifest: Windows 10 compatibility (which see-through child windows, like the
+// page popup's corners, need), per-monitor DPI and the common controls.
+1 24 "oryx-rune.manifest.xml"
