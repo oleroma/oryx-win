@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryx_win::apps::{AppEntry, Catalog};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};

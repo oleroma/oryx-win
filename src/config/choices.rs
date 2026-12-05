@@ -13,6 +13,24 @@ pub trait Choice: Copy + Default + PartialEq + 'static {
     fn parse(text: &str) -> Self {
         Self::ALL.iter().copied().find(|choice| choice.key() == text).unwrap_or_default()
     }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Reads and writes a choice as its text, for serde's `with`.
+pub mod as_text {
+    use super::Choice;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<C: Choice, S: Serializer>(choice: &C, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(choice.key())
+    }
+
+    pub fn deserialize<'de, C: Choice, D: Deserializer<'de>>(deserializer: D) -> Result<C, D::Error> {
+        Ok(C::parse(&String::deserialize(deserializer)?))
+    }
 }
 
 /// Light or dark.

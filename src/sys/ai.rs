@@ -9,6 +9,7 @@ use super::http::{self, QUICK, SLOW};
 use super::paths;
 use crate::ai::{self, Endpoint, Model, Piece, Status};
 use crate::config::{AiGpus, AsYouType, Config};
+use crate::deck::AskSources;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -175,19 +176,19 @@ impl Setup {
             setup.model = Some(model.to_string());
         }
         match item.sources() {
-            "off" => {
+            AskSources::Off => {
                 setup.sources.clear();
                 setup.from_memory = true;
             }
-            "on" => {
+            AskSources::On => {
                 setup.sources = config.sources();
                 setup.from_memory = true;
             }
-            "only" => {
+            AskSources::Only => {
                 setup.sources = config.sources();
                 setup.from_memory = false;
             }
-            _ => {}
+            AskSources::Settings => {}
         }
         setup
     }

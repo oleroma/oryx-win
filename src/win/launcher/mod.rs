@@ -17,7 +17,7 @@ use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::config::{AiLoad, AsYouType, StayOpen};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;

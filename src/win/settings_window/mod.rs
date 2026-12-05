@@ -21,7 +21,7 @@ use gpui_component::{Disableable, Icon, IconName};
 use oryx_win::config::{
     AiGpus, AiLoad, AsYouType, Choice, Config, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick,
 };
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::deck::{self, AskSources, Deck, DeckItem, ItemKind, Joiner, Opens, Then};
 use oryx_win::hotkey::Hotkey;
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell as CommandShell;

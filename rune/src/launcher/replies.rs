@@ -252,15 +252,15 @@ impl State {
             }
             Some(ItemKind::Text) => {
                 let value = deck::stored_text(&item, &text);
-                match item.then.as_str() {
-                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                match item.then {
+                    Then::Open => match deck::link_target("", &value) {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.status(format!("Type something for {}", item.label)),
                     },
-                    deck::THEN_SHARE if value.trim().is_empty() => return self.status("Type something to share"),
-                    deck::THEN_SHARE => Job::Share(value),
-                    _ if value.is_empty() => return self.status("Type something to copy"),
-                    _ => Job::Copy(value),
+                    Then::Share if value.trim().is_empty() => return self.status("Type something to share"),
+                    Then::Share => Job::Share(value),
+                    Then::Copy if value.is_empty() => return self.status("Type something to copy"),
+                    Then::Copy => Job::Copy(value),
                 }
             }
             Some(ItemKind::Settings) => {

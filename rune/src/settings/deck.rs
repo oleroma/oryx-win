@@ -1,7 +1,8 @@
 //! The Deck page, as the GPUI Oryx has it: the deck as the launcher shows it, rows of icons that
 //! move by dragging, a + at each row's end for a new item, and the chosen item's editor.
 
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::config::Choice;
+use oryx_win::deck::{self, AskSources, Deck, DeckItem, ItemKind, Joiner, Opens, Then};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::ai;
 use rune::{Color, Drag, El, FileDialogOptions, Phase, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text};
@@ -535,27 +536,23 @@ fn kind_fields(ui: &mut Ui, item: &DeckItem) -> Vec<El> {
         }
         Some(ItemKind::Link) => link_fields(ui, item, &mut items),
         Some(ItemKind::Text) => {
-            items.push(pick(
+            items.push(pick_choice(
                 ui,
                 "item-then",
                 "Then",
                 "What happens to the text.",
-                pairs(&[
-                    (deck::THEN_COPY, "Copy it"),
-                    (deck::THEN_SHARE, "Share it"),
-                    (deck::THEN_OPEN, "Open it as a link"),
-                ]),
-                &item.then,
-                |item, v| item.then = v.to_string(),
+                &[(Then::Copy, "Copy it"), (Then::Share, "Share it"), (Then::Open, "Open it as a link")],
+                item.then,
+                |item, then| item.then = then,
             ));
-            items.push(pick(
+            items.push(pick_choice(
                 ui,
                 "item-sep",
                 "Typed text joins with",
                 "How what you type is added to the saved text.",
-                pairs(&[("", "A space"), (deck::SEP_NEWLINE, "A new line"), (deck::SEP_NONE, "Nothing")]),
-                &item.sep,
-                |item, v| item.sep = v.to_string(),
+                &[(Joiner::Space, "A space"), (Joiner::NewLine, "A new line"), (Joiner::Nothing, "Nothing")],
+                item.sep,
+                |item, sep| item.sep = sep,
             ));
         }
         Some(ItemKind::Terminal) => {
@@ -582,11 +579,6 @@ fn kind_fields(ui: &mut Ui, item: &DeckItem) -> Vec<El> {
     items
 }
 
-/// A dropdown's choices from value and label pairs.
-fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-    list.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect()
-}
-
 /// A link's website preset and where it opens.
 fn link_fields(ui: &mut Ui, item: &DeckItem, items: &mut Vec<El>) {
     let presets = std::iter::once((String::new(), "Your own link".to_string()))
@@ -604,31 +596,20 @@ fn link_fields(ui: &mut Ui, item: &DeckItem, items: &mut Vec<El>) {
             deck::apply_web_preset(item, v);
         },
     ));
-    let now = match item.popup() {
-        Some(true) => "popup",
-        Some(false) => "browser",
-        None => "",
-    };
-    items.push(pick(
+    items.push(pick_choice(
         ui,
         "item-opens",
         "Opens",
         "In the answer popup: a light page to look through under the launcher, and what you click there opens \
          in the browser. Return on the page opens it in the browser too. \"Like every website\" follows \
          Settings → Look.",
-        pairs(&[
-            ("", "Like every website"),
-            ("browser", "In the browser"),
-            ("popup", "In the answer popup first"),
-        ]),
-        now,
-        |item, v| {
-            item.set_popup(match v {
-                "popup" => Some(true),
-                "browser" => Some(false),
-                _ => None,
-            })
-        },
+        &[
+            (Opens::Settings, "Like every website"),
+            (Opens::Browser, "In the browser"),
+            (Opens::Popup, "In the answer popup first"),
+        ],
+        item.opens(),
+        DeckItem::set_opens,
     ));
 }
 
@@ -656,19 +637,19 @@ fn ask_fields(ui: &mut Ui, item: &DeckItem, items: &mut Vec<El>) {
         &now,
         |item, v| item.set_model(v),
     ));
-    items.push(pick(
+    items.push(pick_choice(
         ui,
         "item-sources",
         "Sources",
         "Whether this item searches your sources before it answers.",
-        pairs(&[
-            ("", "As in Settings → Sources"),
-            ("on", "Use sources, else answer from the model"),
-            ("only", "Only answer from sources"),
-            ("off", "The model alone, no sources"),
-        ]),
+        &[
+            (AskSources::Settings, "As in Settings → Sources"),
+            (AskSources::On, "Use sources, else answer from the model"),
+            (AskSources::Only, "Only answer from sources"),
+            (AskSources::Off, "The model alone, no sources"),
+        ],
         item.sources(),
-        |item, v| item.set_sources(v),
+        DeckItem::set_sources,
     ));
 }
 
@@ -718,6 +699,21 @@ fn pick(
     set: fn(&mut DeckItem, &str),
 ) -> El {
     let control = ui.dropdown(key, choices, now, move |p, v| p.edit_selected(|item| set(item, v)));
+    ui.item(title, description, control)
+}
+
+/// A setting of the edited item picked from a few `choices` (choice, label).
+fn pick_choice<C: Choice>(
+    ui: &mut Ui,
+    key: &str,
+    title: &str,
+    description: &str,
+    choices: &[(C, &str)],
+    now: C,
+    set: fn(&mut DeckItem, C),
+) -> El {
+    let choices = choices.iter().map(|&(choice, label)| (choice.key().to_string(), label.to_string())).collect();
+    let control = ui.dropdown(key, choices, now.key(), move |p, v| p.edit_selected(|item| set(item, C::parse(v))));
     ui.item(title, description, control)
 }
 

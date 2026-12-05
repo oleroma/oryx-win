@@ -397,17 +397,17 @@ impl Launcher {
             }
             Some(ItemKind::Text) => {
                 let value = deck::stored_text(&item, &text);
-                match item.then.as_str() {
-                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                match item.then {
+                    Then::Open => match deck::link_target("", &value) {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.show_status(format!("Type something for {}", item.label), window, cx),
                     },
-                    deck::THEN_SHARE if value.trim().is_empty() => {
+                    Then::Share if value.trim().is_empty() => {
                         return self.show_status("Type something to share", window, cx);
                     }
-                    deck::THEN_SHARE => Job::Share(value),
-                    _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),
-                    _ => Job::Copy(value),
+                    Then::Share => Job::Share(value),
+                    Then::Copy if value.is_empty() => return self.show_status("Type something to copy", window, cx),
+                    Then::Copy => Job::Copy(value),
                 }
             }
             Some(ItemKind::Settings) => {
