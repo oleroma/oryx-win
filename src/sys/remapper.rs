@@ -15,6 +15,7 @@
 
 use super::shell::{self, ShellEvent};
 use crate::remap::{Action, Engine, Out, RemapEntry, Signal, Verdict};
+use crate::taps::TapKey;
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -264,8 +265,13 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                     let modifier = matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
                     let ours =
                         vk == TAPS_KEY.load(Ordering::Relaxed) && modifiers_held(TAPS_MODS.load(Ordering::Relaxed));
+                    let kind = match (modifier, ours) {
+                        (true, _) => TapKey::Modifier,
+                        (false, true) => TapKey::Ours,
+                        (false, false) => TapKey::Other,
+                    };
                     let gap = TAPS_GAP.load(Ordering::Relaxed);
-                    tapped = state.taps.on_key(ours, modifier, down, key.time, needed, gap);
+                    tapped = state.taps.on_key(kind, down, key.time, needed, gap);
                 }
                 let verdict = state.engine.on_key(key.vkCode as u16, down, &mut out, &mut signal);
                 if !out.keys().is_empty() {

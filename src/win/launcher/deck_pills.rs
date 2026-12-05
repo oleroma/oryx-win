@@ -227,7 +227,7 @@ impl Launcher {
     pub(super) fn cycle_target(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
         // Tab goes through every item, the first too, so its page shows like the others'.
-        let next = self.deck.cycle(current, forward, true).map(|i| self.deck.items[i].id.clone());
+        let next = self.deck.cycle(current, forward).map(|i| self.deck.items[i].id.clone());
         self.deck_spots.cycled_back = !forward;
         self.set_chip(next, window, cx);
         self.preview_chip(window, cx);

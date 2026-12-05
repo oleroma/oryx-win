@@ -82,7 +82,7 @@ pub fn lay(widths: &[f32], at: usize, view: f32, tab_was: Option<f32>, room: f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spring::{Body, TabSpring};
+    use crate::spring::{Body, TabMove, TabSpring};
 
     /// Tab pressed `presses` times (`forward` or back) along a row in a panel `room` wide, each a
     /// quarter of a second apart, the tab's spring following as the launcher drives it: after
@@ -105,17 +105,17 @@ mod tests {
             l
         };
         let l = lay_now(at, &mut view, &mut tab_was);
-        spring.aim(Some((l.x, l.x + widths[at])), false, true, l.slid);
+        spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
         for press in 0..presses {
             at = if forward { (at + 1) % n } else { (at + n - 1) % n };
             let l = lay_now(at, &mut view, &mut tab_was);
             let pill = (l.x, l.x + widths[at]);
-            spring.aim(Some(pill), true, true, l.slid);
+            spring.aim(Some(pill), TabMove::Along, l.slid);
             for f in 0..gap {
                 // The frames after: no switch, the row where it is.
                 if f > 0 {
                     let l = lay_now(at, &mut view, &mut tab_was);
-                    spring.aim(Some((l.x, l.x + widths[at])), false, true, l.slid);
+                    spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
                 }
                 spring.step(1.0 / 120.0, &body, -35.0, 1.0);
             }
@@ -124,7 +124,7 @@ mod tests {
             }
             for _ in 0..240 {
                 let l = lay_now(at, &mut view, &mut tab_was);
-                spring.aim(Some((l.x, l.x + widths[at])), false, true, l.slid);
+                spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
                 spring.step(1.0 / 120.0, &body, -35.0, 1.0);
             }
             let drawn = spring.drawn(&body, 36.0, 20.0, (-1e4, 1e4)).unwrap();

@@ -285,7 +285,7 @@ impl State {
 
     /// Tab and Shift+Tab: the text goes to the next or previous deck item.
     pub(super) fn cycle(&mut self, forward: bool, tx: &mut Tx) {
-        let next = self.deck.cycle(self.chosen_index(), forward, true).map(|i| self.deck.items[i].id.clone());
+        let next = self.deck.cycle(self.chosen_index(), forward).map(|i| self.deck.items[i].id.clone());
         self.cycled_back = !forward;
         self.set_chip(next);
         self.preview_chip(tx);

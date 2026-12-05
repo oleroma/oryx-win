@@ -293,7 +293,7 @@ impl Listener {
             cx.update(|cx| (settings_window::is_open(cx), Store::get(cx).config.stay_open() == StayOpen::Always));
         let visible = reveal::is_visible(self.hwnd);
         let idle = pinned && update::idle() >= update::IDLE_FOR && !reveal::main_button_down();
-        if (!visible || idle) && update::apply(settings, visible) {
+        if (!visible || idle) && update::apply(update::Reopen { settings, launcher: visible }) {
             cx.update(|cx| self.app.handle(ShellEvent::Quit, cx));
         }
     }

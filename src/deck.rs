@@ -374,13 +374,10 @@ impl Deck {
         self.rows().concat()
     }
 
-    /// Tab and Shift+Tab: the next item to aim the text at, in deck order. The primary item is
-    /// skipped, since Return already sends there, unless `with_primary` (Return opens a matching
-    /// program instead); past either end it comes back to None.
-    pub fn cycle(&self, current: Option<usize>, forward: bool, with_primary: bool) -> Option<usize> {
-        let primary = if with_primary { None } else { self.primary() };
-        let mut targets: Vec<usize> =
-            self.ordered().into_iter().filter(|&i| Some(i) != primary && self.items[i].takes_text()).collect();
+    /// Tab and Shift+Tab: the next item to aim the text at, in deck order, skipping items that
+    /// take no text; past either end it comes back to None.
+    pub fn cycle(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let mut targets: Vec<usize> = self.ordered().into_iter().filter(|&i| self.items[i].takes_text()).collect();
         if !forward {
             targets.reverse();
         }
@@ -1001,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_past_the_primary_and_back_to_none() {
+    fn tab_cycles_past_no_text_items_and_back_to_none() {
         let deck = Deck {
             rows: 2,
             items: vec![
@@ -1011,15 +1008,13 @@ mod tests {
                 item(ItemKind::Copy, 1),
             ],
         };
-        assert_eq!(deck.cycle(None, true, false), Some(2));
-        assert_eq!(deck.cycle(Some(2), true, false), Some(3));
-        assert_eq!(deck.cycle(Some(3), true, false), None);
-        assert_eq!(deck.cycle(None, false, false), Some(3));
-        assert_eq!(deck.cycle(Some(2), false, false), None);
-        // When Return would open a matching program, Tab starts at the first item.
-        assert_eq!(deck.cycle(None, true, true), Some(0));
-        assert_eq!(deck.cycle(Some(0), true, true), Some(2));
-        assert_eq!(deck.cycle(Some(2), false, true), Some(0));
+        assert_eq!(deck.cycle(None, true), Some(0));
+        assert_eq!(deck.cycle(Some(0), true), Some(2));
+        assert_eq!(deck.cycle(Some(2), true), Some(3));
+        assert_eq!(deck.cycle(Some(3), true), None);
+        assert_eq!(deck.cycle(None, false), Some(3));
+        assert_eq!(deck.cycle(Some(2), false), Some(0));
+        assert_eq!(deck.cycle(Some(0), false), None);
     }
 
     #[test]

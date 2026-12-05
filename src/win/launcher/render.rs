@@ -384,8 +384,7 @@ impl Launcher {
         let top = pill.map(|(_, _, top)| top);
         self.liquid.tab_spring.aim(
             pill.map(|(left, right, _)| (left, right)),
-            self.liquid.goo_switch.is_some(),
-            top == self.tab_top,
+            oryx_win::spring::TabMove::new(self.liquid.goo_switch.is_some(), top == self.tab_top),
             self.deck_spots.deck_slid.get(),
         );
         self.tab_top = top;
