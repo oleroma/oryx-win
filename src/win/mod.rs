@@ -37,23 +37,24 @@ use oryx_win::sys::timers;
 use oryx_win::sys::toasts;
 use oryx_win::sys::update;
 
+use catalog::ScanResult;
 use catalog::Scanner;
 use futures::StreamExt;
-use catalog::ScanResult;
-use oryx_win::apps::AppEntry;
-use oryx_win::icons::IconPixels;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{App, AsyncApp, Entity, QuitMode, WindowHandle};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::HWND;
 use gpui_component::Root;
 use instance::Start;
 use launcher::Launcher;
+use oryx_win::apps::AppEntry;
+use oryx_win::config::{AiLoad, SpaceTaps, StayOpen, TrayDoubleClick};
 use oryx_win::config::{Config, Loaded};
+use oryx_win::icons::IconPixels;
 use shell::{Shell, ShellEvent};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::Store;
+use windows::Win32::Foundation::HWND;
 
 pub fn run() {
     let started = Instant::now();
@@ -188,7 +189,7 @@ fn launch(parts: Parts, cx: &mut App) {
         open_settings(cx);
     }
     ai::watch_games(ai::Setup::from(&Store::get(cx).config));
-    if Store::get(cx).config.ai_load() == "start" {
+    if Store::get(cx).config.ai_load() == AiLoad::Start {
         ai::preload(ai::Setup::from(&Store::get(cx).config));
     }
     let mut listener = Listener { window, launcher, hwnd, app, last_toggle: None };
@@ -276,7 +277,7 @@ impl Listener {
     fn is_tap(&mut self, heard: Instant, cx: &mut AsyncApp) -> bool {
         let (taps, gap) = cx.update(|cx| {
             let config = &Store::get(cx).config;
-            (config.space_taps() != "off", config.space_tap_gap())
+            (config.space_taps() == SpaceTaps::Settings, config.space_tap_gap())
         });
         let tapping =
             taps && self.last_toggle.is_some_and(|last| heard.duration_since(last).as_millis() <= u128::from(gap));
@@ -289,7 +290,7 @@ impl Listener {
     /// Oryx opens it again, as it does an open settings window.
     fn update_if_free(&mut self, cx: &mut AsyncApp) {
         let (settings, pinned) =
-            cx.update(|cx| (settings_window::is_open(cx), Store::get(cx).config.stay_open() == "always"));
+            cx.update(|cx| (settings_window::is_open(cx), Store::get(cx).config.stay_open() == StayOpen::Always));
         let visible = reveal::is_visible(self.hwnd);
         let idle = pinned && update::idle() >= update::IDLE_FOR && !reveal::main_button_down();
         if (!visible || idle) && update::apply(settings, visible) {
@@ -310,9 +311,11 @@ impl Listener {
 fn show_place(cx: &App) -> reveal::Place {
     let config = &Store::get(cx).config;
     reveal::set_gaps(config);
-    reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
+    reveal::set_stick_out(
+        (config.stay_open() == StayOpen::Always || config.open_button()).then(|| config.esc_stick_out()),
+    );
     reveal::Place {
-        on: reveal::Screen::named(config.show_on()),
+        on: config.show_on(),
         shift: config.side_shift(),
         drop: config.top_shift(),
         width: config.panel_width(),
@@ -333,13 +336,13 @@ impl AppState {
             ShellEvent::Toggle(_) | ShellEvent::Show(_) | ShellEvent::Update | ShellEvent::Escape => {}
             ShellEvent::OpenSettings => open_settings(cx),
             ShellEvent::SpaceTaps => {
-                if Store::get(cx).config.space_taps() != "off" {
+                if Store::get(cx).config.space_taps() == SpaceTaps::Settings {
                     open_settings(cx);
                 }
             }
             ShellEvent::TrayDoubleClick => match Store::get(cx).config.tray_double_click() {
-                "launcher" => shell::send(ShellEvent::Show(Instant::now())),
-                _ => open_settings(cx),
+                TrayDoubleClick::Launcher => shell::send(ShellEvent::Show(Instant::now())),
+                TrayDoubleClick::Settings => open_settings(cx),
             },
             ShellEvent::Recorded(keys) => settings_window::recorded(keys, cx),
             ShellEvent::OpenApp(entry) => {
@@ -434,6 +437,6 @@ pub fn open_path(path: &std::path::Path) {
 
 /// Turns the shortcut of rapid Space taps on, off or to new counts, as the config says.
 pub fn apply_taps(config: &oryx_win::config::Config) {
-    let needed = if config.space_taps() == "off" { 0 } else { config.space_tap_count() };
+    let needed = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
     remapper::set_taps(needed, config.space_tap_gap(), config.hotkey());
 }

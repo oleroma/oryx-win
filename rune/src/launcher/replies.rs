@@ -7,9 +7,9 @@ impl State {
 
     pub(super) fn update_card(&mut self, query: &str) {
         let config = &self.store.config;
-        let mode = config.ai_as_you_type().to_string();
-        let wanted = mode != "off"
-            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
+        let mode = config.ai_as_you_type();
+        let wanted = mode != AsYouType::Off
+            && !(ai::stopped() && mode.answers())
             && self.chip.is_none()
             && self.reply.is_none()
             && self.answer.is_none()
@@ -38,9 +38,9 @@ impl State {
     pub(super) fn start_card(&mut self, query: String) {
         let Some(me) = self.me.clone() else { return };
         let config = &self.store.config;
-        let mode = config.ai_as_you_type().to_string();
+        let mode = config.ai_as_you_type();
         let mut setup = ai::Setup::quick(config);
-        if mode == "sources" {
+        if mode == AsYouType::Sources {
             setup.sources = config.sources();
             if kiwix::usable(&setup.sources).is_empty() {
                 self.card = None;
@@ -52,7 +52,7 @@ impl State {
             .take()
             .map(|mut old| (std::mem::take(&mut old.passages), std::mem::take(&mut old.text)))
             .unwrap_or_default();
-        let answer = mode == "answer" || mode == "cited";
+        let answer = mode.answers();
         self.runs += 1;
         let run = self.runs;
         let stop = Arc::new(AtomicBool::new(false));
@@ -99,7 +99,7 @@ impl State {
     }
 
     pub(super) fn card_event(&mut self, run: u64, event: CardEvent) {
-        let mode = self.store.config.ai_as_you_type().to_string();
+        let mode = self.store.config.ai_as_you_type();
         let Some(card) = self.card.as_mut().filter(|card| card.run == run) else { return };
         match event {
             CardEvent::Started => card.busy = true,
@@ -108,7 +108,7 @@ impl State {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer" || mode == "cited";
+                card.answering = mode.answers();
             }
             CardEvent::Text(text) => {
                 card.busy = false;

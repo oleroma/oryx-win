@@ -3,6 +3,7 @@
 //! installed model serves Oryx, Zed and any other app at the same address. This part reads and
 //! writes what goes over the wire; `win/ai.rs` runs the server and the requests.
 
+use crate::config::AiGpus;
 use serde_json::{Value, json};
 
 /// Where llama-server listens unless set otherwise: the address Zed and other apps point at too.
@@ -548,23 +549,23 @@ impl Place {
 
     /// The place once the setting for every model ("gpu", "igpu", or "" for each its own) has
     /// its say. The processor stays the processor.
-    pub fn with_mode(self, mode: &str) -> Place {
+    pub fn with_mode(self, mode: AiGpus) -> Place {
         match (mode, self) {
             (_, Place::Processor) => Place::Processor,
-            ("igpu", _) => Place::Chip,
-            ("gpu", Place::Chip) => Place::Card,
-            _ => self,
+            (AiGpus::Chip, _) => Place::Chip,
+            (AiGpus::Card, Place::Chip) => Place::Card,
+            (AiGpus::Placed | AiGpus::Card, _) => self,
         }
     }
 }
 
-/// The devices models may use with the setting for every model: "igpu" leaves only the
+/// The devices models may use with the setting for every model: Chip leaves only the
 /// integrated graphics, so the graphics card stays free as if it were off. The card can be
 /// listed twice, as CUDA0 and as a Vulkan device, and both go.
-pub fn for_mode(devices: &[Device], mode: &str) -> Vec<Device> {
+pub fn for_mode(devices: &[Device], mode: AiGpus) -> Vec<Device> {
     let chip = pick_gpus(devices).1.map(|d| d.name.clone());
     match (mode, chip) {
-        ("igpu", Some(chip)) => devices.iter().filter(|d| d.name == chip).cloned().collect(),
+        (AiGpus::Chip, Some(chip)) => devices.iter().filter(|d| d.name == chip).cloned().collect(),
         _ => devices.to_vec(),
     }
 }
@@ -942,24 +943,24 @@ mod tests {
         assert_eq!(runs_on(Place::Chip, &card_only), Some(Place::Card));
         assert_eq!(runs_on(Place::Processor, &chip_only), Some(Place::Processor));
         assert_eq!(runs_on(Place::CardOnly, &[]), Some(Place::Card));
-        assert_eq!(Place::Card.with_mode("igpu"), Place::Chip);
-        assert_eq!(Place::CardOnly.with_mode("igpu"), Place::Chip);
-        assert_eq!(Place::Chip.with_mode("gpu"), Place::Card);
-        assert_eq!(Place::CardOnly.with_mode("gpu"), Place::CardOnly);
-        assert_eq!(Place::Processor.with_mode("igpu"), Place::Processor);
-        assert_eq!(Place::Chip.with_mode(""), Place::Chip);
+        assert_eq!(Place::Card.with_mode(AiGpus::Chip), Place::Chip);
+        assert_eq!(Place::CardOnly.with_mode(AiGpus::Chip), Place::Chip);
+        assert_eq!(Place::Chip.with_mode(AiGpus::Card), Place::Card);
+        assert_eq!(Place::CardOnly.with_mode(AiGpus::Card), Place::CardOnly);
+        assert_eq!(Place::Processor.with_mode(AiGpus::Chip), Place::Processor);
+        assert_eq!(Place::Chip.with_mode(AiGpus::Placed), Place::Chip);
         assert_eq!(Place::parse(Place::CardOnly.key()), Place::CardOnly);
         assert_eq!(
-            for_mode(&both, "igpu"),
+            for_mode(&both, AiGpus::Chip),
             chip_only.iter().map(|d| Device { name: "Vulkan1".into(), ..d.clone() }).collect::<Vec<_>>()
         );
-        assert_eq!(for_mode(&both, ""), both);
+        assert_eq!(for_mode(&both, AiGpus::Placed), both);
         let listed_twice = parse_devices(
             "  CUDA0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan0: NVIDIA GeForce RTX 5060 (8151 MiB, 7300 MiB free)\n  Vulkan1: AMD Radeon(TM) 780M Graphics (16384 MiB, 1 MiB free)",
         );
-        let only: Vec<String> = for_mode(&listed_twice, "igpu").into_iter().map(|d| d.name).collect();
+        let only: Vec<String> = for_mode(&listed_twice, AiGpus::Chip).into_iter().map(|d| d.name).collect();
         assert_eq!(only, ["Vulkan1"]);
-        assert_eq!(for_mode(&card_only, "igpu"), card_only);
+        assert_eq!(for_mode(&card_only, AiGpus::Chip), card_only);
     }
 
     #[test]

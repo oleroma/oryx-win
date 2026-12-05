@@ -82,8 +82,12 @@ impl Launcher {
                 self.prompt_fit.lag_from = None;
             }
         }
-        let mut rows =
-            Rows { extra: self.prompt_fit.input_extra, split: self.split, raised: self.prompt_fit.input_raised, lag: self.prompt_fit.input_lag };
+        let mut rows = Rows {
+            extra: self.prompt_fit.input_extra,
+            split: self.split,
+            raised: self.prompt_fit.input_raised,
+            lag: self.prompt_fit.input_lag,
+        };
         if self.popup_open() {
             rows.open_split(sizes);
         } else if self.drags.split_drag.is_none() {
@@ -100,7 +104,8 @@ impl Launcher {
             self.prompt_fit.input_capped = grow > 0.5;
         } else {
             // The launcher only moves where the window stands still around it.
-            let held = self.prompt_fit.tall && self.hold.held.is_some() && self.hold.frame.is_some() && !self.hold.framing;
+            let held =
+                self.prompt_fit.tall && self.hold.held.is_some() && self.hold.frame.is_some() && !self.hold.framing;
             let spot = self.spot().filter(|_| held);
             let above = spot.as_ref().map_or(0.0, |spot| self.room_above(self.hold.frame_top, spot, cx));
             let lag = rows.lag;
@@ -111,7 +116,8 @@ impl Launcher {
                 if let Some(spot) = spot {
                     let zone = spot.work_height * Store::get(cx).config.push_zone() as f32 / 100.0;
                     self.max_height =
-                        reveal::max_height_for(self.hold.frame_top - self.drags.lift, spot.work_height, zone) + self.drags.lift;
+                        reveal::max_height_for(self.hold.frame_top - self.drags.lift, spot.work_height, zone)
+                            + self.drags.lift;
                 }
             }
             if rows.lag != lag {

@@ -31,9 +31,9 @@ pub mod shape;
 pub mod shellcmd;
 pub mod sound;
 pub mod spring;
-pub mod system;
 #[cfg(windows)]
 pub mod sys;
+pub mod system;
 pub mod taps;
 pub mod tiles;
 pub mod units;

@@ -6,6 +6,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+mod choices;
+pub use choices::*;
+
 /// The widest gap between the panel and the parts beside it, in DIPs; a part's own gap above
 /// it means it takes the common one.
 pub const GAP_MAX: u64 = 40;
@@ -99,19 +102,25 @@ impl Config {
         }
     }
 
-    /// Names under the deck's icons. On unless turned off.
-    /// Whether the launcher stays open when another window is clicked: "" closes it,
-    /// "display" keeps it when the click is on another display, "always" keeps it until Esc.
-    pub fn stay_open(&self) -> &str {
-        let mode = self.root.get("stayOpen").and_then(Value::as_str);
-        mode.filter(|mode| matches!(*mode, "display" | "always")).unwrap_or_default()
+    /// A setting picked from a few choices; text this version doesn't know reads as the default.
+    pub fn choice<C: Choice>(&self) -> C {
+        self.root.get(C::NAME).and_then(Value::as_str).map(C::parse).unwrap_or_default()
     }
 
-    /// Which display the launcher opens on: the one with the cursor (""), the "main" one, or
-    /// the one with the "window" in use.
-    pub fn show_on(&self) -> &str {
-        let on = self.root.get("showOn").and_then(Value::as_str);
-        on.filter(|on| matches!(*on, "main" | "window")).unwrap_or_default()
+    /// Saves a choice as its text; the default as none.
+    pub fn set_choice<C: Choice>(&mut self, choice: C) {
+        let text = if choice == C::default() { "" } else { choice.key() };
+        self.set_text(C::NAME, text);
+    }
+
+    /// Whether the launcher stays open when another window is clicked.
+    pub fn stay_open(&self) -> StayOpen {
+        self.choice()
+    }
+
+    /// Which display the launcher opens on.
+    pub fn show_on(&self) -> ShowOn {
+        self.choice()
     }
 
     /// Whether dragging the answer's handle sideways moves the launcher.
@@ -384,22 +393,14 @@ impl Config {
         }
     }
 
-    /// Light or dark: "light", "dark", or "system" (the default) to follow Windows.
-    pub fn theme(&self) -> &str {
-        match self.root.get("theme").and_then(Value::as_str) {
-            Some("light") => "light",
-            Some("dark") => "dark",
-            _ => "system",
-        }
+    /// Light or dark.
+    pub fn theme(&self) -> Theme {
+        self.choice()
     }
 
-    /// What tapping the hotkey quickly a few times does, its modifier held (Alt, tapping Space
-    /// for Alt+Space): "settings" (the default) or "off".
-    pub fn space_taps(&self) -> &str {
-        match self.root.get("spaceTaps").and_then(Value::as_str) {
-            Some("off") => "off",
-            _ => "settings",
-        }
+    /// What tapping the hotkey quickly a few times does.
+    pub fn space_taps(&self) -> SpaceTaps {
+        self.choice()
     }
 
     /// How many taps it takes, from 3 to 6; 4 unless set.
@@ -415,12 +416,9 @@ impl Config {
         self.root.get("spaceTapGap").and_then(Value::as_u64).map_or(250, |n| (n as u32).clamp(100, 800))
     }
 
-    /// What double-clicking the tray icon opens: "settings" (the default) or "launcher".
-    pub fn tray_double_click(&self) -> &str {
-        match self.root.get("trayDoubleClick").and_then(Value::as_str) {
-            Some("launcher") => "launcher",
-            _ => "settings",
-        }
+    /// What double-clicking the tray icon opens.
+    pub fn tray_double_click(&self) -> TrayDoubleClick {
+        self.choice()
     }
 
     /// Whether Oryx starts hidden at login. On by default.
@@ -564,14 +562,9 @@ impl Config {
         self.root.get("aiRunServer").and_then(Value::as_bool).unwrap_or(true)
     }
 
-    /// When the model loads: "ask" (the first question, the default), "show" (the launcher
-    /// opens) or "start" (Oryx starts).
-    pub fn ai_load(&self) -> &str {
-        match self.root.get("aiLoad").and_then(Value::as_str) {
-            Some("show") => "show",
-            Some("start") => "start",
-            _ => "ask",
-        }
+    /// When the model loads.
+    pub fn ai_load(&self) -> AiLoad {
+        self.choice()
     }
 
     /// The offline sources (ZIM files) in priority order, each on or off.
@@ -591,16 +584,9 @@ impl Config {
         (!dir.is_empty()).then(|| dir.to_string())
     }
 
-    /// What shows under the launcher while a question is typed: "answer" (a short answer from
-    /// the model; the default), "cited" (passages from the sources, then a short answer only
-    /// from them), "sources" (passages only) or "off". The old "memory" is an answer too.
-    pub fn ai_as_you_type(&self) -> &str {
-        match self.root.get("aiAsYouType").and_then(Value::as_str) {
-            Some("off") => "off",
-            Some("sources") => "sources",
-            Some("cited") => "cited",
-            _ => "answer",
-        }
+    /// What shows under the launcher while a question is typed.
+    pub fn ai_as_you_type(&self) -> AsYouType {
+        self.choice()
     }
 
     /// Whether answers search the sources first and cite them. On unless turned off; it only
@@ -671,11 +657,9 @@ impl Config {
         list
     }
 
-    /// Where every model runs: "" each where it's placed, "gpu" all on the graphics card
-    /// (the processor's stay), "igpu" all on the integrated graphics.
-    pub fn ai_gpus(&self) -> &str {
-        let mode = self.root.get("aiGpus").and_then(Value::as_str);
-        mode.filter(|mode| matches!(*mode, "gpu" | "igpu")).unwrap_or_default()
+    /// Where every model runs, over each one's place.
+    pub fn ai_gpus(&self) -> AiGpus {
+        self.choice()
     }
 
     /// How much one other app must load the graphics card, in percent, for the card to count
@@ -833,7 +817,7 @@ mod tests {
         assert_eq!(config.ai_server(), "http://127.0.0.1:8080");
         assert_eq!((config.ai_model(), config.ai_models_dir()), (None, None));
         assert!(config.ai_run_server());
-        assert_eq!(config.ai_load(), "ask");
+        assert_eq!(config.ai_load(), AiLoad::Ask);
         assert_eq!(config.ai_instruction(), crate::ai::DEFAULT_INSTRUCTION);
     }
 
@@ -841,7 +825,7 @@ mod tests {
     fn ai_instruction_can_be_rewritten_or_switched_off() {
         let mut config = Config::parse(r#"{"aiInstruction": "Talk like a pirate.", "aiLoad": "nonsense"}"#).unwrap();
         assert_eq!(config.ai_instruction(), "Talk like a pirate.");
-        assert_eq!(config.ai_load(), "ask");
+        assert_eq!(config.ai_load(), AiLoad::Ask);
         config.set_flag("aiInstructionOn", false);
         assert_eq!(config.ai_instruction(), "");
         assert_eq!(config.ai_instruction_text(), "Talk like a pirate.");
@@ -937,7 +921,7 @@ mod tests {
         assert!(config.sources().is_empty());
         assert!(config.ai_from_memory());
         assert!(config.ai_use_sources());
-        assert_eq!(config.ai_as_you_type(), "answer");
+        assert_eq!(config.ai_as_you_type(), AsYouType::Answer);
         assert_eq!(config.ai_min_words(), 2);
         config.set_ai_min_words(30);
         assert_eq!(config.ai_min_words(), 8);

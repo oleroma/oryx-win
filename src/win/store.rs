@@ -105,10 +105,11 @@ impl Store {
 /// Light or dark as the config says, following Windows unless set; for every window.
 pub fn apply_theme(window: Option<&mut gpui::Window>, cx: &mut App) {
     use gpui_component::{Theme, ThemeMode};
+    use oryx_win::config::Theme as Choice;
     match Store::get(cx).config.theme() {
-        "light" => Theme::change(ThemeMode::Light, window, cx),
-        "dark" => Theme::change(ThemeMode::Dark, window, cx),
-        _ => Theme::sync_system_appearance(window, cx),
+        Choice::Light => Theme::change(ThemeMode::Light, window, cx),
+        Choice::Dark => Theme::change(ThemeMode::Dark, window, cx),
+        Choice::System => Theme::sync_system_appearance(window, cx),
     }
 }
 

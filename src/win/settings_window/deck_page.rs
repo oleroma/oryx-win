@@ -76,21 +76,24 @@ impl SettingsWindow {
 
 /// The app that takes the text.
 pub(super) fn app_fields(view: &View, cx: &App) -> Vec<SettingItem> {
-    let apps: Vec<(SharedString, SharedString)> =
-        std::iter::once((SharedString::default(), "Pick an app".into()))
-            .chain(Store::get(cx).apps.iter().map(|(id, name)| (id.clone().into(), name.clone().into())))
-            .collect();
-    vec![pick(view, "App", "Text goes in through the link or command line above when there is one; otherwise it's copied and the app opens.", apps, |item| item.app.clone(), |item, value| {
-        item.app = value
-    })]
+    let apps: Vec<(SharedString, SharedString)> = std::iter::once((SharedString::default(), "Pick an app".into()))
+        .chain(Store::get(cx).apps.iter().map(|(id, name)| (id.clone().into(), name.clone().into())))
+        .collect();
+    vec![pick(
+        view,
+        "App",
+        "Text goes in through the link or command line above when there is one; otherwise it's copied and the app opens.",
+        apps,
+        |item| item.app.clone(),
+        |item, value| item.app = value,
+    )]
 }
 
 /// The website preset and where it opens.
 pub(super) fn link_fields(view: &View) -> Vec<SettingItem> {
-    let presets: Vec<(SharedString, SharedString)> =
-        std::iter::once((SharedString::default(), "Your own link".into()))
-            .chain(deck::web_presets().map(|p| (p.name.into(), preset_label(p).into())))
-            .collect();
+    let presets: Vec<(SharedString, SharedString)> = std::iter::once((SharedString::default(), "Your own link".into()))
+        .chain(deck::web_presets().map(|p| (p.name.into(), preset_label(p).into())))
+        .collect();
     vec![
         pick(
             view,
@@ -106,7 +109,11 @@ pub(super) fn link_fields(view: &View) -> Vec<SettingItem> {
             view,
             "Opens",
             "In the answer popup: a light page to look through under the launcher, and what you click there opens in the browser. Return on the page opens it in the browser too. \"Like every website\" follows Settings → Look.",
-            options([("", "Like every website"), ("browser", "In the browser"), ("popup", "In the answer popup first")]),
+            options([
+                ("", "Like every website"),
+                ("browser", "In the browser"),
+                ("popup", "In the answer popup first"),
+            ]),
             |item| match item.popup() {
                 Some(true) => "popup".into(),
                 Some(false) => "browser".into(),
@@ -153,14 +160,7 @@ pub(super) fn text_fields(view: &View) -> Vec<SettingItem> {
 pub(super) fn terminal_fields(view: &View) -> Vec<SettingItem> {
     let mut shells = vec![("", "The shell from General")];
     shells.extend(CommandShell::ALL.iter().map(|s| (s.key(), s.label())));
-    vec![pick(
-        view,
-        "Shell",
-        "",
-        options(shells),
-        |item| item.app.clone(),
-        |item, value| item.app = value,
-    )]
+    vec![pick(view, "Shell", "", options(shells), |item| item.app.clone(), |item, value| item.app = value)]
 }
 
 /// The model an Ask item asks, and whether it searches the sources.
@@ -168,14 +168,12 @@ pub(super) fn ask_fields(view: &View) -> Vec<SettingItem> {
     let models: Vec<(SharedString, SharedString)> =
         std::iter::once((SharedString::default(), "The popup's model, from Settings → AI".into()))
             .chain(
-                ai::info()
-                    .models
-                    .iter()
-                    .filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id))
-                    .map(|m| {
+                ai::info().models.iter().filter(|m| m.status.usable() && !oryx_win::meaning::is_embedder(&m.id)).map(
+                    |m| {
                         let memory = m.memory().map(|mem| format!(", needs {mem}")).unwrap_or_default();
                         (m.id.clone().into(), format!("{}{memory}", ai::short_name(&m.id)).into())
-                    }),
+                    },
+                ),
             )
             .collect();
     vec![
@@ -205,23 +203,15 @@ pub(super) fn ask_fields(view: &View) -> Vec<SettingItem> {
 
 /// The Windows Settings page it opens.
 pub(super) fn settings_fields(view: &View) -> Vec<SettingItem> {
-    let pages: Vec<(SharedString, SharedString)> =
-        std::iter::once((SharedString::default(), "Settings home".into()))
-            .chain(
-                oryx_win::settings::PAGES
-                    .iter()
-                    .filter(|p| p.open.starts_with("ms-settings:"))
-                    .map(|p| (p.open.into(), p.name.into())),
-            )
-            .collect();
-    vec![pick(
-        view,
-        "Page",
-        "",
-        pages,
-        |item| item.template.clone(),
-        |item, value| item.template = value,
-    )]
+    let pages: Vec<(SharedString, SharedString)> = std::iter::once((SharedString::default(), "Settings home".into()))
+        .chain(
+            oryx_win::settings::PAGES
+                .iter()
+                .filter(|p| p.open.starts_with("ms-settings:"))
+                .map(|p| (p.open.into(), p.name.into())),
+        )
+        .collect();
+    vec![pick(view, "Page", "", pages, |item| item.template.clone(), |item, value| item.template = value)]
 }
 
 /// Duplicate, Remove and Done for the item being edited.

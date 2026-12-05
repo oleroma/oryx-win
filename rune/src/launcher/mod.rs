@@ -14,6 +14,7 @@ use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
 use oryx_win::sys::handoff::{self, Job, Target};
+use oryx_win::config::{AiLoad, AsYouType, ShowOn, StayOpen};
 use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
 use oryx_win::system::SystemAction;
@@ -462,7 +463,7 @@ impl State {
         self.system_dark = crate::window::system_dark();
         // On another display than it was readied on, it goes there now.
         if self.booting.take().is_some()
-            || (self.store.config.show_on() != "main" && reveal::cursor_on_other_monitor(self.hwnd()))
+            || (self.store.config.show_on() != ShowOn::Main && reveal::cursor_on_other_monitor(self.hwnd()))
         {
             self.place_window();
         }
@@ -494,7 +495,7 @@ impl State {
         let setup = ai::Setup::from(config);
         let documents = self.meaning_documents(&setup);
         meaning::prepare(setup, documents);
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
+        if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
             ai::preload(ai::Setup::from(config));
         }
         self.out = true;
@@ -615,9 +616,9 @@ impl State {
         }
         let config = &self.store.config;
         reveal::set_gaps(config);
-        reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
+        reveal::set_stick_out((config.stay_open() == StayOpen::Always || config.open_button()).then(|| config.esc_stick_out()));
         let at = reveal::Place {
-            on: reveal::Screen::named(config.show_on()),
+            on: config.show_on(),
             shift: config.side_shift(),
             drop: config.top_shift(),
             width: config.panel_width(),

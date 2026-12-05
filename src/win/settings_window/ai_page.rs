@@ -63,9 +63,9 @@ pub(super) fn as_you_type_items() -> Vec<SettingItem> {
                 ("sources", "Passages from your sources only"),
                 ("off", "Off: only on request"),
             ]),
-            |cx: &App| Store::get(cx).config.ai_as_you_type().to_string().into(),
+            |cx: &App| Store::get(cx).config.ai_as_you_type().key().into(),
             |value: SharedString, cx: &mut App| {
-                save(cx, |config| config.set_text("aiAsYouType", if value == "answer" { "" } else { &value }))
+                save(cx, |config| config.set_choice(AsYouType::parse(&value)))
             },
         ),
     )
@@ -199,9 +199,9 @@ pub(super) fn memory_items(info: &ai::Info) -> Vec<SettingItem> {
                 ("gpu", "Graphics card for all"),
                 ("igpu", "Integrated graphics for all"),
             ]),
-            |cx: &App| Store::get(cx).config.ai_gpus().to_string().into(),
+            |cx: &App| Store::get(cx).config.ai_gpus().key().into(),
             |value: SharedString, cx: &mut App| {
-                save(cx, |config| config.set_text("aiGpus", &value));
+                save(cx, |config| config.set_choice(AiGpus::parse(&value)));
                 ai::apply_places(ai::Setup::from(&Store::get(cx).config));
             },
         ),
@@ -276,10 +276,10 @@ pub(super) fn main_model_items(info: &ai::Info, config: &Config) -> Vec<SettingI
                 ai::card_busy().unwrap_or_default()
             ),
             Some(Place::Chip) if card_off => "Runs on the integrated graphics now: the graphics card is off. ".into(),
-            Some(Place::Chip) if config.ai_gpus() == "igpu" => {
+            Some(Place::Chip) if config.ai_gpus() == AiGpus::Chip => {
                 "Runs on the integrated graphics now, as Run models on says. ".into()
             }
-            Some(Place::Card) if config.ai_gpus() == "gpu" && config.ai_place(&model) == Place::Chip => {
+            Some(Place::Card) if config.ai_gpus() == AiGpus::Card && config.ai_place(&model) == Place::Chip => {
                 "Runs on the graphics card now, as Run models on says. ".into()
             }
             _ => String::new(),
@@ -487,14 +487,15 @@ pub(super) fn setup_items(cx: &App) -> [SettingItem; 5] {
     let models_dir = SettingItem::new(
         "Models folder",
         SettingField::render(|_, _, _| {
-            h_flex()
-                .gap_2()
-                .child(button_item("ai-folder", "Choose folder", choose_models_dir))
-                .child(button_item("ai-open-folder", "Open", |cx| {
+            h_flex().gap_2().child(button_item("ai-folder", "Choose folder", choose_models_dir)).child(button_item(
+                "ai-open-folder",
+                "Open",
+                |cx| {
                     let dir = ai::Setup::from(&Store::get(cx).config).models_dir;
                     _ = std::fs::create_dir_all(&dir);
                     crate::win::open_path(&dir);
-                }))
+                },
+            ))
         }),
     )
     .description(SharedString::from(format!(
@@ -514,9 +515,9 @@ pub(super) fn setup_items(cx: &App) -> [SettingItem; 5] {
                 ("show", "When the launcher opens"),
                 ("start", "When Oryx starts"),
             ]),
-            |cx: &App| Store::get(cx).config.ai_load().to_string().into(),
+            |cx: &App| Store::get(cx).config.ai_load().key().into(),
             |value: SharedString, cx: &mut App| {
-                save(cx, |config| config.set_text("aiLoad", if value == "ask" { "" } else { &value }));
+                save(cx, |config| config.set_choice(AiLoad::parse(&value)));
             },
         ),
     )

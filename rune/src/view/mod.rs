@@ -17,6 +17,7 @@ use rune_kit::Kit;
 use rune_kit::markdown::Markdown;
 
 use oryx_win::shape::{self, Point};
+use oryx_win::config::{StayOpen, Theme};
 use oryx_win::sys::reveal;
 use oryx_win::sys::{handoff, launch, page};
 
@@ -109,9 +110,9 @@ const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 impl Palette {
     pub fn of(s: &State) -> Palette {
         let dark = match s.store.config.theme() {
-            "light" => false,
-            "dark" => true,
-            _ => s.system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::System => s.system_dark,
         };
         Palette::new(dark)
     }

@@ -539,7 +539,14 @@ fn handle(what: Ask) {
 
 /// Shows `url` in the popup: inside the web app shown already, behind the page shown already,
 /// or in the front view.
-fn show_page(parent: isize, url: String, local: bool, bounds: Bounds, background: (u8, u8, u8, u8), send: Rc<dyn Fn(PageEvent)>) {
+fn show_page(
+    parent: isize,
+    url: String,
+    local: bool,
+    bounds: Bounds,
+    background: (u8, u8, u8, u8),
+    send: Rc<dyn Fn(PageEvent)>,
+) {
     untouched();
     if !local && search_in_app(&url, &send) {
         return;
@@ -600,8 +607,7 @@ fn search_in_app(url: &str, send: &Rc<dyn Fn(PageEvent)>) -> bool {
     CURRENT.with(|c| c.borrow_mut().send = Some(send.clone()));
     SHOWN.with(|shown| {
         if let Some(shown) = shown.borrow_mut().as_mut() {
-            let script =
-                format!("if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};");
+            let script = format!("if (!(window.__oryxInApp && window.__oryxInApp({url:?}))) location.href = {url:?};");
             _ = shown.view.evaluate_script(&script);
             shown.url = url.to_string();
         }
@@ -778,7 +784,9 @@ fn preconnect_html(urls: &[String]) -> String {
         .iter()
         .filter(|site| site.starts_with("https://") || site.starts_with("http://"))
         .filter(|site| !site.contains(['"', '<', '>']))
-        .map(|site| format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">"))
+        .map(|site| {
+            format!("<link rel=\"preconnect\" href=\"{site}\" crossorigin><link rel=\"preconnect\" href=\"{site}\">")
+        })
         .collect();
     format!("<!doctype html><html><head>{links}</head></html>")
 }
@@ -1376,12 +1384,8 @@ fn edge_of(bounds: Bounds) -> Rc<crate::raster::Edge> {
     let (w, h, polygon) = outline(bounds);
     let (r, g, b, a) = colour;
     let to = |v: u8| f32::from(v) / 255.0;
-    let edge = Rc::new(crate::raster::edge(
-        &polygon,
-        w,
-        h,
-        crate::raster::Rgba { r: to(r), g: to(g), b: to(b), a: to(a) },
-    ));
+    let edge =
+        Rc::new(crate::raster::edge(&polygon, w, h, crate::raster::Rgba { r: to(r), g: to(g), b: to(b), a: to(a) }));
     EDGE.with(|e| *e.borrow_mut() = Some((bounds, colour, edge.clone())));
     edge
 }

@@ -109,7 +109,7 @@ impl Launcher {
     /// side straight. A click does what Esc does, closing the popup first, then the launcher.
     pub(super) fn esc_button(&self, cx: &mut Context<Self>) -> Option<(gpui::AnyElement, Vec<(f32, f32)>)> {
         let config = &Store::get(cx).config;
-        if config.stay_open() != "always" {
+        if config.stay_open() != StayOpen::Always {
             return None;
         }
         let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
@@ -174,12 +174,15 @@ impl Launcher {
         let panel = self.panel_element(&geo, &well, deck, halos, input_row, cx);
         let panel = self.panel_bottom(panel, rows, results_wheel, cx);
         let theme = cx.theme();
-        let root = self.with_actions(div(), cx)
+        let root = self
+            .with_actions(div(), cx)
             .children(answer_after_text)
             .child(handles.move_handle)
             .relative()
             .w_full()
-            .when_some(self.hold.frame, |this, frame| this.mt(px(self.hold.frame_top - frame)).h(px(self.desired_height())))
+            .when_some(self.hold.frame, |this, frame| {
+                this.mt(px(self.hold.frame_top - frame)).h(px(self.desired_height()))
+            })
             .when(self.hold.frame.is_none(), |this| this.h_full())
             .flex()
             .flex_col()
@@ -741,7 +744,13 @@ impl Launcher {
                 let line = div().id(row).h(px(ROW_HEIGHT)).flex_none().relative();
                 let line = if row_slices[row] {
                     line.children((0..slices).map(|slice| {
-                        crate::win::shape::slice(row_shape.clone(), 1.0, slice, slices, shown().absolute().top_0().left_0())
+                        crate::win::shape::slice(
+                            row_shape.clone(),
+                            1.0,
+                            slice,
+                            slices,
+                            shown().absolute().top_0().left_0(),
+                        )
                     }))
                 } else {
                     line.child(shown())
@@ -826,11 +835,9 @@ impl Launcher {
         let room = px(label.chars().count() as f32 * 11.0 + 24.0);
         match state.range_to_bounds(&(end..end)) {
             Some(at) if at.right() + room < state.input_bounds().right() => {
-                let after = deferred(
-                    anchored().position(point(at.right(), at.top())).child(
-                        div().h(at.size.height).flex().items_center().text_color(theme.muted_foreground).child(label),
-                    ),
-                )
+                let after = deferred(anchored().position(point(at.right(), at.top())).child(
+                    div().h(at.size.height).flex().items_center().text_color(theme.muted_foreground).child(label),
+                ))
                 .into_any_element();
                 if self.answer_at.replace(Some(at.right())) != Some(at.right()) {
                     // The text's end moved since the last frame: draw again where it is now.
@@ -903,7 +910,13 @@ impl Launcher {
             .overflow_hidden()
             .relative()
             .p(px(1.0))
-            .child(crate::win::shape::part(geo.shape_radii, geo.smoothing, deck_strip(cx), theme.border, outline.panel_cut()))
+            .child(crate::win::shape::part(
+                geo.shape_radii,
+                geo.smoothing,
+                deck_strip(cx),
+                theme.border,
+                outline.panel_cut(),
+            ))
             // Under the input, the results in the frame's colour.
             .child(crate::win::shape::polygon_part(
                 self.below_input(geo.shape_radii, geo.smoothing, geo.input_bottom),
@@ -1119,7 +1132,12 @@ pub(super) fn input_below(one: f32) -> f32 {
 
 /// Where the bottom corners' handles' bars are, in the window: the page leaves them to the
 /// launcher. Start, middle and end of each.
-pub(super) fn bottom_bars(outline: Outline, shape_radii: [f32; 4], smoothing: f32, bevel: bool) -> [Option<[(f32, f32); 3]>; 2] {
+pub(super) fn bottom_bars(
+    outline: Outline,
+    shape_radii: [f32; 4],
+    smoothing: f32,
+    bevel: bool,
+) -> [Option<[(f32, f32); 3]>; 2] {
     let (w, h) = (outline.width, outline.height());
     let (start, segments) = oryx_win::shape::outline_corners(w, h, shape_radii, smoothing);
     let polygon = oryx_win::shape::points(start, &segments, 24);

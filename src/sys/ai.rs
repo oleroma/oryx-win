@@ -8,7 +8,7 @@
 use super::http::{self, QUICK, SLOW};
 use super::paths;
 use crate::ai::{self, Endpoint, Model, Piece, Status};
-use crate::config::Config;
+use crate::config::{AiGpus, AsYouType, Config};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,7 +41,7 @@ pub struct Keep {
     pub sleep_minutes: u64,
     pub places: Vec<(String, ai::Place)>,
     /// Where every model runs, over each one's place: see `Config::ai_gpus`.
-    pub gpus: String,
+    pub gpus: AiGpus,
     /// How much another app must load the graphics card for it to count as busy, in percent;
     /// 0 never. While busy, answers come from a model's twin on the integrated graphics.
     pub busy_load: u64,
@@ -69,7 +69,7 @@ impl Keep {
             memory_margin: config.ai_memory_margin(),
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
-            gpus: config.ai_gpus().to_string(),
+            gpus: config.ai_gpus(),
             busy_load: config.ai_busy_load(),
             models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             meaning: (config.meaning_sources() || config.meaning_apps()).then(|| Meaning {
@@ -109,13 +109,13 @@ impl Keep {
             .places
             .iter()
             .filter(|(m, _)| known.contains(m))
-            .map(|(m, p)| (m.clone(), p.with_mode(&self.gpus)))
+            .map(|(m, p)| (m.clone(), p.with_mode(self.gpus)))
             .collect();
         let embedder = self
             .meaning
             .as_ref()
             .filter(|m| known.contains(&m.model))
-            .map(|m| (m.model.as_str(), m.place.with_mode(&self.gpus)));
+            .map(|m| (m.model.as_str(), m.place.with_mode(self.gpus)));
         // A twin on the integrated graphics for each model that runs on the card with a
         // fallback, to answer while a game has the card.
         let twins: Vec<(String, String)> = known
@@ -124,19 +124,19 @@ impl Keep {
             .filter(|m| self.place(m) == ai::Place::Card)
             .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
             .collect();
-        ai::presets(&ai::for_mode(&devices(exe), &self.gpus), &places, embedder, &twins)
+        ai::presets(&ai::for_mode(&devices(exe), self.gpus), &places, embedder, &twins)
     }
 
     /// Where a model is placed, with the setting for every model.
     fn place(&self, model: &str) -> ai::Place {
         let place = self.places.iter().find(|(m, _)| m == model).map(|(_, p)| *p).unwrap_or_default();
-        place.with_mode(&self.gpus)
+        place.with_mode(self.gpus)
     }
 
     /// Where a model runs now, with the devices there are and the setting for every model;
     /// None when it's card-only and the card is off.
     pub fn runs_on(&self, model: &str, devices: &[ai::Device]) -> Option<ai::Place> {
-        ai::runs_on(self.place(model), &ai::for_mode(devices, &self.gpus))
+        ai::runs_on(self.place(model), &ai::for_mode(devices, self.gpus))
     }
 
     /// What tells one way of starting the server from another, to notice a change.
@@ -199,7 +199,7 @@ impl Setup {
         if let Some(model) = config.ai_quick_model() {
             setup.model = Some(model);
         }
-        if config.ai_as_you_type() == "cited" {
+        if config.ai_as_you_type() == AsYouType::Cited {
             setup.sources = config.sources();
             setup.from_memory = false;
         } else {
@@ -740,7 +740,7 @@ fn unload_card(setup: &Setup) -> usize {
     let devices = llama_server_exe().map(|exe| devices(&exe)).unwrap_or_default();
     unload_where(setup, |id| {
         let place = if crate::meaning::is_embedder(id) {
-            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(&setup.keep.gpus), &devices))
+            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(setup.keep.gpus), &devices))
         } else {
             Some(setup.keep.runs_on(id, &devices))
         };
@@ -977,7 +977,9 @@ fn answering_model(setup: &Setup, endpoint: &Endpoint, send: &impl Fn(Event)) ->
     if needs_loading(&model) {
         let where_ = match (on, &busy) {
             (_, Some(app)) if moved => format!(" on the integrated graphics: the graphics card is busy with {app}"),
-            (Some((Some(ai::Place::Chip), true)), _) => " on the integrated graphics: the graphics card is off".to_string(),
+            (Some((Some(ai::Place::Chip), true)), _) => {
+                " on the integrated graphics: the graphics card is off".to_string()
+            }
             _ => String::new(),
         };
         send(Event::Waiting(format!("Loading {shown}{where_}…")));
@@ -1013,16 +1015,17 @@ fn messages_with_sources(
         return Ok(None);
     }
     send(Event::Waiting("Searching your sources…".into()));
-    let passages = match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
-        Ok(passages) => passages,
-        Err(err) => {
-            log::warn!("kiwix: {err}");
-            if !setup.from_memory {
-                return Err(format!("Couldn't search the sources: {err}"));
+    let passages =
+        match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
+            Ok(passages) => passages,
+            Err(err) => {
+                log::warn!("kiwix: {err}");
+                if !setup.from_memory {
+                    return Err(format!("Couldn't search the sources: {err}"));
+                }
+                Vec::new()
             }
-            Vec::new()
-        }
-    };
+        };
     send(Event::Sources(passages.clone()));
     if passages.is_empty() && !setup.from_memory {
         send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));

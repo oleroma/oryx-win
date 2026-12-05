@@ -615,7 +615,12 @@ impl Goo {
 
     /// Runs `with` on every cell round `at`, with how far off it is and how near (1 at the
     /// middle, a Gaussian `size` cells wide).
-    pub(super) fn each_near(&mut self, at: (f32, f32), size: f32, mut with: impl FnMut(&mut Self, usize, (f32, f32), f32)) {
+    pub(super) fn each_near(
+        &mut self,
+        at: (f32, f32),
+        size: f32,
+        mut with: impl FnMut(&mut Self, usize, (f32, f32), f32),
+    ) {
         let (w, h) = (self.width as isize, self.height as isize);
         let reach = (size * 2.5) as isize + 1;
         for y in (at.1 as isize - reach).max(0)..(at.1 as isize + reach + 1).min(h) {

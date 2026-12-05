@@ -56,8 +56,7 @@ fn embed(setup: &Setup, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let body = meaning::request_body(model, batch);
         let (status, answer) = http::post(&endpoint, &endpoint.path("/v1/embeddings"), &body, SLOW)?;
         if status != 200 {
-            let message =
-                crate::ai::error_message(&answer).unwrap_or_else(|| format!("the server answered {status}"));
+            let message = crate::ai::error_message(&answer).unwrap_or_else(|| format!("the server answered {status}"));
             return Err(message);
         }
         all.extend(meaning::parse_response(&answer, batch.len()).ok_or("the embeddings don't read")?);

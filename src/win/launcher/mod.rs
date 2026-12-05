@@ -16,6 +16,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::apps::{AppEntry, Catalog};
+use oryx_win::config::{AiLoad, AsYouType, StayOpen};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
@@ -40,8 +41,8 @@ mod results;
 
 pub use self::deck_pills::badged;
 use self::drag::*;
-pub use self::glow::{glow_layers, inner_light};
 use self::glow::*;
+pub use self::glow::{glow_layers, inner_light};
 use self::render::*;
 use self::replies::*;
 use self::results::*;
@@ -502,17 +503,17 @@ struct PromptFit {
 impl Default for PromptFit {
     fn default() -> Self {
         PromptFit {
-        input_one: Default::default(),
-        input_wanted: 0.0,
-        input_extra: 0.0,
-        input_raised: 0.0,
-        input_lag: 0.0,
-        input_capped: false,
-        tall: false,
-        clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
-        clip_span_task: None,
-        lag_from: None,
-        prompt_logged: Default::default(),
+            input_one: Default::default(),
+            input_wanted: 0.0,
+            input_extra: 0.0,
+            input_raised: 0.0,
+            input_lag: 0.0,
+            input_capped: false,
+            tall: false,
+            clip_span: std::cell::Cell::new(((0.0, f32::MAX), std::time::Instant::now())),
+            clip_span_task: None,
+            lag_from: None,
+            prompt_logged: Default::default(),
         }
     }
 }
@@ -561,16 +562,16 @@ struct Liquid {
 impl Default for Liquid {
     fn default() -> Self {
         Liquid {
-        goo_shown: Default::default(),
-        goo_secs: 0.0,
-        goo_since: std::time::Instant::now(),
-        goo_switch: None,
-        sound_epoch: std::time::Instant::now(),
-        goo_typed: Vec::new(),
-        tab_spring: Default::default(),
-        tab_spring_at: std::time::Instant::now(),
-        goo_cells: None,
-        typed_len: 0,
+            goo_shown: Default::default(),
+            goo_secs: 0.0,
+            goo_since: std::time::Instant::now(),
+            goo_switch: None,
+            sound_epoch: std::time::Instant::now(),
+            goo_typed: Vec::new(),
+            tab_spring: Default::default(),
+            tab_spring_at: std::time::Instant::now(),
+            goo_cells: None,
+            typed_len: 0,
         }
     }
 }
@@ -589,15 +590,15 @@ struct Governor {
 impl Default for Governor {
     fn default() -> Self {
         Governor {
-        frame_gov: oryx_win::frame_gov::FrameGov::new(
-            oryx_win::frame_gov::Power::Balanced,
-            60,
-            engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
-        ),
-        power_watch: Default::default(),
-        render_ms: 0.0,
-        gov_clock: std::time::Instant::now(),
-        gov_written: std::time::Instant::now(),
+            frame_gov: oryx_win::frame_gov::FrameGov::new(
+                oryx_win::frame_gov::Power::Balanced,
+                60,
+                engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
+            ),
+            power_watch: Default::default(),
+            render_ms: 0.0,
+            gov_clock: std::time::Instant::now(),
+            gov_written: std::time::Instant::now(),
         }
     }
 }
@@ -618,11 +619,11 @@ struct GlowClock {
 impl Default for GlowClock {
     fn default() -> Self {
         GlowClock {
-        glow_since: std::time::Instant::now(),
-        glow_now: Glow::Off,
-        glow_was: Glow::Off,
-        glow_changed: std::time::Instant::now(),
-        glow_running: false,
+            glow_since: std::time::Instant::now(),
+            glow_now: Glow::Off,
+            glow_was: Glow::Off,
+            glow_changed: std::time::Instant::now(),
+            glow_running: false,
         }
     }
 }
@@ -778,63 +779,66 @@ impl Launcher {
     /// prompt wraps (Settings → Look).
     fn new_input(window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         let wrap = Store::get(cx).config.wrap_prompts();
-    cx.new(|cx| {
-        let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
-        let mut input = if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) };
-        // No scrollbar: a long prompt scrolls under the deck's shadow instead.
-        input.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
-        input
-    })
+        cx.new(|cx| {
+            let input = TextareaState::new(window, cx).placeholder(PLACEHOLDER).submit_on_enter(true);
+            let mut input = if wrap { input.auto_grow(1, INPUT_LINES) } else { input.rows(1).soft_wrap(false) };
+            // No scrollbar: a long prompt scrolls under the deck's shadow instead.
+            input.set_scrollbar_renderer(Some(std::rc::Rc::new(|_, _, _| div().into_any_element())));
+            input
+        })
     }
 
     /// Typing, Return, the window losing focus and the theme changing.
     fn subscribe(input: &Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
-    vec![
-        cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                // Each character typed or taken away pushes the liquid at the caret, once
-                // it's laid out (see `frame_goo`); a few at a time, as a paste is one push.
-                let len = this.input.read(cx).value().chars().count();
-                let added = len >= this.liquid.typed_len;
-                let count = len.abs_diff(this.liquid.typed_len).clamp(1, 3);
-                this.liquid.typed_len = len;
-                this.liquid.goo_typed.extend(std::iter::repeat_n(added, count));
-                this.refresh_results(window, cx)
-            }
-            InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
-            InputEvent::PressEnter { .. } => this.submit(window, cx),
-            _ => {}
-        }),
-        // Clicking anywhere else hides it, unless the settings keep it open: always (Esc
-        // closes it), or when the click is on another display.
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                return;
-            }
-            let keep = match Store::get(cx).config.stay_open() {
-                "always" => true,
-                "display" => reveal::cursor_on_other_monitor(this.hwnd()),
-                _ => false,
-            };
-            if !keep {
-                this.hide(window, cx);
-            }
-        }),
-        cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
-    ]
+        vec![
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    // Each character typed or taken away pushes the liquid at the caret, once
+                    // it's laid out (see `frame_goo`); a few at a time, as a paste is one push.
+                    let len = this.input.read(cx).value().chars().count();
+                    let added = len >= this.liquid.typed_len;
+                    let count = len.abs_diff(this.liquid.typed_len).clamp(1, 3);
+                    this.liquid.typed_len = len;
+                    this.liquid.goo_typed.extend(std::iter::repeat_n(added, count));
+                    this.refresh_results(window, cx)
+                }
+                InputEvent::PressEnter { secondary: true, .. } => this.open_answers(window, cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                _ => {}
+            }),
+            // Clicking anywhere else hides it, unless the settings keep it open: always (Esc
+            // closes it), or when the click is on another display.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    return;
+                }
+                let keep = match Store::get(cx).config.stay_open() {
+                    StayOpen::Always => true,
+                    StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(this.hwnd()),
+                    StayOpen::Never => false,
+                };
+                if !keep {
+                    this.hide(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| store::apply_theme(Some(window), cx)),
+        ]
     }
 
     /// Asks from the answer's source links to show an article in the page view.
-    fn listen_for_pages(window: &mut Window, cx: &mut Context<Self>) -> futures::channel::mpsc::UnboundedSender<String> {
-    let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
-    cx.spawn_in(window, async move |this, cx| {
-        while let Some(url) = page_asked.next().await {
-            if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
-                break;
+    fn listen_for_pages(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::mpsc::UnboundedSender<String> {
+        let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = page_asked.next().await {
+                if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+                    break;
+                }
             }
-        }
-    })
-    .detach();
+        })
+        .detach();
         page_requests
     }
 
@@ -1012,7 +1016,7 @@ impl Launcher {
         super::meaning::prepare(setup, documents);
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
+        if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
             ai::preload(ai::Setup::from(config));
         }
     }
@@ -1464,4 +1468,3 @@ struct RowLook {
     /// How round a match's background is.
     round: f32,
 }
-

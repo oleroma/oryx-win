@@ -50,19 +50,20 @@ pub(super) fn sources_setup(state: &kiwix::State, config: &Config) -> [SettingIt
     )
     .description(SharedString::from(tools_text));
     let folder = kiwix::sources_dir(config).display().to_string();
-    let dir = SettingItem::new(
-        "Sources folder",
-        SettingField::render(|_, _, _| {
-            h_flex().gap_2().child(button_item("kiwix-folder", "Choose folder", choose_sources_dir)).child(
-                button_item("kiwix-open-folder", "Open", |cx| {
-                    let dir = kiwix::sources_dir(&Store::get(cx).config);
-                    _ = std::fs::create_dir_all(&dir);
-                    crate::win::open_path(&dir);
-                }),
-            )
-        }),
-    )
-    .description(SharedString::from(format!("{folder}\nDownloads go here.")));
+    let dir =
+        SettingItem::new(
+            "Sources folder",
+            SettingField::render(|_, _, _| {
+                h_flex().gap_2().child(button_item("kiwix-folder", "Choose folder", choose_sources_dir)).child(
+                    button_item("kiwix-open-folder", "Open", |cx| {
+                        let dir = kiwix::sources_dir(&Store::get(cx).config);
+                        _ = std::fs::create_dir_all(&dir);
+                        crate::win::open_path(&dir);
+                    }),
+                )
+            }),
+        )
+        .description(SharedString::from(format!("{folder}\nDownloads go here.")));
     let use_sources = switch(
         "Use sources for answers",
         "Ask items search the sources that are on and cite them. Off: the model answers alone. Each Ask item can change this.",
@@ -103,7 +104,12 @@ pub(super) fn your_sources(state: &kiwix::State, sources: &[oryx_win::kiwix::Sou
 }
 
 /// One source: how far it is, and buttons to resume, turn on, move and remove it.
-pub(super) fn source_row(state: &kiwix::State, source: &oryx_win::kiwix::Source, index: usize, count: usize) -> SettingItem {
+pub(super) fn source_row(
+    state: &kiwix::State,
+    source: &oryx_win::kiwix::Source,
+    index: usize,
+    count: usize,
+) -> SettingItem {
     let path = std::path::Path::new(&source.file);
     let download = state.downloads.iter().find(|(p, _, _)| *p == source.file);
     let status = if let Some((_, done, total)) = download {
@@ -128,9 +134,11 @@ pub(super) fn source_row(state: &kiwix::State, source: &oryx_win::kiwix::Source,
                 .gap_1()
                 .when(stopped, |row| {
                     row.child(
-                        Button::new(("source-resume", index)).label("Resume").small().outline().on_click(
-                            move |_, _, _| kiwix::resume_downloads(std::slice::from_ref(&resume_source)),
-                        ),
+                        Button::new(("source-resume", index))
+                            .label("Resume")
+                            .small()
+                            .outline()
+                            .on_click(move |_, _, _| kiwix::resume_downloads(std::slice::from_ref(&resume_source))),
                     )
                 })
                 .child(
@@ -237,7 +245,11 @@ pub(super) fn search_items(view: &View, state: &kiwix::State) -> [SettingItem; 3
 }
 
 /// The books the last library search found, each with Download.
-pub(super) fn catalog_books(state: &kiwix::State, sources: &[oryx_win::kiwix::Source], config: &Config) -> Vec<SettingItem> {
+pub(super) fn catalog_books(
+    state: &kiwix::State,
+    sources: &[oryx_win::kiwix::Source],
+    config: &Config,
+) -> Vec<SettingItem> {
     let mut catalog_items = Vec::new();
     if let Some((query, books, total)) = &state.catalog {
         let shown = books.len();

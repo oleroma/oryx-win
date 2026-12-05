@@ -195,7 +195,10 @@ const HINTS: &[(&str, &str)] = &[
     ("Display", "screen resolution, brightness, orientation, refresh rate, HDR, multiple monitors, second screen"),
     ("Night light", "blue light, warm screen colours at night, eye strain"),
     ("Scale and layout", "make text and apps bigger or smaller, zoom, DPI scaling, screen resolution"),
-    ("Graphics settings", "GPU preference per app, high performance graphics card, hardware-accelerated GPU scheduling"),
+    (
+        "Graphics settings",
+        "GPU preference per app, high performance graphics card, hardware-accelerated GPU scheduling",
+    ),
     ("Sound", "volume, speakers, headphones, microphone, audio output and input"),
     ("Sound devices", "enable or disable audio devices, speakers, microphones"),
     ("Volume mixer", "volume per app, app sound levels"),

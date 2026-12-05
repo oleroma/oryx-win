@@ -19,10 +19,10 @@ impl Launcher {
     /// text isn't a question, a chip or calculation has it, or it's turned off.
     pub(super) fn update_card(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         let config = &Store::get(cx).config;
-        let mode = config.ai_as_you_type().to_string();
+        let mode = config.ai_as_you_type();
         // After "Stop AI server", the card doesn't start it again; an asked question does.
-        let wanted = mode != "off"
-            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
+        let wanted = mode != AsYouType::Off
+            && !(ai::stopped() && mode.answers())
             && self.chip.is_none()
             && self.reply.is_none()
             && self.answer.is_none()
@@ -40,10 +40,10 @@ impl Launcher {
         }
         self.card_dismissed = None;
         let mut setup = ai::Setup::quick(config);
-        if mode == "sources" {
+        if mode == AsYouType::Sources {
             setup.sources = config.sources();
         }
-        if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
+        if kiwix::usable(&setup.sources).is_empty() && mode == AsYouType::Sources {
             self.card = None;
             return;
         }
@@ -55,7 +55,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer" || mode == "cited";
+        let answer = mode.answers();
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -83,7 +83,12 @@ impl Launcher {
                         _ => {}
                     });
                 } else {
-                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ, crate::win::meaning::for_sources(&setup)) {
+                    match kiwix::find(
+                        &asked,
+                        &setup.sources,
+                        kiwix::CARD_READ,
+                        crate::win::meaning::for_sources(&setup),
+                    ) {
                         Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         Err(err) => log::warn!("kiwix: card: {err}"),
                     }
@@ -123,7 +128,7 @@ impl Launcher {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer" || mode == "cited";
+                card.answering = mode.answers();
             }
             CardEvent::Text(text) => {
                 card.busy = false;
