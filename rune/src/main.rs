@@ -396,6 +396,8 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .expect("the goo shader validates");
+        let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(entries, ["vs", "fs_plate", "fs_goo"], "a box quad, then the plate and the goo");
     }
 
     #[test]
