@@ -8,7 +8,7 @@ impl Launcher {
     /// by the gap, cut out of it. Each end keeps the pill's round outer end, and its inner side
     /// follows the panel's curve at the gap. Its left and top in the launcher, its size, and
     /// its outline from its own top left, in DIPs; None where the panel leaves nothing of it.
-    pub(super) fn side_piece(&self, right: bool, stick: f32, round: f32, smoothing: f32) -> Option<SidePiece> {
+    pub(super) fn side_piece(&self, button: SideButton, stick: f32, round: f32, smoothing: f32) -> Option<SidePiece> {
         let outline = self.outline;
         let (w, h) = (outline.width, outline.height());
         if w <= 0.0 || h <= 0.0 {
@@ -42,15 +42,17 @@ impl Launcher {
             // Past the panel's top or bottom the button has nothing to sit beside: without this
             // a row there ran the pill's whole width, a line under the panel.
             let Some((cut_left, cut_right)) = oryx_win::shape::span_at(&grown, y) else { continue };
-            let (from, to) = if right { (cut_right, pill_right) } else { (pill_left, cut_left) };
+            let (from, to) = match button {
+                SideButton::Esc => (pill_left, cut_left),
+                SideButton::Open => (cut_right, pill_right),
+            };
             if to - from > 0.5 {
-                if right {
-                    inner.push((from, y));
-                    outer.push((to, y));
-                } else {
-                    outer.push((from, y));
-                    inner.push((to, y));
-                }
+                let (out_x, in_x) = match button {
+                    SideButton::Esc => (from, to),
+                    SideButton::Open => (to, from),
+                };
+                outer.push((out_x, y));
+                inner.push((in_x, y));
             }
         }
         if outer.len() < 2 {
@@ -82,7 +84,7 @@ impl Launcher {
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
-        let (left, top, width, height, polygon) = self.side_piece(true, stick, round, look.smoothing)?;
+        let (left, top, width, height, polygon) = self.side_piece(SideButton::Open, stick, round, look.smoothing)?;
         let shape = self.in_window(left, top, &polygon);
         let (icon, tip) = if page {
             (IconName::ExternalLink, "Open in the browser")
@@ -91,7 +93,7 @@ impl Launcher {
         };
         let button = crate::win::shape::polygon_button("open-button", width, height, polygon, look)
             .cursor_pointer()
-            .child(end_label(true, round, Icon::new(icon).small().text_color(theme.muted_foreground)))
+            .child(end_label(SideButton::Open, round, Icon::new(icon).small().text_color(theme.muted_foreground)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -121,12 +123,12 @@ impl Launcher {
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
-        let (left, top, width, height, polygon) = self.side_piece(false, stick, round, look.smoothing)?;
+        let (left, top, width, height, polygon) = self.side_piece(SideButton::Esc, stick, round, look.smoothing)?;
         let shape = self.in_window(left, top, &polygon);
         let button = crate::win::shape::polygon_button("esc-button", width, height, polygon, look)
             .cursor_pointer()
             .child(end_label(
-                false,
+                SideButton::Esc,
                 round,
                 Icon::empty().path("icons/log-out.svg").small().text_color(theme.muted_foreground),
             ))

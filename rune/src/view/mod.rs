@@ -16,7 +16,7 @@ use rune::{
 use rune_kit::Kit;
 use rune_kit::markdown::Markdown;
 
-use oryx_win::shape::{self, Point};
+use oryx_win::shape::{self, Point, SideButton};
 use oryx_win::answers::CardPhase;
 use oryx_win::config::{StayOpen, Theme};
 use oryx_win::sys::reveal;
@@ -406,10 +406,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // pills beside it: over everything in the panel, as the GPUI Oryx draws it.
     layer("goo", vec![goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO))]);
     if let Some(side) = &g.open {
-        side_button(s, &p, side, true, &mut out);
+        side_button(s, &p, side, SideButton::Open, &mut out);
     }
     if let Some(side) = &g.esc {
-        side_button(s, &p, side, false, &mut out);
+        side_button(s, &p, side, SideButton::Esc, &mut out);
     }
     layer("sides", std::mem::take(&mut out));
     grips(s, &p, &mut out);

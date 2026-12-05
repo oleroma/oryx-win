@@ -676,8 +676,8 @@ pub(super) fn side_buttons(
 ) -> (Option<Side>, Option<Side>) {
     let stick = config.esc_stick_out().min(margin - reveal::button_gap());
     let side_round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
-    let piece = |right: bool| {
-        side_piece(outline, button_top, right, stick, side_round, config.corner_smoothing()).map(|(l, t, w, h, polygon)| {
+    let piece = |button: SideButton| {
+        side_piece(outline, button_top, button, stick, side_round, config.corner_smoothing()).map(|(l, t, w, h, polygon)| {
             Side {
                 left: left + l,
                 top: top + t,
@@ -688,8 +688,8 @@ pub(super) fn side_buttons(
             }
         })
     };
-    let esc = (config.stay_open() == StayOpen::Always).then(|| piece(false)).flatten();
-    let open = (config.open_button() && popup_open).then(|| piece(true)).flatten();
+    let esc = (config.stay_open() == StayOpen::Always).then(|| piece(SideButton::Esc)).flatten();
+    let open = (config.open_button() && popup_open).then(|| piece(SideButton::Open)).flatten();
     (esc, open)
 }
 
@@ -699,7 +699,7 @@ pub(super) fn side_buttons(
 pub(super) fn side_piece(
     (w, h, r, outline_smoothing): (f32, f32, f32, f32),
     top: f32,
-    right: bool,
+    button: SideButton,
     stick: f32,
     round: f32,
     smoothing: f32,
@@ -724,15 +724,17 @@ pub(super) fn side_piece(
         let y = top + tall * step as f32 / steps as f32;
         let Some((pill_left, pill_right)) = shape::span_at(&pill, y) else { continue };
         let Some((cut_left, cut_right)) = shape::span_at(&grown, y) else { continue };
-        let (a, b) = if right { (cut_right, pill_right) } else { (pill_left, cut_left) };
+        let (a, b) = match button {
+            SideButton::Esc => (pill_left, cut_left),
+            SideButton::Open => (cut_right, pill_right),
+        };
         if b - a > 0.5 {
-            if right {
-                inner.push((a, y));
-                outer.push((b, y));
-            } else {
-                outer.push((a, y));
-                inner.push((b, y));
-            }
+            let (out_x, in_x) = match button {
+                SideButton::Esc => (a, b),
+                SideButton::Open => (b, a),
+            };
+            outer.push((out_x, y));
+            inner.push((in_x, y));
         }
     }
     if outer.len() < 2 {

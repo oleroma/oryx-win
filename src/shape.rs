@@ -13,6 +13,13 @@
 /// A point, in whatever units the rectangle is given in, x to the right and y down.
 pub type Point = (f32, f32);
 
+/// The buttons at the input row's ends: Esc's at the left, Open's at the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideButton {
+    Esc,
+    Open,
+}
+
 /// One piece of the outline, from where the last one ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Segment {

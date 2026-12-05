@@ -575,10 +575,14 @@ pub(super) fn side_handle(side: f32, top: f32, height: f32, cx: &mut Context<Lau
 
 /// A side button's label, kept at the same place from the button's outer end however wide the
 /// button gets: on the centre of the pill's round end, `round` in from the end.
-pub(super) fn end_label(right: bool, round: f32, label: impl IntoElement) -> gpui::AnyElement {
+pub(super) fn end_label(button: SideButton, round: f32, label: impl IntoElement) -> gpui::AnyElement {
     let span = (round * 2.0).max(END_LABEL_MIN);
     let holder = div().absolute().top_0().bottom_0().w(px(span)).flex().items_center().justify_center().child(label);
-    if right { holder.right_0() } else { holder.left_0() }.into_any_element()
+    match button {
+        SideButton::Esc => holder.left_0(),
+        SideButton::Open => holder.right_0(),
+    }
+    .into_any_element()
 }
 
 /// The handle on the split between the input and the popup, centred on the gap at `middle`

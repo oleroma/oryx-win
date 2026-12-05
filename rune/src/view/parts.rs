@@ -595,8 +595,11 @@ pub(super) fn answer_panel(s: &State, p: &Palette, k: &Kit, out: &mut Vec<El>) {
 
 /// A side button: the esc button closes as Esc does, the open button opens the page in the
 /// browser or the answer in the answer window.
-pub(super) fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out: &mut Vec<El>) {
-    let over = if right { Over::Open } else { Over::Esc };
+pub(super) fn side_button(s: &State, p: &Palette, side: &Side, button: SideButton, out: &mut Vec<El>) {
+    let over = match button {
+        SideButton::Esc => Over::Esc,
+        SideButton::Open => Over::Open,
+    };
     let fill = if s.over == Some(over) { p.secondary_hover } else { p.background };
     let g = &s.geo;
     out.extend(chrome::panel(
@@ -608,26 +611,30 @@ pub(super) fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out:
         g.scale,
     ));
     let span = (side.round * 2.0).max(END_LABEL_MIN);
-    let x = if right { side.left + side.width - span } else { side.left };
-    let (glyph, tip) = match (right, s.page.is_some()) {
-        (false, _) => (&LOG_OUT, "Close (Esc)"),
-        (true, true) => (&EXTERNAL_LINK, "Open in the browser"),
-        (true, false) => (&MAXIMIZE, "Open in the answer window"),
+    let x = match button {
+        SideButton::Esc => side.left,
+        SideButton::Open => side.left + side.width - span,
+    };
+    let (glyph, tip) = match (button, s.page.is_some()) {
+        (SideButton::Esc, _) => (&LOG_OUT, "Close (Esc)"),
+        (SideButton::Open, true) => (&EXTERNAL_LINK, "Open in the browser"),
+        (SideButton::Open, false) => (&MAXIMIZE, "Open in the answer window"),
     };
     out.push(el().absolute(x, side.top).size(span, side.height).center().child(icon(glyph, 14.0).color(p.muted)));
     let button = el()
-        .key(if right { "open-button" } else { "esc-button" })
+        .key(match button {
+            SideButton::Esc => "esc-button",
+            SideButton::Open => "open-button",
+        })
         .absolute(side.left, side.top)
         .size(side.width, side.height)
         .cursor(Cursor::Pointer)
         .help(tip)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-            if !right {
-                s.dismiss(tx);
-            } else if s.page.is_some() {
-                s.submit(tx);
-            } else {
-                s.open_answers_now(tx);
+            match (button, s.page.is_some()) {
+                (SideButton::Esc, _) => s.dismiss(tx),
+                (SideButton::Open, true) => s.submit(tx),
+                (SideButton::Open, false) => s.open_answers_now(tx),
             }
         });
     out.push(hover(button, over));

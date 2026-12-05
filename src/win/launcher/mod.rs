@@ -22,6 +22,7 @@ use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
+use oryx_win::shape::SideButton;
 use oryx_win::shellcmd::Shell;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, shellcmd, units};
