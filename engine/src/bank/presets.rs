@@ -4,7 +4,7 @@
 //! v1 bank. Written out in `engine/spec/sound/v2/presets.json`.
 
 use super::*;
-use crate::sound::{signal as q, trigger as t};
+use crate::sound::{signal as q, State, Trigger as T};
 
 fn drive(d: i32, amt: i32) -> Drive {
     Drive::new(d, amt)
@@ -57,13 +57,13 @@ fn click() -> Sound {
         carry::CLICK_ID,
         "Click",
         Source::Synth(Synth {
-            instrument: Synth::CLICK,
+            notes: Notes::Click,
             ..Synth::default()
         }),
         100,
         Env::default(),
     );
-    c.strike = vec![t::PICK, t::OPEN, t::RUN];
+    c.strike = vec![T::Pick, T::Open, T::Run];
     c.slots[slot::SUSTAIN] = vec![drive(q::SWING, 100), drive(q::EDDIES, 50)];
     c.slots[slot::LEVEL] = vec![drive(q::RIM, 86), drive(q::KICK, 60)];
     c.slots[slot::PITCH] = vec![drive(q::SWING, 20)];
@@ -85,7 +85,7 @@ fn gel_ring() -> Sound {
         30,
         env(3, 600, 0, 200),
     );
-    s.strike = vec![t::SNAP];
+    s.strike = vec![T::Snap];
     s.reverb = 25;
     s.slots[slot::LEVEL] = vec![drive(q::KICK, 60)];
     s.slots[slot::BRIGHTNESS] = vec![drive(q::KICK, 40)];
@@ -120,7 +120,7 @@ fn landing() -> Sound {
         80,
         env(2, 250, 0, 120),
     );
-    s.strike = vec![t::LANDING];
+    s.strike = vec![T::Landing];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100)];
     s
 }
@@ -134,7 +134,7 @@ fn plop() -> Sound {
         50,
         env(2, 180, 0, 100),
     );
-    s.strike = vec![t::RIM];
+    s.strike = vec![T::Rim];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100)];
     s.slots[slot::PITCH] = vec![drive(q::TENSION, 50)];
     s
@@ -194,7 +194,7 @@ fn splash() -> Sound {
         40,
         env(2, 250, 0, 150),
     );
-    s.strike = vec![t::ON]; // shear_on
+    s.strike = vec![T::Starts(State::Shear)];
     s.edge_at = 30;
     s.gap = 120;
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 80)];
@@ -216,7 +216,7 @@ fn sparkle() -> Sound {
         35,
         Env::default(),
     );
-    s.strike = vec![t::FLASH];
+    s.strike = vec![T::Flash];
     s.reverb = 60;
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 50)];
     s.slots[slot::PITCH] = vec![drive(q::SIZE, 30)];
@@ -239,7 +239,7 @@ fn wall_tap() -> Sound {
         Env::default(),
     );
     s.on = false;
-    s.strike = vec![t::WALL];
+    s.strike = vec![T::Wall];
     s.slots[slot::LEVEL] = vec![drive(q::SIZE, 100), drive(q::VISCOSITY, -60)];
     s.slots[slot::PAN] = vec![drive(q::PLACE, 80)];
     s

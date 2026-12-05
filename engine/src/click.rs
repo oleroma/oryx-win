@@ -7,7 +7,7 @@
 //! gets back go to [`SynthMixer::start`](crate::sound::SynthMixer::start).
 
 use crate::physics::GooPhysics;
-use crate::sound::{fx, instrument, Patch};
+use crate::sound::{fx, Instrument, Patch};
 
 /// Which feedback a click is (swipely's `Haptic`, in its order).
 pub mod kind {
@@ -42,11 +42,11 @@ pub const INSTRUMENTS: [&str; 11] = [
 ];
 
 /// `Instruments.indexOf`: an unknown name is the ratchet.
-pub fn instrument_of(id: &str) -> i32 {
+pub fn instrument_of(id: &str) -> Instrument {
     INSTRUMENTS
         .iter()
         .position(|n| *n == id)
-        .map_or(instrument::RATCHET, |i| i as i32)
+        .map_or(Instrument::Ratchet, |i| Instrument::ALL[i])
 }
 
 /// How the click sounds; every value as its settings slider shows it (swipely `ClickTuning`).
@@ -834,7 +834,7 @@ mod tests {
         };
         Click::new().play(&s, kind::TICK, None, m, &mut out);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].instrument, instrument::SOFT);
+        assert_eq!(out[0].instrument, Instrument::Soft);
         assert_eq!(out[1].delay_ms, 1.0);
         assert!((out[1].level / out[0].level - 0.7).abs() < 1e-6);
         assert!((out[0].level - 0.8 * crate::sound::VOICE_LEVEL).abs() < 1e-6);

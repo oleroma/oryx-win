@@ -19,6 +19,25 @@ pub struct Grid {
     pub kinetic: f32,
 }
 
+/// One frame's inputs to [`Slosh::step`]: what moves the liquid, and for how long.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SloshStep {
+    pub motion: SurfaceMotion,
+    /// The body's and the finger's speed.
+    pub body_vx: f32,
+    pub body_vy: f32,
+    pub finger_vx: f32,
+    pub finger_vy: f32,
+    /// How many times the menu has switched items so far.
+    pub switches: i64,
+    pub dt_ms: f32,
+    pub with_noise: bool,
+    /// What the grid liquid measured, if there is one.
+    pub grid: Option<Grid>,
+    pub flat: f32,
+    pub angle: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Slosh {
     random: JRandom,
@@ -160,64 +179,29 @@ impl Slosh {
         c / jm::sqrt(c * c + len * len)
     }
 
-    /// One frame of `dt_ms` ms (swipely `Slosh.step`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        m: &SurfaceMotion,
-        body_vx: f32,
-        body_vy: f32,
-        finger_vx: f32,
-        finger_vy: f32,
-        switches: i64,
-        dt_ms: f32,
-        with_noise: bool,
-        grid: Option<&Grid>,
-        flat: f32,
-        angle: f32,
-    ) {
-        self.noise = with_noise;
-        let total = coerce(dt_ms, 1.0, 100.0) / 1000.0;
-        let switched = self.last_switches != i64::MIN && switches != self.last_switches;
-        self.last_switches = switches;
+    /// One frame of `a.dt_ms` ms (swipely `Slosh.step`).
+    pub fn step(&mut self, a: &SloshStep) {
+        self.noise = a.with_noise;
+        let total = coerce(a.dt_ms, 1.0, 100.0) / 1000.0;
+        let switched = self.last_switches != i64::MIN && a.switches != self.last_switches;
+        self.last_switches = a.switches;
         let n = std::cmp::max(jm::ceil(total / Self::MAX_STEP) as i32, 1);
         let h = total / n as f32;
         for i in 0..n {
-            self.sub(
-                m,
-                body_vx,
-                body_vy,
-                finger_vx,
-                finger_vy,
-                switched && i == 0,
-                h,
-                grid,
-                flat,
-                angle,
-            );
+            self.sub(a, switched && i == 0, h);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sub(
-        &mut self,
-        m: &SurfaceMotion,
-        vx: f32,
-        vy: f32,
-        fx: f32,
-        fy: f32,
-        switched: bool,
-        dt: f32,
-        grid: Option<&Grid>,
-        flat: f32,
-        angle: f32,
-    ) {
+    /// A sub-step of `dt` s of the frame `a`; `switched` on the first after an item switch.
+    fn sub(&mut self, a: &SloshStep, switched: bool, dt: f32) {
+        let m = &a.motion;
+        let (vx, vy) = (a.body_vx, a.body_vy);
         // The grid's measures count only while it's on.
-        let on = grid.filter(|g| g.on);
-        self.carry(m, (vx, vy), (fx, fy), dt, on);
+        let on = a.grid.as_ref().filter(|g| g.on);
+        self.carry(m, (vx, vy), (a.finger_vx, a.finger_vy), dt, on);
         self.stir(m, vx, vy, dt, on);
         self.turn(m, vx, vy, switched, dt, on);
-        self.warp_surface(m, flat, angle, dt);
+        self.warp_surface(m, a.flat, a.angle, dt);
     }
 
     /// The liquid lagging the body (`v`) and pushed by the finger (`f`), and its flow.

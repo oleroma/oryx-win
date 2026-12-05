@@ -6,6 +6,7 @@
 
 use super::{Liquid, Modes, Particles};
 use crate::jm;
+use crate::sound::Play;
 
 const PI: f32 = std::f32::consts::PI;
 const SR: f32 = crate::sound::SR as f32;
@@ -294,7 +295,7 @@ impl Tone {
     }
 
     /// Starts it: `level` 0..1, `pan` -1..1, `send` into the room, `pitch` and `bright` as ratios,
-    /// its envelope in ms; `hold` makes it a drone (it rings on at `sustain` while held).
+    /// its envelope in ms; `how` Hold makes it a drone (it rings on at `sustain` while held).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
@@ -307,7 +308,7 @@ impl Tone {
         pitch: f32,
         bright: f32,
         env: (f32, f32, f32, f32),
-        hold: bool,
+        how: Play,
         delay_ms: f32,
         seed: u32,
     ) {
@@ -315,7 +316,7 @@ impl Tone {
         self.kind = kind;
         self.order = order;
         self.source = source;
-        self.drone = hold;
+        self.drone = how == Play::Hold;
         self.fading = false;
         self.wait = (delay_ms.max(0.0) / 1000.0 * SR) as i32;
         self.noise = Noise::new(seed.wrapping_mul(2_654_435_761));
@@ -334,16 +335,12 @@ impl Tone {
         self.mod_cents = 0.0;
         self.mod_bright = 1.0;
         let (a, d, s, r) = env;
-        self.env.sustain = if hold { s } else { 0.0 };
-        self.env.start(
-            if hold {
-                a.max(GATE_MS)
-            } else {
-                a.max(STRIKE_MS)
-            },
-            d,
-            r,
-        );
+        let (sustain, attack) = match how {
+            Play::Hold => (s, a.max(GATE_MS)),
+            Play::Strike => (0.0, a.max(STRIKE_MS)),
+        };
+        self.env.sustain = sustain;
+        self.env.start(attack, d, r);
         self.active = true;
     }
 

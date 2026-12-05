@@ -65,43 +65,84 @@ pub mod param {
     }
 }
 
-/// What plays a sound (`GooTrigger.IDS`): events, the states (held while on), and each state's start and end.
-pub mod trigger {
-    pub const PICK: i32 = 0;
-    pub const OPEN: i32 = 1;
-    pub const RUN: i32 = 2;
-    pub const SNAP: i32 = 3;
-    pub const LANDING: i32 = 4;
-    pub const RIM: i32 = 5;
-    pub const FLASH: i32 = 6;
-    pub const WALL: i32 = 7;
-    pub const BUBBLE: i32 = 8;
-    pub const SHEAR: i32 = 9;
-    pub const EDDIES: i32 = 10;
-    pub const FLOW: i32 = 11;
-    pub const STIR: i32 = 12;
-    pub const WOBBLE: i32 = 13;
-    pub const FAST: i32 = 14;
-    /// `<state>_on` is `ON + (state - SHEAR)`, `<state>_off` `OFF + (state - SHEAR)`.
-    pub const ON: i32 = 15;
-    pub const OFF: i32 = 21;
-    pub const N: i32 = 27;
+/// A state a sound can follow while it's on, or start or stop on (`GooTrigger.STATES`' order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Shear,
+    Eddies,
+    Flow,
+    Stir,
+    Wobble,
+    Fast,
+}
 
-    pub fn continuous(t: i32) -> bool {
-        (SHEAR..=FAST).contains(&t)
-    }
-    /// The state whose start or end `t` is; -1 for any other trigger.
-    pub fn edge_of(t: i32) -> i32 {
-        if (ON..OFF).contains(&t) {
-            SHEAR + t - ON
-        } else if (OFF..N).contains(&t) {
-            SHEAR + t - OFF
-        } else {
-            -1
+impl State {
+    pub const ALL: [State; 6] = [
+        State::Shear,
+        State::Eddies,
+        State::Flow,
+        State::Stir,
+        State::Wobble,
+        State::Fast,
+    ];
+}
+
+/// What plays a sound (`GooTrigger.IDS`): an event, a state (held while on), or a state's start
+/// or end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Pick,
+    Open,
+    Run,
+    Snap,
+    Landing,
+    Rim,
+    Flash,
+    Wall,
+    Bubble,
+    While(State),
+    Starts(State),
+    Ends(State),
+}
+
+impl Trigger {
+    const EVENTS: [Trigger; 9] = [
+        Trigger::Pick,
+        Trigger::Open,
+        Trigger::Run,
+        Trigger::Snap,
+        Trigger::Landing,
+        Trigger::Rim,
+        Trigger::Flash,
+        Trigger::Wall,
+        Trigger::Bubble,
+    ];
+    const STATES: i32 = State::ALL.len() as i32;
+
+    /// Its number, as swipely stores it (its place in `GooTrigger.IDS`).
+    pub fn id(self) -> i32 {
+        let n = Self::EVENTS.len() as i32;
+        match self {
+            Trigger::While(s) => n + s as i32,
+            Trigger::Starts(s) => n + Self::STATES + s as i32,
+            Trigger::Ends(s) => n + 2 * Self::STATES + s as i32,
+            e => Self::EVENTS.iter().position(|x| *x == e).unwrap_or(0) as i32,
         }
     }
-    pub fn starts(t: i32) -> bool {
-        (ON..OFF).contains(&t)
+
+    /// The trigger numbered `id` ([`Self::id`]), `None` for any other number.
+    pub fn of(id: i32) -> Option<Trigger> {
+        let n = Self::EVENTS.len() as i32;
+        let k = Self::STATES;
+        let state = |i: i32| State::ALL[i as usize];
+        match id {
+            _ if id < 0 => None,
+            _ if id < n => Some(Self::EVENTS[id as usize]),
+            _ if id < n + k => Some(Trigger::While(state(id - n))),
+            _ if id < n + 2 * k => Some(Trigger::Starts(state(id - n - k))),
+            _ if id < n + 3 * k => Some(Trigger::Ends(state(id - n - 2 * k))),
+            _ => None,
+        }
     }
 }
 
@@ -159,8 +200,9 @@ impl Effect {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub on: bool,
-    pub trigger: i32,
-    pub instrument: i32,
+    /// What plays it; `None` for a number swipely doesn't know.
+    pub trigger: Option<Trigger>,
+    pub instrument: Instrument,
     pub hz: i32,
     pub sharp_pct: i32,
     pub ring_level: i32,
@@ -369,7 +411,7 @@ const GOO_PENTA: [i32; 8] = [0, 200, 400, 700, 900, 1200, 1400, 1600];
 
 /// `s`'s note into `p`, before its effects: `r` (0..1) picks its pentatonic note and seeds it.
 pub fn fill_patch(p: &mut Patch, s: &Sound, r: f32) {
-    p.instrument = s.instrument.max(0);
+    p.instrument = s.instrument;
     let note = if s.pentatonic {
         GOO_PENTA
             [((r * GOO_PENTA.len() as f32) as i32).clamp(0, GOO_PENTA.len() as i32 - 1) as usize]
