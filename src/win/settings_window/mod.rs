@@ -334,94 +334,94 @@ impl SettingsWindow {
 
     /// The AI page shows the model server as it is: looked at every couple of seconds while open.
     fn watch_server(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let mut seen = (ai::version(), kiwix::version());
-            loop {
-                let setup = cx.update(|cx| ai::Setup::from(&Store::get(cx).config));
-                ai::look(setup);
-                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-                if this.upgrade().is_none() {
-                    break;
-                }
-                let now = (ai::version(), kiwix::version());
-                if now != seen {
-                    seen = now;
-                    cx.update(|cx| cx.refresh_windows());
-                }
+    cx.spawn(async move |this, cx| {
+        let mut seen = (ai::version(), kiwix::version());
+        loop {
+            let setup = cx.update(|cx| ai::Setup::from(&Store::get(cx).config));
+            ai::look(setup);
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            if this.upgrade().is_none() {
+                break;
             }
-        })
-        .detach();
+            let now = (ai::version(), kiwix::version());
+            if now != seen {
+                seen = now;
+                cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
     }
 
     /// The glow's sliders: the preview follows a slider as it moves; the setting is saved once it's let go.
     fn glow_sliders(cx: &mut Context<Self>) -> Vec<gpui::Entity<SliderState>> {
-        let style = Store::get(cx).config.glow_style();
-        GLOW_KNOBS
-            .iter()
-            .map(|knob| {
-                let slider = cx.new(|_| {
-                    SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value((knob.get)(&style).round())
-                });
-                // The preview follows the slider as it moves; the setting is saved once it's let go.
-                let key = knob.key;
-                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| match event {
-                    SliderEvent::Change(_) => cx.notify(),
-                    SliderEvent::Release(value) => {
-                        let value = value.start().round().max(0.0) as u64;
-                        save(cx, |config| config.set_number(key, value));
-                    }
-                })
-                .detach();
-                slider
+    let style = Store::get(cx).config.glow_style();
+    GLOW_KNOBS
+        .iter()
+        .map(|knob| {
+            let slider = cx.new(|_| {
+                SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value((knob.get)(&style).round())
+            });
+            // The preview follows the slider as it moves; the setting is saved once it's let go.
+            let key = knob.key;
+            cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(_) => cx.notify(),
+                SliderEvent::Release(value) => {
+                    let value = value.start().round().max(0.0) as u64;
+                    save(cx, |config| config.set_number(key, value));
+                }
             })
-            .collect()
+            .detach();
+            slider
+        })
+        .collect()
     }
 
     /// The corners' sliders, saved as they move so the launcher, if it shows, follows.
     fn corner_sliders(cx: &mut Context<Self>) -> Vec<gpui::Entity<SliderState>> {
-        CORNER_KNOBS
-            .iter()
-            .map(|knob| {
-                let now = (knob.get)(&Store::get(cx).config).round();
-                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
-                // Saved as it moves, so the launcher, if it shows, follows.
-                let (key, get) = (knob.key, knob.get);
-                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
-                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                    let value = value.start().round().max(0.0) as u64;
-                    if get(&Store::get(cx).config).round() as u64 != value {
-                        save(cx, |config| config.set_number(key, value));
-                    }
-                    cx.notify();
-                })
-                .detach();
-                slider
+    CORNER_KNOBS
+        .iter()
+        .map(|knob| {
+            let now = (knob.get)(&Store::get(cx).config).round();
+            let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
+            // Saved as it moves, so the launcher, if it shows, follows.
+            let (key, get) = (knob.key, knob.get);
+            cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                let value = value.start().round().max(0.0) as u64;
+                if get(&Store::get(cx).config).round() as u64 != value {
+                    save(cx, |config| config.set_number(key, value));
+                }
+                cx.notify();
             })
-            .collect()
+            .detach();
+            slider
+        })
+        .collect()
     }
 
     /// The liquid's sliders, saved as they move so the launcher's liquid, if it shows, follows.
     fn goo_sliders(cx: &mut Context<Self>) -> Vec<gpui::Entity<SliderState>> {
-        let physics = Store::get(cx).config.goo_physics();
-        oryx_win::goo::KNOBS
-            .iter()
-            .map(|knob| {
-                let now = (knob.get)(&physics).round();
-                let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
-                // Saved as it moves, so the launcher's liquid, if it shows, follows.
-                let key = knob.key;
-                cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
-                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                    let value = value.start().round() as i64;
-                    if Store::get(cx).config.signed_of(key) != Some(value) {
-                        save(cx, |config| config.set_signed(key, value));
-                    }
-                    cx.notify();
-                })
-                .detach();
-                slider
+    let physics = Store::get(cx).config.goo_physics();
+    oryx_win::goo::KNOBS
+        .iter()
+        .map(|knob| {
+            let now = (knob.get)(&physics).round();
+            let slider = cx.new(|_| SliderState::new().max(knob.max).min(knob.min).step(1.0).default_value(now));
+            // Saved as it moves, so the launcher's liquid, if it shows, follows.
+            let key = knob.key;
+            cx.subscribe(&slider, move |_, _, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                let value = value.start().round() as i64;
+                if Store::get(cx).config.signed_of(key) != Some(value) {
+                    save(cx, |config| config.set_signed(key, value));
+                }
+                cx.notify();
             })
-            .collect()
+            .detach();
+            slider
+        })
+        .collect()
     }
 }
 
@@ -747,3 +747,4 @@ impl Render for SettingsWindow {
             .child(Settings::new("oryx-settings").sidebar_width(px(200.0)).pages(pages))
     }
 }
+

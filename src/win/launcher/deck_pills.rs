@@ -328,8 +328,7 @@ impl Launcher {
     pub(super) fn save_pin(&self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let mut pins: Vec<(String, String)> = self
-            .pinning
-            .pins
+            .pinning.pins
             .iter()
             .map(|(id, pin)| {
                 let text = if self.chip.as_ref() == Some(id) { text.clone() } else { pin.text.clone() };
@@ -638,12 +637,17 @@ impl Launcher {
         // only partly covered, and so is a pill's last one at its cut, and where the
         // two met a pill showed through as a thin line.
         let cut = (inside.0 + FADE_CLEAR, inside.1 - FADE_CLEAR);
-        let clear = spot.chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
+        let clear =
+            spot.chosen || (outline.left + centre.0 - half >= cut.0 && outline.left + centre.0 + half <= cut.1);
         let (index, copy_x) = (spot.index, spot.copy_x);
         let cell = self
             .pill_face(item, spot, shown, theme, cx)
             .when(shown > 0.05, |cell| Self::pill_clicks(cell, index, copy_x, cx));
-        if clear { cell.into_any_element() } else { crate::win::shape::between(cut.0, cut.1, cell).into_any_element() }
+        if clear {
+            cell.into_any_element()
+        } else {
+            crate::win::shape::between(cut.0, cut.1, cell).into_any_element()
+        }
     }
 
     /// A pill: the icon, its label to the right; the chosen one is the tab's top, filled by the

@@ -123,7 +123,10 @@ fn resizing_and_moving_the_tab_keep_every_sparkle_in_place() {
     assert_eq!(goo.flakes.len(), before.len());
     let c = goo.cell;
     assert!(
-        goo.flakes.iter().zip(&before).all(|(f, b)| (f.at.0 * c - b.0).abs() < 1e-2 && (f.at.1 * c - b.1).abs() < 1e-2)
+        goo.flakes
+            .iter()
+            .zip(&before)
+            .all(|(f, b)| (f.at.0 * c - b.0).abs() < 1e-2 && (f.at.1 * c - b.1).abs() < 1e-2)
     );
     // Shrunk to half: every one kept, pushed in with the wall, none flung elsewhere.
     goo.fit(&[(0.0, 0.0), (w / 2.0, 0.0), (w / 2.0, h), (0.0, h)], (0.0, 0.0), 30.0);

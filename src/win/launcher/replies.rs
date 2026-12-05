@@ -83,12 +83,7 @@ impl Launcher {
                         _ => {}
                     });
                 } else {
-                    match kiwix::find(
-                        &asked,
-                        &setup.sources,
-                        kiwix::CARD_READ,
-                        crate::win::meaning::for_sources(&setup),
-                    ) {
+                    match kiwix::find(&asked, &setup.sources, kiwix::CARD_READ, crate::win::meaning::for_sources(&setup)) {
                         Ok(passages) => _ = events_tx.unbounded_send(CardEvent::Passages(passages)),
                         Err(err) => log::warn!("kiwix: card: {err}"),
                     }

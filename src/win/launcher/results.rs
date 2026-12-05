@@ -307,13 +307,7 @@ impl Launcher {
     /// A wheel notch over the deck or the results, while the wheel steps through items
     /// (Settings → Look): the deck moves on an item as Tab does, scrolling its row when it gets
     /// to the row's end; the results move their selection as the arrow keys do.
-    pub(super) fn wheel(
-        &mut self,
-        over: Wheel,
-        event: &gpui::ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn wheel(&mut self, over: Wheel, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (delta, per_step) = match event.delta {
             gpui::ScrollDelta::Lines(lines) => {
                 let lines = if lines.y != 0.0 { lines.y } else { lines.x };

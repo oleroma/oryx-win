@@ -207,7 +207,8 @@ impl State {
     pub fn lay_out(&mut self) {
         let config = self.store.config.clone();
         reveal::set_gaps(&config);
-        reveal::set_stick_out((config.stay_open() == StayOpen::Always || config.open_button()).then(|| config.esc_stick_out()));
+        let stick_out = config.stay_open() == StayOpen::Always || config.open_button();
+        reveal::set_stick_out(stick_out.then(|| config.esc_stick_out()));
         let margin = reveal::margin();
         let spot = (self.hwnd != 0).then(|| reveal::spot(self.hwnd())).flatten();
         let window_w = spot.map_or(self.panel_width + margin * 2.0, |spot| spot.width);

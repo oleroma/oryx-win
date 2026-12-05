@@ -1,8 +1,8 @@
 //! The shell thread: a hidden window that owns the global hotkey, the tray icon and its menu, and
 //! hears from a second Oryx instance. It only forwards events; the GPUI thread acts on them.
 
-use crate::hotkey::Hotkey;
 use futures::channel::mpsc::UnboundedSender;
+use crate::hotkey::Hotkey;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;

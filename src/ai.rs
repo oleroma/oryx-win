@@ -547,7 +547,7 @@ impl Place {
         }
     }
 
-    /// The place once the setting for every model ("gpu", "igpu", or "" for each its own) has
+    /// The place once the setting for every model has
     /// its say. The processor stays the processor.
     pub fn with_mode(self, mode: AiGpus) -> Place {
         match (mode, self) {

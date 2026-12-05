@@ -977,9 +977,7 @@ fn answering_model(setup: &Setup, endpoint: &Endpoint, send: &impl Fn(Event)) ->
     if needs_loading(&model) {
         let where_ = match (on, &busy) {
             (_, Some(app)) if moved => format!(" on the integrated graphics: the graphics card is busy with {app}"),
-            (Some((Some(ai::Place::Chip), true)), _) => {
-                " on the integrated graphics: the graphics card is off".to_string()
-            }
+            (Some((Some(ai::Place::Chip), true)), _) => " on the integrated graphics: the graphics card is off".to_string(),
             _ => String::new(),
         };
         send(Event::Waiting(format!("Loading {shown}{where_}…")));
@@ -1015,17 +1013,16 @@ fn messages_with_sources(
         return Ok(None);
     }
     send(Event::Waiting("Searching your sources…".into()));
-    let passages =
-        match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
-            Ok(passages) => passages,
-            Err(err) => {
-                log::warn!("kiwix: {err}");
-                if !setup.from_memory {
-                    return Err(format!("Couldn't search the sources: {err}"));
-                }
-                Vec::new()
+    let passages = match super::kiwix::find(question, &setup.sources, request.reading, super::meaning::for_sources(setup)) {
+        Ok(passages) => passages,
+        Err(err) => {
+            log::warn!("kiwix: {err}");
+            if !setup.from_memory {
+                return Err(format!("Couldn't search the sources: {err}"));
             }
-        };
+            Vec::new()
+        }
+    };
     send(Event::Sources(passages.clone()));
     if passages.is_empty() && !setup.from_memory {
         send(Event::Piece(Piece::Text("Nothing in your sources about this.".into())));

@@ -37,24 +37,24 @@ use oryx_win::sys::timers;
 use oryx_win::sys::toasts;
 use oryx_win::sys::update;
 
-use catalog::ScanResult;
 use catalog::Scanner;
 use futures::StreamExt;
+use catalog::ScanResult;
+use oryx_win::apps::AppEntry;
+use oryx_win::config::{AiLoad, SpaceTaps, StayOpen, TrayDoubleClick};
+use oryx_win::icons::IconPixels;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{App, AsyncApp, Entity, QuitMode, WindowHandle};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::HWND;
 use gpui_component::Root;
 use instance::Start;
 use launcher::Launcher;
-use oryx_win::apps::AppEntry;
-use oryx_win::config::{AiLoad, SpaceTaps, StayOpen, TrayDoubleClick};
 use oryx_win::config::{Config, Loaded};
-use oryx_win::icons::IconPixels;
 use shell::{Shell, ShellEvent};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::Store;
-use windows::Win32::Foundation::HWND;
 
 pub fn run() {
     let started = Instant::now();
@@ -311,9 +311,8 @@ impl Listener {
 fn show_place(cx: &App) -> reveal::Place {
     let config = &Store::get(cx).config;
     reveal::set_gaps(config);
-    reveal::set_stick_out(
-        (config.stay_open() == StayOpen::Always || config.open_button()).then(|| config.esc_stick_out()),
-    );
+    let stick_out = config.stay_open() == StayOpen::Always || config.open_button();
+    reveal::set_stick_out(stick_out.then(|| config.esc_stick_out()));
     reveal::Place {
         on: config.show_on(),
         shift: config.side_shift(),

@@ -616,7 +616,8 @@ impl State {
         }
         let config = &self.store.config;
         reveal::set_gaps(config);
-        reveal::set_stick_out((config.stay_open() == StayOpen::Always || config.open_button()).then(|| config.esc_stick_out()));
+        let stick_out = config.stay_open() == StayOpen::Always || config.open_button();
+        reveal::set_stick_out(stick_out.then(|| config.esc_stick_out()));
         let at = reveal::Place {
             on: config.show_on(),
             shift: config.side_shift(),

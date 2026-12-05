@@ -487,15 +487,14 @@ pub(super) fn setup_items(cx: &App) -> [SettingItem; 5] {
     let models_dir = SettingItem::new(
         "Models folder",
         SettingField::render(|_, _, _| {
-            h_flex().gap_2().child(button_item("ai-folder", "Choose folder", choose_models_dir)).child(button_item(
-                "ai-open-folder",
-                "Open",
-                |cx| {
+            h_flex()
+                .gap_2()
+                .child(button_item("ai-folder", "Choose folder", choose_models_dir))
+                .child(button_item("ai-open-folder", "Open", |cx| {
                     let dir = ai::Setup::from(&Store::get(cx).config).models_dir;
                     _ = std::fs::create_dir_all(&dir);
                     crate::win::open_path(&dir);
-                },
-            ))
+                }))
         }),
     )
     .description(SharedString::from(format!(

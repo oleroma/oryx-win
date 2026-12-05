@@ -737,7 +737,8 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
 
 /// The theme, where the launcher shows, when it closes, and how it takes keys and long prompts.
 fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
-    let theme = ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+    let theme =
+        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
     let show_on = ui.pick(
         "Show the launcher on",
         "With the desktop in front and no window in use, the cursor decides.",

@@ -452,12 +452,7 @@ impl Launcher {
 
 /// A handle's bar, lighter under the mouse anywhere in `group`, on its plate if it has one; it
 /// fills the handle's height then, its flat side toward the panel.
-pub(super) fn handle_bar(
-    group: &'static str,
-    color: gpui::Hsla,
-    hover: gpui::Hsla,
-    plate: Option<Plate>,
-) -> gpui::AnyElement {
+pub(super) fn handle_bar(group: &'static str, color: gpui::Hsla, hover: gpui::Hsla, plate: Option<Plate>) -> gpui::AnyElement {
     let bar = div().w(px(48.0)).h(px(4.0)).rounded(px(2.0)).bg(color).group_hover(group, move |style| style.bg(hover));
     match plate {
         None => div().h_full().flex().items_center().child(bar).into_any_element(),
@@ -656,11 +651,8 @@ pub(super) fn corner_handle(
         .size(px(CORNER_GRIP))
         .cursor(cursor)
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-            let changed = if *hovered {
-                this.drags.corner_hover.insert((n, corner))
-            } else {
-                this.drags.corner_hover.remove(&(n, corner))
-            };
+            let changed =
+                if *hovered { this.drags.corner_hover.insert((n, corner)) } else { this.drags.corner_hover.remove(&(n, corner)) };
             if changed {
                 cx.notify();
             }
@@ -703,10 +695,9 @@ pub(super) fn corner_grips(bars: &[Vec<(f32, f32)>; 4], (w, h): (f32, f32)) -> V
             continue;
         }
         for &point in bar {
-            let far =
-                along.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
-                    ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
-                });
+            let far = along.iter().rev().find(|(_, c)| *c == corner).is_none_or(|&((x, y), _)| {
+                ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() >= CORNER_GRIP * 0.4
+            });
             if far || Some(&point) == bar.last() {
                 along.push((point, corner));
             }

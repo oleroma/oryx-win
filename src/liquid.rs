@@ -784,8 +784,12 @@ impl Gel {
         let Some(vals) = engine::link::profile("oryx-win") else {
             return Gel::default();
         };
-        let v =
-            |name: &str| engine::host::settings::SETTINGS.iter().position(|s| s.name == name).map_or(0.0, |i| vals[i]);
+        let v = |name: &str| {
+            engine::host::settings::SETTINGS
+                .iter()
+                .position(|s| s.name == name)
+                .map_or(0.0, |i| vals[i])
+        };
         let d = Gel::default();
         let pct = v("lamp").round() as i32;
         Gel {

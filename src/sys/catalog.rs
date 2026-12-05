@@ -2,11 +2,11 @@
 //! let a fresh start search at once.
 
 use super::{paths, scan};
+use futures::channel::mpsc::UnboundedSender;
 use crate::apps::{AppEntry, Catalog, clean};
 use crate::icons::{self, IconPixels};
 use crate::latency::ms;
 use crate::system::SystemAction;
-use futures::channel::mpsc::UnboundedSender;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};

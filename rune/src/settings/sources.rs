@@ -19,7 +19,7 @@ fn setup(p: &Page) -> ai::Setup {
 pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
     let info = ai::info();
     let config = ui.config().clone();
-    let general = server_items(ui, &info, &config);
+    let general = server_items(ui, &info);
     let models = installed_models(ui, &info, &config);
     let open = ui.p.show_downloads || info.models.is_empty();
     let downloads = download_items(ui, &info);
@@ -51,7 +51,7 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
 
 /// The server: whether it runs, llama.cpp, its address, the models folder, when the model
 /// loads, and the Ask item.
-fn server_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
+fn server_items(ui: &mut Ui, info: &ai::Info) -> Vec<El> {
     let running = match info.running {
         Some(true) => {
             "Running: models load when a question needs them. Stop closes llama-server and frees every GPU; it starts \

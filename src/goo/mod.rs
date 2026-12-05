@@ -29,8 +29,8 @@ mod sim;
 mod tests;
 
 use self::grid::*;
+pub use self::physics::{Knob, KNOBS, Physics, quality_for};
 use self::physics::*;
-pub use self::physics::{KNOBS, Knob, Physics, quality_for};
 
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
