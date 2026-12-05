@@ -24,6 +24,7 @@ use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
 use oryx_win::shape::{PanelOutline, SideButton, SideLook, SidePiece};
 use oryx_win::shellcmd::Shell;
+use oryx_win::sys::page::PageSource;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, shellcmd, units};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -822,7 +823,9 @@ impl Launcher {
     let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
     cx.spawn_in(window, async move |this, cx| {
         while let Some(url) = page_asked.next().await {
-            if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+            let shown =
+                this.update_in(cx, |this, window, cx| this.show_page(url, None, PageSource::Offline, window, cx));
+            if shown.is_err() {
                 break;
             }
         }

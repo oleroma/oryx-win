@@ -90,16 +90,30 @@ impl Bounds {
     }
 }
 
+/// Where a page comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageSource {
+    #[default]
+    Web,
+    /// An article from the offline sources: its own links stay in the view.
+    Offline,
+}
+
+/// A page to show, as the launcher asked for it.
+struct ShowAsk {
+    /// The launcher window the page view is in.
+    parent: isize,
+    url: String,
+    source: PageSource,
+    /// The panel's colour, shown until the page draws its own, so it doesn't flash white.
+    background: (u8, u8, u8, u8),
+    /// Gets what the page asks of the launcher.
+    send: Rc<dyn Fn(PageEvent)>,
+}
+
 /// What the launcher asks for, done later by the hidden window.
 enum Ask {
-    Show {
-        parent: isize,
-        url: String,
-        local: bool,
-        bounds: Bounds,
-        background: (u8, u8, u8, u8),
-        send: Rc<dyn Fn(PageEvent)>,
-    },
+    Show(ShowAsk),
     /// Makes the page view ahead, hidden, so the first page shows quicker.
     Warm {
         parent: isize,
@@ -142,7 +156,7 @@ enum Ask {
 /// A page kept loaded out of sight for a pinned item, and what its handlers go by.
 struct Parked {
     shown: Shown,
-    local: bool,
+    source: PageSource,
     home: String,
 }
 
@@ -160,7 +174,7 @@ struct Shown {
 #[derive(Default)]
 struct Current {
     send: Option<Rc<dyn Fn(PageEvent)>>,
-    local: bool,
+    source: PageSource,
     home: String,
     /// Until it has loaded, its redirects go through.
     loaded: bool,
@@ -217,20 +231,18 @@ fn is_front(id: u32) -> bool {
     FRONT.with(Cell::get) == id
 }
 
-/// Shows `url` in a page view at `bounds` in the launcher window `parent`, replacing any page
-/// shown. `local` pages (offline articles) keep their own links in place. `send` gets what the
-/// page asks of the launcher.
-/// `background` is the panel's colour, shown until the page draws its own, so it doesn't flash
-/// white.
+/// Shows `url` in a page view in the launcher window `parent`, replacing any page shown; it's
+/// put in place once the panel is laid out (`place`). `send` gets what the page asks of the
+/// launcher. `background` is the panel's colour, shown until the page draws its own, so it
+/// doesn't flash white.
 pub fn show(
     parent: isize,
     url: &str,
-    local: bool,
-    bounds: Bounds,
+    source: PageSource,
     background: (u8, u8, u8, u8),
     send: impl Fn(PageEvent) + 'static,
 ) {
-    ask(Ask::Show { parent, url: url.to_string(), local, bounds, background, send: Rc::new(send) });
+    ask(Ask::Show(ShowAsk { parent, url: url.to_string(), source, background, send: Rc::new(send) }));
 }
 
 /// Makes the page view ahead, hidden, in the launcher window `parent`.
@@ -504,9 +516,7 @@ fn work() {
 /// Does one ask.
 fn handle(what: Ask) {
     match what {
-        Ask::Show { parent, url, local, bounds, background, send } => {
-            show_page(parent, url, local, bounds, background, send);
-        }
+        Ask::Show(page) => show_page(page),
         Ask::Warm { parent } => warm_up(parent),
         Ask::Load(url) => go_to(url),
         Ask::Place(bounds) => move_to(bounds),
@@ -539,24 +549,25 @@ fn handle(what: Ask) {
 
 /// Shows `url` in the popup: inside the web app shown already, behind the page shown already,
 /// or in the front view.
-fn show_page(parent: isize, url: String, local: bool, bounds: Bounds, background: (u8, u8, u8, u8), send: Rc<dyn Fn(PageEvent)>) {
+fn show_page(ShowAsk { parent, url, source, background, send }: ShowAsk) {
+    let bounds = NO_BOUNDS;
     untouched();
-    if !local && search_in_app(&url, &send) {
+    if source == PageSource::Web && search_in_app(&url, &send) {
         return;
     }
     // A page shown already, of a website: the new one loads behind it and swaps in once it's
     // drawn.
     let front_shown =
         SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && !s.url.is_empty()));
-    if front_shown && !local {
-        CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home: origin(&url), loaded: false });
+    if front_shown && source == PageSource::Web {
+        CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), source, home: origin(&url), loaded: false });
         load_behind(parent, &url, bounds, background);
         return;
     }
     cancel_behind();
     let again = SHOWN.with(|shown| shown.borrow().as_ref().is_some_and(|s| s.url == url));
     let loaded = again && CURRENT.with(|c| c.borrow().loaded);
-    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send.clone()), local, home: origin(&url), loaded });
+    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send.clone()), source, home: origin(&url), loaded });
     if !SHOWN.with(|shown| shown.borrow().is_some())
         && let Err(err) = make_front(parent, bounds)
     {
@@ -679,13 +690,13 @@ fn park_page(key: String) {
     }
     _ = front.view.focus_parent();
     _ = front.view.set_visible(false);
-    let (local, home) = CURRENT.with(|c| {
+    let (source, home) = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         c.send = None;
-        (c.local, c.home.clone())
+        (c.source, c.home.clone())
     });
     log::info!("page: kept {} for its pin", origin(&front.url));
-    PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, local, home }));
+    PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, source, home }));
     // The view behind, if any, shows the next page.
     let Some(back) = BACK.with(|b| b.borrow_mut().take()) else {
         FRONT.with(|f| f.set(0));
@@ -713,8 +724,8 @@ fn unpark_page(key: &str, send: Rc<dyn Fn(PageEvent)>) {
     {
         BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
     }
-    let Parked { shown: mut front, local, home } = parked;
-    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), local, home, loaded: true });
+    let Parked { shown: mut front, source, home } = parked;
+    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), source, home, loaded: true });
     FRONT.with(|f| f.set(front.id));
     if let Some(bounds) = PLACED.with(Cell::get) {
         front.bounds = bounds;
@@ -1074,7 +1085,7 @@ fn on_message(id: u32, body: &str) {
         // A link within an offline book goes there; anything else to the browser.
         let stay = CURRENT.with(|c| {
             let c = c.borrow();
-            c.local && origin(href) == c.home
+            c.source == PageSource::Offline && origin(href) == c.home
         });
         if stay {
             ask(Ask::Load(href.to_string()));
@@ -1099,7 +1110,10 @@ fn may_navigate(id: u32, to: &str) -> bool {
     // stay when they're on its own site.
     let (stays, loaded, shown) = CURRENT.with(|c| {
         let c = c.borrow();
-        let stays = if c.local { origin(to) == c.home } else { site(to) == site(&c.home) };
+        let stays = match c.source {
+            PageSource::Offline => origin(to) == c.home,
+            PageSource::Web => site(to) == site(&c.home),
+        };
         (stays, c.loaded, c.send.is_some())
     });
     if !shown || !loaded || stays || to.starts_with("about:") {

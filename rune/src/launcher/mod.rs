@@ -18,6 +18,7 @@ use oryx_win::sys::handoff::{self, Job, Target};
 use oryx_win::config::{AiLoad, AsYouType, ShowOn, StayOpen};
 use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
+use oryx_win::sys::page::PageSource;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, units};
 use rune::{AppHandle, Key, KeyEvent, Pixels, TextEdit, Tx};

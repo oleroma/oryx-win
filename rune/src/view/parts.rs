@@ -415,7 +415,7 @@ pub(super) fn markdown(k: &Kit, source: String, streaming: bool) -> El {
                 .find(|p| p.url.replace(' ', "%20").replace(')', "%29") == url && !p.local.is_empty())
                 .map(|p| p.local.clone());
             match local {
-                Some(local) => s.show_page(local, s.text(), true),
+                Some(local) => s.show_page(local, s.text(), PageSource::Offline),
                 None => launch::open(url),
             }
         })
@@ -465,7 +465,7 @@ pub(super) fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
                         if local.is_empty() {
                             s.open_url(url.clone(), tx);
                         } else {
-                            s.show_page(local.clone(), s.text(), true);
+                            s.show_page(local.clone(), s.text(), PageSource::Offline);
                         }
                     })
                     .on_secondary_press(move |s: &mut State, _: PointerPress, tx: &mut Tx| s.open_url(web.clone(), tx)),

@@ -941,7 +941,9 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     if stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    stream_answer(&endpoint, &model.id, &messages, request.quick, stop, send)
+    let body =
+        if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };
+    stream_answer(&endpoint, &model.id, &body, stop, send)
 }
 
 /// Whether the model has to load before it answers.
@@ -1038,21 +1040,20 @@ fn messages_with_sources(
     Ok(Some(crate::answers::follow_up_messages(&instruction, &request.earlier, question, &passages, setup.from_memory)))
 }
 
-/// Sends the chat to the server and passes its answer on as it comes, until it ends or `stop`.
+/// Sends the chat (`body`, for `model`) to the server and passes its answer on as it comes,
+/// until it ends or `stop`.
 fn stream_answer(
     endpoint: &Endpoint,
     model: &str,
-    messages: &[ai::Message],
-    quick: bool,
+    body: &str,
     stop: &AtomicBool,
     send: &impl Fn(Event),
 ) -> Result<(), String> {
-    let body = if quick { ai::quick_chat_body(model, messages) } else { ai::chat_body(model, messages) };
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();
     let mut ended = false;
-    let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(&body), SLOW, |bytes| {
+    let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(body), SLOW, |bytes| {
         if raw.len() < RAW_KEPT {
             raw.extend_from_slice(bytes);
         }

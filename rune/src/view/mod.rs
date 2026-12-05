@@ -20,6 +20,7 @@ use oryx_win::shape::{self, PanelOutline, Point, SideButton, SideLook};
 use oryx_win::answers::CardPhase;
 use oryx_win::config::{StayOpen, Theme};
 use oryx_win::sys::reveal;
+use oryx_win::sys::page::PageSource;
 use oryx_win::sys::{handoff, launch, page};
 
 use crate::chrome;

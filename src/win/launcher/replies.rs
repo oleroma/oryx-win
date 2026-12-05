@@ -226,7 +226,7 @@ impl Launcher {
                             handoff::run(Job::Open(url.clone()), this.hwnd());
                             this.hide(window, cx);
                         } else {
-                            this.show_page(local.clone(), None, true, window, cx);
+                            this.show_page(local.clone(), None, PageSource::Offline, window, cx);
                         }
                     }))
                     .on_mouse_down(
@@ -374,7 +374,7 @@ impl Launcher {
                         && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
                 {
                     log::info!("deck: {} in the page view with {typed} characters", item.label);
-                    return self.show_page(url, Some(text), false, window, cx);
+                    return self.show_page(url, Some(text), PageSource::Web, window, cx);
                 }
                 Some(url) => Job::Open(url),
                 None => return self.show_status(format!("Type something for {}", item.label), window, cx),
@@ -677,12 +677,12 @@ impl Launcher {
     }
 
     /// Shows `url` in the answer popup's page view, for the text `typed` (what's typed now when
-    /// None). `local` pages are articles from the offline sources.
+    /// None).
     pub(super) fn show_page(
         &mut self,
         url: String,
         typed: Option<String>,
-        local: bool,
+        source: PageSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -692,7 +692,7 @@ impl Launcher {
         // another item's answer goes.
         self.page_task = None;
         self.answer_hold = 0.0;
-        if !local {
+        if source == PageSource::Web {
             self.reply = None;
         }
         self.rows.clear();
@@ -701,17 +701,6 @@ impl Launcher {
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = crate::win::page::Bounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            radii: [0.0; 4],
-            smoothing: 0.0,
-            shape_top: 0.0,
-            shape_height: 0.0,
-            holes: [[0.0; 7]; 2],
-        };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
@@ -725,7 +714,7 @@ impl Launcher {
             255,
         ));
         let send = self.listen_to_page(window, cx);
-        crate::win::page::show(self.hwnd, &url, local, unplaced, background, send);
+        crate::win::page::show(self.hwnd, &url, source, background, send);
         self.fit(window);
         cx.notify();
     }

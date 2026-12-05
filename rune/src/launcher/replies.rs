@@ -229,7 +229,7 @@ impl State {
                     if item.opens_in_popup(self.store.config.page_popup())
                         && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
                 {
-                    return self.show_page(url, text, false);
+                    return self.show_page(url, text, PageSource::Web);
                 }
                 Some(url) => Job::Open(url),
                 None => return self.status(format!("Type something for {}", item.label)),
@@ -455,8 +455,8 @@ impl State {
 
     // ---- the page view -------------------------------------------------------------------------
 
-    pub fn show_page(&mut self, url: String, typed: String, local: bool) {
-        if !local {
+    pub fn show_page(&mut self, url: String, typed: String, source: PageSource) {
+        if source == PageSource::Web {
             self.reply = None;
         }
         self.rows.clear();
@@ -464,22 +464,11 @@ impl State {
         self.status = None;
         self.page = Some((url.clone(), typed));
         self.page_placed = None;
-        let unplaced = page::Bounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            radii: [0.0; 4],
-            smoothing: 0.0,
-            shape_top: 0.0,
-            shape_height: 0.0,
-            holes: [[0.0; 7]; 2],
-        };
         let back = crate::view::Palette::of(self).background;
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(back.r), to(back.g), to(back.b), 255);
         page::set_edge_colour(background);
-        page::show(self.hwnd, &url, local, unplaced, background, self.page_events());
+        page::show(self.hwnd, &url, source, background, self.page_events());
     }
 
     /// What the page view tells the launcher.
