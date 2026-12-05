@@ -789,51 +789,54 @@ pub(super) fn text_height(text: &str) -> f32 {
     lines * LINE + 16.0
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn answer_panel(
-    content: gpui::AnyElement,
-    glow: GlowFrame,
-    background: gpui::Hsla,
-    border: gpui::Hsla,
-    handle: gpui::AnyElement,
-    (shape_radii, radii): ([f32; 4], [f32; 4]),
-    smoothing: f32,
-    cut: crate::win::shape::Cut,
-    shade: gpui::AnyElement,
-    measure: gpui::AnyElement,
-) -> gpui::AnyElement {
-    div()
-        .mt(px(reveal::popup_gap()))
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("answer-panel")
-                        .flex_1()
-                        .min_h_0()
-                        .relative()
-                        .overflow_hidden()
-                        // No border along its top, where it joins the panel as one shape.
-                        .p(px(1.0))
-                        .pt_0()
-                        .child(crate::win::shape::part(shape_radii, smoothing, background, border, cut))
-                        .child(content),
-                )
-                .child(shade)
-                .child(glow.light(radii))
-                .child(measure),
-        )
-        .child(handle)
-        .into_any_element()
+impl Launcher {
+    /// The popup under the panel: `content` in the frame's shape, with the edges' shade and
+    /// `handle` under it. The glow shines in from the frame's edge, so its own light stays off.
+    pub(super) fn answer_panel(
+        &self,
+        content: gpui::AnyElement,
+        glow: GlowFrame,
+        geo: &FrameGeometry,
+        handle: gpui::AnyElement,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        // The launcher draws over the page view's window, so its panel stays see-through.
+        let background = if self.page.is_some() { gpui::transparent_black() } else { cx.theme().background };
+        let cut = self.outline.popup_cut();
+        let part = crate::win::shape::part(geo.shape_radii, geo.smoothing, background, cx.theme().border, cut);
+        div()
+            .mt(px(reveal::popup_gap()))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("answer-panel")
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .overflow_hidden()
+                            // No border along its top, where it joins the panel as one shape.
+                            .p(px(1.0))
+                            .pt_0()
+                            .child(part)
+                            .child(content),
+                    )
+                    .child(self.edge_shade(geo, cut, cx))
+                    .child(glow.off().light(geo.answer_radii))
+                    .child(measure(self.laid_out.clone(), 4)),
+            )
+            .child(handle)
+            .into_any_element()
+    }
 }
 
 /// The exchange rates when currency conversion is on and they have been fetched.

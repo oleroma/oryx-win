@@ -1438,6 +1438,13 @@ struct FrameGeometry {
     input_lift: f32,
 }
 
+/// What the panel holds, made for one frame: the deck, the pinned pills' halos and the input row.
+struct PanelParts {
+    deck: Option<gpui::AnyElement>,
+    halos: gpui::Div,
+    input_row: gpui::Div,
+}
+
 /// The handles around the launcher, made for one frame.
 struct Handles {
     move_handle: gpui::AnyElement,

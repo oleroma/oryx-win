@@ -173,7 +173,7 @@ impl Launcher {
         let rows = self.result_rows(window, cx);
         let (answer_after_text, answer_beside) = self.typed_answer(window, cx);
         let input_row = self.input_row_element(&geo, answer_beside);
-        let panel = self.panel_element(&geo, &well, deck, halos, input_row, cx);
+        let panel = self.panel_element(&geo, &well, PanelParts { deck, halos, input_row }, cx);
         let panel = self.panel_bottom(panel, rows, results_wheel, cx);
         let theme = cx.theme();
         let root = self.with_actions(div(), cx)
@@ -196,24 +196,12 @@ impl Launcher {
                 self.edge_shade(&geo, outline.panel_cut(), cx),
                 measure(self.laid_out.clone(), 0),
             ));
-        let answer = page.or(card).or(reply).map(|answer| {
-            // The launcher draws over the page view's window, so its panel stays see-through.
-            let background = if self.page.is_some() { gpui::transparent_black() } else { cx.theme().background };
-            // Over a page the page draws the light itself; drawn here too, it showed as a
-            // second ring around the page's edge.
-            answer_panel(
-                answer,
-                glow.off(),
-                background,
-                cx.theme().border,
-                answer_handle(handles.bottom_plate, cx),
-                (geo.shape_radii, geo.answer_radii),
-                geo.smoothing,
-                outline.popup_cut(),
-                self.edge_shade(&geo, outline.popup_cut(), cx),
-                measure(self.laid_out.clone(), 4),
-            )
-        });
+        // Over a page the page draws the light itself; drawn here too, it showed as a second
+        // ring around the page's edge.
+        let answer = page
+            .or(card)
+            .or(reply)
+            .map(|answer| self.answer_panel(answer, glow, &geo, answer_handle(handles.bottom_plate, cx), cx));
         root.children(answer)
             .child(frame_goo)
             .child(frame_glow)
@@ -880,15 +868,12 @@ impl Launcher {
             )
     }
 
-    /// The panel: the deck's strip, the input's frame with the tab, the deck, the pinned pills'
-    /// halos and the input row.
+    /// The panel: the deck's strip, the input's frame (`well`) with the tab, and the parts in it.
     pub(super) fn panel_element(
         &self,
         geo: &FrameGeometry,
         well: &[(f32, f32)],
-        deck: Option<gpui::AnyElement>,
-        halos: gpui::Div,
-        input_row: gpui::Div,
+        parts: PanelParts,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme();
@@ -923,8 +908,8 @@ impl Launcher {
                 Some((if lag > 0.0 || self.prompt_fit.input_capped { 1.0 } else { 0.4 }, input_shade, geo.body_top)),
             ))
             // The deck sits above the input; results and the answer come right under it.
-            .children(deck)
-            .child(halos)
+            .children(parts.deck)
+            .child(parts.halos)
             // The chosen tab's shadow on the pills beside it.
             .when(self.deck_spots.tab_at.get().is_some(), |this| {
                 let config = &Store::get(cx).config;
@@ -936,7 +921,7 @@ impl Launcher {
                     geo.shape_polygon.clone(),
                 ))
             })
-            .child(input_row)
+            .child(parts.input_row)
     }
 
     /// The input row: the prompt, held to the bottom as a console's is, and the math answer
