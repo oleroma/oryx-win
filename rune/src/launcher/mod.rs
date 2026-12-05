@@ -7,15 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use oryx_win::apps::{AppEntry, Catalog};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::answers::CardPhase;
+use oryx_win::apps::{AppEntry, Catalog, ListState};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
 use oryx_win::sys::handoff::{self, Job, Target};
+use oryx_win::config::{AiLoad, AsYouType, ShowOn, StayOpen};
 use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
+use oryx_win::sys::page::PageSource;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, units};
 use rune::{AppHandle, Key, KeyEvent, Pixels, TextEdit, Tx};
@@ -102,10 +105,9 @@ pub struct Card {
     pub query: String,
     pub passages: Vec<oryx_win::kiwix::Passage>,
     pub text: String,
+    /// Still showing the last question's passages and answer, until the new ones come.
     pub stale: bool,
-    pub busy: bool,
-    pub done_at: Option<Instant>,
-    pub answering: bool,
+    pub phase: CardPhase,
     pub model: String,
     /// Which card the events are for: a newer card's events never reach an older one.
     pub run: u64,
@@ -178,7 +180,7 @@ pub struct State {
     pub store: Store,
     pub query: TextEdit,
     pub catalog: Catalog,
-    pub loaded: bool,
+    pub apps: ListState,
     pub icons: HashMap<String, Pixels>,
     pub site_icons: HashMap<String, Pixels>,
     site_asked: HashSet<String>,
@@ -190,7 +192,6 @@ pub struct State {
     suggested_for: String,
     pub meaning: (String, Vec<usize>),
     pub selected: Option<usize>,
-    submit_when_loaded: bool,
     pub status: Option<(String, Instant)>,
     pub deck: Deck,
     pub look: DeckLook,
@@ -336,7 +337,7 @@ fn new_governor() -> oryx_win::frame_gov::FrameGov {
 impl State {
     pub fn new(shared: Arc<Shared>, cached: Option<Vec<AppEntry>>, icons: HashMap<String, IconPixels>) -> State {
         let store = Store::load();
-        let loaded = cached.is_some();
+        let apps = if cached.is_some() { ListState::Loaded } else { ListState::Loading };
         let catalog =
             Catalog::with_settings(cached.unwrap_or_default(), catalog::settings_entries(store.config.shortcuts()));
         let look = DeckLook::from(&store.config);
@@ -347,7 +348,7 @@ impl State {
             hwnd: 0,
             shared,
             catalog,
-            loaded,
+            apps,
             icons: icons.iter().map(|(id, icon)| (id.clone(), icon_pixels(icon))).collect(),
             site_icons: HashMap::new(),
             site_asked: HashSet::new(),
@@ -359,7 +360,6 @@ impl State {
             suggested_for: String::new(),
             meaning: (String::new(), Vec::new()),
             selected: None,
-            submit_when_loaded: false,
             status: None,
             deck: Deck::default(),
             look,
@@ -462,7 +462,7 @@ impl State {
         self.system_dark = crate::window::system_dark();
         // On another display than it was readied on, it goes there now.
         if self.booting.take().is_some()
-            || (self.store.config.show_on() != "main" && reveal::cursor_on_other_monitor(self.hwnd()))
+            || (self.store.config.show_on() != ShowOn::Main && reveal::cursor_on_other_monitor(self.hwnd()))
         {
             self.place_window();
         }
@@ -494,7 +494,7 @@ impl State {
         let setup = ai::Setup::from(config);
         let documents = self.meaning_documents(&setup);
         meaning::prepare(setup, documents);
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
+        if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
             ai::preload(ai::Setup::from(config));
         }
         self.out = true;
@@ -541,7 +541,7 @@ impl State {
         self.card = None;
         self.close_page();
         self.status = None;
-        self.submit_when_loaded = false;
+        self.apps.forget_submit();
         self.waits.clear();
         self.selected = None;
         self.apply_pending(tx);
@@ -615,9 +615,10 @@ impl State {
         }
         let config = &self.store.config;
         reveal::set_gaps(config);
-        reveal::set_stick_out((config.stay_open() == "always" || config.open_button()).then(|| config.esc_stick_out()));
+        let stick_out = config.stay_open() == StayOpen::Always || config.open_button();
+        reveal::set_stick_out(stick_out.then(|| config.esc_stick_out()));
         let at = reveal::Place {
-            on: reveal::Screen::named(config.show_on()),
+            on: config.show_on(),
             shift: config.side_shift(),
             drop: config.top_shift(),
             width: config.panel_width(),

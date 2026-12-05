@@ -46,6 +46,7 @@ mod app {
     use std::sync::OnceLock;
     use std::time::Instant;
 
+    use oryx_win::config::{AiLoad, SpaceTaps, TrayDoubleClick};
     use oryx_win::hotkey::Hotkey;
     use oryx_win::sys::catalog::{self, Scanner};
     use oryx_win::sys::instance::{self, Start};
@@ -112,7 +113,7 @@ mod app {
             for event in futures::executor::block_on_stream(events) {
                 if let ShellEvent::Toggle(heard) = event {
                     let config = crate::store::Store::load().config;
-                    let taps = config.space_taps() != "off" && keys_ours();
+                    let taps = config.space_taps() == SpaceTaps::Settings && keys_ours();
                     let tapping = taps
                         && last_toggle.is_some_and(|last| {
                             heard.duration_since(last).as_millis() <= u128::from(config.space_tap_gap())
@@ -132,16 +133,15 @@ mod app {
                     ShellEvent::Escape => me.update(|s, tx| s.dismiss(tx)),
                     ShellEvent::SpaceTaps => me.update(|s, tx| {
                         s.hide(tx);
-                        if s.store.config.space_taps() != "off" {
+                        if s.store.config.space_taps() == SpaceTaps::Settings {
                             crate::settings::open(None, s.settings_icons());
                         }
                     }),
                     ShellEvent::OpenSettings => me.update(|s, _| crate::settings::open(None, s.settings_icons())),
                     ShellEvent::TrayDoubleClick => me.update(|s, tx| {
-                        if s.store.config.tray_double_click() == "launcher" {
-                            s.show(tx);
-                        } else {
-                            crate::settings::open(None, s.settings_icons());
+                        match s.store.config.tray_double_click() {
+                            TrayDoubleClick::Launcher => s.show(tx),
+                            TrayDoubleClick::Settings => crate::settings::open(None, s.settings_icons()),
                         }
                     }),
                     ShellEvent::Rescan => rescan(),
@@ -219,7 +219,7 @@ mod app {
             loop {
                 let ours = keys_ours();
                 let config = crate::store::Store::load().config;
-                let taps = if config.space_taps() == "off" { 0 } else { config.space_tap_count() };
+                let taps = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
                 let now = (ours, config.active_remaps(), taps, config.space_tap_gap());
                 if was.as_ref() != Some(&now) {
                     let (ours, remaps, taps, gap) = now.clone();
@@ -266,7 +266,7 @@ mod app {
         let config = store.config;
         kiwix::resume_downloads(&config.sources());
         ai::watch_games(ai::Setup::from(&config));
-        if config.ai_load() == "start" {
+        if config.ai_load() == AiLoad::Start {
             ai::preload(ai::Setup::from(&config));
         }
     }

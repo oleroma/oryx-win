@@ -2,7 +2,7 @@
 //! they run, search by meaning, answers as you type, and the offline books answers cite.
 
 use oryx_win::ai::{DEFAULT_INSTRUCTION, DEFAULT_SERVER, Place, STARTERS, Status, pick_gpus};
-use oryx_win::config::Config;
+use oryx_win::config::{AiGpus, AiLoad, AsYouType, Config};
 use oryx_win::deck::{DeckItem, ItemKind};
 use oryx_win::kiwix::{Source, flavour_label, size_label};
 use oryx_win::meaning::{EMBEDDERS, is_embedder};
@@ -19,7 +19,7 @@ fn setup(p: &Page) -> ai::Setup {
 pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
     let info = ai::info();
     let config = ui.config().clone();
-    let general = server_items(ui, &info, &config);
+    let general = server_items(ui, &info);
     let models = installed_models(ui, &info, &config);
     let open = ui.p.show_downloads || info.models.is_empty();
     let downloads = download_items(ui, &info);
@@ -51,7 +51,7 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
 
 /// The server: whether it runs, llama.cpp, its address, the models folder, when the model
 /// loads, and the Ask item.
-fn server_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
+fn server_items(ui: &mut Ui, info: &ai::Info) -> Vec<El> {
     let running = match info.running {
         Some(true) => {
             "Running: models load when a question needs them. Stop closes llama-server and frees every GPU; it starts \
@@ -128,13 +128,14 @@ fn server_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
                 crate::open_path(&dir);
             })),
     );
-    let load = ui.choice(
+    let load = ui.pick(
         "Load the model",
         "Loading first makes the first answer quicker; a loaded model holds GPU memory.",
-        "aiLoad",
-        &[("ask", "With the first question"), ("show", "When the launcher opens"), ("start", "When Oryx starts")],
-        config.ai_load(),
-        |p, v| p.save(|c| c.set_text("aiLoad", if v == "ask" { "" } else { v })),
+        &[
+            (AiLoad::Ask, "With the first question"),
+            (AiLoad::Show, "When the launcher opens"),
+            (AiLoad::Start, "When Oryx starts"),
+        ],
     );
     let show_version = ui.switch(
         "Model version on Ask",
@@ -294,10 +295,10 @@ fn main_models(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
                 ai::card_busy().unwrap_or_default()
             ),
             Some(Place::Chip) if card_off => "Runs on the integrated graphics now: the graphics card is off. ".into(),
-            Some(Place::Chip) if config.ai_gpus() == "igpu" => {
+            Some(Place::Chip) if config.ai_gpus() == AiGpus::Chip => {
                 "Runs on the integrated graphics now, as Run models on says. ".into()
             }
-            Some(Place::Card) if config.ai_gpus() == "gpu" && config.ai_place(model) == Place::Chip => {
+            Some(Place::Card) if config.ai_gpus() == AiGpus::Card && config.ai_place(model) == Place::Chip => {
                 "Runs on the graphics card now, as Run models on says. ".into()
             }
             _ => String::new(),
@@ -366,18 +367,17 @@ fn memory_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
         (None, None) => "No graphics found: models run on the processor.".to_string(),
     };
     let devices = ui.note(&found);
-    let gpus = ui.choice(
+    let gpus = ui.pick_then(
         "Run models on",
         "Integrated graphics for all keeps the graphics card free, even models set to it only; models set to the \
          processor stay there. Changing it closes llama-server at once, freeing the graphics it used; the next \
          question starts it again.",
-        "aiGpus",
-        &[("", "Where each model is set"), ("gpu", "Graphics card for all"), ("igpu", "Integrated graphics for all")],
-        config.ai_gpus(),
-        |p, v| {
-            p.save(|c| c.set_text("aiGpus", v));
-            ai::apply_places(setup(p));
-        },
+        &[
+            (AiGpus::Placed, "Where each model is set"),
+            (AiGpus::Card, "Graphics card for all"),
+            (AiGpus::Chip, "Integrated graphics for all"),
+        ],
+        |p| ai::apply_places(setup(p)),
     );
     let busy = ui.number_choice(
         "Graphics card is busy from",
@@ -498,19 +498,16 @@ fn meaning_items(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
 
 /// When and how the launcher answers while a question is typed.
 fn as_you_type_items(ui: &mut Ui, config: &Config) -> Vec<El> {
-    let mode = ui.choice(
+    let mode = ui.pick(
         "Answers as you type",
         "A panel under the launcher when typing pauses. Tab to an Ask item to have it answer there instead; \
          Ctrl+Return opens the answer page.",
-        "aiAsYouType",
         &[
-            ("answer", "A short answer from the model"),
-            ("cited", "Passages from your sources, then a short answer only from them"),
-            ("sources", "Passages from your sources only"),
-            ("off", "Off: only on request"),
+            (AsYouType::Answer, "A short answer from the model"),
+            (AsYouType::Cited, "Passages from your sources, then a short answer only from them"),
+            (AsYouType::Sources, "Passages from your sources only"),
+            (AsYouType::Off, "Off: only on request"),
         ],
-        config.ai_as_you_type(),
-        |p, v| p.save(|c| c.set_text("aiAsYouType", if v == "answer" { "" } else { v })),
     );
     let words = ui.choice(
         "Answer from",

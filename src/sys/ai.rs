@@ -8,7 +8,8 @@
 use super::http::{self, QUICK, SLOW};
 use super::paths;
 use crate::ai::{self, Endpoint, Model, Piece, Status};
-use crate::config::Config;
+use crate::config::{AiGpus, AsYouType, Config};
+use crate::deck::AskSources;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,7 +42,7 @@ pub struct Keep {
     pub sleep_minutes: u64,
     pub places: Vec<(String, ai::Place)>,
     /// Where every model runs, over each one's place: see `Config::ai_gpus`.
-    pub gpus: String,
+    pub gpus: AiGpus,
     /// How much another app must load the graphics card for it to count as busy, in percent;
     /// 0 never. While busy, answers come from a model's twin on the integrated graphics.
     pub busy_load: u64,
@@ -69,7 +70,7 @@ impl Keep {
             memory_margin: config.ai_memory_margin(),
             sleep_minutes: config.ai_sleep_minutes(),
             places: config.ai_places(),
-            gpus: config.ai_gpus().to_string(),
+            gpus: config.ai_gpus(),
             busy_load: config.ai_busy_load(),
             models_dir: config.ai_models_dir().map(PathBuf::from).unwrap_or_else(paths::default_models_dir),
             meaning: (config.meaning_sources() || config.meaning_apps()).then(|| Meaning {
@@ -109,13 +110,13 @@ impl Keep {
             .places
             .iter()
             .filter(|(m, _)| known.contains(m))
-            .map(|(m, p)| (m.clone(), p.with_mode(&self.gpus)))
+            .map(|(m, p)| (m.clone(), p.with_mode(self.gpus)))
             .collect();
         let embedder = self
             .meaning
             .as_ref()
             .filter(|m| known.contains(&m.model))
-            .map(|m| (m.model.as_str(), m.place.with_mode(&self.gpus)));
+            .map(|m| (m.model.as_str(), m.place.with_mode(self.gpus)));
         // A twin on the integrated graphics for each model that runs on the card with a
         // fallback, to answer while a game has the card.
         let twins: Vec<(String, String)> = known
@@ -124,19 +125,19 @@ impl Keep {
             .filter(|m| self.place(m) == ai::Place::Card)
             .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
             .collect();
-        ai::presets(&ai::for_mode(&devices(exe), &self.gpus), &places, embedder, &twins)
+        ai::presets(&ai::for_mode(&devices(exe), self.gpus), &places, embedder, &twins)
     }
 
     /// Where a model is placed, with the setting for every model.
     fn place(&self, model: &str) -> ai::Place {
         let place = self.places.iter().find(|(m, _)| m == model).map(|(_, p)| *p).unwrap_or_default();
-        place.with_mode(&self.gpus)
+        place.with_mode(self.gpus)
     }
 
     /// Where a model runs now, with the devices there are and the setting for every model;
     /// None when it's card-only and the card is off.
     pub fn runs_on(&self, model: &str, devices: &[ai::Device]) -> Option<ai::Place> {
-        ai::runs_on(self.place(model), &ai::for_mode(devices, &self.gpus))
+        ai::runs_on(self.place(model), &ai::for_mode(devices, self.gpus))
     }
 
     /// What tells one way of starting the server from another, to notice a change.
@@ -175,19 +176,19 @@ impl Setup {
             setup.model = Some(model.to_string());
         }
         match item.sources() {
-            "off" => {
+            AskSources::Off => {
                 setup.sources.clear();
                 setup.from_memory = true;
             }
-            "on" => {
+            AskSources::On => {
                 setup.sources = config.sources();
                 setup.from_memory = true;
             }
-            "only" => {
+            AskSources::Only => {
                 setup.sources = config.sources();
                 setup.from_memory = false;
             }
-            _ => {}
+            AskSources::Settings => {}
         }
         setup
     }
@@ -199,7 +200,7 @@ impl Setup {
         if let Some(model) = config.ai_quick_model() {
             setup.model = Some(model);
         }
-        if config.ai_as_you_type() == "cited" {
+        if config.ai_as_you_type() == AsYouType::Cited {
             setup.sources = config.sources();
             setup.from_memory = false;
         } else {
@@ -740,7 +741,7 @@ fn unload_card(setup: &Setup) -> usize {
     let devices = llama_server_exe().map(|exe| devices(&exe)).unwrap_or_default();
     unload_where(setup, |id| {
         let place = if crate::meaning::is_embedder(id) {
-            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(&setup.keep.gpus), &devices))
+            setup.keep.meaning.as_ref().map(|m| ai::runs_on(m.place.with_mode(setup.keep.gpus), &devices))
         } else {
             Some(setup.keep.runs_on(id, &devices))
         };
@@ -940,7 +941,9 @@ fn try_ask(setup: &Setup, request: &Request, stop: &AtomicBool, send: &impl Fn(E
     if stop.load(Ordering::SeqCst) {
         return Ok(());
     }
-    stream_answer(&endpoint, &model.id, &messages, request.quick, stop, send)
+    let body =
+        if request.quick { ai::quick_chat_body(&model.id, &messages) } else { ai::chat_body(&model.id, &messages) };
+    stream_answer(&endpoint, &model.id, &body, stop, send)
 }
 
 /// Whether the model has to load before it answers.
@@ -1037,21 +1040,20 @@ fn messages_with_sources(
     Ok(Some(crate::answers::follow_up_messages(&instruction, &request.earlier, question, &passages, setup.from_memory)))
 }
 
-/// Sends the chat to the server and passes its answer on as it comes, until it ends or `stop`.
+/// Sends the chat (`body`, for `model`) to the server and passes its answer on as it comes,
+/// until it ends or `stop`.
 fn stream_answer(
     endpoint: &Endpoint,
     model: &str,
-    messages: &[ai::Message],
-    quick: bool,
+    body: &str,
     stop: &AtomicBool,
     send: &impl Fn(Event),
 ) -> Result<(), String> {
-    let body = if quick { ai::quick_chat_body(model, messages) } else { ai::chat_body(model, messages) };
     let started = Instant::now();
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();
     let mut ended = false;
-    let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(&body), SLOW, |bytes| {
+    let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(body), SLOW, |bytes| {
         if raw.len() < RAW_KEPT {
             raw.extend_from_slice(bytes);
         }

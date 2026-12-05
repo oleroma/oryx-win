@@ -1,6 +1,6 @@
 //! The General, Search, Keyboard, Look, Animation and Files pages, as the GPUI Oryx has them.
 
-use oryx_win::config::{Config, GAP_MAX, PANEL_RADIUS_MIN};
+use oryx_win::config::{Config, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
 use oryx_win::hotkey::Hotkey;
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
@@ -40,13 +40,10 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
         config.autostart(),
         |p, on| p.save(|c| c.set_autostart(on)),
     );
-    let tray = ui.choice(
+    let tray = ui.pick(
         "Double-click on the tray icon",
         "A single click always opens the launcher.",
-        "trayDoubleClick",
-        &[("settings", "Opens settings"), ("launcher", "Opens the launcher")],
-        config.tray_double_click(),
-        |p, v| p.save(|c| c.set_text("trayDoubleClick", if v == "settings" { "" } else { v })),
+        &[(TrayDoubleClick::Settings, "Opens settings"), (TrayDoubleClick::Launcher, "Opens the launcher")],
     );
     let mut shells = vec![("", "Automatic: PowerShell 7, else Windows PowerShell")];
     shells.extend(Shell::ALL.iter().map(|s| (s.key(), s.label())));
@@ -124,13 +121,10 @@ pub(super) fn keyboard(ui: &mut Ui) -> Vec<El> {
         Config::remaps_on,
         "remapsOn",
     );
-    let taps_do = ui.choice(
+    let taps_do = ui.pick(
         "Tapping the hotkey quickly",
         "Hold the hotkey's modifier and tap its key, like Alt held and Space tapped for Alt+Space.",
-        "spaceTaps",
-        &[("settings", "Opens settings"), ("off", "Does nothing")],
-        config.space_taps(),
-        |p, v| p.save(|c| c.set_text("spaceTaps", if v == "settings" { "" } else { v })),
+        &[(SpaceTaps::Settings, "Opens settings"), (SpaceTaps::Off, "Does nothing")],
     );
     let taps_count = ui.number_choice(
         "Taps",
@@ -743,37 +737,27 @@ pub(super) fn look(ui: &mut Ui) -> Vec<El> {
 
 /// The theme, where the launcher shows, when it closes, and how it takes keys and long prompts.
 fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
-    let theme = ui.choice(
-        "Theme",
-        "",
-        "theme",
-        &[("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")],
-        config.theme(),
-        |p, v| p.save(|c| c.set_text("theme", if v == "system" { "" } else { v })),
-    );
-    let show_on = ui.text_choice(
+    let theme =
+        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+    let show_on = ui.pick(
         "Show the launcher on",
         "With the desktop in front and no window in use, the cursor decides.",
-        "showOn",
         &[
-            ("", "The display with the cursor"),
-            ("window", "The display with the window in use"),
-            ("main", "The main display"),
+            (ShowOn::Cursor, "The display with the cursor"),
+            (ShowOn::Window, "The display with the window in use"),
+            (ShowOn::Main, "The main display"),
         ],
-        config.show_on(),
     );
-    let stay = ui.text_choice(
+    let stay = ui.pick(
         "When you click elsewhere",
         "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
          Esc, or opening something from it, closes it. Staying open until Esc, a round esc button beside the input \
          does the same as the key.",
-        "stayOpen",
         &[
-            ("", "The launcher closes"),
-            ("display", "It stays open if the click is on another display"),
-            ("always", "It stays open until Esc"),
+            (StayOpen::Never, "The launcher closes"),
+            (StayOpen::OtherDisplay, "It stays open if the click is on another display"),
+            (StayOpen::Always, "It stays open until Esc"),
         ],
-        config.stay_open(),
     );
     let esc_anywhere = ui.switch(
         "Esc works from any app",
