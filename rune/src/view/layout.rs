@@ -251,8 +251,8 @@ impl State {
             ((body_top + WELL_INSET - well_top + if split { 0.0 } else { 1.0 }) / 2.0).floor().clamp(0.0, INPUT_PAD);
         let decked = self.lay_deck(&local, width, (left, top), deck);
         let (marks, grips) = corner_grips(&local, (width, height), config.bevel_corners(), (left, top));
-        let outline = (width, height, round, smoothing);
-        let (esc, open) = side_buttons(&config, outline, button_top, margin, popup_open, (left, top));
+        let panel = PanelOutline { width, height, radius: round, smoothing };
+        let (esc, open) = side_buttons(&config, panel, button_top, popup_open, (left, top));
         let status = if self.status.is_some() { STATUS_HEIGHT } else { 0.0 };
         let geo = Geo {
             scale: self.scale.max(0.5),
@@ -346,12 +346,19 @@ impl State {
         let pills_top = 1.0 + DECK_PADDING + PILL_GAP / 2.0;
         let inner = inside(local, width, pills_top, pills_top + laid.len() as f32 * cell - PILL_GAP);
         let (pills, tab) = self.place_pills(&laid, &sizes, tab_x, at);
-        // The row fades away into the strip at each end, where the frame ends.
+        // The row fades away into the strip at each end, where the frame ends: the left one only
+        // as wide as there's room before the chosen pill. Each is its left, top, width and height.
         let fades = if laid.is_empty() {
             [None, None]
         } else {
             let room_left = tab_x.map_or(f32::MAX, |tab_x| (tab_x - chosen_width.unwrap_or(0.0) / 2.0).max(0.0));
-            deck_fades(cell, deck, (inner.0, width - inner.1), width, room_left, at)
+            let (left, top) = at;
+            let (ftop, fh) =
+                (top + 1.0 + DECK_PADDING + PILL_GAP / 2.0, deck - (DECK_PADDING + PILL_GAP / 2.0) * 2.0);
+            let lw = (cell * ROW_FADE).min(room_left - inner.0).max(0.0);
+            let rw = cell * ROW_FADE;
+            let right = left + inner.1 - 1.0 - rw;
+            [(lw > 0.0).then_some((left + 1.0 + inner.0, ftop, lw, fh)), Some((right, ftop, rw, fh))]
         };
         DeckLaid { pills, tab, cut: (at.0 + inner.0 + FADE_CLEAR, at.0 + inner.1 - FADE_CLEAR), fades }
     }
@@ -614,24 +621,6 @@ pub(super) fn row_pads(local: &[Point], width: f32, button_top: f32) -> (f32, f3
     })
 }
 
-/// The fades at the deck row's ends (left, top, width, height), where the frame ends: `ends`
-/// are how far the shape is in at each side, `room_left` how much room the left one has before
-/// the chosen pill.
-pub(super) fn deck_fades(
-    cell: f32,
-    deck: f32,
-    (fl, fr): (f32, f32),
-    width: f32,
-    room_left: f32,
-    (left, top): (f32, f32),
-) -> [Option<(f32, f32, f32, f32)>; 2] {
-    let (ftop, fh) =
-        (top + 1.0 + DECK_PADDING + PILL_GAP / 2.0, deck - (DECK_PADDING + PILL_GAP / 2.0) * 2.0);
-    let lw = (cell * ROW_FADE).min(room_left - fl).max(0.0);
-    let rw = cell * ROW_FADE;
-    [(lw > 0.0).then_some((left + 1.0 + fl, ftop, lw, fh)), Some((left + 1.0 + width - 2.0 - fr - rw, ftop, rw, fh))]
-}
-
 /// The corners' bars and grips, in the window: only corners rounded by hand have them.
 pub(super) fn corner_grips(
     local: &[Point],
@@ -665,85 +654,33 @@ pub(super) fn corner_grips(
     (marks, grips)
 }
 
-/// The esc and open buttons at the input row's ends, when they show.
+/// The esc and open buttons at the input row's ends, when they show, `button_top` down the panel
+/// whose top left is at `at` in the window.
 pub(super) fn side_buttons(
     config: &oryx_win::config::Config,
-    outline: (f32, f32, f32, f32),
+    panel: PanelOutline,
     button_top: f32,
-    margin: f32,
     popup_open: bool,
     (left, top): (f32, f32),
 ) -> (Option<Side>, Option<Side>) {
-    let stick = config.esc_stick_out().min(margin - reveal::button_gap());
-    let side_round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+    let look = SideLook {
+        gap: reveal::button_gap(),
+        stick: config.esc_stick_out().min(reveal::margin() - reveal::button_gap()),
+        height: INPUT_HEIGHT,
+        round: (INPUT_HEIGHT / 2.0).min(config.side_button_radius()),
+        smoothing: config.corner_smoothing(),
+    };
     let piece = |button: SideButton| {
-        side_piece(outline, button_top, button, stick, side_round, config.corner_smoothing()).map(|(l, t, w, h, polygon)| {
-            Side {
-                left: left + l,
-                top: top + t,
-                width: w,
-                height: h,
-                outline: polygon.into_iter().map(|(x, y)| (x + left + l, y + top + t)).collect(),
-                round: side_round,
-            }
+        shape::side_piece(panel, button_top, button, look).map(|piece| Side {
+            left: left + piece.left,
+            top: top + piece.top,
+            width: piece.width,
+            height: piece.height,
+            outline: piece.outline.into_iter().map(|(x, y)| (x + left + piece.left, y + top + piece.top)).collect(),
+            round: look.round,
         })
     };
     let esc = (config.stay_open() == StayOpen::Always).then(|| piece(SideButton::Esc)).flatten();
     let open = (config.open_button() && popup_open).then(|| piece(SideButton::Open)).flatten();
     (esc, open)
-}
-
-/// A side button's place and shape: esc and open are the two ends of one pill as tall as the
-/// input's first line and wider than the panel, with the panel's shape, grown by the gap, cut out
-/// of it. Its left and top in the panel, its size, and its outline from its own top left.
-pub(super) fn side_piece(
-    (w, h, r, outline_smoothing): (f32, f32, f32, f32),
-    top: f32,
-    button: SideButton,
-    stick: f32,
-    round: f32,
-    smoothing: f32,
-) -> Option<(f32, f32, f32, f32, Vec<Point>)> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let gap = reveal::button_gap();
-    let tall = INPUT_HEIGHT;
-    let (start, segments) = shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline_smoothing);
-    let grown: Vec<Point> = shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
-    let (from, to) = (0..=8)
-        .filter_map(|i| shape::span_at(&grown, top + tall * i as f32 / 8.0))
-        .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
-        .unwrap_or((-gap, w + gap));
-    let (start, segments) = shape::outline(to - from + stick * 2.0, tall, round, smoothing);
-    let pill: Vec<Point> =
-        shape::points(start, &segments, 16).into_iter().map(|(x, y)| (x + from - stick, y + top)).collect();
-    let (mut outer, mut inner) = (Vec::new(), Vec::new());
-    let steps = (tall * 4.0).ceil() as usize;
-    for step in 0..=steps {
-        let y = top + tall * step as f32 / steps as f32;
-        let Some((pill_left, pill_right)) = shape::span_at(&pill, y) else { continue };
-        let Some((cut_left, cut_right)) = shape::span_at(&grown, y) else { continue };
-        let (a, b) = match button {
-            SideButton::Esc => (pill_left, cut_left),
-            SideButton::Open => (cut_right, pill_right),
-        };
-        if b - a > 0.5 {
-            let (out_x, in_x) = match button {
-                SideButton::Esc => (a, b),
-                SideButton::Open => (b, a),
-            };
-            outer.push((out_x, y));
-            inner.push((in_x, y));
-        }
-    }
-    if outer.len() < 2 {
-        return None;
-    }
-    let mut polygon = outer;
-    polygon.extend(inner.into_iter().rev());
-    let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
-    let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
-    let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
-    Some((left, top, right_edge - left, tall, polygon))
 }

@@ -3,67 +3,18 @@
 use super::*;
 
 impl Launcher {
-    /// Where a side button goes and its shape: esc and open are the two ends of one pill as
-    /// tall as the input's first line and wider than the panel, with the panel's shape, grown
-    /// by the gap, cut out of it. Each end keeps the pill's round outer end, and its inner side
-    /// follows the panel's curve at the gap. Its left and top in the launcher, its size, and
-    /// its outline from its own top left, in DIPs; None where the panel leaves nothing of it.
-    pub(super) fn side_piece(&self, button: SideButton, stick: f32, round: f32, smoothing: f32) -> Option<SidePiece> {
+    /// Where a side button goes and its shape (`shape::side_piece`), with its left and top in
+    /// the launcher; None where the panel leaves nothing of it.
+    pub(super) fn side_piece(&self, button: SideButton, look: SideLook) -> Option<SidePiece> {
         let outline = self.outline;
-        let (w, h) = (outline.width, outline.height());
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        let gap = reveal::button_gap();
-        let top = self.side_button_top() - outline.top;
-        let tall = INPUT_HEIGHT;
-        let r = outline.round();
-        let (start, segments) =
-            oryx_win::shape::outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), outline.smoothing);
-        let grown: Vec<(f32, f32)> =
-            oryx_win::shape::points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
-        // The pill reaches past the panel's sides as far as they reach anywhere along the row,
-        // so the curve never cuts into a button: as it comes in, the two come closer with it.
-        let (from, to) = (0..=8)
-            .filter_map(|i| oryx_win::shape::span_at(&grown, top + tall * i as f32 / 8.0))
-            .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
-            .unwrap_or((-gap, w + gap));
-        let (start, segments) = oryx_win::shape::outline(to - from + stick * 2.0, tall, round, smoothing);
-        let pill: Vec<(f32, f32)> = oryx_win::shape::points(start, &segments, 16)
-            .into_iter()
-            .map(|(x, y)| (x + from - stick, y + top))
-            .collect();
-        let (mut outer, mut inner) = (Vec::new(), Vec::new());
-        // Four rows a DIP, so the round outer end stays round where it turns flat.
-        let steps = (tall * 4.0).ceil() as usize;
-        for step in 0..=steps {
-            let y = top + tall * step as f32 / steps as f32;
-            let Some((pill_left, pill_right)) = oryx_win::shape::span_at(&pill, y) else { continue };
-            // Past the panel's top or bottom the button has nothing to sit beside: without this
-            // a row there ran the pill's whole width, a line under the panel.
-            let Some((cut_left, cut_right)) = oryx_win::shape::span_at(&grown, y) else { continue };
-            let (from, to) = match button {
-                SideButton::Esc => (pill_left, cut_left),
-                SideButton::Open => (cut_right, pill_right),
-            };
-            if to - from > 0.5 {
-                let (out_x, in_x) = match button {
-                    SideButton::Esc => (from, to),
-                    SideButton::Open => (to, from),
-                };
-                outer.push((out_x, y));
-                inner.push((in_x, y));
-            }
-        }
-        if outer.len() < 2 {
-            return None;
-        }
-        let mut polygon = outer;
-        polygon.extend(inner.into_iter().rev());
-        let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
-        let right_edge = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
-        let polygon = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
-        Some((outline.left + left, outline.top + top - self.root_y(), right_edge - left, tall, polygon))
+        let panel = PanelOutline {
+            width: outline.width,
+            height: outline.height(),
+            radius: outline.round(),
+            smoothing: outline.smoothing,
+        };
+        let piece = oryx_win::shape::side_piece(panel, self.side_button_top() - outline.top, button, look)?;
+        Some(SidePiece { left: outline.left + piece.left, top: outline.top + piece.top - self.root_y(), ..piece })
     }
 
     /// The button outside the input row's end, while a page or an answer shows: the esc button
@@ -75,25 +26,23 @@ impl Launcher {
         if !config.open_button() || !(page || self.reply.is_some() || self.card_height() > 0.0) {
             return None;
         }
-        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+        let side = side_look(config);
         let theme = cx.theme();
         let look = crate::win::shape::Look {
-            smoothing: config.corner_smoothing(),
             fill: theme.background,
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
-        let (left, top, width, height, polygon) = self.side_piece(SideButton::Open, stick, round, look.smoothing)?;
-        let shape = self.in_window(left, top, &polygon);
+        let SidePiece { left, top, width, height, outline } = self.side_piece(SideButton::Open, side)?;
+        let shape = self.in_window(left, top, &outline);
         let (icon, tip) = if page {
             (IconName::ExternalLink, "Open in the browser")
         } else {
             (IconName::Maximize, "Open in the answer window")
         };
-        let button = crate::win::shape::polygon_button("open-button", width, height, polygon, look)
+        let button = crate::win::shape::polygon_button("open-button", width, height, outline, look)
             .cursor_pointer()
-            .child(end_label(SideButton::Open, round, Icon::new(icon).small().text_color(theme.muted_foreground)))
+            .child(end_label(SideButton::Open, side.round, Icon::new(icon).small().text_color(theme.muted_foreground)))
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -114,22 +63,20 @@ impl Launcher {
         if config.stay_open() != StayOpen::Always {
             return None;
         }
-        let stick = config.esc_stick_out().min(reveal::margin() - reveal::button_gap());
-        let round = (INPUT_HEIGHT / 2.0).min(config.side_button_radius());
+        let side = side_look(config);
         let theme = cx.theme();
         let look = crate::win::shape::Look {
-            smoothing: config.corner_smoothing(),
             fill: theme.background,
             hover: theme.secondary_hover,
             border: Some(theme.border),
         };
-        let (left, top, width, height, polygon) = self.side_piece(SideButton::Esc, stick, round, look.smoothing)?;
-        let shape = self.in_window(left, top, &polygon);
-        let button = crate::win::shape::polygon_button("esc-button", width, height, polygon, look)
+        let SidePiece { left, top, width, height, outline } = self.side_piece(SideButton::Esc, side)?;
+        let shape = self.in_window(left, top, &outline);
+        let button = crate::win::shape::polygon_button("esc-button", width, height, outline, look)
             .cursor_pointer()
             .child(end_label(
                 SideButton::Esc,
-                round,
+                side.round,
                 Icon::empty().path("icons/log-out.svg").small().text_color(theme.muted_foreground),
             ))
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Close (Esc)").build(window, cx))
@@ -1053,6 +1000,17 @@ impl Launcher {
                         .child(status),
                 )
             })
+    }
+}
+
+/// How the side buttons look, from the settings.
+fn side_look(config: &oryx_win::config::Config) -> SideLook {
+    SideLook {
+        gap: reveal::button_gap(),
+        stick: config.esc_stick_out().min(reveal::margin() - reveal::button_gap()),
+        height: INPUT_HEIGHT,
+        round: (INPUT_HEIGHT / 2.0).min(config.side_button_radius()),
+        smoothing: config.corner_smoothing(),
     }
 }
 

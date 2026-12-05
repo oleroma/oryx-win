@@ -22,7 +22,7 @@ use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
-use oryx_win::shape::SideButton;
+use oryx_win::shape::{PanelOutline, SideButton, SideLook, SidePiece};
 use oryx_win::shellcmd::Shell;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, shellcmd, units};
@@ -120,9 +120,6 @@ const INPUT_GLYPH_EM: f32 = 0.72;
 const SHALLOW_MOST_LETTERS: usize = 400;
 const DECK_PADDING: f32 = PILL_GAP / 2.0;
 
-/// A side button's left and top in the launcher, its width and height, and its outline from
-/// its own top left, in DIPs.
-type SidePiece = (f32, f32, f32, f32, Vec<(f32, f32)>);
 
 /// The panel and the popup under it are parts of one shape, cut across by the gap between
 /// them (the pill split): its corners round the whole of it, so they can grow until it's a

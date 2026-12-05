@@ -529,6 +529,91 @@ pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
         .collect()
 }
 
+/// A panel's outline: its size, and its corners' radius and how they blend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelOutline {
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub smoothing: f32,
+}
+
+/// How the side buttons look: the gap that keeps them off the panel, how far they reach past
+/// its sides, their height, and their round outer ends' radius and smoothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SideLook {
+    pub gap: f32,
+    pub stick: f32,
+    pub height: f32,
+    pub round: f32,
+    pub smoothing: f32,
+}
+
+/// A side button's place: its left and top from the panel's top left, its size, and its outline
+/// from its own top left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidePiece {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub outline: Vec<Point>,
+}
+
+/// Where a side button goes, `top` down the panel, and its shape: esc and open are the two ends
+/// of one pill wider than the panel, with the panel's shape, grown by the gap, cut out of it.
+/// Each end keeps the pill's round outer end, and its inner side follows the panel's curve at
+/// the gap. None where the panel leaves nothing of it.
+pub fn side_piece(panel: PanelOutline, top: f32, button: SideButton, look: SideLook) -> Option<SidePiece> {
+    let PanelOutline { width: w, height: h, radius: r, smoothing: panel_smoothing } = panel;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (gap, tall) = (look.gap, look.height);
+    let (start, segments) = outline(w + gap * 2.0, h + gap * 2.0, r + gap.max(0.0), panel_smoothing);
+    let grown: Vec<Point> = points(start, &segments, 32).into_iter().map(|(x, y)| (x - gap, y - gap)).collect();
+    // The pill reaches past the panel's sides as far as they reach anywhere along the row, so
+    // the curve never cuts into a button: as it comes in, the two come closer with it.
+    let (from, to) = (0..=8)
+        .filter_map(|i| span_at(&grown, top + tall * i as f32 / 8.0))
+        .fold(None, |all: Option<(f32, f32)>, (a, b)| Some(all.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))
+        .unwrap_or((-gap, w + gap));
+    let (start, segments) = outline(to - from + look.stick * 2.0, tall, look.round, look.smoothing);
+    let pill: Vec<Point> =
+        points(start, &segments, 16).into_iter().map(|(x, y)| (x + from - look.stick, y + top)).collect();
+    let (mut outer, mut inner) = (Vec::new(), Vec::new());
+    // Four rows a DIP, so the round outer end stays round where it turns flat.
+    let steps = (tall * 4.0).ceil() as usize;
+    for step in 0..=steps {
+        let y = top + tall * step as f32 / steps as f32;
+        let Some((pill_left, pill_right)) = span_at(&pill, y) else { continue };
+        // Past the panel's top or bottom the button has nothing to sit beside: without this a
+        // row there ran the pill's whole width, a line under the panel.
+        let Some((cut_left, cut_right)) = span_at(&grown, y) else { continue };
+        let (a, b) = match button {
+            SideButton::Esc => (pill_left, cut_left),
+            SideButton::Open => (cut_right, pill_right),
+        };
+        if b - a > 0.5 {
+            let (out_x, in_x) = match button {
+                SideButton::Esc => (a, b),
+                SideButton::Open => (b, a),
+            };
+            outer.push((out_x, y));
+            inner.push((in_x, y));
+        }
+    }
+    if outer.len() < 2 {
+        return None;
+    }
+    let mut polygon = outer;
+    polygon.extend(inner.into_iter().rev());
+    let left = polygon.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+    let right = polygon.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+    let outline = polygon.into_iter().map(|(x, y)| (x - left, y - top)).collect();
+    Some(SidePiece { left, top, width: right - left, height: tall, outline })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -742,5 +827,17 @@ mod tests {
         }
         // No tab without a top edge to rise from.
         assert_eq!(super::with_tab(&body, 40.0, (60.0, 120.0, 10.0), 20.0, 8.0), body);
+    }
+
+    #[test]
+    fn side_pieces_sit_outside_the_panel_at_each_end() {
+        let panel = super::PanelOutline { width: 400.0, height: 120.0, radius: 20.0, smoothing: 0.6 };
+        let look = super::SideLook { gap: 6.0, stick: 10.0, height: 56.0, round: 28.0, smoothing: 0.6 };
+        let esc = super::side_piece(panel, 40.0, super::SideButton::Esc, look).unwrap();
+        let open = super::side_piece(panel, 40.0, super::SideButton::Open, look).unwrap();
+        assert!(esc.left + esc.width <= -look.gap + 0.5, "{esc:?}");
+        assert!(open.left >= panel.width + look.gap - 0.5, "{open:?}");
+        assert_eq!((esc.top, esc.height), (40.0, 56.0));
+        assert!((esc.width - open.width).abs() < 0.5);
     }
 }
