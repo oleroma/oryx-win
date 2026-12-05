@@ -7,20 +7,21 @@ impl State {
 
     pub fn scanned(&mut self, result: ScanResult, tx: &mut Tx) {
         self.pending.push(result);
-        if !self.out || self.parked.is_some() || !self.loaded {
+        if !self.out || self.parked.is_some() || !self.apps.loaded() {
             self.apply_pending(tx);
             self.refresh();
         }
     }
 
     pub(super) fn apply_pending(&mut self, tx: &mut Tx) {
+        let mut submit = false;
         for result in std::mem::take(&mut self.pending) {
             match result {
                 ScanResult::Apps(apps) => {
                     self.icons.retain(|id, _| apps.iter().any(|a| &a.id == id));
                     let settings = std::mem::take(&mut self.catalog.settings);
                     self.catalog = Catalog::with_settings(apps, settings);
-                    self.loaded = true;
+                    submit |= self.apps.arrive();
                     self.load_deck();
                 }
                 ScanResult::Icons(icons) => {
@@ -32,7 +33,7 @@ impl State {
                 }
             }
         }
-        if std::mem::take(&mut self.submit_when_loaded) && self.loaded {
+        if submit {
             self.submit(tx);
         }
     }

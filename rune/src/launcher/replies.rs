@@ -146,8 +146,7 @@ impl State {
             return;
         }
         if let Some(item) = self.chip_item().cloned() {
-            if !self.loaded {
-                self.submit_when_loaded = true;
+            if !self.apps.ready_to_submit() {
                 return;
             }
             return self.run_item(item, query, tx);
@@ -167,8 +166,7 @@ impl State {
         {
             return self.handoff(Job::Copy(answer), tx);
         }
-        if !self.loaded {
-            self.submit_when_loaded = true;
+        if !self.apps.ready_to_submit() {
             return;
         }
         match self.highlighted() {

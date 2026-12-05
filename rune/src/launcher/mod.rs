@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryx_win::answers::CardPhase;
-use oryx_win::apps::{AppEntry, Catalog};
+use oryx_win::apps::{AppEntry, Catalog, ListState};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
@@ -179,7 +179,7 @@ pub struct State {
     pub store: Store,
     pub query: TextEdit,
     pub catalog: Catalog,
-    pub loaded: bool,
+    pub apps: ListState,
     pub icons: HashMap<String, Pixels>,
     pub site_icons: HashMap<String, Pixels>,
     site_asked: HashSet<String>,
@@ -191,7 +191,6 @@ pub struct State {
     suggested_for: String,
     pub meaning: (String, Vec<usize>),
     pub selected: Option<usize>,
-    submit_when_loaded: bool,
     pub status: Option<(String, Instant)>,
     pub deck: Deck,
     pub look: DeckLook,
@@ -337,7 +336,7 @@ fn new_governor() -> oryx_win::frame_gov::FrameGov {
 impl State {
     pub fn new(shared: Arc<Shared>, cached: Option<Vec<AppEntry>>, icons: HashMap<String, IconPixels>) -> State {
         let store = Store::load();
-        let loaded = cached.is_some();
+        let apps = if cached.is_some() { ListState::Loaded } else { ListState::Loading };
         let catalog =
             Catalog::with_settings(cached.unwrap_or_default(), catalog::settings_entries(store.config.shortcuts()));
         let look = DeckLook::from(&store.config);
@@ -348,7 +347,7 @@ impl State {
             hwnd: 0,
             shared,
             catalog,
-            loaded,
+            apps,
             icons: icons.iter().map(|(id, icon)| (id.clone(), icon_pixels(icon))).collect(),
             site_icons: HashMap::new(),
             site_asked: HashSet::new(),
@@ -360,7 +359,6 @@ impl State {
             suggested_for: String::new(),
             meaning: (String::new(), Vec::new()),
             selected: None,
-            submit_when_loaded: false,
             status: None,
             deck: Deck::default(),
             look,
@@ -542,7 +540,7 @@ impl State {
         self.card = None;
         self.close_page();
         self.status = None;
-        self.submit_when_loaded = false;
+        self.apps.forget_submit();
         self.waits.clear();
         self.selected = None;
         self.apply_pending(tx);

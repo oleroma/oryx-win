@@ -16,7 +16,7 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
 use oryx_win::answers::CardPhase;
-use oryx_win::apps::{AppEntry, Catalog};
+use oryx_win::apps::{AppEntry, Catalog, ListState};
 use oryx_win::config::{AiLoad, AsYouType, StayOpen};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
@@ -306,8 +306,7 @@ pub struct Launcher {
     cloaked: bool,
     stats: LatencyStats,
     catalog: Catalog,
-    /// False until the app list is known (cache or first scan); Return waits for it.
-    loaded: bool,
+    apps: ListState,
     icons: HashMap<String, Arc<RenderImage>>,
     /// Scan results that arrived while the window was up. Applied on hide, so nothing changes
     /// (no icon pops in) while the user looks.
@@ -341,7 +340,6 @@ pub struct Launcher {
     page_wait: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
-    submit_when_loaded: bool,
     status: Option<SharedString>,
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
@@ -697,7 +695,7 @@ impl Launcher {
         let input = Self::new_input(window, cx);
         let subscriptions = Self::subscribe(&input, window, cx);
         let page_requests = Self::listen_for_pages(window, cx);
-        let loaded = cached_apps.is_some();
+        let apps = if cached_apps.is_some() { ListState::Loaded } else { ListState::Loading };
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
         let mut this = Launcher {
             hwnd,
@@ -708,7 +706,7 @@ impl Launcher {
                 cached_apps.unwrap_or_default(),
                 catalog::settings_entries(Store::get(cx).config.shortcuts()),
             ),
-            loaded,
+            apps,
             icons,
             pending: Vec::new(),
             rows: Vec::new(),
@@ -727,7 +725,6 @@ impl Launcher {
             meaning_task: None,
             page_wait: None,
             selected: None,
-            submit_when_loaded: false,
             status: None,
             status_timer: None,
             max_height: 600.0,
@@ -1055,7 +1052,7 @@ impl Launcher {
         self.close_page();
         self.status = None;
         self.status_timer = None;
-        self.submit_when_loaded = false;
+        self.apps.forget_submit();
         self.apply_pending(window, cx);
         self.refresh_results(window, cx);
     }

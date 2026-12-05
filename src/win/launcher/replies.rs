@@ -302,8 +302,7 @@ impl Launcher {
             return;
         }
         if let Some(item) = self.chip_item().cloned() {
-            if !self.loaded {
-                self.submit_when_loaded = true;
+            if !self.apps.ready_to_submit() {
                 return;
             }
             return self.run_item(item, query, window, cx);
@@ -325,8 +324,7 @@ impl Launcher {
             return self.hide(window, cx);
         }
         // Never treat an app name as a sentence because the list was still loading.
-        if !self.loaded {
-            self.submit_when_loaded = true;
+        if !self.apps.ready_to_submit() {
             return;
         }
         match self.highlighted(cx) {

@@ -11,7 +11,7 @@ impl Launcher {
             Some(deck) => self.deck = deck,
             None => {
                 self.deck = deck::default_deck(|name| self.catalog.by_name(name).map(|app| app.id.clone()));
-                if self.loaded {
+                if self.apps.loaded() {
                     let deck = self.deck.clone();
                     Store::update_config(cx, |config| config.set_deck(&deck));
                     log::info!("deck: saved the default deck, {} items", deck.items.len());
@@ -163,7 +163,7 @@ impl Launcher {
         let Some(item) = self.deck.items.get(index).cloned() else { return };
         let text = self.query(cx);
         let same = self.chip.as_ref() == Some(&item.id);
-        if !self.loaded {
+        if !self.apps.loaded() {
             // Rare: clicked in the first seconds after the very first start.
             self.show_status("Still reading the app list, try again in a moment", window, cx);
             return;
