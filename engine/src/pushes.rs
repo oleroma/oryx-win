@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 
 use crate::fluid::{FluidInput, FluidOutput, SurfaceMotion};
-use crate::slosh::{Grid, Slosh};
+use crate::slosh::{Grid, Slosh, SloshStep};
 
 /// How fast the felt place follows where the shape is shown, radians a second (critically damped).
 pub const FEEL: f32 = 30.0;
@@ -189,19 +189,19 @@ impl Pushes {
         // The surface liquid: the shape's and the finger's speed in surface sizes (ripples) a
         // second, and what the grid measured.
         let (fx, fy) = finger.map_or((0.0, 0.0), |f| (f.vx / r, f.vy / r));
-        slosh.step(
-            motion,
-            vel.0 / r,
-            vel.1 / r,
-            fx,
-            fy,
-            self.switches,
-            dt * 1000.0,
-            true,
-            Some(grid),
-            0.0,
-            0.0,
-        );
+        slosh.step(&SloshStep {
+            motion: *motion,
+            body_vx: vel.0 / r,
+            body_vy: vel.1 / r,
+            finger_vx: fx,
+            finger_vy: fy,
+            switches: self.switches,
+            dt_ms: dt * 1000.0,
+            with_noise: true,
+            grid: Some(*grid),
+            flat: 0.0,
+            angle: 0.0,
+        });
         i.drift_x = slosh.drift_x;
         i.drift_y = slosh.drift_y;
         i.drift_way = slosh.drift_way;
