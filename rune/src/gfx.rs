@@ -3,10 +3,9 @@
 //! outline), the same frame (`shape::inset_tab_frame`, its tab on `oryx_win::spring`), its
 //! distance field worked out the same way (`tiles`, `raster::signed_field`, `smooth_depths`), and
 //! the same numbers for the shader (`gel_shader::uniforms`). The shader (`host.wgsl`, the shared
-//! look spliced in) is the GPUI Oryx's `goo.hlsl` with its pictures round the goo: it draws the
-//! frame's plate into one picture, painted under the deck's pills (slot `SLOT_PLATE`), and the goo
-//! with its rim light and the tab's shadow into another, painted over the panel (slot `SLOT_GOO`),
-//! in the GPUI Oryx's order.
+//! look spliced in) is the GPUI Oryx's `goo.hlsl` with its pictures round the goo, drawn straight
+//! into Rune's pass: the frame's plate under the deck's pills (slot `SLOT_PLATE`), and the goo with
+//! its rim light and the tab's shadow over the panel (slot `SLOT_GOO`), in the GPUI Oryx's order.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,59 +42,54 @@ const GOO_QUICK: f32 = 24.0;
 /// How many bytes of field tiles are kept at most.
 const FIELD_TILE_BYTES: usize = 64 << 20;
 
-/// Paints a picture (premultiplied, sRGB-encoded) over what Rune drew under the slot.
-const PAINT: &str = r#"
-struct Place { rect: vec4<f32>, viewport: vec2<f32>, encoded: f32, pad: f32 }
-var<immediate> place: Place;
-@group(0) @binding(0) var image: texture_2d<f32>;
-@group(0) @binding(1) var nearest: sampler;
-
-struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> Out {
-    let corner = vec2<f32>(f32(i & 1u), f32(i >> 1u));
-    let at = (place.rect.xy + corner * place.rect.zw) / place.viewport * 2.0 - 1.0;
-    return Out(vec4<f32>(at.x, -at.y, 0.0, 1.0), corner);
-}
-
-@fragment
-fn fs(in: Out) -> @location(0) vec4<f32> {
-    let c = textureSample(image, nearest, in.uv);
-    if (place.encoded > 0.5) { return c; }
-    // A linear target encodes on write: decode the colour, keeping it premultiplied.
-    let a = max(c.a, 1e-4);
-    return vec4<f32>(pow(c.rgb / a, vec3<f32>(2.2)) * c.a, c.a);
-}
-"#;
-
 /// The frame's block in the shader (host.wgsl's `Frame`), in floats.
 const FRAME_FLOATS: usize = 7 * 4 + LAYERS * 8 + 7 * 4;
 
-const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The box's place in the pass (host.wgsl's `Place`), in bytes.
+const PLACE_BYTES: u32 = 32;
 
-/// A picture's texture, its view, and the group that paints it.
-type Picture = (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup);
+/// What the goo draws at one of its slots.
+#[derive(Clone, Copy)]
+enum Layer {
+    /// The frame's fill, border and the deck's shade, under the pills.
+    Plate,
+    /// The goo, its rim light and the tab's shadow, over the panel.
+    Goo,
+}
+
+impl Layer {
+    fn at(mark: u32) -> Option<Layer> {
+        match mark {
+            SLOT_PLATE => Some(Layer::Plate),
+            SLOT_GOO => Some(Layer::Goo),
+            _ => None,
+        }
+    }
+
+    fn entry_point(self) -> &'static str {
+        match self {
+            Layer::Plate => "fs_plate",
+            Layer::Goo => "fs_goo",
+        }
+    }
+}
 
 /// What lives on one device.
 struct Card {
     device: wgpu::Device,
-    goo: wgpu::RenderPipeline,
+    module: wgpu::ShaderModule,
     goo_layout: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    /// The plate's and the goo's pipelines, per target format.
+    draws: HashMap<wgpu::TextureFormat, [wgpu::RenderPipeline; 2]>,
     look_buf: wgpu::Buffer,
     frame_buf: wgpu::Buffer,
     linear: wgpu::Sampler,
-    nearest: wgpu::Sampler,
     /// The liquid, the dye, the surface and the sparkles.
     maps: [Option<wgpu::Texture>; 4],
     /// The field with Shallows' cover, the depths, the flicker and the columns' tops.
     fields: [Option<wgpu::Texture>; 4],
     group: Option<wgpu::BindGroup>,
-    /// The plate's picture and the goo's.
-    pictures: Option<[Picture; 2]>,
-    paint_module: wgpu::ShaderModule,
-    paint_layout: wgpu::BindGroupLayout,
-    paint: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
 fn entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
@@ -158,28 +152,7 @@ impl Card {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&goo_layout)],
-            immediate_size: 0,
-        });
-        let goo = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("goo"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(PICTURE.into()), Some(PICTURE.into())],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+            immediate_size: PLACE_BYTES,
         });
         let buffer = |size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -192,66 +165,55 @@ impl Card {
         let sampler = |f: wgpu::FilterMode| {
             device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: f, min_filter: f, ..Default::default() })
         };
-        let paint_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("paint"),
-            entries: &[tex_entry(0, true), entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering))],
-        });
         Card {
             device: device.clone(),
-            goo,
+            module,
             goo_layout,
+            layout,
+            draws: HashMap::new(),
             look_buf: buffer(look_floats),
             frame_buf: buffer(FRAME_FLOATS),
             linear: sampler(wgpu::FilterMode::Linear),
-            nearest: sampler(wgpu::FilterMode::Nearest),
             maps: Default::default(),
             fields: Default::default(),
             group: None,
-            pictures: None,
-            paint_module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("paint"),
-                source: wgpu::ShaderSource::Wgsl(PAINT.into()),
-            }),
-            paint_layout,
-            paint: HashMap::new(),
         }
     }
 
-    fn paint_for(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        let (module, bgl) = (&self.paint_module, &self.paint_layout);
-        self.paint.entry(format).or_insert_with(|| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(bgl)],
-                immediate_size: 32,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("paint"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
+    /// The plate's and the goo's pipelines for a target of `format`, made on first use: each
+    /// blends its premultiplied colour over what Rune drew before its slot.
+    fn draws_for(&mut self, format: wgpu::TextureFormat) -> &[wgpu::RenderPipeline; 2] {
+        let (device, module, layout) = (&self.device, &self.module, &self.layout);
+        self.draws.entry(format).or_insert_with(|| {
+            [Layer::Plate, Layer::Goo].map(|layer| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(layer.entry_point()),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(layer.entry_point()),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
             })
         })
     }
@@ -332,45 +294,11 @@ impl Card {
             ],
         }));
     }
-
-    /// The two pictures' textures, `w` × `h` device px, and the groups that paint them.
-    fn pictures(&mut self, w: u32, h: u32) {
-        if self.pictures.as_ref().is_some_and(|p| p[0].0.width() == w && p[0].0.height() == h) {
-            return;
-        }
-        let make = || {
-            let t = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("picture"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: PICTURE,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = t.create_view(&Default::default());
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.paint_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.nearest) },
-                ],
-            });
-            (t, view, group)
-        };
-        self.pictures = Some([make(), make()]);
-    }
 }
 
-/// The surface formats the paint is readied for ahead of the first frame.
-const FORMATS: [wgpu::TextureFormat; 4] = [
-    wgpu::TextureFormat::Bgra8Unorm,
-    wgpu::TextureFormat::Bgra8UnormSrgb,
-    wgpu::TextureFormat::Rgba8Unorm,
-    wgpu::TextureFormat::Rgba8UnormSrgb,
-];
+/// The window formats the goo is readied for ahead of the first frame: those Rune draws into
+/// while it blends in sRGB, as Oryx keeps it. Any other is readied on its first frame.
+const FORMATS: [wgpu::TextureFormat; 2] = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm];
 
 /// A card made at start on the device the window will draw with, for its first frame to take.
 static WARM: Mutex<Option<Card>> = Mutex::new(None);
@@ -385,7 +313,7 @@ pub fn warm() {
         let t1 = Instant::now();
         let mut card = Card::new(device, engine::look::wgsl_uniforms().len() * 4);
         for f in FORMATS {
-            card.paint_for(device, f);
+            card.draws_for(f);
         }
         *WARM.lock().unwrap() = Some(card);
         // Rune lets an unclaimed warm device go after half a minute; this card goes with it.
@@ -590,6 +518,8 @@ pub struct GooPaint {
     /// What the field textures were last made from, so unchanged ones aren't sent again.
     sent_field: Option<SentField>,
     sent_maps: Option<Arc<oryx_win::liquid::Maps>>,
+    /// The format and blending the goo last drew into, for the log.
+    target: Option<(wgpu::TextureFormat, bool)>,
 }
 
 impl GooPaint {
@@ -607,6 +537,7 @@ impl GooPaint {
             fields: FieldCache::default(),
             sent_field: None,
             sent_maps: None,
+            target: None,
         }
     }
 
@@ -938,40 +869,19 @@ impl<St: 'static> Compositor<St> for GooPaint {
         }
         let drawn = polygon.is_some_and(|p| self.upload(device, queue, &look, &p, origin, scale, size));
         let Some(card) = self.card.as_mut() else { return f.draw_ui() };
-        card.pictures(size.0, size.1);
-        let Some(pictures) = card.pictures.as_ref() else { return f.draw_ui() };
-        {
-            let attachment = |view| {
-                Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })
-            };
-            let mut pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("goo"),
-                color_attachments: &[attachment(&pictures[0].1), attachment(&pictures[1].1)],
-                ..Default::default()
-            });
-            if drawn {
-                pass.set_pipeline(&card.goo);
-                pass.set_bind_group(0, card.group.as_ref(), &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
+        let target = &mut self.target;
         let clear = f.rt.clear_color();
         f.ui.set_fade_stops(f.rt.fade_stops());
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            let which = match site.mark {
-                SLOT_PLATE => 0,
-                SLOT_GOO => 1,
-                _ => return,
-            };
+            let Some(layer) = Layer::at(site.mark) else { return };
+            if !drawn {
+                return;
+            }
+            if *target != Some((site.format, site.srgb_blend)) {
+                *target = Some((site.format, site.srgb_blend));
+                crate::log::line(&format!("frame: goo drawn into {:?}, sRGB blend {}", site.format, site.srgb_blend));
+            }
             let [x, y, _, _] = site.instance.rect;
             let place = [
                 x - site.origin[0],
@@ -983,10 +893,8 @@ impl<St: 'static> Compositor<St> for GooPaint {
                 if site.srgb_blend { 1.0 } else { 0.0 },
                 0.0,
             ];
-            pass.set_pipeline(card.paint_for(device, site.format));
-            if let Some(pictures) = card.pictures.as_ref() {
-                pass.set_bind_group(0, &pictures[which].2, &[]);
-            }
+            pass.set_pipeline(&card.draws_for(site.format)[layer as usize]);
+            pass.set_bind_group(0, card.group.as_ref(), &[]);
             pass.set_immediates(0, bytemuck::cast_slice(&place));
             pass.draw(0..4, 0..1);
         });
