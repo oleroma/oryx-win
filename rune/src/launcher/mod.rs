@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use oryx_win::answers::CardPhase;
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
@@ -103,10 +104,9 @@ pub struct Card {
     pub query: String,
     pub passages: Vec<oryx_win::kiwix::Passage>,
     pub text: String,
+    /// Still showing the last question's passages and answer, until the new ones come.
     pub stale: bool,
-    pub busy: bool,
-    pub done_at: Option<Instant>,
-    pub answering: bool,
+    pub phase: CardPhase,
     pub model: String,
     /// Which card the events are for: a newer card's events never reach an older one.
     pub run: u64,

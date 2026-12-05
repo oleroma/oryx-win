@@ -28,7 +28,7 @@ impl State {
         }
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
-        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+        let answer = if card.phase == CardPhase::Waiting || !card.text.is_empty() {
             text_height(&card.text).max(CARD_ANSWER_HEIGHT)
         } else {
             0.0

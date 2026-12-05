@@ -15,6 +15,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
+use oryx_win::answers::CardPhase;
 use oryx_win::apps::{AppEntry, Catalog};
 use oryx_win::config::{AiLoad, AsYouType, StayOpen};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
@@ -225,11 +226,7 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
-    /// Asked and waiting for the first words: the glow in the panel shimmers meanwhile.
-    busy: bool,
-    /// When it finished, for the glow's fade.
-    done_at: Option<std::time::Instant>,
-    answering: bool,
+    phase: CardPhase,
     /// The model that answered, for the answer page.
     model: String,
     stop: Arc<AtomicBool>,
@@ -1160,23 +1157,21 @@ impl Launcher {
             crosses more air, so the blue is scattered away and reds and oranges remain.";
         self.input.update(cx, |input, cx| input.set_value(QUESTION, window, cx));
         self.reply = None;
-        let card = |busy: bool, text: &str, done_at: Option<std::time::Instant>| Card {
+        let card = |phase: CardPhase, text: &str| Card {
             query: QUESTION.into(),
             passages: Vec::new(),
             text: text.into(),
             stale: false,
-            busy,
-            done_at,
-            answering: false,
+            phase,
             model: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             _task: Task::ready(()),
         };
         self.card = match scene {
             Scene::Typed | Scene::Reply => None,
-            Scene::Waiting => Some(card(true, "", None)),
-            Scene::Writing => Some(card(false, &ANSWER[..90], None)),
-            Scene::Ending => Some(card(false, ANSWER, Some(std::time::Instant::now()))),
+            Scene::Waiting => Some(card(CardPhase::Waiting, "")),
+            Scene::Writing => Some(card(CardPhase::Writing, &ANSWER[..90])),
+            Scene::Ending => Some(card(CardPhase::Done(std::time::Instant::now()), ANSWER)),
         };
         if let Scene::Reply = scene {
             self.reply = Some(Reply {

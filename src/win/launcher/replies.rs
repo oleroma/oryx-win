@@ -7,7 +7,7 @@ impl Launcher {
     pub(super) fn card_height(&self) -> f32 {
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
-        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+        let answer = if card.phase == CardPhase::Waiting || !card.text.is_empty() {
             text_height(&card.text).max(CARD_ANSWER_HEIGHT)
         } else {
             0.0
@@ -97,16 +97,13 @@ impl Launcher {
             }
         });
         // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
-        let answering = answer && (!passages.is_empty() || !text.is_empty());
         self.card = Some(Card {
             query: query.to_string(),
             passages,
             text,
             stale: true,
             // From the pause in typing on, so the glow shows every time.
-            busy: true,
-            done_at: None,
-            answering,
+            phase: CardPhase::Waiting,
             model: String::new(),
             stop,
             _task: task,
@@ -114,19 +111,17 @@ impl Launcher {
     }
 
     pub(super) fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = Store::get(cx).config.ai_as_you_type();
         let Some(card) = self.card.as_mut() else { return };
         match event {
-            CardEvent::Started => card.busy = true,
+            CardEvent::Started => card.phase = CardPhase::Waiting,
             CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode.answers();
             }
             CardEvent::Text(text) => {
-                card.busy = false;
+                card.phase = CardPhase::Writing;
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -135,10 +130,8 @@ impl Launcher {
                 card.text.push_str(&text);
             }
             CardEvent::Done => {
-                card.busy = false;
-                card.done_at = Some(std::time::Instant::now());
+                card.phase = CardPhase::Done(std::time::Instant::now());
                 redraw_after(GLOW_END, cx);
-                card.answering = false;
                 if card.stale {
                     // Nothing for the new question: the old one's card goes.
                     card.text.clear();
@@ -175,7 +168,7 @@ impl Launcher {
         if let Some(card) = &self.card
             && self.chip.is_none()
             && card.query == question
-            && card.done_at.is_some()
+            && matches!(card.phase, CardPhase::Done(_))
             && !card.stale
             && !card.text.trim().is_empty()
         {
@@ -244,7 +237,7 @@ impl Launcher {
                         }),
                     )
             });
-        let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
+        let answer = (card.phase == CardPhase::Waiting || !card.text.is_empty()).then(|| {
             let passages = card.passages.as_slice();
             let body = if card.text.is_empty() {
                 div().text_sm().text_color(theme.muted_foreground).child(self.dots()).into_any_element()

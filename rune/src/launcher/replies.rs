@@ -28,7 +28,7 @@ impl State {
         // The old card stays until the new one has something, so the window doesn't jump.
         if let Some(card) = &mut self.card {
             card.stale = true;
-            card.busy = true;
+            card.phase = CardPhase::Waiting;
             card.query = query.to_string();
             card.run = u64::MAX;
         }
@@ -83,15 +83,12 @@ impl State {
             }
             send(CardEvent::Done);
         });
-        let answering = answer && (!passages.is_empty() || !text.is_empty());
         self.card = Some(Card {
             query,
             passages,
             text,
             stale: true,
-            busy: true,
-            done_at: None,
-            answering,
+            phase: CardPhase::Waiting,
             model: String::new(),
             run,
             stop,
@@ -99,19 +96,17 @@ impl State {
     }
 
     pub(super) fn card_event(&mut self, run: u64, event: CardEvent) {
-        let mode = self.store.config.ai_as_you_type();
         let Some(card) = self.card.as_mut().filter(|card| card.run == run) else { return };
         match event {
-            CardEvent::Started => card.busy = true,
+            CardEvent::Started => card.phase = CardPhase::Waiting,
             CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode.answers();
             }
             CardEvent::Text(text) => {
-                card.busy = false;
+                card.phase = CardPhase::Writing;
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -120,9 +115,7 @@ impl State {
                 card.text.push_str(&text);
             }
             CardEvent::Done => {
-                card.busy = false;
-                card.done_at = Some(Instant::now());
-                card.answering = false;
+                card.phase = CardPhase::Done(Instant::now());
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -137,7 +130,7 @@ impl State {
             && self
                 .card
                 .as_ref()
-                .is_some_and(|card| !card.passages.is_empty() || card.busy || !card.text.is_empty() || card.answering)
+                .is_some_and(|card| !card.passages.is_empty() || card.phase == CardPhase::Waiting || !card.text.is_empty())
     }
 
     /// Return: the first rule that applies, and exactly one thing.
@@ -436,7 +429,7 @@ impl State {
         if let Some(card) = &self.card
             && self.chip.is_none()
             && card.query == query
-            && card.done_at.is_some()
+            && matches!(card.phase, CardPhase::Done(_))
             && !card.stale
             && !card.text.trim().is_empty()
         {

@@ -473,11 +473,11 @@ pub(super) fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
         }
         out = out.child(col().w_full().h(CARD_SOURCES_HEIGHT).scroll(ScrollSpec::default()).child(list));
     }
-    if card.busy || card.answering || !card.text.is_empty() {
+    if card.phase == CardPhase::Waiting || !card.text.is_empty() {
         let body = if card.text.is_empty() {
             text(dots()).font(BODY).color(p.muted)
         } else {
-            markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.done_at.is_none())
+            markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.phase.done_at().is_none())
         };
         out = out.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(8.0).py(4.0).child(body));
     }
