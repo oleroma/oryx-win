@@ -256,9 +256,9 @@ pub(super) fn general_look_items() -> [SettingItem; 7] {
         "Theme",
         SettingField::dropdown(
             options([("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")]),
-            |cx: &App| Store::get(cx).config.theme().to_string().into(),
+            |cx: &App| Store::get(cx).config.theme().key().into(),
             |value: SharedString, cx: &mut App| {
-                save(cx, |config| config.set_text("theme", if value == "system" { "" } else { &value }));
+                save(cx, |config| config.set_choice(Theme::parse(&value)));
                 store::apply_theme(None, cx);
                 cx.refresh_windows();
             },
@@ -272,8 +272,8 @@ pub(super) fn general_look_items() -> [SettingItem; 7] {
                 ("display", "It stays open if the click is on another display"),
                 ("always", "It stays open until Esc"),
             ]),
-            |cx: &App| Store::get(cx).config.stay_open().to_string().into(),
-            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("stayOpen", &value)),
+            |cx: &App| Store::get(cx).config.stay_open().key().into(),
+            |value: SharedString, cx: &mut App| save(cx, |config| config.set_choice(StayOpen::parse(&value))),
         ),
     )
     .description(
@@ -289,8 +289,8 @@ pub(super) fn general_look_items() -> [SettingItem; 7] {
                 ("window", "The display with the window in use"),
                 ("main", "The main display"),
             ]),
-            |cx: &App| Store::get(cx).config.show_on().to_string().into(),
-            |value: SharedString, cx: &mut App| save(cx, |config| config.set_text("showOn", &value)),
+            |cx: &App| Store::get(cx).config.show_on().key().into(),
+            |value: SharedString, cx: &mut App| save(cx, |config| config.set_choice(ShowOn::parse(&value))),
         ),
     )
     .description("With the desktop in front and no window in use, the cursor decides.");

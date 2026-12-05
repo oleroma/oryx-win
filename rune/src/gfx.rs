@@ -622,7 +622,8 @@ impl GooPaint {
         let switched = stirs.iter().any(|s| matches!(s, Stir::Switched(..)));
         let top = pill.map(|(_, _, t)| t);
         self.spring.set_rim_lobes(look.lobes);
-        self.spring.aim(pill.map(|(l, r, _)| (l, r)), switched, top == self.tab_top, look.slid);
+        let how = oryx_win::spring::TabMove::new(switched, top == self.tab_top);
+        self.spring.aim(pill.map(|(l, r, _)| (l, r)), how, look.slid);
         self.tab_top = top;
         // The liquid inside pushes the tab back as it sloshes.
         let (along, flat) = self.shown.push;

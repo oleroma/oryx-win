@@ -18,8 +18,10 @@ use gpui_component::setting::{NumberFieldOptions, SettingField, SettingGroup, Se
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::{ActiveTheme, Root, Sizable, h_flex, v_flex};
 use gpui_component::{Disableable, Icon, IconName};
-use oryx_win::config::Config;
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::config::{
+    AiGpus, AiLoad, AsYouType, Choice, Config, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick,
+};
+use oryx_win::deck::{self, AskSources, Deck, DeckItem, ItemKind, Joiner, Opens, Then};
 use oryx_win::hotkey::Hotkey;
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell as CommandShell;
@@ -592,9 +594,9 @@ impl SettingsWindow {
             "Double-click on the tray icon",
             SettingField::dropdown(
                 options([("settings", "Opens settings"), ("launcher", "Opens the launcher")]),
-                |cx: &App| Store::get(cx).config.tray_double_click().to_string().into(),
+                |cx: &App| Store::get(cx).config.tray_double_click().key().into(),
                 |value: SharedString, cx: &mut App| {
-                    save(cx, |config| config.set_text("trayDoubleClick", if value == "settings" { "" } else { &value }))
+                    save(cx, |config| config.set_choice(TrayDoubleClick::parse(&value)))
                 },
             ),
         )

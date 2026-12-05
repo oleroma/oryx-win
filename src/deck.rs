@@ -1,6 +1,7 @@
 //! The deck: rows of items that take the typed text somewhere, and the recipes that hand text to
 //! apps. Ported from Android Oryx (`model/DeckItem.kt`, `Actions.kt`), keeping its semantics.
 
+use crate::config::{Choice, as_text};
 use crate::search::fold;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -102,21 +103,112 @@ pub struct DeckItem {
     /// drawn as an emoji or up to three letters.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon: String,
-    /// Text items: what happens to the text: empty copies it, `share`, `open` as a link.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub then: String,
-    /// Text items: how typed text joins the saved text: empty adds a space, `newline`, `none`.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub sep: String,
+    /// Text items: what happens to the text.
+    #[serde(with = "as_text", skip_serializing_if = "Choice::is_default")]
+    pub then: Then,
+    /// Text items: how typed text joins the saved text.
+    #[serde(with = "as_text", skip_serializing_if = "Choice::is_default")]
+    pub sep: Joiner,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
-pub const THEN_COPY: &str = "";
-pub const THEN_SHARE: &str = "share";
-pub const THEN_OPEN: &str = "open";
-pub const SEP_NEWLINE: &str = "newline";
-pub const SEP_NONE: &str = "none";
+/// Text items: what happens to the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Then {
+    #[default]
+    Copy,
+    Share,
+    /// Opened as a link.
+    Open,
+}
+
+impl Choice for Then {
+    const NAME: &'static str = "then";
+    const ALL: &'static [Self] = &[Then::Copy, Then::Share, Then::Open];
+
+    fn key(self) -> &'static str {
+        match self {
+            Then::Copy => "",
+            Then::Share => "share",
+            Then::Open => "open",
+        }
+    }
+}
+
+/// Text items: how typed text joins the saved text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Joiner {
+    #[default]
+    Space,
+    NewLine,
+    Nothing,
+}
+
+impl Choice for Joiner {
+    const NAME: &'static str = "sep";
+    const ALL: &'static [Self] = &[Joiner::Space, Joiner::NewLine, Joiner::Nothing];
+
+    fn key(self) -> &'static str {
+        match self {
+            Joiner::Space => "",
+            Joiner::NewLine => "newline",
+            Joiner::Nothing => "none",
+        }
+    }
+}
+
+/// Ask items: how this item uses the sources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AskSources {
+    /// As Settings → Sources says.
+    #[default]
+    Settings,
+    /// Searches them and may still answer from the model's own knowledge.
+    On,
+    /// Answers only from them.
+    Only,
+    /// Asks the model alone.
+    Off,
+}
+
+impl Choice for AskSources {
+    const NAME: &'static str = "sources";
+    const ALL: &'static [Self] = &[AskSources::Settings, AskSources::On, AskSources::Only, AskSources::Off];
+
+    fn key(self) -> &'static str {
+        match self {
+            AskSources::Settings => "",
+            AskSources::On => "on",
+            AskSources::Only => "only",
+            AskSources::Off => "off",
+        }
+    }
+}
+
+/// Link items: where the page opens. Kept in the item as `popup`: true, false, or none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Opens {
+    /// As Settings → Look says for every website.
+    #[default]
+    Settings,
+    /// In the answer popup first.
+    Popup,
+    Browser,
+}
+
+impl Choice for Opens {
+    const NAME: &'static str = "popup";
+    const ALL: &'static [Self] = &[Opens::Settings, Opens::Popup, Opens::Browser];
+
+    fn key(self) -> &'static str {
+        match self {
+            Opens::Settings => "",
+            Opens::Popup => "popup",
+            Opens::Browser => "browser",
+        }
+    }
+}
 
 impl DeckItem {
     pub fn new(kind: ItemKind, label: &str) -> DeckItem {
@@ -144,41 +236,43 @@ impl DeckItem {
         }
     }
 
-    /// Link items: whether the page shows in the answer popup first, instead of the browser.
-    /// Link items: whether this one opens in the answer popup first (Some(true)), in the
-    /// browser (Some(false)), or as Settings → Look says for every website (None).
-    pub fn popup(&self) -> Option<bool> {
-        self.extra.get("popup").and_then(Value::as_bool)
+    /// Link items: where this one opens.
+    pub fn opens(&self) -> Opens {
+        match self.extra.get(Opens::NAME).and_then(Value::as_bool) {
+            Some(true) => Opens::Popup,
+            Some(false) => Opens::Browser,
+            None => Opens::Settings,
+        }
     }
 
-    pub fn set_popup(&mut self, popup: Option<bool>) {
-        match popup {
-            Some(on) => _ = self.extra.insert("popup".into(), Value::Bool(on)),
-            None => _ = self.extra.remove("popup"),
+    pub fn set_opens(&mut self, opens: Opens) {
+        match opens {
+            Opens::Popup => _ = self.extra.insert(Opens::NAME.into(), Value::Bool(true)),
+            Opens::Browser => _ = self.extra.insert(Opens::NAME.into(), Value::Bool(false)),
+            Opens::Settings => _ = self.extra.remove(Opens::NAME),
         }
     }
 
     /// Whether this item opens in the answer popup first, given the setting for every website.
     pub fn opens_in_popup(&self, every: bool) -> bool {
-        self.kind() == Some(ItemKind::Link) && self.popup().unwrap_or(every)
+        let popup = match self.opens() {
+            Opens::Popup => true,
+            Opens::Browser => false,
+            Opens::Settings => every,
+        };
+        self.kind() == Some(ItemKind::Link) && popup
     }
 
-    /// Ask items: how this item uses the sources. "on" searches them and may still answer from
-    /// the model's own knowledge, "only" answers only from them, "off" asks the model alone, and
-    /// "" follows Settings → Sources.
-    pub fn sources(&self) -> &str {
-        match self.extra.get("sources").and_then(Value::as_str) {
-            Some("on") => "on",
-            Some("only") => "only",
-            Some("off") => "off",
-            _ => "",
-        }
+    /// Ask items: how this item uses the sources.
+    pub fn sources(&self) -> AskSources {
+        self.extra.get(AskSources::NAME).and_then(Value::as_str).map(AskSources::parse).unwrap_or_default()
     }
 
-    pub fn set_sources(&mut self, sources: &str) {
-        match sources {
-            "on" | "only" | "off" => _ = self.extra.insert("sources".into(), Value::from(sources)),
-            _ => _ = self.extra.remove("sources"),
+    pub fn set_sources(&mut self, sources: AskSources) {
+        if sources.is_default() {
+            self.extra.remove(AskSources::NAME);
+        } else {
+            self.extra.insert(AskSources::NAME.into(), Value::from(sources.key()));
         }
     }
 }
@@ -280,13 +374,10 @@ impl Deck {
         self.rows().concat()
     }
 
-    /// Tab and Shift+Tab: the next item to aim the text at, in deck order. The primary item is
-    /// skipped, since Return already sends there, unless `with_primary` (Return opens a matching
-    /// program instead); past either end it comes back to None.
-    pub fn cycle(&self, current: Option<usize>, forward: bool, with_primary: bool) -> Option<usize> {
-        let primary = if with_primary { None } else { self.primary() };
-        let mut targets: Vec<usize> =
-            self.ordered().into_iter().filter(|&i| Some(i) != primary && self.items[i].takes_text()).collect();
+    /// Tab and Shift+Tab: the next item to aim the text at, in deck order, skipping items that
+    /// take no text; past either end it comes back to None.
+    pub fn cycle(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let mut targets: Vec<usize> = self.ordered().into_iter().filter(|&i| self.items[i].takes_text()).collect();
         if !forward {
             targets.reverse();
         }
@@ -327,7 +418,7 @@ pub fn fill(template: &str, text: &str) -> String {
 /// or just `{q}`) the typed text is the whole link and is used as typed, like a Link item.
 pub fn stored_text(item: &DeckItem, typed: &str) -> String {
     let saved = item.template.as_str(); // never trimmed: a trailing space or new line is the user's choice
-    let link = item.then == THEN_OPEN;
+    let link = item.then == Then::Open;
     let whole = saved.trim().is_empty() || saved.trim() == "{q}";
     let add = if link && !whole { encode(typed) } else { typed.to_string() };
     if saved.contains("{q}") {
@@ -336,9 +427,9 @@ pub fn stored_text(item: &DeckItem, typed: &str) -> String {
         saved.to_string()
     } else if saved.is_empty() {
         typed.to_string()
-    } else if link || item.sep == SEP_NONE {
+    } else if link || item.sep == Joiner::Nothing {
         format!("{saved}{add}")
-    } else if item.sep == SEP_NEWLINE {
+    } else if item.sep == Joiner::NewLine {
         if saved.ends_with('\n') { format!("{saved}{add}") } else { format!("{saved}\n{add}") }
     } else if saved.ends_with(char::is_whitespace) {
         format!("{saved}{add}")
@@ -872,8 +963,26 @@ mod tests {
         assert_eq!((icon_app(&app), icon_file(&app), glyph(&app)), (None, None, "★".to_string()));
     }
 
-    fn text_item(saved: &str, then: &str, sep: &str) -> DeckItem {
-        DeckItem { template: saved.into(), then: then.into(), sep: sep.into(), ..DeckItem::new(ItemKind::Text, "t") }
+    #[test]
+    fn item_choices_keep_their_stored_text() {
+        let text = r#"{"kind":"text","label":"t","then":"share","sep":"newline","sources":"only","popup":false}"#;
+        let item: DeckItem = serde_json::from_str(text).unwrap();
+        assert_eq!((item.then, item.sep), (Then::Share, Joiner::NewLine));
+        assert_eq!((item.sources(), item.opens()), (AskSources::Only, Opens::Browser));
+        let back = serde_json::to_value(&item).unwrap();
+        assert_eq!((back["then"].as_str(), back["sep"].as_str()), (Some("share"), Some("newline")));
+        assert_eq!((back["sources"].as_str(), back["popup"].as_bool()), (Some("only"), Some(false)));
+        let plain = serde_json::to_value(DeckItem::new(ItemKind::Text, "t")).unwrap();
+        assert!(plain.get("then").is_none() && plain.get("sep").is_none());
+        let mut ask = DeckItem::new(ItemKind::Ask, "a");
+        ask.set_sources(AskSources::Off);
+        assert_eq!(ask.extra.get("sources").and_then(Value::as_str), Some("off"));
+        ask.set_sources(AskSources::Settings);
+        assert!(ask.extra.get("sources").is_none());
+    }
+
+    fn text_item(saved: &str, then: Then, sep: Joiner) -> DeckItem {
+        DeckItem { template: saved.into(), then, sep, ..DeckItem::new(ItemKind::Text, "t") }
     }
 
     #[test]
@@ -889,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_cycles_past_the_primary_and_back_to_none() {
+    fn tab_cycles_past_no_text_items_and_back_to_none() {
         let deck = Deck {
             rows: 2,
             items: vec![
@@ -899,15 +1008,13 @@ mod tests {
                 item(ItemKind::Copy, 1),
             ],
         };
-        assert_eq!(deck.cycle(None, true, false), Some(2));
-        assert_eq!(deck.cycle(Some(2), true, false), Some(3));
-        assert_eq!(deck.cycle(Some(3), true, false), None);
-        assert_eq!(deck.cycle(None, false, false), Some(3));
-        assert_eq!(deck.cycle(Some(2), false, false), None);
-        // When Return would open a matching program, Tab starts at the first item.
-        assert_eq!(deck.cycle(None, true, true), Some(0));
-        assert_eq!(deck.cycle(Some(0), true, true), Some(2));
-        assert_eq!(deck.cycle(Some(2), false, true), Some(0));
+        assert_eq!(deck.cycle(None, true), Some(0));
+        assert_eq!(deck.cycle(Some(0), true), Some(2));
+        assert_eq!(deck.cycle(Some(2), true), Some(3));
+        assert_eq!(deck.cycle(Some(3), true), None);
+        assert_eq!(deck.cycle(None, false), Some(3));
+        assert_eq!(deck.cycle(Some(2), false), Some(0));
+        assert_eq!(deck.cycle(Some(0), false), None);
     }
 
     #[test]
@@ -924,17 +1031,17 @@ mod tests {
 
     #[test]
     fn stored_text_joins_as_android() {
-        assert_eq!(stored_text(&text_item("Buy", "", ""), "milk"), "Buy milk");
-        assert_eq!(stored_text(&text_item("Buy ", "", ""), "milk"), "Buy milk");
-        assert_eq!(stored_text(&text_item("List", "", SEP_NEWLINE), "milk"), "List\nmilk");
-        assert_eq!(stored_text(&text_item("a", "", SEP_NONE), "b"), "ab");
-        assert_eq!(stored_text(&text_item("Hi {q}!", "", ""), "Bo"), "Hi Bo!");
-        assert_eq!(stored_text(&text_item("Saved", "", ""), ""), "Saved");
+        assert_eq!(stored_text(&text_item("Buy", Then::Copy, Joiner::Space), "milk"), "Buy milk");
+        assert_eq!(stored_text(&text_item("Buy ", Then::Copy, Joiner::Space), "milk"), "Buy milk");
+        assert_eq!(stored_text(&text_item("List", Then::Copy, Joiner::NewLine), "milk"), "List\nmilk");
+        assert_eq!(stored_text(&text_item("a", Then::Copy, Joiner::Nothing), "b"), "ab");
+        assert_eq!(stored_text(&text_item("Hi {q}!", Then::Copy, Joiner::Space), "Bo"), "Hi Bo!");
+        assert_eq!(stored_text(&text_item("Saved", Then::Copy, Joiner::Space), ""), "Saved");
         assert_eq!(
-            stored_text(&text_item("https://x.com/add?item=", THEN_OPEN, ""), "oat milk"),
+            stored_text(&text_item("https://x.com/add?item=", Then::Open, Joiner::Space), "oat milk"),
             "https://x.com/add?item=oat%20milk"
         );
-        assert_eq!(stored_text(&text_item("{q}", THEN_OPEN, ""), "a b"), "a b");
+        assert_eq!(stored_text(&text_item("{q}", Then::Open, Joiner::Space), "a b"), "a b");
     }
 
     #[test]

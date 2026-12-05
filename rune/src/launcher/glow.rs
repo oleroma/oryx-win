@@ -22,7 +22,7 @@ impl State {
         }
         if self.card_shows()
             && let Some(card) = &self.card
-            && let Some(glow) = working(card.done_at, card.busy, !card.text.is_empty())
+            && let Some(glow) = working(card.phase.done_at(), card.phase == CardPhase::Waiting, !card.text.is_empty())
         {
             return glow;
         }

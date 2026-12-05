@@ -184,9 +184,9 @@ impl Launcher {
             };
         }
         match &self.card {
-            Some(card) if card.busy => Glow::Waiting,
-            Some(card) if card.done_at.is_none() && !card.text.is_empty() => Glow::Writing,
-            Some(card) if !card.text.is_empty() || !card.passages.is_empty() => ending(card.done_at),
+            Some(card) if card.phase == CardPhase::Waiting => Glow::Waiting,
+            Some(card) if card.phase == CardPhase::Writing => Glow::Writing,
+            Some(card) if !card.text.is_empty() || !card.passages.is_empty() => ending(card.phase.done_at()),
             _ if self.page.is_some() && crate::win::page::loading() => Glow::Waiting,
             _ => Glow::Off,
         }

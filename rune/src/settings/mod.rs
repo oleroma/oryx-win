@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use oryx_win::config::Config;
+use oryx_win::config::{Choice, Config, Theme};
 use oryx_win::sys::{ai, kiwix};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, KeyEvent, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, WindowSpec, col, el, row,
@@ -205,9 +205,9 @@ impl Page {
 
     pub(crate) fn dark(&self) -> bool {
         match self.store.config.theme() {
-            "light" => false,
-            "dark" => true,
-            _ => crate::window::system_dark(),
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::System => crate::window::system_dark(),
         }
     }
 
@@ -359,6 +359,27 @@ impl Ui<'_> {
         let choices = choices.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
         let control = self.dropdown(key, choices, now, set);
         self.item(title, description, control)
+    }
+
+    /// A setting picked from a few `choices` (choice, label), saved as it's picked.
+    pub fn pick<C: Choice>(&mut self, title: &str, description: &str, choices: &[(C, &str)]) -> El {
+        self.pick_then(title, description, choices, |_| {})
+    }
+
+    /// A choice that does more once it's saved.
+    pub fn pick_then<C: Choice>(
+        &mut self,
+        title: &str,
+        description: &str,
+        choices: &[(C, &str)],
+        then: impl Fn(&mut Page) + Clone + 'static,
+    ) -> El {
+        let now = self.config().choice::<C>().key();
+        let choices: Vec<(&str, &str)> = choices.iter().map(|&(choice, label)| (choice.key(), label)).collect();
+        self.choice(title, description, C::NAME, &choices, now, move |p, v| {
+            p.save(|c| c.set_choice(C::parse(v)));
+            then(p);
+        })
     }
 
     /// A text setting saved as it's typed.

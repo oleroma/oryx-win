@@ -15,12 +15,16 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable};
-use oryx_win::apps::{AppEntry, Catalog};
-use oryx_win::deck::{self, Deck, DeckItem, ItemKind};
+use oryx_win::answers::CardPhase;
+use oryx_win::apps::{AppEntry, Catalog, ListState};
+use oryx_win::config::{AiLoad, AsYouType, StayOpen};
+use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::latency::{LatencyStats, ms};
 use oryx_win::search::rank;
+use oryx_win::shape::{PanelOutline, SideButton, SideLook, SidePiece};
 use oryx_win::shellcmd::Shell;
+use oryx_win::sys::page::PageSource;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, shellcmd, units};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -117,9 +121,6 @@ const INPUT_GLYPH_EM: f32 = 0.72;
 const SHALLOW_MOST_LETTERS: usize = 400;
 const DECK_PADDING: f32 = PILL_GAP / 2.0;
 
-/// A side button's left and top in the launcher, its width and height, and its outline from
-/// its own top left, in DIPs.
-type SidePiece = (f32, f32, f32, f32, Vec<(f32, f32)>);
 
 /// The panel and the popup under it are parts of one shape, cut across by the gap between
 /// them (the pill split): its corners round the whole of it, so they can grow until it's a
@@ -224,11 +225,7 @@ struct Card {
     text: String,
     /// Still showing the last question's passages and answer, until the new ones come.
     stale: bool,
-    /// Asked and waiting for the first words: the glow in the panel shimmers meanwhile.
-    busy: bool,
-    /// When it finished, for the glow's fade.
-    done_at: Option<std::time::Instant>,
-    answering: bool,
+    phase: CardPhase,
     /// The model that answered, for the answer page.
     model: String,
     stop: Arc<AtomicBool>,
@@ -308,8 +305,7 @@ pub struct Launcher {
     cloaked: bool,
     stats: LatencyStats,
     catalog: Catalog,
-    /// False until the app list is known (cache or first scan); Return waits for it.
-    loaded: bool,
+    apps: ListState,
     icons: HashMap<String, Arc<RenderImage>>,
     /// Scan results that arrived while the window was up. Applied on hide, so nothing changes
     /// (no icon pops in) while the user looks.
@@ -343,7 +339,6 @@ pub struct Launcher {
     page_wait: Option<Task<()>>,
     /// Moved with the arrow keys; None highlights the top match.
     selected: Option<usize>,
-    submit_when_loaded: bool,
     status: Option<SharedString>,
     status_timer: Option<Task<()>>,
     /// The tallest the window may be on its monitor, in DIPs.
@@ -699,7 +694,7 @@ impl Launcher {
         let input = Self::new_input(window, cx);
         let subscriptions = Self::subscribe(&input, window, cx);
         let page_requests = Self::listen_for_pages(window, cx);
-        let loaded = cached_apps.is_some();
+        let apps = if cached_apps.is_some() { ListState::Loaded } else { ListState::Loading };
         let icons = cached_icons.into_iter().map(|(id, icon)| (id, render_image(icon))).collect();
         let mut this = Launcher {
             hwnd,
@@ -710,7 +705,7 @@ impl Launcher {
                 cached_apps.unwrap_or_default(),
                 catalog::settings_entries(Store::get(cx).config.shortcuts()),
             ),
-            loaded,
+            apps,
             icons,
             pending: Vec::new(),
             rows: Vec::new(),
@@ -729,7 +724,6 @@ impl Launcher {
             meaning_task: None,
             page_wait: None,
             selected: None,
-            submit_when_loaded: false,
             status: None,
             status_timer: None,
             max_height: 600.0,
@@ -812,9 +806,9 @@ impl Launcher {
                 return;
             }
             let keep = match Store::get(cx).config.stay_open() {
-                "always" => true,
-                "display" => reveal::cursor_on_other_monitor(this.hwnd()),
-                _ => false,
+                StayOpen::Always => true,
+                StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(this.hwnd()),
+                StayOpen::Never => false,
             };
             if !keep {
                 this.hide(window, cx);
@@ -829,7 +823,9 @@ impl Launcher {
     let (page_requests, mut page_asked) = futures::channel::mpsc::unbounded::<String>();
     cx.spawn_in(window, async move |this, cx| {
         while let Some(url) = page_asked.next().await {
-            if this.update_in(cx, |this, window, cx| this.show_page(url, None, true, window, cx)).is_err() {
+            let shown =
+                this.update_in(cx, |this, window, cx| this.show_page(url, None, PageSource::Offline, window, cx));
+            if shown.is_err() {
                 break;
             }
         }
@@ -1012,7 +1008,7 @@ impl Launcher {
         super::meaning::prepare(setup, documents);
         // Woken while the question is typed, so the answer as you type doesn't wait for loading.
         let config = &Store::get(cx).config;
-        if config.ai_load() == "show" || matches!(config.ai_as_you_type(), "answer" | "cited") {
+        if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
             ai::preload(ai::Setup::from(config));
         }
     }
@@ -1057,7 +1053,7 @@ impl Launcher {
         self.close_page();
         self.status = None;
         self.status_timer = None;
-        self.submit_when_loaded = false;
+        self.apps.forget_submit();
         self.apply_pending(window, cx);
         self.refresh_results(window, cx);
     }
@@ -1159,23 +1155,21 @@ impl Launcher {
             crosses more air, so the blue is scattered away and reds and oranges remain.";
         self.input.update(cx, |input, cx| input.set_value(QUESTION, window, cx));
         self.reply = None;
-        let card = |busy: bool, text: &str, done_at: Option<std::time::Instant>| Card {
+        let card = |phase: CardPhase, text: &str| Card {
             query: QUESTION.into(),
             passages: Vec::new(),
             text: text.into(),
             stale: false,
-            busy,
-            done_at,
-            answering: false,
+            phase,
             model: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             _task: Task::ready(()),
         };
         self.card = match scene {
             Scene::Typed | Scene::Reply => None,
-            Scene::Waiting => Some(card(true, "", None)),
-            Scene::Writing => Some(card(false, &ANSWER[..90], None)),
-            Scene::Ending => Some(card(false, ANSWER, Some(std::time::Instant::now()))),
+            Scene::Waiting => Some(card(CardPhase::Waiting, "")),
+            Scene::Writing => Some(card(CardPhase::Writing, &ANSWER[..90])),
+            Scene::Ending => Some(card(CardPhase::Done(std::time::Instant::now()), ANSWER)),
         };
         if let Scene::Reply = scene {
             self.reply = Some(Reply {
@@ -1442,6 +1436,13 @@ struct FrameGeometry {
     well: (f32, f32),
     /// How far the text is raised to stay in the frame's middle.
     input_lift: f32,
+}
+
+/// What the panel holds, made for one frame: the deck, the pinned pills' halos and the input row.
+struct PanelParts {
+    deck: Option<gpui::AnyElement>,
+    halos: gpui::Div,
+    input_row: gpui::Div,
 }
 
 /// The handles around the launcher, made for one frame.

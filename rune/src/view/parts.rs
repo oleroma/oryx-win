@@ -415,7 +415,7 @@ pub(super) fn markdown(k: &Kit, source: String, streaming: bool) -> El {
                 .find(|p| p.url.replace(' ', "%20").replace(')', "%29") == url && !p.local.is_empty())
                 .map(|p| p.local.clone());
             match local {
-                Some(local) => s.show_page(local, s.text(), true),
+                Some(local) => s.show_page(local, s.text(), PageSource::Offline),
                 None => launch::open(url),
             }
         })
@@ -465,7 +465,7 @@ pub(super) fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
                         if local.is_empty() {
                             s.open_url(url.clone(), tx);
                         } else {
-                            s.show_page(local.clone(), s.text(), true);
+                            s.show_page(local.clone(), s.text(), PageSource::Offline);
                         }
                     })
                     .on_secondary_press(move |s: &mut State, _: PointerPress, tx: &mut Tx| s.open_url(web.clone(), tx)),
@@ -473,11 +473,11 @@ pub(super) fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
         }
         out = out.child(col().w_full().h(CARD_SOURCES_HEIGHT).scroll(ScrollSpec::default()).child(list));
     }
-    if card.busy || card.answering || !card.text.is_empty() {
+    if card.phase == CardPhase::Waiting || !card.text.is_empty() {
         let body = if card.text.is_empty() {
             text(dots()).font(BODY).color(p.muted)
         } else {
-            markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.done_at.is_none())
+            markdown(k, oryx_win::kiwix::link_citations(&card.text, &card.passages), card.phase.done_at().is_none())
         };
         out = out.child(col().w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: true }).px(8.0).py(4.0).child(body));
     }
@@ -595,8 +595,11 @@ pub(super) fn answer_panel(s: &State, p: &Palette, k: &Kit, out: &mut Vec<El>) {
 
 /// A side button: the esc button closes as Esc does, the open button opens the page in the
 /// browser or the answer in the answer window.
-pub(super) fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out: &mut Vec<El>) {
-    let over = if right { Over::Open } else { Over::Esc };
+pub(super) fn side_button(s: &State, p: &Palette, side: &Side, button: SideButton, out: &mut Vec<El>) {
+    let over = match button {
+        SideButton::Esc => Over::Esc,
+        SideButton::Open => Over::Open,
+    };
     let fill = if s.over == Some(over) { p.secondary_hover } else { p.background };
     let g = &s.geo;
     out.extend(chrome::panel(
@@ -608,26 +611,30 @@ pub(super) fn side_button(s: &State, p: &Palette, side: &Side, right: bool, out:
         g.scale,
     ));
     let span = (side.round * 2.0).max(END_LABEL_MIN);
-    let x = if right { side.left + side.width - span } else { side.left };
-    let (glyph, tip) = match (right, s.page.is_some()) {
-        (false, _) => (&LOG_OUT, "Close (Esc)"),
-        (true, true) => (&EXTERNAL_LINK, "Open in the browser"),
-        (true, false) => (&MAXIMIZE, "Open in the answer window"),
+    let x = match button {
+        SideButton::Esc => side.left,
+        SideButton::Open => side.left + side.width - span,
+    };
+    let (glyph, tip) = match (button, s.page.is_some()) {
+        (SideButton::Esc, _) => (&LOG_OUT, "Close (Esc)"),
+        (SideButton::Open, true) => (&EXTERNAL_LINK, "Open in the browser"),
+        (SideButton::Open, false) => (&MAXIMIZE, "Open in the answer window"),
     };
     out.push(el().absolute(x, side.top).size(span, side.height).center().child(icon(glyph, 14.0).color(p.muted)));
     let button = el()
-        .key(if right { "open-button" } else { "esc-button" })
+        .key(match button {
+            SideButton::Esc => "esc-button",
+            SideButton::Open => "open-button",
+        })
         .absolute(side.left, side.top)
         .size(side.width, side.height)
         .cursor(Cursor::Pointer)
         .help(tip)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-            if !right {
-                s.dismiss(tx);
-            } else if s.page.is_some() {
-                s.submit(tx);
-            } else {
-                s.open_answers_now(tx);
+            match (button, s.page.is_some()) {
+                (SideButton::Esc, _) => s.dismiss(tx),
+                (SideButton::Open, true) => s.submit(tx),
+                (SideButton::Open, false) => s.open_answers_now(tx),
             }
         });
     out.push(hover(button, over));

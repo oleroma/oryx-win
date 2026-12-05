@@ -15,18 +15,30 @@ pub struct Taps {
     held: bool,
 }
 
+/// Which key a key event is, as the taps see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapKey {
+    /// The hotkey's key, its modifier held.
+    Ours,
+    /// A modifier key: it neither counts nor starts the count over.
+    Modifier,
+    /// Any other key: pressing it starts the count over.
+    Other,
+}
+
 impl Taps {
-    /// Takes one key event: whether it's the key with the modifier held, or a modifier key;
-    /// true when it makes `needed` taps, each within `gap` of the last.
-    pub fn on_key(&mut self, key: bool, modifier: bool, down: bool, time: u32, needed: u32, gap: u32) -> bool {
-        if modifier {
-            return false;
-        }
-        if !key {
-            if down {
-                self.count = 0;
+    /// Takes one key event, up or `down`: true when it makes `needed` taps, each within `gap`
+    /// of the last.
+    pub fn on_key(&mut self, key: TapKey, down: bool, time: u32, needed: u32, gap: u32) -> bool {
+        match key {
+            TapKey::Modifier => return false,
+            TapKey::Other => {
+                if down {
+                    self.count = 0;
+                }
+                return false;
             }
-            return false;
+            TapKey::Ours => {}
         }
         if !down {
             self.held = false;
@@ -52,8 +64,8 @@ mod tests {
     use super::*;
 
     fn tap(taps: &mut Taps, time: u32) -> bool {
-        let fired = taps.on_key(true, false, true, time, 4, 250);
-        taps.on_key(true, false, false, time + 40, 4, 250);
+        let fired = taps.on_key(TapKey::Ours, true, time, 4, 250);
+        taps.on_key(TapKey::Ours, false, time + 40, 4, 250);
         fired
     }
 
@@ -87,19 +99,19 @@ mod tests {
         for time in [0, 100, 200] {
             assert!(!tap(&mut taps, time));
         }
-        assert!(!taps.on_key(false, false, true, 250, 4, 250));
+        assert!(!taps.on_key(TapKey::Other, true, 250, 4, 250));
         assert!(!tap(&mut taps, 300));
         // The modifier repeating while held doesn't break the count.
         let mut alt = Taps::default();
         for time in [0, 100, 200] {
-            assert!(!alt.on_key(false, true, true, time + 50, 4, 250));
+            assert!(!alt.on_key(TapKey::Modifier, true, time + 50, 4, 250));
             assert!(!tap(&mut alt, time));
         }
         assert!(tap(&mut alt, 300));
         // Held: repeats don't count.
         let mut held = Taps::default();
         for time in [0, 30, 60, 90, 120] {
-            assert!(!held.on_key(true, false, true, time, 4, 250));
+            assert!(!held.on_key(TapKey::Ours, true, time, 4, 250));
         }
     }
 }

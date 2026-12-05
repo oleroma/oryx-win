@@ -29,9 +29,9 @@ impl SettingsWindow {
             "Tapping the hotkey quickly",
             SettingField::dropdown(
                 options([("settings", "Opens settings"), ("off", "Does nothing")]),
-                |cx: &App| Store::get(cx).config.space_taps().to_string().into(),
+                |cx: &App| Store::get(cx).config.space_taps().key().into(),
                 |value: SharedString, cx: &mut App| {
-                    save(cx, |config| config.set_text("spaceTaps", if value == "settings" { "" } else { &value }));
+                    save(cx, |config| config.set_choice(SpaceTaps::parse(&value)));
                     crate::win::apply_taps(&Store::get(cx).config);
                 },
             ),
