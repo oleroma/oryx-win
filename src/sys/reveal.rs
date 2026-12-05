@@ -1,5 +1,6 @@
 //! The Win32 side of showing and hiding the launcher window, done directly for speed.
 
+use crate::config::ShowOn;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -191,33 +192,11 @@ pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
 
-/// Which display the launcher opens on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Screen {
-    /// The one with the cursor.
-    Cursor,
-    /// Windows' main display.
-    Main,
-    /// The one with the window in use.
-    Window,
-}
-
-impl Screen {
-    /// From the setting's text.
-    pub fn named(name: &str) -> Self {
-        match name {
-            "main" => Self::Main,
-            "window" => Self::Window,
-            _ => Self::Cursor,
-        }
-    }
-}
-
 /// Where the launcher opens: on which display, and how far sideways from its middle and down
 /// from its place, in DIPs.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
-    pub on: Screen,
+    pub on: ShowOn,
     pub shift: f32,
     pub drop: f32,
     /// The panel's width, in DIPs.
@@ -251,12 +230,12 @@ fn monitor_at_cursor() -> Option<HMONITOR> {
 }
 
 /// The display to open on: its work area in physical pixels and its scale factor.
-fn monitor_for(on: Screen) -> Option<(RECT, f32, u32)> {
+fn monitor_for(on: ShowOn) -> Option<(RECT, f32, u32)> {
     unsafe {
         let monitor = match on {
-            Screen::Cursor => monitor_at_cursor()?,
-            Screen::Main => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
-            Screen::Window => {
+            ShowOn::Cursor => monitor_at_cursor()?,
+            ShowOn::Main => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            ShowOn::Window => {
                 let front = GetForegroundWindow();
                 // The desktop is on every display, so it says nothing: the cursor decides.
                 if front.is_invalid() || matches!(class_name(front).as_str(), "Progman" | "WorkerW") {

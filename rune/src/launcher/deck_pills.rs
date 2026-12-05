@@ -11,7 +11,7 @@ impl State {
             Some(deck) => self.deck = deck,
             None => {
                 self.deck = deck::default_deck(|name| self.catalog.by_name(name).map(|app| app.id.clone()));
-                if self.loaded {
+                if self.apps.loaded() {
                     let deck = self.deck.clone();
                     self.store.update(|config| config.set_deck(&deck));
                 }
@@ -215,7 +215,7 @@ impl State {
     /// After a restart, puts the pinned items back with their text, and the one that had the
     /// chip back in it, showing its page or answer again.
     pub(super) fn restore_pin(&mut self, tx: &mut Tx) {
-        if !self.loaded || std::mem::replace(&mut self.pin_restored, true) {
+        if !self.apps.loaded() || std::mem::replace(&mut self.pin_restored, true) {
             return;
         }
         let config = &self.store.config;
@@ -249,7 +249,7 @@ impl State {
         let Some(item) = self.deck.items.get(index).cloned() else { return self.click_search() };
         let text = self.text();
         let same = self.chip.as_ref() == Some(&item.id);
-        if !self.loaded {
+        if !self.apps.loaded() {
             return self.status("Still reading the app list, try again in a moment");
         }
         let popup = item.opens_in_popup(self.store.config.page_popup());
@@ -285,7 +285,7 @@ impl State {
 
     /// Tab and Shift+Tab: the text goes to the next or previous deck item.
     pub(super) fn cycle(&mut self, forward: bool, tx: &mut Tx) {
-        let next = self.deck.cycle(self.chosen_index(), forward, true).map(|i| self.deck.items[i].id.clone());
+        let next = self.deck.cycle(self.chosen_index(), forward).map(|i| self.deck.items[i].id.clone());
         self.cycled_back = !forward;
         self.set_chip(next);
         self.preview_chip(tx);

@@ -551,11 +551,9 @@ pub fn polygon_well(polygon: Vec<Point>, fill: Hsla, shadow: Option<(f32, f32, f
     })
 }
 
-/// How a button looks: its corners, its fill and the fill under the mouse, and its border.
+/// How a button looks: its fill and the fill under the mouse, and its border.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
-    /// How the corners blend into the sides, 0 to 1 (Settings → Look).
-    pub smoothing: f32,
     pub fill: Hsla,
     pub hover: Hsla,
     pub border: Option<Hsla>,

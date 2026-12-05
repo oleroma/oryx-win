@@ -15,6 +15,7 @@ impl Launcher {
         if self.pending.is_empty() {
             return;
         }
+        let mut submit = false;
         for result in std::mem::take(&mut self.pending) {
             match result {
                 ScanResult::Apps(apps) => {
@@ -22,7 +23,7 @@ impl Launcher {
                     let settings = std::mem::take(&mut self.catalog.settings);
                     self.catalog = Catalog::with_settings(apps, settings);
                     self.publish_apps(cx);
-                    self.loaded = true;
+                    submit |= self.apps.arrive();
                     self.load_deck(cx);
                 }
                 ScanResult::Icons(icons) => {
@@ -32,7 +33,7 @@ impl Launcher {
             }
         }
         self.refresh_results(window, cx);
-        if std::mem::take(&mut self.submit_when_loaded) {
+        if submit {
             self.submit(window, cx);
         }
     }

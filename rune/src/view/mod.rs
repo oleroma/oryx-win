@@ -16,8 +16,11 @@ use rune::{
 use rune_kit::Kit;
 use rune_kit::markdown::Markdown;
 
-use oryx_win::shape::{self, Point};
+use oryx_win::shape::{self, PanelOutline, Point, SideButton, SideLook};
+use oryx_win::answers::CardPhase;
+use oryx_win::config::{StayOpen, Theme};
 use oryx_win::sys::reveal;
+use oryx_win::sys::page::PageSource;
 use oryx_win::sys::{handoff, launch, page};
 
 use crate::chrome;
@@ -109,9 +112,9 @@ const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
 impl Palette {
     pub fn of(s: &State) -> Palette {
         let dark = match s.store.config.theme() {
-            "light" => false,
-            "dark" => true,
-            _ => s.system_dark,
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::System => s.system_dark,
         };
         Palette::new(dark)
     }
@@ -404,10 +407,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // pills beside it: over everything in the panel, as the GPUI Oryx draws it.
     layer("goo", vec![goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO))]);
     if let Some(side) = &g.open {
-        side_button(s, &p, side, true, &mut out);
+        side_button(s, &p, side, SideButton::Open, &mut out);
     }
     if let Some(side) = &g.esc {
-        side_button(s, &p, side, false, &mut out);
+        side_button(s, &p, side, SideButton::Esc, &mut out);
     }
     layer("sides", std::mem::take(&mut out));
     grips(s, &p, &mut out);

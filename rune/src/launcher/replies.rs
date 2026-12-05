@@ -7,9 +7,9 @@ impl State {
 
     pub(super) fn update_card(&mut self, query: &str) {
         let config = &self.store.config;
-        let mode = config.ai_as_you_type().to_string();
-        let wanted = mode != "off"
-            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
+        let mode = config.ai_as_you_type();
+        let wanted = mode != AsYouType::Off
+            && !(ai::stopped() && mode.answers())
             && self.chip.is_none()
             && self.reply.is_none()
             && self.answer.is_none()
@@ -28,7 +28,7 @@ impl State {
         // The old card stays until the new one has something, so the window doesn't jump.
         if let Some(card) = &mut self.card {
             card.stale = true;
-            card.busy = true;
+            card.phase = CardPhase::Waiting;
             card.query = query.to_string();
             card.run = u64::MAX;
         }
@@ -38,9 +38,9 @@ impl State {
     pub(super) fn start_card(&mut self, query: String) {
         let Some(me) = self.me.clone() else { return };
         let config = &self.store.config;
-        let mode = config.ai_as_you_type().to_string();
+        let mode = config.ai_as_you_type();
         let mut setup = ai::Setup::quick(config);
-        if mode == "sources" {
+        if mode == AsYouType::Sources {
             setup.sources = config.sources();
             if kiwix::usable(&setup.sources).is_empty() {
                 self.card = None;
@@ -52,7 +52,7 @@ impl State {
             .take()
             .map(|mut old| (std::mem::take(&mut old.passages), std::mem::take(&mut old.text)))
             .unwrap_or_default();
-        let answer = mode == "answer" || mode == "cited";
+        let answer = mode.answers();
         self.runs += 1;
         let run = self.runs;
         let stop = Arc::new(AtomicBool::new(false));
@@ -83,15 +83,12 @@ impl State {
             }
             send(CardEvent::Done);
         });
-        let answering = answer && (!passages.is_empty() || !text.is_empty());
         self.card = Some(Card {
             query,
             passages,
             text,
             stale: true,
-            busy: true,
-            done_at: None,
-            answering,
+            phase: CardPhase::Waiting,
             model: String::new(),
             run,
             stop,
@@ -99,19 +96,17 @@ impl State {
     }
 
     pub(super) fn card_event(&mut self, run: u64, event: CardEvent) {
-        let mode = self.store.config.ai_as_you_type().to_string();
         let Some(card) = self.card.as_mut().filter(|card| card.run == run) else { return };
         match event {
-            CardEvent::Started => card.busy = true,
+            CardEvent::Started => card.phase = CardPhase::Waiting,
             CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer" || mode == "cited";
             }
             CardEvent::Text(text) => {
-                card.busy = false;
+                card.phase = CardPhase::Writing;
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -120,9 +115,7 @@ impl State {
                 card.text.push_str(&text);
             }
             CardEvent::Done => {
-                card.busy = false;
-                card.done_at = Some(Instant::now());
-                card.answering = false;
+                card.phase = CardPhase::Done(Instant::now());
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -137,7 +130,7 @@ impl State {
             && self
                 .card
                 .as_ref()
-                .is_some_and(|card| !card.passages.is_empty() || card.busy || !card.text.is_empty() || card.answering)
+                .is_some_and(|card| !card.passages.is_empty() || card.phase == CardPhase::Waiting || !card.text.is_empty())
     }
 
     /// Return: the first rule that applies, and exactly one thing.
@@ -153,8 +146,7 @@ impl State {
             return;
         }
         if let Some(item) = self.chip_item().cloned() {
-            if !self.loaded {
-                self.submit_when_loaded = true;
+            if !self.apps.ready_to_submit() {
                 return;
             }
             return self.run_item(item, query, tx);
@@ -174,8 +166,7 @@ impl State {
         {
             return self.handoff(Job::Copy(answer), tx);
         }
-        if !self.loaded {
-            self.submit_when_loaded = true;
+        if !self.apps.ready_to_submit() {
             return;
         }
         match self.highlighted() {
@@ -238,7 +229,7 @@ impl State {
                     if item.opens_in_popup(self.store.config.page_popup())
                         && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
                 {
-                    return self.show_page(url, text, false);
+                    return self.show_page(url, text, PageSource::Web);
                 }
                 Some(url) => Job::Open(url),
                 None => return self.status(format!("Type something for {}", item.label)),
@@ -252,15 +243,15 @@ impl State {
             }
             Some(ItemKind::Text) => {
                 let value = deck::stored_text(&item, &text);
-                match item.then.as_str() {
-                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                match item.then {
+                    Then::Open => match deck::link_target("", &value) {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.status(format!("Type something for {}", item.label)),
                     },
-                    deck::THEN_SHARE if value.trim().is_empty() => return self.status("Type something to share"),
-                    deck::THEN_SHARE => Job::Share(value),
-                    _ if value.is_empty() => return self.status("Type something to copy"),
-                    _ => Job::Copy(value),
+                    Then::Share if value.trim().is_empty() => return self.status("Type something to share"),
+                    Then::Share => Job::Share(value),
+                    Then::Copy if value.is_empty() => return self.status("Type something to copy"),
+                    Then::Copy => Job::Copy(value),
                 }
             }
             Some(ItemKind::Settings) => {
@@ -436,7 +427,7 @@ impl State {
         if let Some(card) = &self.card
             && self.chip.is_none()
             && card.query == query
-            && card.done_at.is_some()
+            && matches!(card.phase, CardPhase::Done(_))
             && !card.stale
             && !card.text.trim().is_empty()
         {
@@ -464,8 +455,8 @@ impl State {
 
     // ---- the page view -------------------------------------------------------------------------
 
-    pub fn show_page(&mut self, url: String, typed: String, local: bool) {
-        if !local {
+    pub fn show_page(&mut self, url: String, typed: String, source: PageSource) {
+        if source == PageSource::Web {
             self.reply = None;
         }
         self.rows.clear();
@@ -473,22 +464,11 @@ impl State {
         self.status = None;
         self.page = Some((url.clone(), typed));
         self.page_placed = None;
-        let unplaced = page::Bounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            radii: [0.0; 4],
-            smoothing: 0.0,
-            shape_top: 0.0,
-            shape_height: 0.0,
-            holes: [[0.0; 7]; 2],
-        };
         let back = crate::view::Palette::of(self).background;
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(back.r), to(back.g), to(back.b), 255);
         page::set_edge_colour(background);
-        page::show(self.hwnd, &url, local, unplaced, background, self.page_events());
+        page::show(self.hwnd, &url, source, background, self.page_events());
     }
 
     /// What the page view tells the launcher.

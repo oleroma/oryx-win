@@ -7,7 +7,7 @@ impl Launcher {
     pub(super) fn card_height(&self) -> f32 {
         let Some(card) = &self.card else { return 0.0 };
         let sources = if card.passages.is_empty() { 0.0 } else { CARD_SOURCES_HEIGHT };
-        let answer = if card.busy || !card.text.is_empty() || (card.answering && !card.passages.is_empty()) {
+        let answer = if card.phase == CardPhase::Waiting || !card.text.is_empty() {
             text_height(&card.text).max(CARD_ANSWER_HEIGHT)
         } else {
             0.0
@@ -19,10 +19,10 @@ impl Launcher {
     /// text isn't a question, a chip or calculation has it, or it's turned off.
     pub(super) fn update_card(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         let config = &Store::get(cx).config;
-        let mode = config.ai_as_you_type().to_string();
+        let mode = config.ai_as_you_type();
         // After "Stop AI server", the card doesn't start it again; an asked question does.
-        let wanted = mode != "off"
-            && !(ai::stopped() && matches!(mode.as_str(), "answer" | "cited"))
+        let wanted = mode != AsYouType::Off
+            && !(ai::stopped() && mode.answers())
             && self.chip.is_none()
             && self.reply.is_none()
             && self.answer.is_none()
@@ -40,10 +40,10 @@ impl Launcher {
         }
         self.card_dismissed = None;
         let mut setup = ai::Setup::quick(config);
-        if mode == "sources" {
+        if mode == AsYouType::Sources {
             setup.sources = config.sources();
         }
-        if kiwix::usable(&setup.sources).is_empty() && mode == "sources" {
+        if kiwix::usable(&setup.sources).is_empty() && mode == AsYouType::Sources {
             self.card = None;
             return;
         }
@@ -55,7 +55,7 @@ impl Launcher {
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_stop, asked) = (stop.clone(), query.to_string());
-        let answer = mode == "answer" || mode == "cited";
+        let answer = mode.answers();
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CARD_DELAY).await;
             if thread_stop.load(Ordering::SeqCst) {
@@ -97,16 +97,13 @@ impl Launcher {
             }
         });
         // In "answer" mode the answer's room stays while a new one comes, so the window doesn't jump.
-        let answering = answer && (!passages.is_empty() || !text.is_empty());
         self.card = Some(Card {
             query: query.to_string(),
             passages,
             text,
             stale: true,
             // From the pause in typing on, so the glow shows every time.
-            busy: true,
-            done_at: None,
-            answering,
+            phase: CardPhase::Waiting,
             model: String::new(),
             stop,
             _task: task,
@@ -114,19 +111,17 @@ impl Launcher {
     }
 
     pub(super) fn card_event(&mut self, event: CardEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = Store::get(cx).config.ai_as_you_type();
         let Some(card) = self.card.as_mut() else { return };
         match event {
-            CardEvent::Started => card.busy = true,
+            CardEvent::Started => card.phase = CardPhase::Waiting,
             CardEvent::Model(id) => card.model = id,
             CardEvent::Passages(passages) => {
                 card.passages = passages;
                 card.text.clear();
                 card.stale = false;
-                card.answering = mode == "answer" || mode == "cited";
             }
             CardEvent::Text(text) => {
-                card.busy = false;
+                card.phase = CardPhase::Writing;
                 if card.stale {
                     card.text.clear();
                     card.passages.clear();
@@ -135,10 +130,8 @@ impl Launcher {
                 card.text.push_str(&text);
             }
             CardEvent::Done => {
-                card.busy = false;
-                card.done_at = Some(std::time::Instant::now());
+                card.phase = CardPhase::Done(std::time::Instant::now());
                 redraw_after(GLOW_END, cx);
-                card.answering = false;
                 if card.stale {
                     // Nothing for the new question: the old one's card goes.
                     card.text.clear();
@@ -175,7 +168,7 @@ impl Launcher {
         if let Some(card) = &self.card
             && self.chip.is_none()
             && card.query == question
-            && card.done_at.is_some()
+            && matches!(card.phase, CardPhase::Done(_))
             && !card.stale
             && !card.text.trim().is_empty()
         {
@@ -233,7 +226,7 @@ impl Launcher {
                             handoff::run(Job::Open(url.clone()), this.hwnd());
                             this.hide(window, cx);
                         } else {
-                            this.show_page(local.clone(), None, true, window, cx);
+                            this.show_page(local.clone(), None, PageSource::Offline, window, cx);
                         }
                     }))
                     .on_mouse_down(
@@ -244,7 +237,7 @@ impl Launcher {
                         }),
                     )
             });
-        let answer = (card.busy || card.answering || !card.text.is_empty()).then(|| {
+        let answer = (card.phase == CardPhase::Waiting || !card.text.is_empty()).then(|| {
             let passages = card.passages.as_slice();
             let body = if card.text.is_empty() {
                 div().text_sm().text_color(theme.muted_foreground).child(self.dots()).into_any_element()
@@ -309,8 +302,7 @@ impl Launcher {
             return;
         }
         if let Some(item) = self.chip_item().cloned() {
-            if !self.loaded {
-                self.submit_when_loaded = true;
+            if !self.apps.ready_to_submit() {
                 return;
             }
             return self.run_item(item, query, window, cx);
@@ -332,8 +324,7 @@ impl Launcher {
             return self.hide(window, cx);
         }
         // Never treat an app name as a sentence because the list was still loading.
-        if !self.loaded {
-            self.submit_when_loaded = true;
+        if !self.apps.ready_to_submit() {
             return;
         }
         match self.highlighted(cx) {
@@ -383,7 +374,7 @@ impl Launcher {
                         && self.page.as_ref().is_none_or(|(shown, _)| *shown != url) =>
                 {
                     log::info!("deck: {} in the page view with {typed} characters", item.label);
-                    return self.show_page(url, Some(text), false, window, cx);
+                    return self.show_page(url, Some(text), PageSource::Web, window, cx);
                 }
                 Some(url) => Job::Open(url),
                 None => return self.show_status(format!("Type something for {}", item.label), window, cx),
@@ -397,17 +388,17 @@ impl Launcher {
             }
             Some(ItemKind::Text) => {
                 let value = deck::stored_text(&item, &text);
-                match item.then.as_str() {
-                    deck::THEN_OPEN => match deck::link_target("", &value) {
+                match item.then {
+                    Then::Open => match deck::link_target("", &value) {
                         Some(url) if !(item.template.contains("{q}") && text.is_empty()) => Job::Open(url),
                         _ => return self.show_status(format!("Type something for {}", item.label), window, cx),
                     },
-                    deck::THEN_SHARE if value.trim().is_empty() => {
+                    Then::Share if value.trim().is_empty() => {
                         return self.show_status("Type something to share", window, cx);
                     }
-                    deck::THEN_SHARE => Job::Share(value),
-                    _ if value.is_empty() => return self.show_status("Type something to copy", window, cx),
-                    _ => Job::Copy(value),
+                    Then::Share => Job::Share(value),
+                    Then::Copy if value.is_empty() => return self.show_status("Type something to copy", window, cx),
+                    Then::Copy => Job::Copy(value),
                 }
             }
             Some(ItemKind::Settings) => {
@@ -686,12 +677,12 @@ impl Launcher {
     }
 
     /// Shows `url` in the answer popup's page view, for the text `typed` (what's typed now when
-    /// None). `local` pages are articles from the offline sources.
+    /// None).
     pub(super) fn show_page(
         &mut self,
         url: String,
         typed: Option<String>,
-        local: bool,
+        source: PageSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -701,7 +692,7 @@ impl Launcher {
         // another item's answer goes.
         self.page_task = None;
         self.answer_hold = 0.0;
-        if !local {
+        if source == PageSource::Web {
             self.reply = None;
         }
         self.rows.clear();
@@ -710,17 +701,6 @@ impl Launcher {
         // The page goes where the answer panel will be, once the window has grown for it.
         self.page = Some((url.clone(), typed));
         // It's put in place once the panel is laid out (see the canvas in render).
-        let unplaced = crate::win::page::Bounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            radii: [0.0; 4],
-            smoothing: 0.0,
-            shape_top: 0.0,
-            shape_height: 0.0,
-            holes: [[0.0; 7]; 2],
-        };
         let rgba = gpui::Rgba::from(cx.theme().background);
         let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = (to(rgba.r), to(rgba.g), to(rgba.b), 255);
@@ -734,7 +714,7 @@ impl Launcher {
             255,
         ));
         let send = self.listen_to_page(window, cx);
-        crate::win::page::show(self.hwnd, &url, local, unplaced, background, send);
+        crate::win::page::show(self.hwnd, &url, source, background, send);
         self.fit(window);
         cx.notify();
     }
@@ -798,51 +778,54 @@ pub(super) fn text_height(text: &str) -> f32 {
     lines * LINE + 16.0
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn answer_panel(
-    content: gpui::AnyElement,
-    glow: GlowFrame,
-    background: gpui::Hsla,
-    border: gpui::Hsla,
-    handle: gpui::AnyElement,
-    (shape_radii, radii): ([f32; 4], [f32; 4]),
-    smoothing: f32,
-    cut: crate::win::shape::Cut,
-    shade: gpui::AnyElement,
-    measure: gpui::AnyElement,
-) -> gpui::AnyElement {
-    div()
-        .mt(px(reveal::popup_gap()))
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("answer-panel")
-                        .flex_1()
-                        .min_h_0()
-                        .relative()
-                        .overflow_hidden()
-                        // No border along its top, where it joins the panel as one shape.
-                        .p(px(1.0))
-                        .pt_0()
-                        .child(crate::win::shape::part(shape_radii, smoothing, background, border, cut))
-                        .child(content),
-                )
-                .child(shade)
-                .child(glow.light(radii))
-                .child(measure),
-        )
-        .child(handle)
-        .into_any_element()
+impl Launcher {
+    /// The popup under the panel: `content` in the frame's shape, with the edges' shade and
+    /// `handle` under it. The glow shines in from the frame's edge, so its own light stays off.
+    pub(super) fn answer_panel(
+        &self,
+        content: gpui::AnyElement,
+        glow: GlowFrame,
+        geo: &FrameGeometry,
+        handle: gpui::AnyElement,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        // The launcher draws over the page view's window, so its panel stays see-through.
+        let background = if self.page.is_some() { gpui::transparent_black() } else { cx.theme().background };
+        let cut = self.outline.popup_cut();
+        let part = crate::win::shape::part(geo.shape_radii, geo.smoothing, background, cx.theme().border, cut);
+        div()
+            .mt(px(reveal::popup_gap()))
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("answer-panel")
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            .overflow_hidden()
+                            // No border along its top, where it joins the panel as one shape.
+                            .p(px(1.0))
+                            .pt_0()
+                            .child(part)
+                            .child(content),
+                    )
+                    .child(self.edge_shade(geo, cut, cx))
+                    .child(glow.off().light(geo.answer_radii))
+                    .child(measure(self.laid_out.clone(), 4)),
+            )
+            .child(handle)
+            .into_any_element()
+    }
 }
 
 /// The exchange rates when currency conversion is on and they have been fetched.

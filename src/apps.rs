@@ -69,6 +69,42 @@ fn skipped(found: &Found) -> bool {
         || file == "oryx-win.exe"
 }
 
+/// Whether the launcher knows the app list yet, from the cache or the first scan. Return waits
+/// for it, so an app's name is never taken for a sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListState {
+    Loading,
+    /// Return was pressed while loading: it goes once the list is in.
+    LoadingThenSubmit,
+    Loaded,
+}
+
+impl ListState {
+    pub fn loaded(self) -> bool {
+        self == ListState::Loaded
+    }
+
+    /// Return before the list is in waits for it: true when it can go now.
+    pub fn ready_to_submit(&mut self) -> bool {
+        if !self.loaded() {
+            *self = ListState::LoadingThenSubmit;
+        }
+        self.loaded()
+    }
+
+    /// The list is in: true when Return was waiting for it.
+    pub fn arrive(&mut self) -> bool {
+        std::mem::replace(self, ListState::Loaded) == ListState::LoadingThenSubmit
+    }
+
+    /// The launcher hid: a Return that waited is dropped.
+    pub fn forget_submit(&mut self) {
+        if *self == ListState::LoadingThenSubmit {
+            *self = ListState::Loading;
+        }
+    }
+}
+
 /// The app list and Settings pages with their search keys, ready for ranking. Search indexes
 /// run over apps first, then pages.
 #[derive(Default)]
@@ -172,6 +208,18 @@ pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_waits_for_the_app_list() {
+        let mut list = ListState::Loading;
+        assert!(!list.ready_to_submit());
+        list.forget_submit();
+        assert!(!list.arrive());
+        let mut list = ListState::Loading;
+        assert!(!list.ready_to_submit());
+        assert!(list.arrive());
+        assert!(list.ready_to_submit() && list.loaded());
+    }
 
     fn found(name: &str, apps_folder: bool, target: Option<&str>) -> Found {
         Found {

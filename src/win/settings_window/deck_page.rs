@@ -102,23 +102,17 @@ pub(super) fn link_fields(view: &View) -> Vec<SettingItem> {
                 deck::apply_web_preset(item, &value);
             },
         ),
-        pick(
+        pick_choice(
             view,
             "Opens",
             "In the answer popup: a light page to look through under the launcher, and what you click there opens in the browser. Return on the page opens it in the browser too. \"Like every website\" follows Settings → Look.",
-            options([("", "Like every website"), ("browser", "In the browser"), ("popup", "In the answer popup first")]),
-            |item| match item.popup() {
-                Some(true) => "popup".into(),
-                Some(false) => "browser".into(),
-                None => String::new(),
-            },
-            |item, value| {
-                item.set_popup(match value.as_str() {
-                    "popup" => Some(true),
-                    "browser" => Some(false),
-                    _ => None,
-                })
-            },
+            &[
+                (Opens::Settings, "Like every website"),
+                (Opens::Browser, "In the browser"),
+                (Opens::Popup, "In the answer popup first"),
+            ],
+            DeckItem::opens,
+            DeckItem::set_opens,
         ),
     ]
 }
@@ -126,25 +120,21 @@ pub(super) fn link_fields(view: &View) -> Vec<SettingItem> {
 /// What happens to the text, and how typed text joins it.
 pub(super) fn text_fields(view: &View) -> Vec<SettingItem> {
     vec![
-        pick(
+        pick_choice(
             view,
             "Then",
             "What happens to the text.",
-            options([
-                (deck::THEN_COPY, "Copy it"),
-                (deck::THEN_SHARE, "Share it"),
-                (deck::THEN_OPEN, "Open it as a link"),
-            ]),
-            |item| item.then.clone(),
-            |item, value| item.then = value,
+            &[(Then::Copy, "Copy it"), (Then::Share, "Share it"), (Then::Open, "Open it as a link")],
+            |item| item.then,
+            |item, then| item.then = then,
         ),
-        pick(
+        pick_choice(
             view,
             "Typed text joins with",
             "How what you type is added to the saved text.",
-            options([("", "A space"), (deck::SEP_NEWLINE, "A new line"), (deck::SEP_NONE, "Nothing")]),
-            |item| item.sep.clone(),
-            |item, value| item.sep = value,
+            &[(Joiner::Space, "A space"), (Joiner::NewLine, "A new line"), (Joiner::Nothing, "Nothing")],
+            |item| item.sep,
+            |item, sep| item.sep = sep,
         ),
     ]
 }
@@ -187,18 +177,18 @@ pub(super) fn ask_fields(view: &View) -> Vec<SettingItem> {
             |item| item.model().unwrap_or_default().to_string(),
             |item, value| item.set_model(&value),
         ),
-        pick(
+        pick_choice(
             view,
             "Sources",
             "Whether this item searches your sources before it answers.",
-            options([
-                ("", "As in Settings → Sources"),
-                ("on", "Use sources, else answer from the model"),
-                ("only", "Only answer from sources"),
-                ("off", "The model alone, no sources"),
-            ]),
-            |item| item.sources().to_string(),
-            |item, value| item.set_sources(&value),
+            &[
+                (AskSources::Settings, "As in Settings → Sources"),
+                (AskSources::On, "Use sources, else answer from the model"),
+                (AskSources::Only, "Only answer from sources"),
+                (AskSources::Off, "The model alone, no sources"),
+            ],
+            DeckItem::sources,
+            DeckItem::set_sources,
         ),
     ]
 }
@@ -459,6 +449,28 @@ pub(super) fn pick(
             choices,
             move |cx: &App| item_value(&read, cx, get),
             move |value: SharedString, cx: &mut App| edit_selected(&write, cx, |item| set(item, value.to_string())),
+        ),
+    );
+    if description.is_empty() { item } else { item.description(description) }
+}
+
+/// A setting of the selected item picked from a few `choices` (choice, label).
+pub(super) fn pick_choice<C: Choice>(
+    view: &View,
+    title: &'static str,
+    description: &'static str,
+    choices: &[(C, &str)],
+    get: fn(&DeckItem) -> C,
+    set: fn(&mut DeckItem, C),
+) -> SettingItem {
+    let choices = options(choices.iter().map(|&(choice, label)| (choice.key(), label)));
+    let (read, write) = (view.clone(), view.clone());
+    let item = SettingItem::new(
+        title,
+        SettingField::scrollable_dropdown(
+            choices,
+            move |cx: &App| item_value(&read, cx, |item| get(item).key().to_string()),
+            move |value: SharedString, cx: &mut App| edit_selected(&write, cx, |item| set(item, C::parse(&value))),
         ),
     );
     if description.is_empty() { item } else { item.description(description) }

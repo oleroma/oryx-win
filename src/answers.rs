@@ -5,6 +5,26 @@ use crate::ai::Message;
 use crate::kiwix::{self, Passage};
 use serde::{Deserialize, Serialize};
 
+/// How far the answer as you type has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardPhase {
+    /// Asked, and waiting for the first words: the glow shimmers meanwhile.
+    Waiting,
+    /// The words are coming in.
+    Writing,
+    /// Finished then, for the glow's fade.
+    Done(std::time::Instant),
+}
+
+impl CardPhase {
+    pub fn done_at(self) -> Option<std::time::Instant> {
+        match self {
+            CardPhase::Done(at) => Some(at),
+            CardPhase::Waiting | CardPhase::Writing => None,
+        }
+    }
+}
+
 /// One question and its answer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
