@@ -248,12 +248,7 @@ class Build:
                 c.step(s, "skipped")
             self.fetch_ci_build(number, c.build_dir / "logs" / "ci-build")
         else:
-            import repo_settings
-            skip_tests = repo_settings.speed(c.repo_settings(), "skip_quick_tests") and c.branch != "main"
-            if skip_tests:
-                c.log("Speed settings: quick tests skipped on this feature branch.")
-                c.step("Quick tests", "skipped")
-            elif (c.hooks / "quick-test").exists():
+            if (c.hooks / "quick-test").exists():
                 if not c.run_hook("quick-test", self.out_file, step="Quick tests"):
                     c.status(f"❌{what} Quick tests failed at {commit}.")
                     c.checks_failed(f"Quick tests failed at {commit}. Not built.", *c.tail)

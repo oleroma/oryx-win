@@ -18,10 +18,6 @@ agent-install (it's still built and published).
   rust_lld             link Rust with rust-lld instead of the MSVC linker
   sccache              cache Rust compiles across builds and repos (needs sccache on the PC)
   gradle_config_cache  Gradle's configuration cache
-  android_arm64_only   feature-branch builds hold only arm64 native code (main keeps every ABI,
-                       since what's published is for other phones too)
-  skip_quick_tests     feature-branch PC builds skip the quick tests (the full checks still run
-                       before the merge)
 
 Commands, for Pipe: repo-settings get   prints {"settings", "targets", "sha"} as JSON
                     repo-settings set   reads the new settings as JSON on stdin, commits them
@@ -38,7 +34,7 @@ import settings as pc_settings
 
 WHERE = ("pc", "ci", "pc-or-ci")
 KINDS = ("build", "checks", "publish")
-SPEED = ("rust_lld", "sccache", "gradle_config_cache", "android_arm64_only", "skip_quick_tests")
+SPEED = ("rust_lld", "sccache", "gradle_config_cache")
 PATH = ".agents/pipe.json"
 
 
@@ -93,9 +89,6 @@ def speed_env(settings, branch, have_sccache):
     if speed(settings, "gradle_config_cache"):
         gradle.append("-Dorg.gradle.configuration-cache=true")
         on.append("Gradle configuration cache")
-    if speed(settings, "android_arm64_only") and branch and branch != "main":
-        gradle.append("-Dorg.gradle.project.android.injected.build.abi=arm64-v8a")
-        on.append("arm64 only")
     if gradle:
         env["GRADLE_OPTS"] = " ".join(gradle)
     return env, on
