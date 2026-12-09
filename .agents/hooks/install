@@ -9,7 +9,7 @@
 # one started in its place (Olex, 2026-12-03: "you must restart it by yourself"); one that wasn't
 # running is left for Olex to start. The Windows SDK's DXC shader compiler goes beside it when the
 # PC has one.
-# Usage: install <version>-<commit> <build file>... (oryx-win.exe, and oryx-rune.exe when built),
+# Usage: install <version>-<commit> <build file>... (oryx-rune.exe, and oryx-win.exe when built),
 # each picked by its name, in any order.
 set -euo pipefail
 build_id="$1"
@@ -23,9 +23,12 @@ for file in "$@"; do
     *) echo "install: unknown build file $file" >&2; exit 1 ;;
   esac
 done
-[ -n "$exe" ] || { echo "install: no oryx-win.exe among the build files" >&2; exit 1; }
+[ -n "$exe$rune_exe" ] || { echo "install: neither oryx-win.exe nor oryx-rune.exe among the build files" >&2; exit 1; }
 [ "${OS:-}" = Windows_NT ] && [ -n "${LOCALAPPDATA:-}" ] ||
   { echo "note: Not installed: not on Windows."; exit 0; }
+
+# The GPUI Oryx, when built (builds make only Oryx (Rune) since 2026-12-09).
+install_gpui() {
 dest="$(cygpath -u "$LOCALAPPDATA")/Programs/Oryx"
 app_exe="$dest/oryx-win.exe"
 export APP_EXE_W
@@ -56,6 +59,8 @@ powershell.exe -NoProfile -NonInteractive -Command "\$s = (New-Object -ComObject
   || echo "note: Couldn't create the Start menu shortcut."
 
 echo "note: Oryx $build_id $note. Path: $LOCALAPPDATA\\Programs\\Oryx."
+}
+[ -z "$exe" ] || install_gpui
 
 [ -n "$rune_exe" ] || exit 0
 rdest="$(cygpath -u "$LOCALAPPDATA")/Programs/Oryx (Rune)"
@@ -91,4 +96,4 @@ if [ "$was_running" = 1 ]; then
 else
   rnote="installed; start it from the Start menu (Oryx (Rune))"
 fi
-echo "note: Oryx (Rune) $build_id $rnote. Hotkey Ctrl+Alt+Space. Path: $LOCALAPPDATA\\Programs\\Oryx (Rune)."
+echo "note: Oryx (Rune) $build_id $rnote. Hotkey as set in its Settings (Ctrl+Alt+Space unless set). Path: $LOCALAPPDATA\\Programs\\Oryx (Rune)."

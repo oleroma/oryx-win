@@ -9,10 +9,8 @@ export CARGO_TARGET_DIR=build/target
 # --release so clippy reuses the build scripts and proc macros the release build just compiled.
 # In the dev profile they'd be compiled again, optimised (Cargo.toml optimises all dependencies
 # in dev builds), which took over 11 minutes on a fresh GitHub runner.
-cargo clippy --release --locked --all-targets -- -D warnings
-
-# The Windows part's own tests (src/win), which the quick tests skip so each build compiles the app once.
-cargo test --release --locked --bins
+# Only the library Oryx (Rune) uses: the GPUI Oryx's app (src/win) isn't built any more.
+cargo clippy --release --locked --lib --tests -- -D warnings
 
 # Oryx (Rune), its own workspace: clippy and its tests (the goo shader validates, the box, the profile).
 (cd rune && CARGO_TARGET_DIR=../build/rune-target cargo clippy --release --locked --all-targets -- -D warnings)
