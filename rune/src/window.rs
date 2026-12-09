@@ -6,13 +6,16 @@
 //! frame is there already, so the launcher shows on the very next screen refresh.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SPI_GETWHEELSCROLLLINES, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
 
 /// The window that had the focus before the launcher came, to hand it back as it goes.
@@ -100,4 +103,66 @@ pub fn system_dark() -> bool {
         )
     };
     result.is_ok() && value == 0
+}
+
+/// Where the page view lies in the launcher window, in its pixels (left, top, width, height),
+/// with the window's scale; none while no page shows.
+static PAGE_AREA: std::sync::Mutex<Option<([f32; 4], f32)>> = std::sync::Mutex::new(None);
+
+/// How far one notch of the wheel scrolls a page per line Windows scrolls, in CSS pixels, as the
+/// GPUI Oryx's page scrolled.
+const WHEEL_LINE: f32 = 40.0;
+
+/// Says where the page view is, or that none shows, for the wheel over it.
+pub fn set_page_area(area: Option<([f32; 4], f32)>) {
+    *PAGE_AREA.lock().unwrap() = area;
+}
+
+/// The wheel turned over the page view scrolls it at once, while the launcher keeps the keyboard.
+/// Windows sends the wheel to the launcher, which has the focus, and Rune can't tell where the
+/// pointer is over the page view's own window, so the launcher's window takes it first here.
+pub fn scroll_page_on_hover(hwnd: isize) {
+    // SAFETY: a window of this thread; the procedure stays for the window's life.
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as _), Some(page_wheel), 1, 0);
+    }
+}
+
+unsafe extern "system" fn page_wheel(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+        && let Some(([x, y, w, h], scale)) = *PAGE_AREA.lock().unwrap()
+    {
+        let mut at = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+        // SAFETY: the window is this one; `at` is a local.
+        let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+        let (px, py) = (at.x as f32, at.y as f32);
+        if px >= x && px < x + w && py >= y && py < y + h {
+            let notches = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
+            let step = notches * wheel_lines() * WHEEL_LINE;
+            // Away from you scrolls up; to the right scrolls right.
+            let delta = if msg == WM_MOUSEWHEEL { (0.0, -step) } else { (step, 0.0) };
+            let scale = scale.max(0.5);
+            oryx_win::sys::page::scroll((px / scale, py / scale), delta, scale);
+            return LRESULT(0);
+        }
+    }
+    // SAFETY: passing the message on to the window's own procedure.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// How many lines one notch of the wheel scrolls (Windows' mouse settings), 3 unless set.
+fn wheel_lines() -> f32 {
+    let mut lines: u32 = 3;
+    // SAFETY: reads a UINT into `lines`.
+    let read = unsafe {
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), Default::default())
+    };
+    if read.is_ok() && lines > 0 && lines <= 100 { lines as f32 } else { 3.0 }
 }

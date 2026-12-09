@@ -629,6 +629,7 @@ impl State {
     /// done with; then it's cloaked and put in its place, readied out of sight (in `poll`).
     pub fn window_made(&mut self, hwnd: isize, scale: f32, tx: &mut Tx) {
         self.hwnd = hwnd;
+        crate::window::scroll_page_on_hover(hwnd);
         self.scale = scale;
         if let Some(me) = &self.me {
             me.set_position((-32000, -32000));

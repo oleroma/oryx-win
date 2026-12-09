@@ -562,18 +562,6 @@ pub(super) fn answer_panel(s: &State, p: &Palette, k: &Kit, out: &mut Vec<El>) {
     if let Some(content) = content {
         out.push(el().absolute(inner.0, inner.1).size(inner.2, inner.3).clip_rounded(0.0).child(content));
     }
-    // The wheel turned over the page comes here while the launcher has the keyboard: it scrolls
-    // what's under the pointer in the page at once, without a click into it first.
-    if s.page.is_some() {
-        let (x, y) = (inner.0, inner.1);
-        let scale = g.scale;
-        out.push(el().key("page-wheel").absolute(x, y).size(inner.2, inner.3).on_wheel(
-            move |_: &mut State, e: WheelEvent, _: &mut Tx| {
-                page::scroll((x + e.x, y + e.y), (-e.dx, -e.dy), scale);
-                true
-            },
-        ));
-    }
     let config = &s.store.config;
     out.extend(chrome::shade(
         &s.pics,

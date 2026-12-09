@@ -490,5 +490,6 @@ impl State {
             page::close();
         }
         self.page_placed = None;
+        crate::window::set_page_area(None);
     }
 }
