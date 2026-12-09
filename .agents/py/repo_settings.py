@@ -7,7 +7,10 @@ pipe.json:
    "checks": "pc" | "ci" | "pc-or-ci",      where agent-check auto runs the full checks
    "publish": "pc" | "ci" | "pc-or-ci",     where agent-publish auto builds main
    "targets": {"oryx-win.exe": {"install": false}, ...},
-   "speed": {"rust_lld": true, ...}}
+   "speed": {"rust_lld": true, ...},
+   "profiles": {"normal": {...}, "light": {...}}}
+"profiles" overrides single values of the PC build profiles for this repo (settings.py has the
+keys); everything else follows the PC's profiles from Pipe's ⚙️ Settings.
 A target is a build file by its name without the version. "install": false keeps it out of
 agent-install (it's still built and published).
 
@@ -31,6 +34,7 @@ import sys
 from pathlib import Path
 
 import releases
+import settings as pc_settings
 
 WHERE = ("pc", "ci", "pc-or-ci")
 KINDS = ("build", "checks", "publish")
@@ -64,6 +68,9 @@ def clean(data):
     speed = {k: True for k in SPEED if (data.get("speed") or {}).get(k) is True}
     if speed:
         out["speed"] = speed
+    profiles = pc_settings.clean_profiles(data.get("profiles"))
+    if profiles:
+        out["profiles"] = profiles
     return out
 
 
@@ -119,6 +126,11 @@ def _describe(old, new):
     for k in SPEED:
         if speed(old, k) != speed(new, k):
             parts.append(f"{k.replace('_', ' ')} {'on' if speed(new, k) else 'off'}")
+    for name in ("normal", "light"):
+        a, b = (old.get("profiles") or {}).get(name, {}), (new.get("profiles") or {}).get(name, {})
+        for k in pc_settings.KEYS:
+            if a.get(k) != b.get(k):
+                parts.append(f"{name} {k.replace('_', ' ')} " + (str(b[k]).lower() if k in b else "follows the PC"))
     for name in sorted(set((old.get("targets") or {})) | set((new.get("targets") or {}))):
         a, b = installs(old, name), installs(new, name)
         if a != b:

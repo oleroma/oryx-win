@@ -1,11 +1,11 @@
 """PC build profiles: how hard a PC run may use Olex's PC. Two profiles, normal and light (light
-while agent-light is on), kept in <root>/.pipe/settings.json, which Pipe's settings page writes. A
-repo can override single values. Missing values take the defaults below, so a PC with no settings
-file builds as before.
+while agent-light is on), kept in <root>/.pipe/settings.json, which Pipe's ⚙️ Settings writes. A
+repo overrides single values in its own .agents/pipe.json ("profiles", set on its Build settings
+page in Pipe); the rest follow the PC's. Missing values take the defaults below, so a PC with no
+settings file builds as before.
 
 settings.json:
-  {"profiles": {"normal": {...}, "light": {...}},
-   "repos": {"GyroPhone": {"normal": {...}, "light": {...}}}}
+  {"profiles": {"normal": {...}, "light": {...}}}
 A profile:
   priority      "below-normal" | "idle" | "normal"
   cores         how many cores the run may use: 0 = all, otherwise a count (CPU affinity for
@@ -44,15 +44,35 @@ def read(root):
         return {}
 
 
-def profile(root, repo, light, cores=None):
-    """The profile a run in <repo> uses, with every key filled in and bad values replaced by the
-    defaults."""
+def clean_profiles(data):
+    """A {"normal": {...}, "light": {...}} with only known keys and values of the right type."""
+    out = {}
+    for name in ("normal", "light"):
+        layer = (data or {}).get(name) if isinstance(data, dict) else None
+        if not isinstance(layer, dict):
+            continue
+        good = {}
+        for k, v in layer.items():
+            if k == "priority" and v in PRIORITIES:
+                good[k] = v
+            elif k == "keep_daemons" and isinstance(v, bool):
+                good[k] = v
+            elif k in ("cores", "gradle_heap", "kotlin_heap") and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                good[k] = v
+        if good:
+            out[name] = {k: good[k] for k in KEYS if k in good}
+    return out
+
+
+def profile(root, repo_profiles, light, cores=None):
+    """The profile a run uses: the PC's, with the repo's own overrides (pipe.json "profiles") on
+    top, every key filled in and bad values replaced by the defaults."""
     cores = cores or os.cpu_count() or 2
     name = "light" if light else "normal"
     base = defaults(cores)[name]
     data = read(root)
     out = dict(base)
-    for layer in ((data.get("profiles") or {}).get(name), ((data.get("repos") or {}).get(repo) or {}).get(name)):
+    for layer in ((data.get("profiles") or {}).get(name), (repo_profiles or {}).get(name)):
         if isinstance(layer, dict):
             out.update({k: v for k, v in layer.items() if k in KEYS})
     if out["priority"] not in PRIORITIES:

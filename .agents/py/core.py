@@ -552,7 +552,7 @@ class Ctx:
         import settings
         cores = os.cpu_count() or 2
         light = self.light_file.exists()
-        p = settings.profile(self.root, (self.slug or "").split("/")[-1] or self.repo.name, light, cores)
+        p = settings.profile(self.root, self.repo_settings().get("profiles"), light, cores)
         os.environ.update(settings.env(p))
         import repo_settings
         speed_env, speed_on = repo_settings.speed_env(self.repo_settings(), self.branch, bool(shutil.which("sccache")))
