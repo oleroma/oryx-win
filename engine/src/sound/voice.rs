@@ -2,7 +2,10 @@
 
 use super::*;
 
-const NP: usize = 10;
+/// Room for partials: a note's model and overtones, and on the phone's speaker its longer overtone series.
+const NP: usize = 18;
+/// The partials a note gets on any output but the phone's speaker (as swipely's Kotlin).
+const NP_FULL: usize = 10;
 
 /// The slice of a block a note draws: samples `s0..frames`, its pitch bent from `bend0` to `bend`
 /// over `span` samples, holding still until `still` and decaying from there.
@@ -76,6 +79,8 @@ pub struct Voice {
     pub liquid_hold: f32,
     base_hold: f32,
     pub mod_level: f32,
+    /// Where it plays: on the phone's speaker a low note gets a fuller overtone series.
+    pub output: Output,
     pub mod_cents: f32,
     pub source: i32,
     pub drone: bool,
@@ -98,6 +103,15 @@ impl Voice {
     pub const MIN_ATTACK_MS: f32 = 0.5;
     pub const OVERTONES_BELOW_HZ: f32 = 300.0;
     const OVERTONES: [f32; 3] = [0.7, 0.45, 0.25];
+    /// On the phone's speaker: a note under this gets overtones, Hz. The speaker plays a near-pure
+    /// tone under about 600 Hz only with its own distortion (a grainy edge); a fuller series of the
+    /// note's own overtones, up to [`SPEAKER_TOP_HZ`](Self::SPEAKER_TOP_HZ), carries it where the
+    /// speaker plays cleanly, at the same pitch.
+    pub const SPEAKER_BELOW_HZ: f32 = 600.0;
+    pub const SPEAKER_TOP_HZ: f32 = 1_600.0;
+    const SPEAKER_OVERTONES: [f32; 12] = [
+        0.5, 0.45, 0.45, 0.42, 0.4, 0.37, 0.34, 0.31, 0.28, 0.25, 0.22, 0.2,
+    ];
     const LOW_SHARE: f32 = 0.7;
     pub const STEAL_MS: f32 = 6.0;
     pub const VIBRATO: f32 = 0.06;
@@ -163,6 +177,7 @@ impl Voice {
             liquid_hold: 0.0,
             base_hold: 0.0,
             mod_level: 1.0,
+            output: Output::FullRange,
             mod_cents: 0.0,
             source: Patch::NONE,
             drone: false,
@@ -229,7 +244,9 @@ impl Voice {
         self.liquid_hold = 0.0;
         self.mod_level = 1.0;
         self.mod_cents = 0.0;
-        let m = model(p.instrument);
+        let built = (p.instrument == Instrument::Built).then(|| p.tone.built());
+        let built_model = built.as_ref().map(Built::model);
+        let m = built_model.as_ref().unwrap_or(model(p.instrument));
         let ratchet = p.instrument == Instrument::Ratchet;
         let r = p.ring.clamp(0, 100);
         let sharp = jm::coerce(p.sharp, 0.0, 1.0);
@@ -275,7 +292,7 @@ impl Voice {
         let mut tau0 = 0.0f32;
         let mut a0_main = 0.0f32;
         for k in 0..m.ratios.len() {
-            if self.parts >= NP - 1 {
+            if self.parts >= NP_FULL - 1 {
                 break;
             }
             let ratio = m.ratios[k] + ((k + 1) as f32 - m.ratios[k]) * tone;
@@ -331,13 +348,25 @@ impl Voice {
             0.0
         };
         let low = if f0 > 0.0 { f0 } else { osc_hz0 };
+        let (below, series, top, room): (f32, &[f32], f32, usize) = match self.output {
+            Output::FullRange => (
+                Self::OVERTONES_BELOW_HZ,
+                &Self::OVERTONES,
+                Self::TOP_HZ,
+                NP_FULL,
+            ),
+            Output::PhoneSpeaker => (
+                Self::SPEAKER_BELOW_HZ,
+                &Self::SPEAKER_OVERTONES,
+                Self::SPEAKER_TOP_HZ,
+                NP,
+            ),
+        };
         let mut low_w = 0.0f32;
-        if low > 0.0 && low < Self::OVERTONES_BELOW_HZ && (wv.is_none() || osc_hz0 > 0.0) {
-            let w = jm::coerce(
-                (Self::OVERTONES_BELOW_HZ - low) / (Self::OVERTONES_BELOW_HZ / 2.0),
-                0.0,
-                1.0,
-            );
+        // A built sound has the overtones it is given, and no others.
+        let own = p.instrument == Instrument::Built;
+        if !own && low > 0.0 && low < below && (wv.is_none() || osc_hz0 > 0.0) {
+            let w = jm::coerce((below - low) / (below / 2.0), 0.0, 1.0);
             low_w = w;
             *bound -= a0_main * w * Self::LOW_SHARE;
             let tau_ms = if f0 > 0.0 {
@@ -345,15 +374,15 @@ impl Voice {
             } else {
                 Instrument::WAVE_DECAY_MS * ring_k
             };
-            for h in 0..Self::OVERTONES.len() {
-                if self.parts >= NP - 1 {
+            for (h, level) in series.iter().enumerate() {
+                if self.parts >= room - 1 {
                     break;
                 }
                 let fq = low * (h + 2) as f32;
-                if fq >= Self::TOP_HZ {
+                if fq >= top {
                     break;
                 }
-                let a = Self::OVERTONES[h] * w;
+                let a = level * w;
                 self.add(
                     fq,
                     if p.wob_depth > 0.0 {

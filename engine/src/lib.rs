@@ -9,6 +9,8 @@ pub mod feedback;
 pub mod fluid;
 pub mod frame;
 pub mod governor;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod host;
 pub mod jm;
 pub mod link;
