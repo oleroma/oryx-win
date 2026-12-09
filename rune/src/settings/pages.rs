@@ -5,39 +5,19 @@ use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::{paths, rates};
-use rune::{El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
 
-use super::{BODY, CONTROL, Page, SMALL, Ui};
+use super::{BODY, Page, Recording, SMALL, Ui};
 
 pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
     let hotkey = ui.item(
         "Hotkey",
-        "Shows Oryx (Rune), or hides it. Type it like Ctrl+Alt+Space or Alt+Shift+K; it takes over as soon as it \
-         reads as one.",
-        ui.field(
-            &ui.p.hotkey,
-            "hotkey",
-            HotkeyFor::Rune.default_text(),
-            CONTROL,
-            |p| hotkey_edit(p, HotkeyFor::Rune),
-            |p| save_hotkey(p, HotkeyFor::Rune),
-        ),
+        "Shows Oryx (Rune), or hides it. Click and press the shortcut; Esc cancels. It takes over at once.",
+        key_box(ui, Recording::Hotkey(HotkeyFor::Rune), &config.hotkey_text(HotkeyFor::Rune)),
     );
-    let gpui_hotkey = ui.item(
-        "The GPUI Oryx's hotkey",
-        "Shows the GPUI Oryx's launcher, which takes a new one when it next starts. Keep it apart from Oryx \
-         (Rune)'s, so both can run side by side.",
-        ui.field(
-            &ui.p.gpui_hotkey,
-            "gpui-hotkey",
-            HotkeyFor::Gpui.default_text(),
-            CONTROL,
-            |p| hotkey_edit(p, HotkeyFor::Gpui),
-            |p| save_hotkey(p, HotkeyFor::Gpui),
-        ),
-    );
+    let note = ui.p.key_note.unwrap_or("");
     let login = ui.switch_with(
         "Start at login",
         "Starts Oryx hidden in the tray when you sign in. The GPUI Oryx sets it up when it next starts.",
@@ -59,26 +39,7 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let now = config.amazon().unwrap_or_default();
     let control = ui.dropdown("amazon", stores, &now, |p, v| p.save(|c| c.set_text("amazon", v)));
     let amazon = ui.item("Amazon store", "Where Amazon searches go.", control);
-    vec![ui.group("", "", vec![hotkey, gpui_hotkey, login, tray, shell, amazon])]
-}
-
-/// The field one Oryx's hotkey is typed in.
-fn hotkey_edit(p: &mut Page, of: HotkeyFor) -> &mut TextEdit {
-    match of {
-        HotkeyFor::Rune => &mut p.hotkey,
-        HotkeyFor::Gpui => &mut p.gpui_hotkey,
-    }
-}
-
-/// Saves what's typed for one Oryx's hotkey once it reads as a new hotkey.
-fn save_hotkey(p: &mut Page, of: HotkeyFor) {
-    let typed = hotkey_edit(p, of).text.clone();
-    let Some(hotkey) = Hotkey::parse(&typed) else { return };
-    if hotkey == p.config().hotkey(of) {
-        return;
-    }
-    p.save(|c| c.set_hotkey_text(of, &typed));
-    log::info!("settings: {of:?} hotkey is now {hotkey}");
+    vec![ui.group("", note, vec![hotkey, login, tray, shell, amazon])]
 }
 
 pub(super) fn search(ui: &mut Ui) -> Vec<El> {
@@ -171,7 +132,7 @@ pub(super) fn keyboard(ui: &mut Ui) -> Vec<El> {
         config.space_tap_gap() as u64,
     );
     let table = remap_table(ui);
-    let remaps_title = ui.p.remap_note.unwrap_or("");
+    let remaps_title = ui.p.key_note.unwrap_or("");
     vec![
         ui.group("", "", vec![on]),
         ui.group("Hotkey taps", "", vec![taps_do, taps_count, taps_gap]),
@@ -218,8 +179,8 @@ fn apps_summary(p: &Page, entry: &RemapEntry) -> String {
     entry.apps.iter().map(|app| app_name(p, app)).collect::<Vec<_>>().join(", ")
 }
 
-/// A box that shows one side of a remap and records it when clicked.
-fn key_box(ui: &Ui, side: (usize, bool), now: &str) -> El {
+/// A box that shows a shortcut (a hotkey, or one side of a remap) and records it when clicked.
+fn key_box(ui: &Ui, side: Recording, now: &str) -> El {
     let waiting = ui.p.recording == Some(side);
     let label = if waiting {
         "Press keys…".to_string()
@@ -234,15 +195,16 @@ fn key_box(ui: &Ui, side: (usize, bool), now: &str) -> El {
             .variant(variant)
             .on_press(move |p: &mut Page| {
                 p.recording = if p.recording == Some(side) { None } else { Some(side) };
-                p.remap_note = None;
+                p.key_note = None;
             })
             .build(ui.k),
     )
 }
 
-/// A key pressed while a shortcut is recorded: it becomes that side of the remap; Esc cancels.
+/// A key pressed while a shortcut is recorded: it becomes that hotkey or side of a remap; Esc
+/// cancels.
 pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some((index, to)) = p.recording else { return false };
+    let Some(recording) = p.recording else { return false };
     let mods = ev.mods;
     if ev.key == Key::Escape && !(mods.ctrl || mods.alt || mods.shift || mods.logo) {
         p.recording = None;
@@ -259,11 +221,18 @@ pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
     parts.push(name);
     p.recording = None;
     let Some(keys) = Hotkey::parse_key(&parts.join("+")) else {
-        p.remap_note = Some("Oryx can't use that key in a shortcut.");
+        p.key_note = Some("Oryx can't use that key in a shortcut.");
         return true;
     };
+    let (index, to) = match recording {
+        Recording::Hotkey(of) => {
+            save_hotkey(p, of, keys);
+            return true;
+        }
+        Recording::Remap { index, to } => (index, to),
+    };
     if !to && !keys.has_modifier() {
-        p.remap_note = Some("A shortcut to remap needs Ctrl, Alt, Shift or Win.");
+        p.key_note = Some("A shortcut to remap needs Ctrl, Alt, Shift or Win.");
         return true;
     }
     let mut entries = p.config().remaps();
@@ -274,9 +243,25 @@ pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
         entry.from = keys.to_string();
     }
     let taken = !to && entries.iter().enumerate().any(|(i, e)| i != index && e.from == keys.to_string());
-    p.remap_note = taken.then_some("That shortcut is remapped already; the first one wins.");
+    p.key_note = taken.then_some("That shortcut is remapped already; the first one wins.");
     p.save(|c| c.set_remaps(&entries));
     true
+}
+
+/// Saves a recorded hotkey for one Oryx, when it has a modifier and isn't the other Oryx's.
+fn save_hotkey(p: &mut Page, of: HotkeyFor, keys: Hotkey) {
+    let other = match of {
+        HotkeyFor::Rune => HotkeyFor::Gpui,
+        HotkeyFor::Gpui => HotkeyFor::Rune,
+    };
+    if !keys.has_modifier() {
+        p.key_note = Some("A hotkey needs Ctrl, Alt, Shift or Win.");
+    } else if keys == p.config().hotkey(other) {
+        p.key_note = Some("The other Oryx has that hotkey: pick another, so both can run.");
+    } else if keys != p.config().hotkey(of) {
+        p.save(|c| c.set_hotkey_text(of, &keys.to_string()));
+        log::info!("settings: {of:?} hotkey is now {keys}");
+    }
 }
 
 /// A key's name as Oryx's shortcuts write it, like "K", "F5" or "PageUp".
@@ -367,10 +352,10 @@ fn remap_table(ui: &mut Ui) -> El {
             .gap(8.0)
             .items_center()
             .child(el().w(32.0).child(gear))
-            .child(key_box(ui, (i, false), &entry.from))
+            .child(key_box(ui, Recording::Remap { index: i, to: false }, &entry.from))
             .child(opens);
         if !entry.opens_app() {
-            line = line.child(key_box(ui, (i, true), &entry.to));
+            line = line.child(key_box(ui, Recording::Remap { index: i, to: true }, &entry.to));
         }
         line = line.child(
             Button::new("Program…")
@@ -393,8 +378,8 @@ fn remap_table(ui: &mut Ui) -> El {
         entries.push(RemapEntry::default());
         let index = entries.len() - 1;
         p.save(|c| c.set_remaps(&entries));
-        p.recording = Some((index, false));
-        p.remap_note = None;
+        p.recording = Some(Recording::Remap { index, to: false });
+        p.key_note = None;
     });
     table.child(row().child(add))
 }

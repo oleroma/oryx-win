@@ -105,6 +105,16 @@ pub(crate) struct Dragging {
     pub slot: Option<(usize, usize)>,
 }
 
+
+/// What a shortcut pressed in Settings is recorded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recording {
+    /// One side of a remap: its place in the list, and whether it's the "to" side.
+    Remap { index: usize, to: bool },
+    /// One Oryx's launcher hotkey.
+    Hotkey(HotkeyFor),
+}
+
 pub struct Page {
     pub(crate) store: Store,
     pub(crate) tab: Tab,
@@ -115,10 +125,6 @@ pub struct Page {
     pub(crate) selected: Option<String>,
     /// The dropdown or popover that's open, by key.
     pub(crate) open: Option<String>,
-    /// Oryx (Rune)'s hotkey and the GPUI Oryx's as typed so far; each saved once it reads as a
-    /// hotkey.
-    pub(crate) hotkey: TextEdit,
-    pub(crate) gpui_hotkey: TextEdit,
     pub(crate) server: TextEdit,
     pub(crate) instruction: TextEdit,
     /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
@@ -136,10 +142,10 @@ pub struct Page {
     pub(crate) exact: HashMap<&'static str, TextEdit>,
     /// The search box of the remap app checklist that's open.
     pub(crate) app_search: TextEdit,
-    /// The remap side waiting for a shortcut to be pressed: (place in the list, the "to" side).
-    pub(crate) recording: Option<(usize, bool)>,
+    /// What waits for a shortcut to be pressed.
+    pub(crate) recording: Option<Recording>,
     /// Says why the last recorded shortcut wasn't taken.
-    pub(crate) remap_note: Option<&'static str>,
+    pub(crate) key_note: Option<&'static str>,
     /// The remap whose Delete is waiting to be confirmed.
     pub(crate) deleting: Option<usize>,
     /// A slider being moved whose setting is saved once it's let go: its key and value.
@@ -168,8 +174,6 @@ impl Page {
             .map(|knob| (knob.key, TextEdit::new(format!("{:.0}", (knob.get)(&store.config.goo_physics())))))
             .collect();
         Page {
-            hotkey: TextEdit::new(store.config.hotkey_text(HotkeyFor::Rune)),
-            gpui_hotkey: TextEdit::new(store.config.hotkey_text(HotkeyFor::Gpui)),
             server: TextEdit::new(store.config.ai_server()),
             instruction: TextEdit::new(store.config.ai_instruction_text()),
             store,
@@ -188,7 +192,7 @@ impl Page {
             exact,
             app_search: TextEdit::new(""),
             recording: None,
-            remap_note: None,
+            key_note: None,
             deleting: None,
             sliding: None,
             drag: None,
@@ -505,6 +509,7 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
                 p.tab = tab;
                 p.open = None;
                 p.recording = None;
+                p.key_note = None;
                 p.deleting = None;
             });
         if on {
