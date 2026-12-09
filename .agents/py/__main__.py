@@ -2,7 +2,8 @@
 .agents/ (agent-build and so on), which find Python on any machine.
 
 Commands: start, commit, build, check, install, merge, publish, light (the agent-* scripts), and
-build-number, release-notes, update-latest, prune-releases, upload-build, watch (their helpers).
+build-number, release-notes, update-latest, prune-releases, upload-build, watch and info (their
+helpers, and what Pipe asks).
 """
 
 import sys
@@ -19,6 +20,7 @@ for stream in (sys.stdout, sys.stderr):
 import branch  # noqa: E402
 import build  # noqa: E402
 import check  # noqa: E402
+import info  # noqa: E402
 import install  # noqa: E402
 import publish  # noqa: E402
 import releases  # noqa: E402
@@ -39,6 +41,7 @@ COMMANDS = {
     "prune-releases": releases.prune_releases,
     "upload-build": releases.upload_build,
     "watch": watch.main,
+    "info": info.main,
 }
 
 

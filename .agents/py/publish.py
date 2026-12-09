@@ -66,11 +66,11 @@ def publish(c, args):
         raise Finish("done", f"Published main as build {n}: {c.url(f'/releases/tag/build/{n}')}", f"Latest release: {latest}")
     if mode != "ci":
         die(usage)
+    # CI builds main as pushed: nothing needs checking out.
     c.git("fetch", "-q", "origin", "main")
-    if c.git("rev-parse", "HEAD") != c.git("rev-parse", "origin/main"):
-        die("Check out main at origin/main first (git checkout main && git pull --ff-only).")
     c.branch = "main"
-    sha = c.git("rev-parse", "HEAD")
+    c.head = "origin/main"
+    sha = c.git("rev-parse", c.head)
     ok, run_id, url = c.run_fallback()
     if not ok:
         c.status(f"❌{c.what_emoji()} Publishing main failed in CI: [CI run]({url})")

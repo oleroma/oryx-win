@@ -33,12 +33,19 @@ def run(c, args):
         if not branch:
             die(USAGE)
         c.git("fetch", "origin", branch, msg=f"Couldn't fetch {branch}.")
-        c.git("checkout", branch, msg=f"Couldn't check out {branch}.")
-        c.git("merge", "--ff-only", f"origin/{branch}", msg=f"Couldn't check out {branch}.")
-        c.require_feature_branch()
+        if mode == "cloud":
+            c.git("checkout", branch, msg=f"Couldn't check out {branch}.")
+            c.git("merge", "--ff-only", f"origin/{branch}", msg=f"Couldn't check out {branch}.")
+            c.require_feature_branch()
+        else:
+            # CI checks what's pushed: no checkout, so Pipe can start them while the PC builds.
+            if branch == "main":
+                die("On main: run this on a feature branch.")
+            c.branch = branch
+            c.head = f"origin/{branch}"
         c.count_rounds(c.branch)
         c.warn_own_checks()
-        sha = c.git("rev-parse", "HEAD")
+        sha = c.git("rev-parse", c.head)
         if c.checked(sha):
             c.status(f"✅ Full checks already passed at {sha[:7]}.")
             raise Finish("done", f"The full checks already passed at {sha[:7]}.")

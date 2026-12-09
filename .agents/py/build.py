@@ -75,6 +75,11 @@ class Build:
                 c.start_record("build", PC_STEPS)
                 c.checkout_branch(self.branch)
                 c.hand_on("build", "pc", *self.flags)
+            if self.mode == "ci":
+                # CI builds what's pushed: no checkout, so Pipe can start one while the PC builds another.
+                c.branch = self.branch
+                c.head = f"origin/{self.branch}"
+                self.build_ci()
             c.git("checkout", self.branch, msg=f"Couldn't check out {self.branch}.")
             c.git("merge", "--ff-only", f"origin/{self.branch}", msg=f"Couldn't check out {self.branch}.")
         {"pc": self.build_pc, "ci": self.build_ci, "cloud": self.build_cloud}[self.mode]()
@@ -110,7 +115,7 @@ class Build:
         only, changes = self.c.only_pipeline_changes()
         if only:
             raise Finish("workflow-change",
-                         f"Not built: {self.c.git('rev-parse', '--short=7', 'HEAD')} changed only pipeline files or documentation since main:",
+                         f"Not built: {self.c.git('rev-parse', '--short=7', self.c.head)} changed only pipeline files or documentation since main:",
                          *changes,
                          "Olex tests these himself. Tell him in the thread what changed and how to test it; don't run it.",
                          "agent-merge accepts this branch without a new build.")
@@ -317,12 +322,15 @@ class Build:
 
     def prepare_away(self):
         c = self.c
-        c.require_feature_branch()
-        c.git("fetch", "origin", c.branch)
-        if c.git("rev-parse", "HEAD") != c.git("rev-parse", f"origin/{c.branch}"):
-            die(f"HEAD isn't what's pushed on origin/{c.branch}. Run agent-commit first.")
+        if c.head == "HEAD":
+            c.require_feature_branch()
+            c.git("fetch", "origin", c.branch)
+            if c.git("rev-parse", "HEAD") != c.git("rev-parse", f"origin/{c.branch}"):
+                die(f"HEAD isn't what's pushed on origin/{c.branch}. Run agent-commit first.")
+        elif c.branch == "main":
+            die("On main: run this on a feature branch.")
         self.guard_workflow_change()
-        sha = c.git("rev-parse", "HEAD")
+        sha = c.git("rev-parse", c.head)
         self.guard_other_build(sha)
         c.warn_unbuilt(sha)
         c.warn_own_checks()
@@ -337,7 +345,7 @@ class Build:
             failed = c.failed_steps(run_id)
             c.ci_tail(run_id)
             c.checks_failed(f"The CI build failed: {url}", f"Failed: {failed}", *c.tail)
-        n = c.newest_build_tag(c.git("rev-parse", "HEAD"))
+        n = c.newest_build_tag(c.git("rev-parse", c.head))
         if not n:
             die(f"The fallback run passed but no build/<n> tag is on this commit: {url}")
         raise Finish("done", f"Built in CI: {url}", "Full checks: before the merge (agent-check).", *c.release_lines(n))

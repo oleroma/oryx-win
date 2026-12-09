@@ -159,7 +159,8 @@ class Ctx:
         self.log_file = self.build_dir / "logs" / f"{script}-{stamp}.log"
         self._log = open(self.log_file, "a", encoding="utf-8", errors="replace")
         self._log_lock = threading.Lock()
-        self.root = self.repo.parent
+        # The folder that holds the repos (D:\\dev); PIPE_ROOT when this runs in a worktree under build/.
+        self.root = Path(os.environ.get("PIPE_ROOT") or self.repo.parent)
         self.lock_file = self.root / ".build-lock"
         self.light_file = self.root / ".build-light"
         self.bash = os.environ.get("PIPE_BASH") or shutil.which("bash") or "bash"
@@ -172,6 +173,8 @@ class Ctx:
         self.mode = ""
         self.branch = ""
         self.sha = ""
+        # The commit a run is about: HEAD, or origin/<branch> for a CI run, which needs no checkout.
+        self.head = "HEAD"
         self.cleanups = []
         self.report = None
         self.rounds_file = None
@@ -329,8 +332,12 @@ class Ctx:
         sys.exit(EXIT_CODES.get(word, 3))
 
     def main(self, fn):
-        """Runs a command's body: Finish ends it with its result, anything else fails it."""
+        """Runs a command's body: Finish ends it with its result, anything else fails it. A command
+        Pipe started (PIPE_APP) always gets a run record, so Pipe shows it, whatever it is."""
         try:
+            if os.environ.get("PIPE_APP") and not os.environ.get("PIPE_RUN_FILE"):
+                self.start_record(self.script.removeprefix("agent-"), ["Run"], window=False)
+                self.step("Run")
             fn()
             raise Finish("done")
         except Finish as f:
@@ -366,8 +373,12 @@ class Ctx:
             opened = False
         else:
             opened = True
+        if not inherited or "command" not in self.record:
+            # What Pipe's "Run again" runs: the script and the arguments this run started with.
+            self.record["command"] = [self.script, *sys.argv[2:]]
+            self.record["launch"] = os.environ.get("PIPE_LAUNCH_ID", "")
         self.record.update({
-            "pid": os.getpid(), "state": "running", "branch": self.branch or self.record.get("branch", ""),
+            "kind": kind, "pid": os.getpid(), "state": "running", "branch": self.branch or self.record.get("branch", ""),
             "slug": self.slug, "log": str(self.log_file), "light": self.light_file.exists(),
         })
         names = [s["name"] for s in self.record.get("steps", [])]
@@ -745,10 +756,10 @@ class Ctx:
 
     def branch_changes(self):
         """The files this branch's own commits changed since main, without what merges of main brought in."""
-        base = self.git("merge-base", "HEAD", "origin/main", check=False)
+        base = self.git("merge-base", self.head, "origin/main", check=False)
         if not base:
             return []
-        out = self.git("log", "--first-parent", "--no-merges", "--format=", "--name-only", f"{base}..HEAD", check=False)
+        out = self.git("log", "--first-parent", "--no-merges", "--format=", "--name-only", f"{base}..{self.head}", check=False)
         return sorted({line for line in out.splitlines() if line.strip()})
 
     def only_pipeline_changes(self):
@@ -901,7 +912,7 @@ class Ctx:
 
     def run_fallback(self, checks=False):
         """Runs fallback.yml on self.branch and waits for it. Returns (passed, run id, url)."""
-        sha = self.git("rev-parse", "HEAD")
+        sha = self.git("rev-parse", self.head)
         self.wait_main_cache()
         since = datetime.fromtimestamp(time.time() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.gh("workflow", "run", "fallback.yml", "-R", self.slug, "--ref", self.branch, "-f",

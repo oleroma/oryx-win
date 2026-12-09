@@ -1,6 +1,8 @@
 """agent-start, agent-commit and agent-merge: the feature branch's life (steps 1, 2 and 5)."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from core import Ctx, Finish, die, pipeline_file
@@ -332,7 +334,60 @@ def main_commit(args):
     ctx.main(lambda: commit(ctx, args))
 
 
+def merge_pc(c, args):
+    """agent-merge pc <branch> [--unbuilt]: the merge started from Pipe on the PC. The repo there is
+    never edited, so the branch is merged from a worktree in build/merge/, with the branch's own
+    agent-merge. A merge that conflicts stops there: an agent resolves it in the cloud."""
+    branch = next((a for a in args if not a.startswith("-")), "")
+    flags = [a for a in args if a == "--unbuilt"]
+    if not branch or branch == "main":
+        die("Usage: agent-merge pc <branch> [--unbuilt]")
+    c.branch = branch
+    c.set_record(branch=branch)
+    c.git("fetch", "origin", branch, "main", msg=f"Couldn't fetch {branch}.")
+    remote = c.git("rev-parse", f"origin/{branch}")
+    local = c.run(["git", "rev-parse", "-q", "--verify", f"refs/heads/{branch}"]).out.strip()
+    if local and not c.git_ok("merge-base", "--is-ancestor", local, remote):
+        die(f"The PC's local {branch} has commits that aren't on GitHub, so it isn't merged from here.",
+            "Ask Olex what to do with them.")
+    wt = c.build_dir / "merge" / branch.replace("/", "-")
+    if wt.exists():
+        c.git("worktree", "remove", "--force", str(wt), check=False)
+    c.git("worktree", "prune", check=False)
+    c.git("worktree", "add", "-B", branch, str(wt), f"origin/{branch}", msg=f"Couldn't make a worktree for {branch}.")
+
+    def remove_worktree():
+        c.run(["git", "merge", "--abort"], cwd=wt)
+        c.git("worktree", "remove", "--force", str(wt), check=False)
+
+    c.cleanups.append(remove_worktree)
+    own = wt / ".agents" / "py"
+    cmd = ([sys.executable, "-B", str(own), "merge", *flags] if own.is_dir()
+           else [c.bash, str(wt / ".agents" / "agent-merge"), *flags])
+    env = dict(os.environ, PIPE_ROOT=str(c.root))
+    p = subprocess.Popen(cmd, cwd=str(wt), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL)
+    c.child = p
+    word, lines = "failed", []
+    for raw in p.stdout:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        c.log(line)
+        if line.startswith("status: "):
+            c.status(line[len("status: "):])
+        elif line.startswith("result: "):
+            word, lines = line[len("result: "):], []
+        elif not line.startswith(("next: ", "log: ")):
+            lines.append(line)
+    p.wait()
+    c.child = None
+    if word in ("conflicts", "stuck", "needs-testing"):
+        lines.append("Merging from Pipe stops here: ask the feature's agent to resolve it and merge.")
+    raise Finish(word, *lines)
+
+
 def main_merge(args):
     ctx = Ctx("agent-merge")
     os.chdir(ctx.repo)
+    if args and args[0] == "pc":
+        ctx.main(lambda: merge_pc(ctx, args[1:]))
     ctx.main(lambda: Merge(ctx, args).run())
