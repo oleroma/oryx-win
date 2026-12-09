@@ -33,7 +33,7 @@ EXIT_CODES = {"done": 0, "failed": 1}
 FAILED_ROUNDS_LIMIT = 3
 TAIL_LINES = 30
 KEPT_RUN_RECORDS = 100
-LOCK_POLL_SECONDS = 5
+LOCK_POLL_SECONDS = 2
 CANCEL_POLL_SECONDS = 1
 
 # Build daemons, by their command lines: Gradle, Kotlin, the C# compiler server and MSBuild nodes.
@@ -614,8 +614,11 @@ class Ctx:
         return pid_alive(pid)
 
     def take_lock(self, what):
-        """Waits for the build lock (D:\\dev\\.build-lock, "<PID> <repo> <branch>") and takes it.
-        A run handed on after the checkout (PIPE_LOCKED) takes it over."""
+        """Waits its turn for the build lock (D:\\dev\\.build-lock, "<PID> <repo> <branch>") and takes
+        it. Waiting runs line up first come, first served: each holds a ticket in
+        <root>/.pipe/queue/, and only the first ticket takes the lock when it's free. Pipe can move a
+        ticket ("order"). Old bash pipelines take the free lock without a ticket. A run handed on
+        after the checkout (PIPE_LOCKED) takes the lock over."""
         # AGENT_LOCKED: the old bash agent-build took the lock and checked out this branch.
         handed = os.environ.get("PIPE_LOCKED") or os.environ.get("AGENT_LOCKED")
         line = f"{self.lock_pid} {self.repo.name} {handed or what}"
@@ -624,32 +627,66 @@ class Ctx:
             self.cleanups.append(self.release_lock)
             self.step("Queue", "done")
             return
-        shown = ""
         self.step("Queue")
+        queue = self.root / ".pipe" / "queue"
+        queue.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        ticket = queue / f"{time.time_ns()}-{self.lock_pid}.json"
+        write_json(ticket, {"pid": self.lock_pid, "repo": self.repo.name, "what": what, "order": now,
+                            "run": self.record_file.stem if self.record_file else ""})
+        self.cleanups.append(lambda: ticket.unlink(missing_ok=True))
+        shown = ""
         while True:
-            try:
-                fd = os.open(str(self.lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, (line + "\n").encode())
-                os.close(fd)
-                break
-            except FileExistsError:
-                pass
+            line_up = self.queue_line(queue)
+            place = line_up.index(ticket) + 1 if ticket in line_up else 1
+            if place == 1:
+                try:
+                    fd = os.open(str(self.lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, (line + "\n").encode())
+                    os.close(fd)
+                    break
+                except FileExistsError:
+                    pass
             owner = self.lock_owner()
             pid = owner.split(" ")[0] if owner else ""
             if pid.isdigit() and not self.lock_holder_alive(int(pid)):
                 if self.lock_owner() == owner:
                     self.lock_file.unlink(missing_ok=True)
                 continue
-            if owner and owner != shown:
-                waiting = owner.split(" ", 1)[1] if " " in owner else owner
-                self.status(f"⏳ Waiting: {waiting} is building.")
-                self.set_record(state="waiting", waiting_for=waiting)
-                shown = owner
+            building = owner.split(" ", 1)[1] if " " in owner else owner
+            ahead = place - 1
+            now_shown = f"{building}|{ahead}"
+            if now_shown != shown:
+                waiting = building or "the run ahead"
+                more = f" ({ahead} run{'s' if ahead != 1 else ''} ahead in line)" if ahead else ""
+                if building:
+                    self.status(f"⏳ Waiting: {building} is building{more}.")
+                else:
+                    self.status(f"⏳ Waiting in line{more}.")
+                self.set_record(state="waiting", waiting_for=waiting, queue_place=place)
+                shown = now_shown
             self.check_cancel()
             time.sleep(LOCK_POLL_SECONDS)
-        self.set_record(state="running", waiting_for="")
+        ticket.unlink(missing_ok=True)
+        self.set_record(state="running", waiting_for="", queue_place=0)
         self.step("Queue", "done")
         self.cleanups.append(self.release_lock)
+
+    def queue_line(self, queue):
+        """The waiting runs' tickets in their order; tickets of runs that died are removed."""
+        tickets = []
+        for f in queue.glob("*.json"):
+            try:
+                t = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            pid = t.get("pid")
+            if isinstance(pid, int) and pid != self.lock_pid and not self.lock_holder_alive(pid):
+                f.unlink(missing_ok=True)
+                continue
+            order = t.get("order")
+            tickets.append((order if isinstance(order, (int, float)) else 0, f.name, f))
+        return [f for _, _, f in sorted(tickets)]
 
     def release_lock(self):
         owner = self.lock_owner()

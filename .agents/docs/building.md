@@ -12,7 +12,7 @@ Open Git Bash in the repo's folder (`D:\dev\<repo>`) and run:
 bash .agents/agent-build pc <branch>
 ```
 
-It needs Git for Windows, Python, the GitHub CLI (`gh`) signed in, and the repo's own tools on the `PATH`. Agents run it the same way, in a Remote Control session on the PC. One build at a time runs across all repos (`D:\dev\.build-lock`).
+It needs Git for Windows, Python, the GitHub CLI (`gh`) signed in, and the repo's own tools on the `PATH`. Agents run it the same way, in a Remote Control session on the PC. One build at a time runs across all repos (`D:\dev\.build-lock`); the others wait in line, first come first served (tickets in `D:\dev\.pipe\queue\`, which Pipe can reorder).
 
 It then:
 1. waits its turn, then checks out `<branch>` in `D:\dev\<repo>` (it stops if tracked files have changes) and goes on with that branch's own scripts;
