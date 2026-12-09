@@ -152,6 +152,8 @@ class Ctx:
             sys.exit(1)
         self.repo = Path(top.stdout.strip())
         self.build_dir = self.repo / "build"
+        # Hooks (cloud-setup) use BUILD_DIR, which the bash pipeline set.
+        os.environ["BUILD_DIR"] = str(self.build_dir)
         self.hooks = self.repo / ".agents" / "hooks"
         (self.build_dir / "logs").mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
