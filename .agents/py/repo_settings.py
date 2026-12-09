@@ -1,0 +1,125 @@
+"""A repo's build settings: .agents/pipe.json on main, which Olex sets in Pipe (Pipe commits it to
+main itself; AGENTS.md allows that one file). Always read from origin/main, so a feature branch made
+before a change still follows it.
+
+pipe.json:
+  {"build": "pc" | "ci" | "pc-or-ci",       where agent-build auto builds (default pc)
+   "checks": "pc" | "ci" | "pc-or-ci",      where agent-check auto runs the full checks
+   "publish": "pc" | "ci" | "pc-or-ci",     where agent-publish auto builds main
+   "targets": {"oryx-win.exe": {"install": false}, ...}}
+A target is a build file by its name without the version. "install": false keeps it out of
+agent-install (it's still built and published).
+
+Commands, for Pipe: repo-settings get   prints {"settings", "targets", "sha"} as JSON
+                    repo-settings set   reads the new settings as JSON on stdin, commits them
+"""
+
+import base64
+import json
+import re
+import sys
+
+import releases
+
+WHERE = ("pc", "ci", "pc-or-ci")
+KINDS = ("build", "checks", "publish")
+PATH = ".agents/pipe.json"
+
+
+def target_name(filename):
+    """oryx-win-0.1.0-270.exe -> oryx-win.exe, gyrophone-0.1.523.apk -> gyrophone.apk."""
+    stem, dot, ext = filename.rpartition(".")
+    if not dot:
+        stem, ext = filename, ""
+    stem = re.sub(r"[-_]?v?\d+(\.\d+)+([-+][0-9A-Za-z]+)?$", "", stem)
+    return stem + (dot + ext if dot else "")
+
+
+def clean(data):
+    """Only the known keys and values; anything else is dropped."""
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    for k in KINDS:
+        if data.get(k) in WHERE and data[k] != "pc":
+            out[k] = data[k]
+    targets = {}
+    for name, t in (data.get("targets") or {}).items():
+        if isinstance(name, str) and isinstance(t, dict) and t.get("install") is False:
+            targets[name] = {"install": False}
+    if targets:
+        out["targets"] = dict(sorted(targets.items()))
+    return out
+
+
+def read(git):
+    """The settings on origin/main; git is a function running git and returning its output."""
+    text = git("show", f"origin/main:{PATH}", check=False)
+    try:
+        return clean(json.loads(text)) if text else {}
+    except ValueError:
+        return {}
+
+
+def where(settings, kind):
+    return settings.get(kind, "pc")
+
+
+def installs(settings, filename):
+    return ((settings.get("targets") or {}).get(target_name(filename)) or {}).get("install", True)
+
+
+def _describe(old, new):
+    parts = []
+    for k in KINDS:
+        if where(old, k) != where(new, k):
+            parts.append(f"{k} on {where(new, k)}")
+    for name in sorted(set((old.get("targets") or {})) | set((new.get("targets") or {}))):
+        a, b = installs(old, name), installs(new, name)
+        if a != b:
+            parts.append(f"{'install' if b else "don't install"} {name}")
+    return ", ".join(parts) or "no change"
+
+
+def main(args):
+    s = releases.slug()
+    cmd = args[0] if args else ""
+    current = releases.api(f"repos/{s}/contents/{PATH}?ref=main")
+    sha = current.get("sha", "") if isinstance(current, dict) else ""
+    old = {}
+    if sha:
+        try:
+            old = clean(json.loads(base64.b64decode(current["content"]).decode("utf-8")))
+        except (ValueError, KeyError):
+            old = {}
+    if cmd == "get":
+        rels = releases.api(f"repos/{s}/releases?per_page=10") or []
+        names = []
+        for r in rels:
+            if re.match(r"^build/\d+$", r.get("tag_name", "")) and r.get("assets"):
+                names = sorted({target_name(a["name"]) for a in r["assets"]})
+                break
+        print(json.dumps({"settings": old, "targets": names, "sha": sha}))
+        return 0
+    if cmd == "set":
+        try:
+            new = clean(json.loads(sys.stdin.read()))
+        except ValueError:
+            print("result: failed\nThe settings weren't valid JSON.")
+            return 1
+        if new == old:
+            print("result: done\nNo change.")
+            return 0
+        body = json.dumps(new, indent=2) + "\n"
+        fields = {"message": f"Build settings from Pipe: {_describe(old, new)}", "branch": "main",
+                  "content": base64.b64encode(body.encode("utf-8")).decode("ascii")}
+        if sha:
+            fields["sha"] = sha
+        answer = releases.api(f"repos/{s}/contents/{PATH}", method="PUT", fields=fields)
+        if not isinstance(answer, dict) or "commit" not in answer:
+            print("result: failed\nCouldn't commit the settings to main (is gh signed in, and main unprotected?).")
+            return 1
+        print(f"result: done\nCommitted to main: {fields['message']}.")
+        return 0
+    print("Usage: repo-settings get | set (JSON on stdin)", file=sys.stderr)
+    return 2

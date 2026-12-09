@@ -28,7 +28,8 @@ def publish(c, args):
     if not (c.hooks / "build").exists():
         raise Finish("no-build", "This repo has no build to publish (no .agents/hooks/build).")
     if mode == "auto":
-        c.pick_mode("", args[1] if len(args) > 1 else "")
+        mode = c.pick_mode("", args[1] if len(args) > 1 else "", "publish")
+        c.mode = mode
     latest = c.url("/releases/tag/latest")
     if mode == "pc":
         # agent-build's own PC build of main; its status lines show here as they come.

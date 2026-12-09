@@ -38,3 +38,5 @@ Every PC build, check and install writes its record to `D:\dev\.pipe\runs\<id>.j
 
 ## When the PC is off
 The build waits for the PC. Only when Olex asks, it runs on GitHub instead (`agent-build ci`, the `fallback.yml` workflow), or in the cloud session itself for repos that can (`agent-build cloud`). Both publish the same pre-release.
+
+Each repo's build settings live in `.agents/pipe.json` on main, set in Pipe (repo page, ⚙️ Build settings), which commits that one file to main itself. They say where `auto` builds, runs the full checks and publishes (`pc`, `ci`, or `pc-or-ci`: the PC, or CI while the PC is off; `pc` when unset), and which build targets (build files by name without the version) `agent-install` leaves out. They're always read from `origin/main`, so a branch made earlier follows them too (`.agents/py/repo_settings.py`).

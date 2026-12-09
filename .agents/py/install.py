@@ -150,6 +150,13 @@ class Install:
             c.start_record("install", STEPS, window=False)
             c.step("Find the build")
         paths = self.find()
+        import repo_settings
+        c.git("fetch", "-q", "origin", "main", check=False)
+        rs = repo_settings.read(lambda *a, **k: c.git(*a, **k))
+        skipped = [p for p in paths if not repo_settings.installs(rs, p.name)]
+        if skipped:
+            paths = [p for p in paths if p not in skipped]
+            self.notes += [f"{p.name}: not installed (install is off in the build settings)." for p in skipped]
         c.set_record(version=self.build_id)
         c.step("Install")
         has_hook = (c.hooks / "install").exists()

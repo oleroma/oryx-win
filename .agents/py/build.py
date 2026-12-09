@@ -65,7 +65,8 @@ class Build:
         if self.mode == "auto":
             if not self.branch:
                 die(USAGE)
-            c.pick_mode(self.branch, self.pc_state)
+            self.mode = c.pick_mode(self.branch, self.pc_state, "build")
+            c.mode = self.mode
         if self.mode not in ("pc", "ci", "cloud"):
             die(USAGE)
         if self.branch:

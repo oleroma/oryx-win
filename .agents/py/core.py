@@ -862,8 +862,17 @@ class Ctx:
             raise Finish("stuck", *lines, f"Failed {n} rounds in a row: tell Olex what keeps failing and stop.")
         raise Finish("checks-failed", *lines)
 
-    def pick_mode(self, branch, pc_state):
-        """For "auto" (AGENTS.md step 3): everything runs on the PC."""
+    def pick_mode(self, branch, pc_state, kind="build"):
+        """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py; the
+        PC when unset). Returns "ci" when this run goes on in CI; otherwise ends the run."""
+        import repo_settings
+        self.git("fetch", "-q", "origin", "main", check=False)
+        where = repo_settings.where(repo_settings.read(lambda *a, **k: self.git(*a, **k)), kind)
+        if where == "ci" or (where == "pc-or-ci" and pc_state == "--pc-offline"):
+            self.log(f"Build settings: {kind} {'in CI' if where == 'ci' else 'in CI while the PC is off'}.")
+            return "ci"
+        if pc_state not in ("--pc-online", "--pc-offline"):
+            die('auto needs --pc-online or --pc-offline: the PC is online when your device list shows its folder with Remote Control state "served".')
         if pc_state == "--pc-online":
             cmd = f"bash .agents/{self.script} pc" + (f" {branch}" if branch else "")
             raise Finish("use-pc", f'This runs on the PC: hand the PC session "{cmd}".')

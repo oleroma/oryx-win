@@ -27,7 +27,8 @@ def run(c, args):
     if mode == "auto":
         if not branch:
             die(USAGE)
-        c.pick_mode(branch, args[2] if len(args) > 2 else "")
+        mode = c.pick_mode(branch, args[2] if len(args) > 2 else "", "checks")
+        c.mode = mode
 
     if mode in ("ci", "cloud"):
         if not branch:
