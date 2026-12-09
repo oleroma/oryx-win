@@ -25,7 +25,7 @@ from pathlib import Path
 
 WINDOWS = os.name == "nt"
 CREATE_NEW_CONSOLE = 0x00000010
-DETACHED_PROCESS = 0x00000008
+CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 # Result words that end a run with exit code 0 or 1; every other word exits 3.
@@ -1108,10 +1108,12 @@ def pipe_app():
 
 
 def spawn_detached(args, env=None):
-    """Starts a process that outlives this run (the background upload)."""
+    """Starts a process that outlives this run (the background upload). On Windows it gets a hidden
+    console of its own, which every program it starts (git, gh) shares: a process with no console
+    at all (DETACHED_PROCESS) would make each of them open a visible console window."""
     kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if WINDOWS:
-        kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
     full_env = dict(os.environ)
