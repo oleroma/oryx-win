@@ -352,7 +352,9 @@ static MAXIMIZE: Icon = Icon {
 const SIDE_SLACK: f32 = 16.0;
 
 /// How bright the light inside pinned pills is.
-const PIN_HALO: f32 = 0.5;
+const PIN_HALO: f32 = 0.8;
+/// How wide the ring round pinned pills is, in points.
+const PIN_RING: f32 = 2.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let _ = cx;
