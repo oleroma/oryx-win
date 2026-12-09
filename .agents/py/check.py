@@ -77,7 +77,6 @@ def run(c, args):
         c.branch = branch
         c.git("fetch", "origin", branch, msg=f"Couldn't fetch {branch}.")
         c.start_record("checks", PC_STEPS)
-        c.open_window()
         c.checkout_branch(branch)
         c.hand_on("check", "pc")
 

@@ -344,9 +344,10 @@ class Ctx:
 
     # Run records, for the Pipe app (PC runs only)
 
-    def start_record(self, kind, steps):
-        """Starts this run's record in <root>/.pipe/runs/, with its steps not started yet. A run
-        handed on to the branch's own scripts (PIPE_RUN_FILE) keeps the record it started."""
+    def start_record(self, kind, steps, window=True):
+        """Starts this run's record in <root>/.pipe/runs/, with its steps not started yet, and shows
+        it on the PC (open_window). A run handed on to the branch's own scripts (PIPE_RUN_FILE)
+        keeps the record it started."""
         runs = self.root / ".pipe" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         inherited = os.environ.get("PIPE_RUN_FILE")
@@ -362,6 +363,9 @@ class Ctx:
             self.record = {"id": rid, "repo": self.repo.name, "kind": kind, "status": [],
                            "started": now_iso(), "summary": [], "links": []}
             self.prune_records(runs)
+            opened = False
+        else:
+            opened = True
         self.record.update({
             "pid": os.getpid(), "state": "running", "branch": self.branch or self.record.get("branch", ""),
             "slug": self.slug, "log": str(self.log_file), "light": self.light_file.exists(),
@@ -373,6 +377,9 @@ class Ctx:
         os.environ["PIPE_RUN_FILE"] = str(self.record_file)
         self.save_record()
         threading.Thread(target=self._watch_cancel, daemon=True).start()
+        if window and not opened:
+            # Also when the old bash agent-build handed this run on (AGENT_LOCKED).
+            self.open_window()
 
     def prune_records(self, runs):
         files = sorted(runs.glob("*.json"))

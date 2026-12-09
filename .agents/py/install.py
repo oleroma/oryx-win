@@ -147,7 +147,7 @@ class Install:
         c = self.c
         c.mode = "pc"
         if not os.environ.get("PIPE_IN_BUILD"):
-            c.start_record("install", STEPS)
+            c.start_record("install", STEPS, window=False)
             c.step("Find the build")
         paths = self.find()
         c.set_record(version=self.build_id)

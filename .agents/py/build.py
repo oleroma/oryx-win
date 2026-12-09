@@ -73,7 +73,6 @@ class Build:
             if self.mode == "pc":
                 c.branch = self.branch
                 c.start_record("build", PC_STEPS)
-                c.open_window()
                 c.checkout_branch(self.branch)
                 c.hand_on("build", "pc", *self.flags)
             c.git("checkout", self.branch, msg=f"Couldn't check out {self.branch}.")
