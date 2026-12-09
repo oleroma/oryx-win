@@ -21,7 +21,3 @@ gpu-test = ["gpu", "wgpu/vulkan", "wgpu/dx12"]
 [lints.clippy]
 cognitive_complexity = "warn"
 too_many_lines = "warn"
-
-[[test]]
-name = "gpu_fluid"
-required-features = ["gpu-test"]
