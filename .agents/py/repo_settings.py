@@ -7,17 +7,14 @@ pipe.json:
    "checks": "pc" | "ci" | "pc-or-ci",      where agent-check auto runs the full checks
    "publish": "pc" | "ci" | "pc-or-ci",     where agent-publish auto builds main
    "targets": {"oryx-win.exe": {"install": false}, ...},
-   "speed": {"rust_lld": true, ...},
    "profiles": {"normal": {...}, "light": {...}}}
 "profiles" overrides single values of the PC build profiles for this repo (settings.py has the
 keys); everything else follows the PC's profiles from Pipe's ⚙️ Settings.
 A target is a build file by its name without the version. "install": false keeps it out of
 agent-install (it's still built and published).
 
-"speed" makes PC builds faster without changing what the apps do (all off unless set):
-  rust_lld             link Rust with rust-lld instead of the MSVC linker
-  sccache              cache Rust compiles across builds and repos (needs sccache on the PC)
-  gradle_config_cache  Gradle's configuration cache
+Build speed settings (rust-lld, Gradle's configuration cache) live in each repo's own Cargo and
+Gradle config, so every build has them, on the PC and in CI.
 
 Commands, for Pipe: repo-settings get   prints {"settings", "targets", "sha"} as JSON
                     repo-settings set   reads the new settings as JSON on stdin, commits them
@@ -34,7 +31,6 @@ import settings as pc_settings
 
 WHERE = ("pc", "ci", "pc-or-ci")
 KINDS = ("build", "checks", "publish")
-SPEED = ("rust_lld", "sccache", "gradle_config_cache")
 PATH = ".agents/pipe.json"
 
 
@@ -61,37 +57,10 @@ def clean(data):
             targets[name] = {"install": False}
     if targets:
         out["targets"] = dict(sorted(targets.items()))
-    speed = {k: True for k in SPEED if (data.get("speed") or {}).get(k) is True}
-    if speed:
-        out["speed"] = speed
     profiles = pc_settings.clean_profiles(data.get("profiles"))
     if profiles:
         out["profiles"] = profiles
     return out
-
-
-def speed(settings, key):
-    return bool((settings.get("speed") or {}).get(key))
-
-
-def speed_env(settings, branch, have_sccache):
-    """The environment a PC run gets from the speed settings, and a few words on what's on."""
-    env, on, gradle = {}, [], []
-    if speed(settings, "rust_lld"):
-        env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"] = "rust-lld"
-        on.append("rust-lld")
-    if speed(settings, "sccache"):
-        if have_sccache:
-            env["RUSTC_WRAPPER"] = "sccache"
-            on.append("sccache")
-        else:
-            on.append("sccache (not installed: off)")
-    if speed(settings, "gradle_config_cache"):
-        gradle.append("-Dorg.gradle.configuration-cache=true")
-        on.append("Gradle configuration cache")
-    if gradle:
-        env["GRADLE_OPTS"] = " ".join(gradle)
-    return env, on
 
 
 def read(git):
@@ -116,9 +85,6 @@ def _describe(old, new):
     for k in KINDS:
         if where(old, k) != where(new, k):
             parts.append(f"{k} on {where(new, k)}")
-    for k in SPEED:
-        if speed(old, k) != speed(new, k):
-            parts.append(f"{k.replace('_', ' ')} {'on' if speed(new, k) else 'off'}")
     for name in ("normal", "light"):
         a, b = (old.get("profiles") or {}).get(name, {}), (new.get("profiles") or {}).get(name, {})
         for k in pc_settings.KEYS:

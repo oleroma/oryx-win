@@ -554,13 +554,6 @@ class Ctx:
         light = self.light_file.exists()
         p = settings.profile(self.root, self.repo_settings().get("profiles"), light, cores)
         os.environ.update(settings.env(p))
-        import repo_settings
-        speed_env, speed_on = repo_settings.speed_env(self.repo_settings(), self.branch, bool(shutil.which("sccache")))
-        if "GRADLE_OPTS" in speed_env:
-            speed_env["GRADLE_OPTS"] = (os.environ.get("GRADLE_OPTS", "") + " " + speed_env["GRADLE_OPTS"]).strip()
-        os.environ.update(speed_env)
-        if speed_on:
-            self.status("⚡ Speed settings: " + ", ".join(speed_on) + ".")
         self.light = light
         if light:
             self.set_record(light=True)
