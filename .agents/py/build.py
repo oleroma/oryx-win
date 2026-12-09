@@ -87,12 +87,16 @@ class Build:
     # Guards
 
     def contains(self, old, new):
-        cmp = self.c.api(f"repos/{self.c.slug}/compare/{old}...{new}") or {}
-        return cmp.get("status") in ("ahead", "identical")
+        """Whether <new> has <old> in its history. None when GitHub couldn't say."""
+        cmp = self.c.api(f"repos/{self.c.slug}/compare/{old}...{new}")
+        if not isinstance(cmp, dict) or "status" not in cmp:
+            return None
+        return cmp["status"] in ("ahead", "identical")
 
     def guard_other_build(self, sha):
         """Stops with other-build when the newest build is another open feature's, which Olex may
-        still be testing."""
+        still be testing. When GitHub can't answer, it stops too: replacing his build by mistake
+        costs more than a build that waits."""
         c = self.c
         if self.replace:
             return
@@ -102,10 +106,17 @@ class Build:
         n, last = tags[0]
         if self.contains(last, sha) or self.contains(last, "main"):
             return
-        for pr in c.api(f"repos/{c.slug}/pulls?state=open&per_page=100") or []:
-            if self.contains(last, pr["head"]["sha"]):
+        prs = c.api(f"repos/{c.slug}/pulls?state=open&per_page=100")
+        if not isinstance(prs, list):
+            raise Finish("other-build",
+                         f"Couldn't check whether the newest build, build/{n}, belongs to another open feature (GitHub didn't answer). Not built.",
+                         "Run agent-build again; if Olex says build/{n} may be replaced, add --replace.".replace("{n}", str(n)))
+        for pr in prs:
+            inside = self.contains(last, pr["head"]["sha"])
+            if inside or inside is None:
+                what = "came from" if inside else "may have come from"
                 raise Finish("other-build",
-                             f"The newest build, build/{n}, came from {pr['head']['ref']} (PR #{pr['number']}: {c.url('/pull/' + str(pr['number']))}), which is still open.",
+                             f"The newest build, build/{n}, {what} {pr['head']['ref']} (PR #{pr['number']}: {c.url('/pull/' + str(pr['number']))}), which is still open.",
                              "Olex may still be testing it; this build would replace it on the phone. Not built.",
                              "Ask Olex. If he says to go on, run agent-build again with --replace.")
 
