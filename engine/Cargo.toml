@@ -7,9 +7,21 @@ license = "UNLICENSED"
 publish = false
 
 [dependencies]
+# The fluid on the graphics card (src/gpu), for apps that draw with wgpu (Wall, Goo lab, Oryx):
+# the same wgpu as Rune's. Off for swipely's library.
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"], optional = true }
+
+[features]
+gpu = ["dep:wgpu"]
+# The gpu tests: a real device (Vulkan on Linux, such as Mesa's lavapipe; DirectX 12 on Windows).
+gpu-test = ["gpu", "wgpu/vulkan", "wgpu/dx12"]
 
 # The shared code rules: no function over 100 lines or past complexity 20 (clippy.toml at the
 # repo root). full-check runs clippy with -D warnings, so these fail it.
 [lints.clippy]
 cognitive_complexity = "warn"
 too_many_lines = "warn"
+
+[[test]]
+name = "gpu_fluid"
+required-features = ["gpu-test"]

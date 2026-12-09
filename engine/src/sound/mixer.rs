@@ -33,6 +33,9 @@ pub struct SynthMixer {
     reverb: Reverb,
     cut_l: LowCut,
     cut_r: LowCut,
+    /// Where the mix plays: on the phone's speaker what it can't play is cut.
+    pub output: Output,
+    speaker: SpeakerCut,
     /// The last block mixed: stereo, interleaved.
     pub out: Vec<f32>,
     pub max_voices: i32,
@@ -122,6 +125,8 @@ impl SynthMixer {
             reverb: Reverb::default(),
             cut_l: LowCut::default(),
             cut_r: LowCut::default(),
+            output: Output::FullRange,
+            speaker: SpeakerCut::new(),
             out: vec![0.0; block * 2],
             max_voices: 6,
             room: 0.5,
@@ -245,6 +250,7 @@ impl SynthMixer {
         }
         let i = pick.or(faintest).or(oldest)?;
         self.order += 1;
+        self.voices[i].output = self.output;
         self.voices[i].start(p, self.order);
         if p.wob_alone && p.delay_ms <= 0.0 && (self.voices[i].wobbles() || (n > 0 && wob_fx)) {
             self.wobble.alone(p.wob_hz, p.wob_settle_ms);
@@ -720,6 +726,7 @@ impl SynthMixer {
         self.reverb.clear();
         self.cut_l.clear();
         self.cut_r.clear();
+        self.speaker.clear();
         self.dl = [0.0; LOOK];
         self.dr = [0.0; LOOK];
         self.need = [1.0; LOOK];
@@ -805,6 +812,10 @@ impl SynthMixer {
             .process(&self.send, &mut self.left, &mut self.right, block);
         self.cut_l.process(&mut self.left, block);
         self.cut_r.process(&mut self.right, block);
+        match self.output {
+            Output::FullRange => {}
+            Output::PhoneSpeaker => self.speaker.process(&mut self.left, &mut self.right, block),
+        }
         let mut sum = self.reverb.tail;
         for i in 0..block {
             sum += self.left[i] + self.right[i];
