@@ -36,9 +36,9 @@ pub mod pitch {
 }
 
 /// The instruments by name, as swipely stores them (`Instruments.IDS`).
-pub const INSTRUMENTS: [&str; 11] = [
+pub const INSTRUMENTS: [&str; 12] = [
     "ratchet", "sine", "triangle", "square", "saw", "noise", "pluck", "wood", "bell", "glass",
-    "soft",
+    "soft", "built",
 ];
 
 /// `Instruments.indexOf`: an unknown name is the ratchet.
