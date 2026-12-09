@@ -24,8 +24,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 WINDOWS = os.name == "nt"
-BELOW_NORMAL = 0x00004000
-IDLE = 0x00000040
 CREATE_NEW_CONSOLE = 0x00000010
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -539,36 +537,44 @@ class Ctx:
     # Light builds and priority (PC)
 
     def pc_limits(self):
-        """A PC run never gets in Olex's way: it and the build daemons run at "below normal"
-        priority; in light mode (agent-light on) at "idle", on half the cores with small Gradle and
-        Kotlin heaps, and the daemons it started stop when it ends."""
+        """A PC run never gets in Olex's way. It runs with the profile from settings.py: normal, or
+        light while agent-light is on (by default "below normal" priority with every core, and idle
+        priority on half the cores with small Gradle and Kotlin heaps). The cores limit is CPU
+        affinity, which every program the run starts inherits. Build daemons already running get the
+        run's priority; without keep_daemons, the daemons this run started stop when it ends."""
         if self.priority:
             return
         if not WINDOWS:
             self.priority = -1
             return
-        klass, cls_name = BELOW_NORMAL, "BelowNormal"
-        if self.light_file.exists():
-            klass, cls_name = IDLE, "Idle"
-            cores = os.cpu_count() or 2
-            half = max(1, cores // 2)
-            os.environ["CARGO_BUILD_JOBS"] = str(half)
-            os.environ["GRADLE_OPTS"] = (os.environ.get("GRADLE_OPTS", "") +
-                                         f" -Dorg.gradle.workers.max={half} -Dorg.gradle.jvmargs=-Xmx1536m"
-                                         " -Dkotlin.daemon.jvm.options=-Xmx1g")
-            self.light = True
+        import settings
+        cores = os.cpu_count() or 2
+        light = self.light_file.exists()
+        p = settings.profile(self.root, (self.slug or "").split("/")[-1] or self.repo.name, light, cores)
+        os.environ.update(settings.env(p))
+        self.light = light
+        if light:
             self.set_record(light=True)
-            self.status(f"🪶 Light build: idle priority, {half} of {cores} cores, small memory, daemons stopped after. agent-light off for full builds.")
+        self.set_record(profile=p)
+        text = settings.describe(p, cores)
+        if light:
+            self.status(f"🪶 Light build: {text}. agent-light off for full builds.")
+        else:
+            self.log(f"Normal build: {text}.")
+        if not p["keep_daemons"]:
             self.helpers_before = set(self.helper_pids())
-        self.priority = klass
+        self.priority = settings.PRIORITIES[p["priority"]]
         try:
             import ctypes
-            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), klass)
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), self.priority)
+            if p["cores"] and p["cores"] < cores:
+                k32.SetProcessAffinityMask(k32.GetCurrentProcess(), ctypes.c_size_t((1 << p["cores"]) - 1))
         except Exception:
-            self.log("Couldn't lower this run's priority.")
+            self.log("Couldn't set this run's priority or cores.")
         ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '" + HELPER_MATCH +
               "' } | ForEach-Object { try { (Get-Process -Id $_.ProcessId -ErrorAction Stop).PriorityClass = '" +
-              cls_name + "' } catch {} }")
+              settings.PRIORITY_NAMES[p["priority"]] + "' } catch {} }")
         self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps])
 
     def helper_pids(self):
@@ -587,7 +593,7 @@ class Ctx:
             if pid not in self.helpers_before and self.run(["taskkill", "/F", "/PID", str(pid)]).ok:
                 n += 1
         self.helpers_before = None
-        self.log(f"Light run: stopped {n} build daemons.")
+        self.log(f"Stopped {n} build daemons this run started.")
 
     # The build lock: one PC build or check at a time, across all repos
 
