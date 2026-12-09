@@ -13,6 +13,31 @@ pub struct Hotkey {
     pub vk: u16,
 }
 
+/// Which Oryx a hotkey shows: each has its own, so both can run side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyFor {
+    Gpui,
+    Rune,
+}
+
+impl HotkeyFor {
+    /// Its key in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            HotkeyFor::Gpui => "hotkey",
+            HotkeyFor::Rune => "runeHotkey",
+        }
+    }
+
+    /// Its hotkey when none is set.
+    pub fn default_text(self) -> &'static str {
+        match self {
+            HotkeyFor::Gpui => Hotkey::DEFAULT,
+            HotkeyFor::Rune => "Ctrl+Alt+Space",
+        }
+    }
+}
+
 impl Hotkey {
     pub const DEFAULT: &str = "Alt+Space";
 

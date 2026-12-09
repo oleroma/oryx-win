@@ -128,6 +128,31 @@ impl Choice for SpaceTaps {
     }
 }
 
+/// What one press of Esc closes while the launcher shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EscCloses {
+    /// The popup (a page, a card, an answer) first; with none, the launcher.
+    #[default]
+    Steps,
+    /// The popup and the launcher together.
+    All,
+    /// Only the popup: the launcher stays until the hotkey or a click elsewhere.
+    Popup,
+}
+
+impl Choice for EscCloses {
+    const NAME: &'static str = "escCloses";
+    const ALL: &'static [Self] = &[EscCloses::Steps, EscCloses::All, EscCloses::Popup];
+
+    fn key(self) -> &'static str {
+        match self {
+            EscCloses::Steps => "steps",
+            EscCloses::All => "all",
+            EscCloses::Popup => "popup",
+        }
+    }
+}
+
 /// What double-clicking the tray icon opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrayDoubleClick {
@@ -252,6 +277,7 @@ mod tests {
         round_trips::<StayOpen>();
         round_trips::<ShowOn>();
         round_trips::<SpaceTaps>();
+        round_trips::<EscCloses>();
         round_trips::<TrayDoubleClick>();
         round_trips::<AiLoad>();
         round_trips::<AsYouType>();

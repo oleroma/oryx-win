@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use oryx_win::config::{Choice, Config, Theme};
+use oryx_win::hotkey::HotkeyFor;
 use oryx_win::sys::{ai, kiwix};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, KeyEvent, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, WindowSpec, col, el, row,
@@ -114,8 +115,10 @@ pub struct Page {
     pub(crate) selected: Option<String>,
     /// The dropdown or popover that's open, by key.
     pub(crate) open: Option<String>,
-    /// The hotkey as typed so far; saved once it reads as a hotkey.
+    /// Oryx (Rune)'s hotkey and the GPUI Oryx's as typed so far; each saved once it reads as a
+    /// hotkey.
     pub(crate) hotkey: TextEdit,
+    pub(crate) gpui_hotkey: TextEdit,
     pub(crate) server: TextEdit,
     pub(crate) instruction: TextEdit,
     /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
@@ -165,7 +168,8 @@ impl Page {
             .map(|knob| (knob.key, TextEdit::new(format!("{:.0}", (knob.get)(&store.config.goo_physics())))))
             .collect();
         Page {
-            hotkey: TextEdit::new(store.config.hotkey_text()),
+            hotkey: TextEdit::new(store.config.hotkey_text(HotkeyFor::Rune)),
+            gpui_hotkey: TextEdit::new(store.config.hotkey_text(HotkeyFor::Gpui)),
             server: TextEdit::new(store.config.ai_server()),
             instruction: TextEdit::new(store.config.ai_instruction_text()),
             store,

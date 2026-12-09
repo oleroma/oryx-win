@@ -22,7 +22,7 @@ use oryx_win::config::{
     AiGpus, AiLoad, AsYouType, Choice, Config, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick,
 };
 use oryx_win::deck::{self, AskSources, Deck, DeckItem, ItemKind, Joiner, Opens, Then};
-use oryx_win::hotkey::Hotkey;
+use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell as CommandShell;
 
@@ -323,7 +323,7 @@ impl SettingsWindow {
             source_query: String::new(),
             source_lang: "eng".into(),
             selected,
-            hotkey_draft: Store::get(cx).config.hotkey_text(),
+            hotkey_draft: Store::get(cx).config.hotkey_text(HotkeyFor::Gpui),
             dragging: None,
             slot: None,
             recording: None,
@@ -543,9 +543,9 @@ impl SettingsWindow {
                         view.update(cx, |view, _| view.hotkey_draft = text.to_string());
                     }
                     if let Some(hotkey) = Hotkey::parse(&text)
-                        && hotkey != Store::get(cx).config.hotkey()
+                        && hotkey != Store::get(cx).config.hotkey(HotkeyFor::Gpui)
                     {
-                        save(cx, |config| config.set_hotkey_text(&text));
+                        save(cx, |config| config.set_hotkey_text(HotkeyFor::Gpui, &text));
                         cx.global::<Shell>().set_hotkey(hotkey);
                         log::info!("settings: hotkey is now {hotkey}");
                     }

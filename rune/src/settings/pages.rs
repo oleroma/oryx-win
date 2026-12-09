@@ -1,11 +1,11 @@
 //! The General, Search, Keyboard, Look, Animation and Files pages, as the GPUI Oryx has them.
 
-use oryx_win::config::{Config, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
-use oryx_win::hotkey::Hotkey;
+use oryx_win::config::{Config, EscCloses, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
+use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::{paths, rates};
-use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
+use rune::{El, FileDialogOptions, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
 
 use super::{BODY, CONTROL, Page, SMALL, Ui};
@@ -14,24 +14,28 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
     let hotkey = ui.item(
         "Hotkey",
-        "Shows the launcher. Type it like Alt+Space or Ctrl+Shift+K; it's saved as soon as it reads as one. While \
-         Oryx (Rune) runs beside the GPUI Oryx, it opens with Ctrl+Alt+Space, and the GPUI Oryx takes a new hotkey \
-         when it next starts.",
+        "Shows Oryx (Rune), or hides it. Type it like Ctrl+Alt+Space or Alt+Shift+K; it takes over as soon as it \
+         reads as one.",
         ui.field(
             &ui.p.hotkey,
             "hotkey",
-            "Alt+Space",
+            HotkeyFor::Rune.default_text(),
             CONTROL,
-            |p| &mut p.hotkey,
-            |p| {
-                let typed = p.hotkey.text.clone();
-                if let Some(hotkey) = Hotkey::parse(&typed)
-                    && hotkey != p.config().hotkey()
-                {
-                    p.save(|c| c.set_hotkey_text(&typed));
-                    log::info!("settings: hotkey is now {hotkey}");
-                }
-            },
+            |p| hotkey_edit(p, HotkeyFor::Rune),
+            |p| save_hotkey(p, HotkeyFor::Rune),
+        ),
+    );
+    let gpui_hotkey = ui.item(
+        "The GPUI Oryx's hotkey",
+        "Shows the GPUI Oryx's launcher, which takes a new one when it next starts. Keep it apart from Oryx \
+         (Rune)'s, so both can run side by side.",
+        ui.field(
+            &ui.p.gpui_hotkey,
+            "gpui-hotkey",
+            HotkeyFor::Gpui.default_text(),
+            CONTROL,
+            |p| hotkey_edit(p, HotkeyFor::Gpui),
+            |p| save_hotkey(p, HotkeyFor::Gpui),
         ),
     );
     let login = ui.switch_with(
@@ -55,7 +59,26 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let now = config.amazon().unwrap_or_default();
     let control = ui.dropdown("amazon", stores, &now, |p, v| p.save(|c| c.set_text("amazon", v)));
     let amazon = ui.item("Amazon store", "Where Amazon searches go.", control);
-    vec![ui.group("", "", vec![hotkey, login, tray, shell, amazon])]
+    vec![ui.group("", "", vec![hotkey, gpui_hotkey, login, tray, shell, amazon])]
+}
+
+/// The field one Oryx's hotkey is typed in.
+fn hotkey_edit(p: &mut Page, of: HotkeyFor) -> &mut TextEdit {
+    match of {
+        HotkeyFor::Rune => &mut p.hotkey,
+        HotkeyFor::Gpui => &mut p.gpui_hotkey,
+    }
+}
+
+/// Saves what's typed for one Oryx's hotkey once it reads as a new hotkey.
+fn save_hotkey(p: &mut Page, of: HotkeyFor) {
+    let typed = hotkey_edit(p, of).text.clone();
+    let Some(hotkey) = Hotkey::parse(&typed) else { return };
+    if hotkey == p.config().hotkey(of) {
+        return;
+    }
+    p.save(|c| c.set_hotkey_text(of, &typed));
+    log::info!("settings: {of:?} hotkey is now {hotkey}");
 }
 
 pub(super) fn search(ui: &mut Ui) -> Vec<El> {
@@ -759,10 +782,20 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
             (StayOpen::Always, "It stays open until Esc"),
         ],
     );
+    let esc_closes = ui.pick(
+        "Esc closes",
+        "The popup is the page, card or answer under the input. A pinned item keeps its popup while the launcher \
+         hides.",
+        &[
+            (EscCloses::Steps, "The popup first, then the launcher"),
+            (EscCloses::All, "The popup and the launcher at once"),
+            (EscCloses::Popup, "Only the popup"),
+        ],
+    );
     let esc_anywhere = ui.switch(
-        "Esc works from any app",
-        "While the launcher shows, Esc closes the popup, then the launcher, even when another app is in front; that \
-         app doesn't get it. Esc is that app's again once the launcher hides.",
+        "Catch Esc in other apps",
+        "While the launcher shows, Esc works as above even when another app is in front; that app doesn't get it. \
+         Esc is that app's again once the launcher hides.",
         Config::esc_anywhere,
         "escAnywhere",
     );
@@ -789,7 +822,7 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::wheel_steps,
         "wheelSteps",
     );
-    vec![theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]
+    vec![theme, show_on, stay, esc_closes, esc_anywhere, esc_stick, wrap, wheel]
 }
 
 /// The answer popup: websites in it, phone pages, the open button, and dragging its handle.

@@ -58,7 +58,9 @@ saved at once. Pages:
 
 A second launcher, growing beside this one so the two can be compared: the same search, deck,
 answers as you type, Ask items, page popup and calculator, on the same library and the same
-settings file, drawn on the graphics card with the goo. Ctrl+Alt+Space shows it. Its Settings
+settings file, drawn on the graphics card with the goo. Ctrl+Alt+Space shows it, or the hotkey
+set in its Settings → General (`runeHotkey`). Settings → Look says what Esc closes (`escCloses`:
+the popup first, then the launcher; both at once; or only the popup). Its Settings
 has General, Search, AI, Look and Deck for now; the rest stays in this Oryx's Settings. It is
 built and installed with Oryx (Start menu "Oryx (Rune)"), and logs to
 `%LOCALAPPDATA%\Oryx (Rune)\oryx-rune.log`. More in [`rune/README.md`](rune/README.md).
