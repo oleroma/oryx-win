@@ -1,5 +1,6 @@
 //! The Windows app: a tray app with a launcher window shown by a global hotkey.
 
+use oryx_win::hotkey::HotkeyFor;
 use oryx_win::sys::ai;
 mod answer_window;
 use oryx_win::sys::answers;
@@ -86,7 +87,7 @@ pub fn run() {
     if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
         let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
     }
-    let shell = Shell::start(events_tx, config.hotkey(), config.autostart());
+    let shell = Shell::start(events_tx, config.hotkey(HotkeyFor::Gpui), config.autostart());
     remapper::start(config.active_remaps());
     apply_taps(&config);
     if loaded.error.is_some() {
@@ -437,5 +438,5 @@ pub fn open_path(path: &std::path::Path) {
 /// Turns the shortcut of rapid Space taps on, off or to new counts, as the config says.
 pub fn apply_taps(config: &oryx_win::config::Config) {
     let needed = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
-    remapper::set_taps(needed, config.space_tap_gap(), config.hotkey());
+    remapper::set_taps(needed, config.space_tap_gap(), config.hotkey(HotkeyFor::Gpui));
 }

@@ -71,6 +71,9 @@ const ESC_ID: i32 = 2;
 const ESC_TIMER: usize = 3;
 static LAUNCHER_SHOWN: AtomicBool = AtomicBool::new(false);
 static ESC_TAKEN: AtomicBool = AtomicBool::new(false);
+/// Whether Esc pressed in other apps is Oryx's while the launcher shows (Settings: "Catch Esc in
+/// other apps"); followed as it changes, also while the launcher shows.
+static ESC_ANYWHERE: AtomicBool = AtomicBool::new(true);
 static NEW_HOTKEY: std::sync::Mutex<Option<Hotkey>> = std::sync::Mutex::new(None);
 /// When the tray icon was last double-clicked; the click that ends a double-click doesn't also
 /// count as a click.
@@ -109,14 +112,23 @@ pub fn launcher_shown(shown: bool) {
     }
 }
 
+/// Says whether Esc pressed in other apps is Oryx's while the launcher shows; taken up within a
+/// moment, even while it shows.
+pub fn set_esc_anywhere(on: bool) {
+    ESC_ANYWHERE.store(on, Ordering::Relaxed);
+}
+
 /// Takes Esc while the launcher shows behind another app's window, and lets it go otherwise.
 fn follow_esc(hwnd: HWND) {
     let shown = LAUNCHER_SHOWN.load(Ordering::Relaxed);
-    let want = shown && !front_is_ours();
+    let want = shown && ESC_ANYWHERE.load(Ordering::Relaxed) && !front_is_ours();
     if want != ESC_TAKEN.load(Ordering::Relaxed) {
         if want {
             match unsafe { RegisterHotKey(Some(hwnd), ESC_ID, MOD_NOREPEAT, 0x1B) } {
-                Ok(()) => ESC_TAKEN.store(true, Ordering::Relaxed),
+                Ok(()) => {
+                    ESC_TAKEN.store(true, Ordering::Relaxed);
+                    log::info!("esc: taken from other apps while the launcher shows");
+                }
                 Err(err) => log::warn!("esc: couldn't take it: {err}"),
             }
         } else {

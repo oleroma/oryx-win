@@ -5,7 +5,7 @@ can be compared (plan: thread "Move Oryx from GPUI to Rune", feature #14 Rune). 
 workspace: Rune needs patched copies of wgpu-hal, naga, winit and others, which must not reach the
 GPUI build.
 
-The launcher, on Ctrl+Alt+Space (Alt+Shift+Space is taken): the same search, deck, answers as you
+The launcher, on Ctrl+Alt+Space unless Settings → General sets another hotkey: the same search, deck, answers as you
 type, Ask items, page popup and calculator as the GPUI Oryx's, on Oryx's own library (`oryx_win`,
 its platform-neutral parts and the Windows ones that draw nothing). The input's well, the tab up to
 the chosen pill and the glow are one shape drawn on the graphics card with the goo

@@ -15,7 +15,7 @@ use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
 use oryx_win::sys::handoff::{self, Job, Target};
-use oryx_win::config::{AiLoad, AsYouType, ShowOn, StayOpen};
+use oryx_win::config::{AiLoad, AsYouType, EscCloses, ShowOn, StayOpen};
 use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
 use oryx_win::sys::page::PageSource;
@@ -267,6 +267,9 @@ pub struct State {
     /// its fresh frame for the next time is drawn.
     opened: Option<Instant>,
     pub parked: Option<Instant>,
+    /// Whether the launcher has been in front since it last showed, so another app coming in
+    /// front afterwards is a click elsewhere.
+    was_front: bool,
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
@@ -409,6 +412,7 @@ impl State {
             out: false,
             opened: None,
             parked: None,
+            was_front: false,
             gov: new_governor(),
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
@@ -446,6 +450,31 @@ impl State {
 
     // ---- showing and hiding ------------------------------------------------------------------
 
+    /// A click elsewhere: once the launcher has been in front since it showed, another app
+    /// coming in front hides it, unless Settings → General keeps it open (on Esc or the hotkey
+    /// only, or for a click on another display). Oryx's own windows (its settings, the page)
+    /// don't count.
+    fn follow_front(&mut self, tx: &mut Tx) {
+        if !self.out || self.parked.is_some() || self.booting.is_some() || self.hwnd == 0 {
+            return;
+        }
+        if crate::window::front_is_ours() {
+            self.was_front = true;
+            return;
+        }
+        if !self.was_front {
+            return;
+        }
+        let keep = match self.store.config.stay_open() {
+            StayOpen::Always | StayOpen::Hotkey => true,
+            StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(self.hwnd()),
+            StayOpen::Never => false,
+        };
+        if !keep {
+            self.hide(tx);
+        }
+    }
+
     /// The hotkey: shows the launcher, or hides it when it shows. Its frame is ready, drawn
     /// while it was away, so it comes in one frame: only the cloak lifts.
     pub fn toggle(&mut self, tx: &mut Tx) {
@@ -479,6 +508,28 @@ impl State {
             self.refresh();
         }
         self.restore_pin(tx);
+        self.out = true;
+        self.shared.showing.store(true, Ordering::Relaxed);
+        // Esc pressed in another app while it shows closes it, when Settings → General says so.
+        oryx_win::sys::shell::set_esc_anywhere(self.store.config.esc_anywhere());
+        oryx_win::sys::shell::launcher_shown(true);
+        self.was_front = false;
+        self.shared.stir(Stir::Burst);
+        self.query.focused = true;
+        // It comes first; what it readies for what's typed next follows.
+        if self.hwnd != 0 {
+            crate::window::come(self.hwnd);
+        } else {
+            me.show();
+        }
+        me.focus();
+        tx.request_poll();
+        self.ready_for_typing();
+    }
+
+    /// What the launcher readies once it shows: fresh rates, the AI and the meaning search
+    /// looked at or loaded, and the page view warmed for website items.
+    fn ready_for_typing(&mut self) {
         let config = &self.store.config;
         if config.currency_conversion() {
             rates::refresh_if_stale();
@@ -497,19 +548,6 @@ impl State {
         if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
             ai::preload(ai::Setup::from(config));
         }
-        self.out = true;
-        self.shared.showing.store(true, Ordering::Relaxed);
-        // Esc pressed in another app while it shows closes it, when Settings → Look says so.
-        oryx_win::sys::shell::launcher_shown(self.store.config.esc_anywhere());
-        self.shared.stir(Stir::Burst);
-        self.query.focused = true;
-        if self.hwnd != 0 {
-            crate::window::come(self.hwnd);
-        } else {
-            me.show();
-        }
-        me.focus();
-        tx.request_poll();
     }
 
     /// Hides the launcher at once (cloaked), then readies it for next time: empty, its frame
@@ -560,25 +598,38 @@ impl State {
         tx.request_poll();
     }
 
-    /// Esc: the popup closes first (a page, a card, an answer), then the launcher hides.
+    /// Esc, as Settings → Look says: the popup (a page, a card, an answer) first, then the
+    /// launcher; both at once; or only the popup. A pinned chip keeps its popup: Esc hides the
+    /// launcher, unless Esc only closes popups.
     pub fn dismiss(&mut self, tx: &mut Tx) {
-        // A pinned chip keeps its page or answer: Esc only hides the launcher.
-        if self.pinned {
-            return self.hide(tx);
+        let popup = self.page.is_some() || self.card.is_some() || self.reply.is_some();
+        // Closing only on the hotkey, Esc closes only the popup.
+        let closes = match self.store.config.stay_open() {
+            StayOpen::Hotkey => EscCloses::Popup,
+            _ => self.store.config.esc_closes(),
+        };
+        match (closes, self.pinned, popup) {
+            (EscCloses::Popup, true, _) | (EscCloses::Popup, false, false) => {}
+            (EscCloses::Steps | EscCloses::Popup, false, true) => self.close_popup(),
+            (EscCloses::Steps | EscCloses::All, _, _) => self.hide(tx),
         }
-        let page = self.page.is_some();
+    }
+
+    /// Closes the page, card or answer under the input, and gives the input the keyboard.
+    fn close_popup(&mut self) {
         self.close_page();
-        let card = self.card.take().inspect(|card| self.card_dismissed = Some(card.query.clone())).is_some();
-        let reply = self.reply.take().is_some();
-        if !(page || card || reply) {
-            self.hide(tx);
+        if let Some(card) = self.card.take() {
+            self.card_dismissed = Some(card.query.clone());
         }
+        self.reply = None;
+        self.query.focused = true;
     }
 
     /// Rune made the window: it shows once, far off screen, so Rune's own first showing is
     /// done with; then it's cloaked and put in its place, readied out of sight (in `poll`).
     pub fn window_made(&mut self, hwnd: isize, scale: f32, tx: &mut Tx) {
         self.hwnd = hwnd;
+        crate::window::scroll_page_on_hover(hwnd);
         self.scale = scale;
         if let Some(me) = &self.me {
             me.set_position((-32000, -32000));
@@ -740,6 +791,7 @@ impl State {
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.boot(tx);
+        self.follow_front(tx);
         if let Some(at) = self.tighten_at {
             let now = Instant::now();
             if now >= at {

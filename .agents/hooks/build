@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the release oryx-win.exe and prints "build-file: <path> <version>", as the pipeline expects.
-# A Windows app, so it builds only on Windows.
+# Builds Oryx (Rune)'s release oryx-rune.exe and prints "build-file: <path> <version>", as the
+# pipeline expects. The GPUI Oryx (oryx-win.exe) isn't built any more (Olex, 2026-12-09: "for next
+# builds I want only Rune"); its code stays, checked by the quick tests' library. Windows only.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # Cargo's output stays in build/, which PC builds reuse so rebuilds are incremental.
@@ -11,15 +12,10 @@ export CARGO_TARGET_DIR=build/target
 # agent-build pc and fallback.yml set BUILD_NUMBER.
 n="${BUILD_NUMBER:?Set by agent-build pc and fallback.yml from .agents/build-number}"
 
-cargo build --release --locked
-
 version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)-$n"
-exe="$CARGO_TARGET_DIR/release/oryx-win.exe"
-[ -f "$exe" ] || { echo "No $exe: oryx-win.exe builds only on Windows." >&2; exit 1; }
-echo "build-file: $exe $version"
 
-# Oryx (Rune), the launcher on Rune growing beside it: its own workspace in rune/ (Rune's patched
-# crates stay out of the GPUI build), its own target folder in build/.
+# Oryx (Rune): its own workspace in rune/ (Rune's patched crates stay out of the GPUI build), its
+# own target folder in build/.
 (cd rune && CARGO_TARGET_DIR=../build/rune-target cargo build --release --locked)
 rune_exe="build/rune-target/release/oryx-rune.exe"
 [ -f "$rune_exe" ] || { echo "No $rune_exe." >&2; exit 1; }

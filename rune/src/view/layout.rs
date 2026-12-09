@@ -508,6 +508,7 @@ impl State {
         let key = [x, y, w, h, g.radius, g.smoothing, g.panel];
         if self.page_placed != Some(key) {
             self.page_placed = Some(key);
+            crate::window::set_page_area(Some(([bounds.x, bounds.y, bounds.width, bounds.height], s)));
             page::place(bounds);
         }
     }

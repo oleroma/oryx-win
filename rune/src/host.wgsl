@@ -6,9 +6,10 @@
 //  - the frame's distance is read from its own distance field (fieldTex.r, pixels inside its edge),
 //    worked out on the processor from its outline as the GPUI Oryx does, with Shallows' cover in g;
 //  - the liquid's maps are the engine's, as the GPUI Oryx's runner hands them;
-//  - two pictures come out: the plate (the frame's fill and border with the deck's shade over its
-//    top), drawn under the deck's pills; and the goo with its rim light and the tab's shadow on the
-//    pills beside it, drawn over everything in the panel, as the GPUI Oryx draws them.
+//  - it draws straight into Rune's pass at two effect slots, over the frame's box: the plate
+//    (`fs_plate`: the frame's fill and border with the deck's shade over its top) under the deck's
+//    pills, and the goo (`fs_goo`: the goo with its rim light and the tab's shadow on the pills
+//    beside it) over everything in the panel, as the GPUI Oryx draws them.
 
 // The frame's own numbers (the GPUI Oryx's `gel_shader::uniforms`, the frame's part).
 struct Frame {
@@ -174,25 +175,44 @@ fn rimLight(px: vec2i, d: f32) -> vec4f {
 
 // @look
 
+// Where the frame's box lies in the pass being drawn: its left, top, width and height (device
+// px), the pass's size, and whether the target takes sRGB-encoded colour (1) or linear (0).
+struct Place { rect: vec4f, viewport: vec2f, encoded: f32, pad: f32 };
+var<immediate> place: Place;
+
+// The box's quad, its corners in the pass's pixels.
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+    let corner = vec2f(f32(i & 1u), f32(i >> 1u));
+    let at = (place.rect.xy + corner * place.rect.zw) / place.viewport * 2.0 - 1.0;
+    return vec4f(at.x, -at.y, 0.0, 1.0);
 }
 
-struct Out {
-    @location(0) plate: vec4f,
-    @location(1) goo: vec4f,
-};
+// Whether a pixel (from the box's top left) lies outside the box.
+fn outside(p: vec2f) -> bool { return any(p < vec2f(0.0)) || any(p >= place.rect.zw); }
+
+// A premultiplied, sRGB-encoded colour as the target takes it: a linear target encodes on
+// write, so the colour is decoded first, kept premultiplied.
+fn toTarget(c: vec4f) -> vec4f {
+    if (place.encoded > 0.5 || c.a <= 0.0) { return c; }
+    return vec4f(pow(c.rgb / c.a, vec3f(2.2)) * c.a, c.a);
+}
 
 @fragment
-fn fs(@builtin(position) pos: vec4f) -> Out {
-    let p = pos.xy;
+fn fs_plate(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let p = pos.xy - place.rect.xy;
+    if (outside(p)) { return vec4f(0.0); }
+    let px = vec2i(floor(p));
+    return toTarget(plate(px, textureLoad(fieldTex, px, 0).r));
+}
+
+@fragment
+fn fs_goo(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let p = pos.xy - place.rect.xy;
+    if (outside(p)) { return vec4f(0.0); }
     let px = vec2i(floor(p));
     // The pixel's own distance, as the GPUI Oryx's pictures read it.
     let d = textureLoad(fieldTex, px, 0).r;
-    var out: Out;
-    out.plate = plate(px, d);
     // The goo, as `goo.hlsl`'s main: one pixel of the look, straight colour clamped.
     var goo = vec4f(0.0);
     let da = fieldAt(p);
@@ -205,6 +225,5 @@ fn fs(@builtin(position) pos: vec4f) -> Out {
             goo = vec4f(clamp(o.rgb / o.a, vec3f(0.0), vec3f(1.0)) * a, a);
         }
     }
-    out.goo = onto(rimLight(px, d), onto(goo, outerShadow(p, px, d)));
-    return out;
+    return toTarget(onto(rimLight(px, d), onto(goo, outerShadow(p, px, d))));
 }

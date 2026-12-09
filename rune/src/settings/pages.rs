@@ -1,39 +1,23 @@
 //! The General, Search, Keyboard, Look, Animation and Files pages, as the GPUI Oryx has them.
 
-use oryx_win::config::{Config, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
-use oryx_win::hotkey::Hotkey;
+use oryx_win::config::{Config, EscCloses, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
+use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
 use oryx_win::sys::{paths, rates};
 use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
 
-use super::{BODY, CONTROL, Page, SMALL, Ui};
+use super::{BODY, Page, Recording, SMALL, Ui};
 
 pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
     let hotkey = ui.item(
         "Hotkey",
-        "Shows the launcher. Type it like Alt+Space or Ctrl+Shift+K; it's saved as soon as it reads as one. While \
-         Oryx (Rune) runs beside the GPUI Oryx, it opens with Ctrl+Alt+Space, and the GPUI Oryx takes a new hotkey \
-         when it next starts.",
-        ui.field(
-            &ui.p.hotkey,
-            "hotkey",
-            "Alt+Space",
-            CONTROL,
-            |p| &mut p.hotkey,
-            |p| {
-                let typed = p.hotkey.text.clone();
-                if let Some(hotkey) = Hotkey::parse(&typed)
-                    && hotkey != p.config().hotkey()
-                {
-                    p.save(|c| c.set_hotkey_text(&typed));
-                    log::info!("settings: hotkey is now {hotkey}");
-                }
-            },
-        ),
+        "Shows Oryx (Rune), or hides it. Click and press the shortcut; Esc cancels. It takes over at once.",
+        key_box(ui, Recording::Hotkey(HotkeyFor::Rune), &config.hotkey_text(HotkeyFor::Rune)),
     );
+    let note = ui.p.key_note.unwrap_or("");
     let login = ui.switch_with(
         "Start at login",
         "Starts Oryx hidden in the tray when you sign in. The GPUI Oryx sets it up when it next starts.",
@@ -55,7 +39,22 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let now = config.amazon().unwrap_or_default();
     let control = ui.dropdown("amazon", stores, &now, |p, v| p.save(|c| c.set_text("amazon", v)));
     let amazon = ui.item("Amazon store", "Where Amazon searches go.", control);
-    vec![ui.group("", "", vec![hotkey, login, tray, shell, amazon])]
+    let showing = showing_and_closing(ui);
+    let typing = typing_and_scrolling(ui);
+    let popup = popup_items(ui, &config);
+    let moving = moving_items(ui, &config);
+    vec![
+        ui.group("", note, vec![hotkey, login, tray, shell, amazon]),
+        ui.group("Showing and closing", "", showing),
+        ui.group("Typing and scrolling", "", typing),
+        ui.group("Answer popup", "", popup),
+        ui.group(
+            "Moving the launcher",
+            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
+             Double-click the handle to put it back.",
+            moving,
+        ),
+    ]
 }
 
 pub(super) fn search(ui: &mut Ui) -> Vec<El> {
@@ -148,7 +147,7 @@ pub(super) fn keyboard(ui: &mut Ui) -> Vec<El> {
         config.space_tap_gap() as u64,
     );
     let table = remap_table(ui);
-    let remaps_title = ui.p.remap_note.unwrap_or("");
+    let remaps_title = ui.p.key_note.unwrap_or("");
     vec![
         ui.group("", "", vec![on]),
         ui.group("Hotkey taps", "", vec![taps_do, taps_count, taps_gap]),
@@ -195,8 +194,8 @@ fn apps_summary(p: &Page, entry: &RemapEntry) -> String {
     entry.apps.iter().map(|app| app_name(p, app)).collect::<Vec<_>>().join(", ")
 }
 
-/// A box that shows one side of a remap and records it when clicked.
-fn key_box(ui: &Ui, side: (usize, bool), now: &str) -> El {
+/// A box that shows a shortcut (a hotkey, or one side of a remap) and records it when clicked.
+fn key_box(ui: &Ui, side: Recording, now: &str) -> El {
     let waiting = ui.p.recording == Some(side);
     let label = if waiting {
         "Press keys…".to_string()
@@ -211,15 +210,16 @@ fn key_box(ui: &Ui, side: (usize, bool), now: &str) -> El {
             .variant(variant)
             .on_press(move |p: &mut Page| {
                 p.recording = if p.recording == Some(side) { None } else { Some(side) };
-                p.remap_note = None;
+                p.key_note = None;
             })
             .build(ui.k),
     )
 }
 
-/// A key pressed while a shortcut is recorded: it becomes that side of the remap; Esc cancels.
+/// A key pressed while a shortcut is recorded: it becomes that hotkey or side of a remap; Esc
+/// cancels.
 pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some((index, to)) = p.recording else { return false };
+    let Some(recording) = p.recording else { return false };
     let mods = ev.mods;
     if ev.key == Key::Escape && !(mods.ctrl || mods.alt || mods.shift || mods.logo) {
         p.recording = None;
@@ -236,11 +236,18 @@ pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
     parts.push(name);
     p.recording = None;
     let Some(keys) = Hotkey::parse_key(&parts.join("+")) else {
-        p.remap_note = Some("Oryx can't use that key in a shortcut.");
+        p.key_note = Some("Oryx can't use that key in a shortcut.");
         return true;
     };
+    let (index, to) = match recording {
+        Recording::Hotkey(of) => {
+            save_hotkey(p, of, keys);
+            return true;
+        }
+        Recording::Remap { index, to } => (index, to),
+    };
     if !to && !keys.has_modifier() {
-        p.remap_note = Some("A shortcut to remap needs Ctrl, Alt, Shift or Win.");
+        p.key_note = Some("A shortcut to remap needs Ctrl, Alt, Shift or Win.");
         return true;
     }
     let mut entries = p.config().remaps();
@@ -251,9 +258,25 @@ pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
         entry.from = keys.to_string();
     }
     let taken = !to && entries.iter().enumerate().any(|(i, e)| i != index && e.from == keys.to_string());
-    p.remap_note = taken.then_some("That shortcut is remapped already; the first one wins.");
+    p.key_note = taken.then_some("That shortcut is remapped already; the first one wins.");
     p.save(|c| c.set_remaps(&entries));
     true
+}
+
+/// Saves a recorded hotkey for one Oryx, when it has a modifier and isn't the other Oryx's.
+fn save_hotkey(p: &mut Page, of: HotkeyFor, keys: Hotkey) {
+    let other = match of {
+        HotkeyFor::Rune => HotkeyFor::Gpui,
+        HotkeyFor::Gpui => HotkeyFor::Rune,
+    };
+    if !keys.has_modifier() {
+        p.key_note = Some("A hotkey needs Ctrl, Alt, Shift or Win.");
+    } else if keys == p.config().hotkey(other) {
+        p.key_note = Some("The other Oryx has that hotkey: pick another, so both can run.");
+    } else if keys != p.config().hotkey(of) {
+        p.save(|c| c.set_hotkey_text(of, &keys.to_string()));
+        log::info!("settings: {of:?} hotkey is now {keys}");
+    }
 }
 
 /// A key's name as Oryx's shortcuts write it, like "K", "F5" or "PageUp".
@@ -344,10 +367,10 @@ fn remap_table(ui: &mut Ui) -> El {
             .gap(8.0)
             .items_center()
             .child(el().w(32.0).child(gear))
-            .child(key_box(ui, (i, false), &entry.from))
+            .child(key_box(ui, Recording::Remap { index: i, to: false }, &entry.from))
             .child(opens);
         if !entry.opens_app() {
-            line = line.child(key_box(ui, (i, true), &entry.to));
+            line = line.child(key_box(ui, Recording::Remap { index: i, to: true }, &entry.to));
         }
         line = line.child(
             Button::new("Program…")
@@ -370,8 +393,8 @@ fn remap_table(ui: &mut Ui) -> El {
         entries.push(RemapEntry::default());
         let index = entries.len() - 1;
         p.save(|c| c.set_remaps(&entries));
-        p.recording = Some((index, false));
-        p.remap_note = None;
+        p.recording = Some(Recording::Remap { index, to: false });
+        p.key_note = None;
     });
     table.child(row().child(add))
 }
@@ -708,37 +731,28 @@ fn own_gap(config: &Config, key: &str) -> u64 {
 
 pub(super) fn look(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
-    let general = general_look(ui, &config);
-    let popup = popup_items(ui, &config);
-    let keep_bottom = ui.switch(
-        "Moving sets the popup's length",
-        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
-         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
-         to the length its own handle set.",
-        Config::move_sets_height,
-        "moveSetsHeight",
+    let theme =
+        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+    let esc_stick = ui.number_choice(
+        "Side buttons stick out",
+        "The esc button (closing on Esc) and the open button sit beside the input row as half pills; this is how far \
+         they reach out from the launcher's sides.",
+        "escStickOut",
+        &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
+        config.esc_stick_out() as u64,
     );
     let deck = deck_look(ui);
     let corners = corners_and_gaps(ui, &config);
     vec![
-        ui.group("", "", general),
-        ui.group("Answer popup", "", popup),
-        ui.group(
-            "Moving the launcher",
-            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
-             Double-click the handle to put it back.",
-            vec![keep_bottom],
-        ),
+        ui.group("", "", vec![theme, esc_stick]),
         ui.group("Deck icons", "", deck),
         ui.group("Corners and gaps", "", corners),
         glow_group(ui),
     ]
 }
 
-/// The theme, where the launcher shows, when it closes, and how it takes keys and long prompts.
-fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
-    let theme =
-        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+/// Where the launcher shows, what closes it, and what Esc does.
+fn showing_and_closing(ui: &mut Ui) -> Vec<El> {
     let show_on = ui.pick(
         "Show the launcher on",
         "With the desktop in front and no window in use, the cursor decides.",
@@ -748,32 +762,38 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
             (ShowOn::Main, "The main display"),
         ],
     );
-    let stay = ui.pick(
-        "When you click elsewhere",
-        "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
-         Esc, or opening something from it, closes it. Staying open until Esc, a round esc button beside the input \
-         does the same as the key.",
+    let close_on = ui.pick(
+        "Close on",
+        "The hotkey always closes it, and opening something from it does too. Closing on Esc, a round esc button \
+         beside the input does the same as the key.",
         &[
-            (StayOpen::Never, "The launcher closes"),
-            (StayOpen::OtherDisplay, "It stays open if the click is on another display"),
-            (StayOpen::Always, "It stays open until Esc"),
+            (StayOpen::Never, "Click elsewhere or Esc"),
+            (StayOpen::Always, "Esc"),
+            (StayOpen::Hotkey, "Only the hotkey"),
+        ],
+    );
+    let esc_closes = ui.pick(
+        "Esc closes",
+        "The popup is the page, card or answer under the input. A pinned item keeps its popup while the launcher \
+         hides. Closing only on the hotkey, Esc closes only the popup.",
+        &[
+            (EscCloses::Steps, "The popup first, then the launcher"),
+            (EscCloses::All, "The popup and the launcher at once"),
+            (EscCloses::Popup, "Only the popup"),
         ],
     );
     let esc_anywhere = ui.switch(
-        "Esc works from any app",
-        "While the launcher shows, Esc closes the popup, then the launcher, even when another app is in front; that \
-         app doesn't get it. Esc is that app's again once the launcher hides.",
+        "Catch Esc in other apps",
+        "While the launcher shows, Esc works as above even when another app is in front; that app doesn't get it. \
+         Off, Esc in another app is that app's.",
         Config::esc_anywhere,
         "escAnywhere",
     );
-    let esc_stick = ui.number_choice(
-        "Side buttons stick out",
-        "The esc button (staying open until Esc) and the open button sit beside the input row as half pills; this is \
-         how far they reach out from the launcher's sides.",
-        "escStickOut",
-        &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
-        config.esc_stick_out() as u64,
-    );
+    vec![show_on, close_on, esc_closes, esc_anywhere]
+}
+
+/// How long prompts wrap and what the mouse wheel does.
+fn typing_and_scrolling(ui: &mut Ui) -> Vec<El> {
     let wrap = ui.switch(
         "Wrap long prompts",
         "A prompt longer than the input wraps onto more lines at the launcher's width, up to 8, instead of running on \
@@ -789,10 +809,10 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::wheel_steps,
         "wheelSteps",
     );
-    vec![theme, show_on, stay, esc_anywhere, esc_stick, wrap, wheel]
+    vec![wrap, wheel]
 }
 
-/// The answer popup: websites in it, phone pages, the open button, and dragging its handle.
+/// The answer popup: websites in it, phone pages and the open button.
 fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
     let popup = ui.switch(
         "Websites open in the answer popup",
@@ -823,6 +843,19 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::open_button,
         "openButton",
     );
+    vec![popup, mobile, open_button]
+}
+
+/// Moving the launcher: what moving does to the popup, the push zone, and dragging it sideways.
+fn moving_items(ui: &mut Ui, config: &Config) -> Vec<El> {
+    let keep_bottom = ui.switch(
+        "Moving sets the popup's length",
+        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
+         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
+         to the length its own handle set.",
+        Config::move_sets_height,
+        "moveSetsHeight",
+    );
     let push = ui.number_choice(
         "Push the launcher up",
         "Dragging the handle under the answer down to this line stops its bottom edge and the cursor there; dragging \
@@ -845,7 +878,7 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::side_drag,
         "sideDrag",
     );
-    vec![popup, mobile, open_button, push, side]
+    vec![keep_bottom, push, side]
 }
 
 /// The deck's names and its pills' corners.
