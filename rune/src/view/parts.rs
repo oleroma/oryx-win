@@ -104,8 +104,7 @@ pub(super) fn deck_pills(s: &State, p: &Palette, out: &mut Vec<El>) {
 }
 
 /// Neon light inside a pinned pill that isn't chosen, where something is kept going, as the
-/// tab's own glow is: the GPUI Oryx's halo, standing still; with a ring in the light's colour
-/// round its edge, so it stands out at a glance.
+/// tab's own glow is: the GPUI Oryx's halo, standing still.
 pub(super) fn pin_halo(s: &State, pill: &Pill, origin: (f32, f32)) -> Option<El> {
     let item = s.deck.items.get(pill.index)?;
     if !s.pins.contains_key(&item.id) {
@@ -115,13 +114,8 @@ pub(super) fn pin_halo(s: &State, pill: &Pill, origin: (f32, f32)) -> Option<El>
     if layers.is_empty() {
         return None;
     }
-    let [r, g, b, _] = layers[0].color;
-    let ring = Color { r, g, b, a: 1.0 };
     let halo = layers.into_iter().fold(
-        el().absolute(pill.x - origin.0, pill.y - origin.1)
-            .size(pill.w, pill.h)
-            .radius(s.look.pill_round())
-            .border(PIN_RING, ring),
+        el().absolute(pill.x - origin.0, pill.y - origin.1).size(pill.w, pill.h).radius(s.look.pill_round()),
         |halo, layer| {
             let [r, g, b, a] = layer.color;
             halo.box_shadow(rune::Shadow {
