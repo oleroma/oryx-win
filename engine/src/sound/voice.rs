@@ -4,6 +4,18 @@ use super::*;
 
 const NP: usize = 10;
 
+/// The slice of a block a note draws: samples `s0..frames`, its pitch bent from `bend0` to `bend`
+/// over `span` samples, holding still until `still` and decaying from there.
+#[derive(Clone, Copy)]
+struct Slice {
+    s0: usize,
+    frames: usize,
+    bend0: f32,
+    bend: f32,
+    still: usize,
+    span: i32,
+}
+
 /// One sounding note (swipely's `Voice`).
 #[derive(Clone, Debug)]
 pub struct Voice {
@@ -31,7 +43,7 @@ pub struct Voice {
     rng: i32,
     snap_left: i32,
     wait: i32,
-    wave: i32,
+    wave: Option<Wave>,
     osc_ph: f32,
     osc_hz: f32,
     osc_a0: f32,
@@ -118,7 +130,7 @@ impl Voice {
             rng: 1,
             snap_left: 0,
             wait: 0,
-            wave: 0,
+            wave: None,
             osc_ph: 0.0,
             osc_hz: 0.0,
             osc_a0: 0.0,
@@ -164,7 +176,11 @@ impl Voice {
 
     /// The highest it rings now before any bend but its glide, Hz: its wave's, or its top partial's.
     pub fn top_hz(&self) -> f32 {
-        let mut top = if self.wave > 0 { self.osc_hz } else { 0.0 };
+        let mut top = if self.wave.is_some() {
+            self.osc_hz
+        } else {
+            0.0
+        };
         for k in 0..self.parts {
             top = jm::max(top, self.f[k]);
         }
@@ -206,7 +222,6 @@ impl Voice {
     }
 
     pub fn start(&mut self, p: &Patch, order: i64) {
-        use instrument::*;
         self.order = order;
         self.source = p.source;
         self.drone = false;
@@ -214,13 +229,8 @@ impl Voice {
         self.liquid_hold = 0.0;
         self.mod_level = 1.0;
         self.mod_cents = 0.0;
-        let id = if (0..N).contains(&p.instrument) {
-            p.instrument
-        } else {
-            RATCHET
-        };
-        let m = model(id);
-        let ratchet = p.instrument == 0;
+        let m = model(p.instrument);
+        let ratchet = p.instrument == Instrument::Ratchet;
         let r = p.ring.clamp(0, 100);
         let sharp = jm::coerce(p.sharp, 0.0, 1.0);
         self.rng = p.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) | 1;
@@ -235,14 +245,14 @@ impl Voice {
         // How loud it can get at most, so `level` sets its peak.
         let mut bound = 0.0f32;
         let first = self.partials(p, m, ratchet, ring_k, tone, &mut bound);
-        let wv = wave_of(id);
+        let wv = p.instrument.wave();
         let low_w = self.overtones(p, wv, ring_k, first, &mut bound);
         self.body_partial(p, m, ring_k, &mut bound);
         self.snap(m, sharp, &mut bound);
         self.oscillator(p, wv, ring_k, low_w, &mut bound);
         self.envelope(p, m, sharp);
         self.filter(p, sharp);
-        self.gain = p.level / jm::max(bound, 0.3) * if self.wave > 0 { 1.0 } else { 1.4 };
+        self.gain = p.level / jm::max(bound, 0.3) * if self.wave.is_some() { 1.0 } else { 1.4 };
         self.active = true;
     }
 
@@ -309,21 +319,20 @@ impl Voice {
     fn overtones(
         &mut self,
         p: &Patch,
-        wv: i32,
+        wv: Option<Wave>,
         ring_k: f32,
         first: (f32, f32, f32),
         bound: &mut f32,
     ) -> f32 {
-        use instrument::*;
         let (f0, tau0, a0_main) = first;
-        let osc_hz0 = if wv == SINE || wv == TRIANGLE {
+        let osc_hz0 = if matches!(wv, Some(Wave::Sine | Wave::Triangle)) {
             p.hz
         } else {
             0.0
         };
         let low = if f0 > 0.0 { f0 } else { osc_hz0 };
         let mut low_w = 0.0f32;
-        if low > 0.0 && low < Self::OVERTONES_BELOW_HZ && (wv == 0 || osc_hz0 > 0.0) {
+        if low > 0.0 && low < Self::OVERTONES_BELOW_HZ && (wv.is_none() || osc_hz0 > 0.0) {
             let w = jm::coerce(
                 (Self::OVERTONES_BELOW_HZ - low) / (Self::OVERTONES_BELOW_HZ / 2.0),
                 0.0,
@@ -334,7 +343,7 @@ impl Voice {
             let tau_ms = if f0 > 0.0 {
                 tau0
             } else {
-                WAVE_DECAY_MS * ring_k
+                Instrument::WAVE_DECAY_MS * ring_k
             };
             for h in 0..Self::OVERTONES.len() {
                 if self.parts >= NP - 1 {
@@ -389,18 +398,28 @@ impl Voice {
     }
 
     /// The wave `wv` played beside the partials, when the instrument has one.
-    fn oscillator(&mut self, p: &Patch, wv: i32, ring_k: f32, low_w: f32, bound: &mut f32) {
-        use instrument::*;
+    fn oscillator(
+        &mut self,
+        p: &Patch,
+        wv: Option<Wave>,
+        ring_k: f32,
+        low_w: f32,
+        bound: &mut f32,
+    ) {
         let sr = self.sr;
         let vary = p.vary;
         self.wave = wv;
-        if self.wave > 0 {
+        if self.wave.is_some() {
             self.osc_hz = p.hz * (1.0 + (self.rand() - 0.5) * 0.02 * vary);
             self.osc_ph = 0.0;
             self.osc_a0 = (1.0 + (self.rand() - 0.5) * 0.2 * vary)
-                * if self.wave == NOISE { 0.7 } else { 1.0 };
+                * if self.wave == Some(Wave::Noise) {
+                    0.7
+                } else {
+                    1.0
+                };
             self.osc_amp = self.osc_a0;
-            let mut ms = WAVE_DECAY_MS * ring_k;
+            let mut ms = Instrument::WAVE_DECAY_MS * ring_k;
             if p.wob_depth > 0.0 {
                 ms = jm::max(ms, p.wob_ring_ms);
             }
@@ -448,15 +467,14 @@ impl Voice {
 
     /// Its low-pass corner, brighter the sharper, and its place left to right.
     fn filter(&mut self, p: &Patch, sharp: f32) {
-        use instrument::*;
         let sr = self.sr;
         self.loud = 1.0;
         self.g_last = -1.0;
         self.bend_last = -1.0;
         self.lp = 0.0;
-        self.corner = if self.wave > 0 {
+        self.corner = if self.wave.is_some() {
             jm::min(
-                if self.wave == NOISE {
+                if self.wave == Some(Wave::Noise) {
                     7_000.0
                 } else {
                     11_000.0
@@ -532,16 +550,24 @@ impl Voice {
         } else {
             jm::coerce(self.base_hold + self.liquid_hold, 0.0, fx::HOLD_K)
         };
-        if self.wave > 0 {
-            total += self.oscillate(s0, frames, bend0, bend, still, span);
+        let b = Slice {
+            s0,
+            frames,
+            bend0,
+            bend,
+            still,
+            span,
+        };
+        if let Some(w) = self.wave {
+            total += self.oscillate(w, b);
         }
         for k in 0..self.parts {
-            total += self.ring(k, s0, frames, bend0, bend, still, span);
+            total += self.ring(k, b);
         }
         if self.snap_left > 0 {
             self.snap_noise(s0, frames);
         }
-        self.mix(l, r, rev, off, s0, frames, span);
+        self.mix(l, r, rev, off, b);
         self.glide =
             1.0 + (self.glide - 1.0) * (self.glide_mul as f64).powf((frames - s0) as f64) as f32;
         if self.snap_left <= 0
@@ -578,19 +604,17 @@ impl Voice {
         bend
     }
 
-    /// Partial `k` rung into `tmp` over `s0..frames`, its pitch bent from `bend0` to `bend` in
-    /// BEND_STEP steps; it decays from `still` on (to its hold, and swelling toward the
+    /// Partial `k` rung into `tmp` over the slice `b`; it decays from `b.still` on (to its hold, and swelling toward the
     /// liquid's). Its level at the end.
-    fn ring(
-        &mut self,
-        k: usize,
-        s0: usize,
-        frames: usize,
-        bend0: f32,
-        bend: f32,
-        still: usize,
-        span: i32,
-    ) -> f32 {
+    fn ring(&mut self, k: usize, b: Slice) -> f32 {
+        let Slice {
+            s0,
+            frames,
+            bend0,
+            bend,
+            still,
+            span,
+        } = b;
         let sr = self.sr;
         let moving = (bend - bend0).abs() > 1e-5;
         let swell = self.swell;
@@ -663,16 +687,10 @@ impl Voice {
 
     /// `tmp` filtered (a wave's two-pole, the partials' one-pole), shaped by the attack and
     /// release, its gain eased over the block, into `l`, `r` and `rev` from `off`.
-    fn mix(
-        &mut self,
-        l: &mut [f32],
-        r: &mut [f32],
-        rev: &mut [f32],
-        off: usize,
-        s0: usize,
-        frames: usize,
-        span: i32,
-    ) {
+    fn mix(&mut self, l: &mut [f32], r: &mut [f32], rev: &mut [f32], off: usize, b: Slice) {
+        let Slice {
+            s0, frames, span, ..
+        } = b;
         let sr = self.sr;
         let k = jm::min(self.lp_base * self.filter_k, 1.0);
         let g = self.gain * self.loud * self.mod_level;
@@ -681,7 +699,7 @@ impl Voice {
         let mut gi = g0;
         self.g_last = g;
         let mut o = off + s0;
-        let two = self.wave > 0;
+        let two = self.wave.is_some();
         let fg = tan(PI * jm::min(self.corner * self.filter_k, sr * 0.45) / sr);
         let fa1 = 1.0 / (1.0 + fg * (fg + 1.4142));
         let fa2 = fg * fa1;
@@ -714,16 +732,16 @@ impl Voice {
         }
     }
 
-    fn oscillate(
-        &mut self,
-        s0: usize,
-        frames: usize,
-        bend0: f32,
-        bend: f32,
-        still: usize,
-        span: i32,
-    ) -> f32 {
-        use instrument::*;
+    /// The plain wave `w` into `tmp` over the slice `b`. Its level at the end.
+    fn oscillate(&mut self, w: Wave, b: Slice) -> f32 {
+        let Slice {
+            s0,
+            frames,
+            bend0,
+            bend,
+            still,
+            span,
+        } = b;
         let sr = self.sr;
         let mut dt = jm::coerce(self.osc_hz * bend0 / sr, 1e-6, 0.45);
         let dt_step = (jm::coerce(self.osc_hz * bend / sr, 1e-6, 0.45) - dt) / span as f32;
@@ -736,13 +754,12 @@ impl Voice {
             0.0
         };
         let wet = self.osc_a0 * self.lh;
-        let w = self.wave;
         let swell = self.swell;
         for i in s0..frames {
             let v = match w {
-                SINE => jm::sin(2.0 * PI * ph),
-                TRIANGLE => 1.0 - 4.0 * (ph - 0.5).abs(),
-                SQUARE => {
+                Wave::Sine => jm::sin(2.0 * PI * ph),
+                Wave::Triangle => 1.0 - 4.0 * (ph - 0.5).abs(),
+                Wave::Square => {
                     let mut q = if ph < 0.5 { 1.0 } else { -1.0 };
                     q += blep(ph, dt);
                     let mut h = ph + 0.5;
@@ -752,8 +769,8 @@ impl Voice {
                     q -= blep(h, dt);
                     q * 0.8
                 }
-                SAW => (2.0 * ph - 1.0 - blep(ph, dt)) * 0.8,
-                _ => self.rand() * 2.0 - 1.0,
+                Wave::Saw => (2.0 * ph - 1.0 - blep(ph, dt)) * 0.8,
+                Wave::Noise => self.rand() * 2.0 - 1.0,
             };
             self.tmp[i] += a * v;
             ph += dt;
@@ -783,7 +800,7 @@ impl Voice {
             let tau_ms = -1.0 / jm::ln(self.dec[k]) / self.sr * 1000.0;
             worst = jm::max(worst, tau_ms);
         }
-        if self.wave > 0 {
+        if self.wave.is_some() {
             worst = jm::max(worst, -1.0 / jm::ln(self.osc_dec) / self.sr * 1000.0);
         }
         worst * 7.0 + 3.0

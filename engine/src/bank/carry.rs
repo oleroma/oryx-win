@@ -11,7 +11,7 @@
 
 use super::json::Json;
 use super::*;
-use crate::sound::{self, curve, param, Effect, SoundBank};
+use crate::sound::{self, curve, param, Effect, SoundBank, Trigger};
 
 /// The click's id in a carried-over bank.
 pub const CLICK_ID: &str = "click";
@@ -59,20 +59,17 @@ pub fn read_v1(j: &Json) -> (SoundBank, Vec<Names>) {
         .iter()
         .enumerate()
     {
-        let Some(trig) = TRIGGERS
-            .iter()
-            .position(|n| Some(*n) == o.get("trigger").and_then(Json::str))
-        else {
+        let Some(trig) = o.get("trigger").and_then(Json::str).and_then(trigger_of) else {
             continue;
         };
         let inst = o.str_or("instrument", "sine");
         bank.sounds.push(sound::Sound {
             on: o.bool_or("on", true),
-            trigger: trig as i32,
+            trigger: Some(trig),
             instrument: if crate::click::INSTRUMENTS.contains(&inst) {
                 crate::click::instrument_of(inst)
             } else {
-                sound::instrument::SINE
+                sound::Instrument::Sine
             },
             hz: o.int_or("hz", 1_000, 60, 8_000),
             sharp_pct: o.int_or("sharp", 50, 0, 100),
@@ -100,7 +97,7 @@ pub fn read_v1(j: &Json) -> (SoundBank, Vec<Names>) {
         let name = o.str_or("name", "").to_string();
         names.push(Names {
             name: if name.is_empty() {
-                TRIGGERS[trig].to_string()
+                trigger_name(trig).to_string()
             } else {
                 name
             },
@@ -188,12 +185,12 @@ pub fn from_v1_bank(b: &SoundBank, names: &[Names], click_on: [bool; 3]) -> Bank
         CLICK_ID,
         "Click",
         Source::Synth(Synth {
-            instrument: Synth::CLICK,
+            notes: Notes::Click,
             ..Synth::default()
         }),
     );
     click.level = 100;
-    click.strike = [trigger::PICK, trigger::OPEN, trigger::RUN]
+    click.strike = [Trigger::Pick, Trigger::Open, Trigger::Run]
         .into_iter()
         .zip(click_on)
         .filter_map(|(t, on)| on.then_some(t))
@@ -206,17 +203,13 @@ pub fn from_v1_bank(b: &SoundBank, names: &[Names], click_on: [bool; 3]) -> Bank
         }
         let n = names.get(i).cloned().unwrap_or_else(|| Names {
             id: format!("s{}", i + 1),
-            name: TRIGGERS
-                .get(s.trigger.max(0) as usize)
-                .copied()
-                .unwrap_or("sound")
-                .into(),
+            name: s.trigger.map_or("sound", trigger_name).into(),
         });
         let mut v = Sound::new(
             &n.id,
             &n.name,
             Source::Synth(Synth {
-                instrument: s.instrument,
+                notes: Notes::Instrument(s.instrument),
                 hz: s.hz,
                 sharp: s.sharp_pct,
                 ring: s.ring_level,
@@ -232,23 +225,27 @@ pub fn from_v1_bank(b: &SoundBank, names: &[Names], click_on: [bool; 3]) -> Bank
         v.reverb = s.reverb_pct;
         v.chance = s.chance_pct;
         v.gap = s.gap_ms;
-        let held = trigger::continuous(s.trigger);
+        let held = matches!(s.trigger, Some(Trigger::While(_)));
         v.env = Env {
             a: s.attack_ms,
             d: 0,
             s: if held { 100 } else { 0 },
             r: s.release_ms,
         };
-        if held {
-            v.hold = Some(Hold {
-                d: state_quantity(s.trigger),
-                at: s.gate_pct.clamp(1, 95),
-            });
-        } else if (0..trigger::N).contains(&s.trigger) {
-            v.strike = vec![s.trigger];
-            if trigger::edge_of(s.trigger) >= 0 {
-                v.edge_at = s.gate_pct.clamp(1, 95);
+        match s.trigger {
+            Some(Trigger::While(state)) => {
+                v.hold = Some(Hold {
+                    d: state_quantity(state),
+                    at: s.gate_pct.clamp(1, 95),
+                });
             }
+            Some(t) => {
+                v.strike = vec![t];
+                if matches!(t, Trigger::Starts(_) | Trigger::Ends(_)) {
+                    v.edge_at = s.gate_pct.clamp(1, 95);
+                }
+            }
+            None => {}
         }
         v.slots = slots_of(&s.effects);
         out.sounds.push(v);
@@ -259,6 +256,7 @@ pub fn from_v1_bank(b: &SoundBank, names: &[Names], click_on: [bool; 3]) -> Bank
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::State;
 
     #[test]
     fn the_v1_presets_carry_over() {
@@ -291,7 +289,7 @@ mod tests {
         let b = from_v1(&j, [true, false, true]);
         let click = &b.sounds[0];
         assert!(click.is_click());
-        assert_eq!(click.strike, vec![trigger::PICK, trigger::RUN]);
+        assert_eq!(click.strike, vec![Trigger::Pick, Trigger::Run]);
         assert_eq!(
             click.slots[slot::SUSTAIN],
             vec![Drive {
@@ -313,7 +311,7 @@ mod tests {
         assert_eq!(a.env.s, 100);
         assert!(a.strike.is_empty());
         let e = &b.sounds[2];
-        assert_eq!(e.strike, vec![trigger::OFF + 1]);
+        assert_eq!(e.strike, vec![Trigger::Ends(State::Eddies)]);
         assert_eq!(e.edge_at, 20);
     }
 }

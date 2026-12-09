@@ -18,13 +18,13 @@ use crate::fluid::{FluidCore, FluidInput, FluidOutput, SurfaceMotion};
 use crate::material::LiquidPhysics;
 use crate::pack::{self, fields, Fields, Pack, Val};
 use crate::pushes::{Body, Feel, Finger, Pushes};
-use crate::slosh::{Grid, Slosh};
+use crate::slosh::{Grid, Slosh, SloshStep};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The engine release this crate is: `engine/VERSION` (a test keeps them the same).
-pub const VERSION: &str = "0.16.1";
+pub const VERSION: &str = "0.17.1";
 
 /// The table an engine file gives. `call` returns 0 when it worked; its output stays valid until
 /// the next call on the same object.
@@ -190,7 +190,7 @@ fn serve(o: &mut Obj, verb: &str, input: &[u8]) -> Result<(), String> {
             Ok(())
         }
         (Kind::Slosh(s), "step") => {
-            let mut a = SloshStep::default();
+            let mut a = SloshCall::default();
             let mut seed = 11i64;
             pack::read(input, |n, v| {
                 if n == "seed" {
@@ -200,7 +200,7 @@ fn serve(o: &mut Obj, verb: &str, input: &[u8]) -> Result<(), String> {
                 }
             })?;
             let s = s.get_or_insert_with(|| Box::new(Slosh::new(seed)));
-            a.run(s);
+            s.step(&a.step());
             s.put(&mut o.out, "");
             Ok(())
         }
@@ -366,9 +366,9 @@ fn put_shared(i: &FluidInput, sent: &mut [usize; 4], p: &mut Pack) {
     *sent = now;
 }
 
-/// One call of `Slosh::step`, by name.
+/// One call of [`Slosh::step`] as the link sends it, by name (`has_grid` says if `grid` counts).
 #[derive(Clone, Copy, Debug)]
-struct SloshStep {
+struct SloshCall {
     motion: SurfaceMotion,
     body_vx: f32,
     body_vy: f32,
@@ -383,9 +383,9 @@ struct SloshStep {
     angle: f32,
 }
 
-impl Default for SloshStep {
+impl Default for SloshCall {
     fn default() -> Self {
-        SloshStep {
+        SloshCall {
             motion: SurfaceMotion::default(),
             body_vx: 0.0,
             body_vy: 0.0,
@@ -402,25 +402,42 @@ impl Default for SloshStep {
     }
 }
 
-impl SloshStep {
-    fn run(&self, s: &mut Slosh) {
-        s.step(
-            &self.motion,
-            self.body_vx,
-            self.body_vy,
-            self.finger_vx,
-            self.finger_vy,
-            self.switches,
-            self.dt_ms,
-            self.with_noise,
-            self.has_grid.then_some(&self.grid),
-            self.flat,
-            self.angle,
-        );
+impl SloshCall {
+    fn of(a: &SloshStep) -> Self {
+        SloshCall {
+            motion: a.motion,
+            body_vx: a.body_vx,
+            body_vy: a.body_vy,
+            finger_vx: a.finger_vx,
+            finger_vy: a.finger_vy,
+            switches: a.switches,
+            dt_ms: a.dt_ms,
+            with_noise: a.with_noise,
+            has_grid: a.grid.is_some(),
+            grid: a.grid.unwrap_or_default(),
+            flat: a.flat,
+            angle: a.angle,
+        }
+    }
+
+    fn step(&self) -> SloshStep {
+        SloshStep {
+            motion: self.motion,
+            body_vx: self.body_vx,
+            body_vy: self.body_vy,
+            finger_vx: self.finger_vx,
+            finger_vy: self.finger_vy,
+            switches: self.switches,
+            dt_ms: self.dt_ms,
+            with_noise: self.with_noise,
+            grid: self.has_grid.then_some(self.grid),
+            flat: self.flat,
+            angle: self.angle,
+        }
     }
 }
 
-fields!(SloshStep {
+fields!(SloshCall {
     f body_vx, f body_vy, f finger_vx, f finger_vy, l switches, f dt_ms, b with_noise, b has_grid,
     f flat, f angle,
 } nested { motion, grid });
@@ -921,40 +938,12 @@ impl LinkedSlosh {
     }
 
     /// One frame ([`Slosh::step`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        m: &SurfaceMotion,
-        body_vx: f32,
-        body_vy: f32,
-        finger_vx: f32,
-        finger_vy: f32,
-        switches: i64,
-        dt_ms: f32,
-        with_noise: bool,
-        grid: Option<&Grid>,
-        flat: f32,
-        angle: f32,
-    ) {
+    pub fn step(&mut self, a: &SloshStep) {
         self.follow();
-        let a = SloshStep {
-            motion: *m,
-            body_vx,
-            body_vy,
-            finger_vx,
-            finger_vy,
-            switches,
-            dt_ms,
-            with_noise,
-            has_grid: grid.is_some(),
-            grid: grid.copied().unwrap_or_default(),
-            flat,
-            angle,
-        };
         if let Some(r) = &mut self.remote {
             let mut p = Pack::new();
             p.i("", "seed", self.seed);
-            a.put(&mut p, "");
+            SloshCall::of(a).put(&mut p, "");
             match r
                 .call("step", p.bytes())
                 .and_then(|b| pack::unpack(&mut self.now, b))
@@ -966,7 +955,7 @@ impl LinkedSlosh {
                 }
             }
         }
-        a.run(&mut self.now);
+        self.now.step(a);
     }
 }
 

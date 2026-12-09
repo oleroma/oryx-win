@@ -19,8 +19,11 @@ mod room;
 mod voice;
 mod wobble;
 
-pub use goo_bank::{curve, fill_patch, fx, param, signal, trigger, Effect, Sound, SoundBank};
-pub use mixer::SynthMixer;
+pub use goo_bank::{
+    curve, fill_patch, fx, param, signal, Effect, Sound, SoundBank, State, Trigger,
+};
+pub(crate) use mixer::Edge;
+pub use mixer::{Play, SynthMixer};
 pub use room::{LowCut, Reverb};
 pub use voice::Voice;
 pub use wobble::WobbleFollower;
@@ -61,29 +64,72 @@ pub const SR: i32 = 48_000;
 pub const MAX_BLOCK: usize = 256;
 pub const VOICE_LEVEL: f32 = 0.3;
 
-/// The instruments, by number (`Instruments.IDS`).
-pub mod instrument {
-    pub const RATCHET: i32 = 0;
-    pub const SINE: i32 = 1;
-    pub const TRIANGLE: i32 = 2;
-    pub const SQUARE: i32 = 3;
-    pub const SAW: i32 = 4;
-    pub const NOISE: i32 = 5;
-    pub const PLUCK: i32 = 6;
-    pub const WOOD: i32 = 7;
-    pub const BELL: i32 = 8;
-    pub const GLASS: i32 = 9;
-    pub const SOFT: i32 = 10;
-    pub const N: i32 = 11;
+/// The instruments (`Instruments.IDS`' order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Instrument {
+    #[default]
+    Ratchet,
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+    Noise,
+    Pluck,
+    Wood,
+    Bell,
+    Glass,
+    Soft,
+}
+
+/// The plain waves an instrument can be, beside partials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wave {
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+    Noise,
+}
+
+impl Instrument {
+    pub const ALL: [Instrument; 11] = [
+        Instrument::Ratchet,
+        Instrument::Sine,
+        Instrument::Triangle,
+        Instrument::Square,
+        Instrument::Saw,
+        Instrument::Noise,
+        Instrument::Pluck,
+        Instrument::Wood,
+        Instrument::Bell,
+        Instrument::Glass,
+        Instrument::Soft,
+    ];
     /// A wave's decay at Decay 50, ms.
     pub const WAVE_DECAY_MS: f32 = 90.0;
 
-    /// The plain wave instrument `i` plays (1 sine .. 5 noise), 0 for partials.
-    pub fn wave_of(i: i32) -> i32 {
-        if (SINE..=NOISE).contains(&i) {
-            i
-        } else {
-            0
+    /// The instrument numbered `id`, as swipely stores it; any other number is the ratchet.
+    pub fn of(id: i32) -> Instrument {
+        Self::ALL
+            .get(usize::try_from(id).unwrap_or(usize::MAX))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Its number, as swipely stores it.
+    pub fn id(self) -> i32 {
+        self as i32
+    }
+
+    /// The plain wave it plays, `None` for partials.
+    pub fn wave(self) -> Option<Wave> {
+        match self {
+            Instrument::Sine => Some(Wave::Sine),
+            Instrument::Triangle => Some(Wave::Triangle),
+            Instrument::Square => Some(Wave::Square),
+            Instrument::Saw => Some(Wave::Saw),
+            Instrument::Noise => Some(Wave::Noise),
+            _ => None,
         }
     }
 }
@@ -162,31 +208,29 @@ const WAVE_MODEL: Model = Model {
     min_attack_ms: 0.0,
 };
 
-/// Instrument `i`'s model (out of range: the Ratchet's).
-fn model(i: i32) -> &'static Model {
-    use instrument::*;
-    if !(0..N).contains(&i) {
-        return &RATCHET_MODEL;
-    }
-    if wave_of(i) > 0 {
-        return &WAVE_MODEL;
-    }
+/// Instrument `i`'s model.
+fn model(i: Instrument) -> &'static Model {
     match i {
-        PLUCK => &PLUCK_MODEL,
-        WOOD => &WOOD_MODEL,
-        BELL => &BELL_MODEL,
-        GLASS => &GLASS_MODEL,
-        SOFT => &SOFT_MODEL,
-        _ => &RATCHET_MODEL,
+        Instrument::Ratchet => &RATCHET_MODEL,
+        Instrument::Sine
+        | Instrument::Triangle
+        | Instrument::Square
+        | Instrument::Saw
+        | Instrument::Noise => &WAVE_MODEL,
+        Instrument::Pluck => &PLUCK_MODEL,
+        Instrument::Wood => &WOOD_MODEL,
+        Instrument::Bell => &BELL_MODEL,
+        Instrument::Glass => &GLASS_MODEL,
+        Instrument::Soft => &SOFT_MODEL,
     }
 }
 
 /// The time constant, ms, of instrument `i`'s main tone at ring `ring` (0..100), before a patch's
 /// `ring_k`: what [`Voice::start`] gives its first partial (or its wave).
-pub fn main_decay_ms(i: i32, ring: i32) -> f32 {
+pub fn main_decay_ms(i: Instrument, ring: i32) -> f32 {
     let r = ring.clamp(0, 100);
     let m = model(i);
-    if i == instrument::RATCHET || !(0..instrument::N).contains(&i) {
+    if i == Instrument::Ratchet {
         let k = 0.2 * 15.0f64.powf(r.min(50) as f64 / 50.0) as f32;
         let tone = at_least((r - 50) as f32 / 50.0, 0.0);
         return RATCHET_MODEL.decays_ms[0] * k * (1.0 + 50.0 * tone);
@@ -194,14 +238,14 @@ pub fn main_decay_ms(i: i32, ring: i32) -> f32 {
     let k = 2.0f64.powf((r - 50) as f64 / 25.0) as f32;
     match m.decays_ms.first() {
         Some(d) => d * k,
-        None => instrument::WAVE_DECAY_MS * k,
+        None => Instrument::WAVE_DECAY_MS * k,
     }
 }
 
 /// One struck note (swipely's `Patch`): levels 0..1, times ms, pan -1..1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Patch {
-    pub instrument: i32,
+    pub instrument: Instrument,
     pub hz: f32,
     pub level: f32,
     pub pan: f32,
@@ -243,7 +287,7 @@ impl Patch {
 impl Default for Patch {
     fn default() -> Self {
         Self {
-            instrument: 0,
+            instrument: Instrument::Ratchet,
             hz: 1000.0,
             level: 0.5,
             pan: 0.0,
