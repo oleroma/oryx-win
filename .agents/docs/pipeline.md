@@ -3,7 +3,7 @@
 Read this before changing hooks, workflows, build numbers or releases.
 
 ## Scripts and hooks
-- The scripts in `.agents/` are the same in every repo. When an agent finds a problem in them, the shared rules or its repo's workflows, it suggests a fix to Olex. Olex tests such changes himself: the agent pushes them and says what changed and how to test it, without running them.
+- The scripts in `.agents/` are the same in every repo: the pipeline itself is Python in `.agents/py/` (standard library only, Python 3.10 or newer), and the bash scripts beside it (`agent-build` and the rest, `build-number`, `release-notes`, `update-latest`, `prune-releases`, `upload-build`) start it through `.agents/python`. When an agent finds a problem in them, the shared rules or its repo's workflows, it suggests a fix to Olex. Olex tests such changes himself: the agent pushes them and says what changed and how to test it, without running them.
 - Each repo's hooks in `.agents/hooks/` are its only repo-specific part of the pipeline. They are pipeline, not code: a branch that changes only hooks (with other pipeline files or docs) isn't built. An agent may change them when its task changes how the repo builds or tests, and says so in its summary. A branch that changes its own checks along with code gets a ⚠️ line on every build, since its builds run its changed hooks.
   - `quick-test`: the quick tests, run before every build.
   - `full-check`: the slower checks, run once per feature before the merge, or when Olex says "check", by `agent-check`. Every repo has one, and it doesn't repeat the quick tests.
