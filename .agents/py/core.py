@@ -180,6 +180,7 @@ class Ctx:
         self.priority = 0
         self.light = False
         self.helpers_before = None
+        self._repo_settings = None
         self.record = None
         self.record_file = None
         self.cancel_file = None
@@ -552,6 +553,13 @@ class Ctx:
         light = self.light_file.exists()
         p = settings.profile(self.root, (self.slug or "").split("/")[-1] or self.repo.name, light, cores)
         os.environ.update(settings.env(p))
+        import repo_settings
+        speed_env, speed_on = repo_settings.speed_env(self.repo_settings(), self.branch, bool(shutil.which("sccache")))
+        if "GRADLE_OPTS" in speed_env:
+            speed_env["GRADLE_OPTS"] = (os.environ.get("GRADLE_OPTS", "") + " " + speed_env["GRADLE_OPTS"]).strip()
+        os.environ.update(speed_env)
+        if speed_on:
+            self.status("⚡ Speed settings: " + ", ".join(speed_on) + ".")
         self.light = light
         if light:
             self.set_record(light=True)
@@ -862,12 +870,19 @@ class Ctx:
             raise Finish("stuck", *lines, f"Failed {n} rounds in a row: tell Olex what keeps failing and stop.")
         raise Finish("checks-failed", *lines)
 
+    def repo_settings(self):
+        """The repo's build settings from origin/main (repo_settings.py), read once per run."""
+        if self._repo_settings is None:
+            import repo_settings
+            self.git("fetch", "-q", "origin", "main", check=False)
+            self._repo_settings = repo_settings.read(lambda *a, **k: self.git(*a, **k))
+        return self._repo_settings
+
     def pick_mode(self, branch, pc_state, kind="build"):
         """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py; the
         PC when unset). Returns "ci" when this run goes on in CI; otherwise ends the run."""
         import repo_settings
-        self.git("fetch", "-q", "origin", "main", check=False)
-        where = repo_settings.where(repo_settings.read(lambda *a, **k: self.git(*a, **k)), kind)
+        where = repo_settings.where(self.repo_settings(), kind)
         if where == "ci" or (where == "pc-or-ci" and pc_state == "--pc-offline"):
             self.log(f"Build settings: {kind} {'in CI' if where == 'ci' else 'in CI while the PC is off'}.")
             return "ci"

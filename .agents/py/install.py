@@ -151,8 +151,7 @@ class Install:
             c.step("Find the build")
         paths = self.find()
         import repo_settings
-        c.git("fetch", "-q", "origin", "main", check=False)
-        rs = repo_settings.read(lambda *a, **k: c.git(*a, **k))
+        rs = c.repo_settings()
         skipped = [p for p in paths if not repo_settings.installs(rs, p.name)]
         if skipped:
             paths = [p for p in paths if p not in skipped]
