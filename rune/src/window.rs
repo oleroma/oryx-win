@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, HWND_TOPMOST, IsWindow, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
@@ -66,6 +66,20 @@ pub fn go(hwnd: isize) {
         if GetForegroundWindow() == HWND(hwnd as _) && !before.0.is_null() && IsWindow(Some(before)).as_bool() {
             let _ = SetForegroundWindow(before);
         }
+    }
+}
+
+/// Whether the window in front is one of Oryx (Rune)'s own: the launcher or its settings.
+pub fn front_is_ours() -> bool {
+    // SAFETY: plain calls; the id is written into a local.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        pid == std::process::id()
     }
 }
 

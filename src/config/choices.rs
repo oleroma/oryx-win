@@ -66,17 +66,20 @@ pub enum StayOpen {
     OtherDisplay,
     /// It stays until Esc.
     Always,
+    /// It stays until the hotkey: Esc closes only the popup.
+    Hotkey,
 }
 
 impl Choice for StayOpen {
     const NAME: &'static str = "stayOpen";
-    const ALL: &'static [Self] = &[StayOpen::Never, StayOpen::OtherDisplay, StayOpen::Always];
+    const ALL: &'static [Self] = &[StayOpen::Never, StayOpen::OtherDisplay, StayOpen::Always, StayOpen::Hotkey];
 
     fn key(self) -> &'static str {
         match self {
             StayOpen::Never => "",
             StayOpen::OtherDisplay => "display",
             StayOpen::Always => "always",
+            StayOpen::Hotkey => "hotkey",
         }
     }
 }

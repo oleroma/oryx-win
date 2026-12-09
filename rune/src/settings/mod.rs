@@ -246,6 +246,17 @@ const HEADING: TextStyle = TextStyle::new(20.0, 600.0);
 const GROUP: TextStyle = TextStyle::new(13.0, 600.0);
 /// How wide the controls on the right are.
 pub(crate) const CONTROL: f32 = 280.0;
+/// The widest a dropdown grows to show its longest choice whole, and roughly how wide a letter
+/// of `BODY` and the room round the text and its arrow are, in points.
+const DROPDOWN_MAX: f32 = 460.0;
+const BODY_LETTER: f32 = 7.4;
+const DROPDOWN_ROOM: f32 = 56.0;
+
+/// A dropdown's width: enough for its longest choice, between `CONTROL` and `DROPDOWN_MAX`.
+fn dropdown_width(labels: &[&str]) -> f32 {
+    let longest = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    (longest as f32 * BODY_LETTER + DROPDOWN_ROOM).clamp(CONTROL, DROPDOWN_MAX)
+}
 
 /// What a page is built with: the page, the kit, and the popups that open over it.
 pub(crate) struct Ui<'a> {
@@ -262,7 +273,8 @@ impl Ui<'_> {
     /// One setting: its name and what it does on the left, its control on the right.
     pub fn item(&self, title: &str, description: &str, control: El) -> El {
         let k = self.k;
-        let mut words = col().grow(1.0).gap(2.0).child(text(title.to_string()).font(BODY).color(k.c.text_base));
+        let mut words =
+            col().grow(1.0).gap(2.0).child(text(title.to_string()).font(BODY).color(k.c.text_base).wrap());
         if !description.is_empty() {
             words = words.child(text(description.to_string()).font(SMALL).color(k.c.text_muted).wrap());
         }
@@ -337,9 +349,11 @@ impl Ui<'_> {
         let open = self.p.open.as_deref() == Some(key);
         let toggle_key = key.to_string();
         let pick = choices.clone();
+        let width = dropdown_width(&labels);
         Select::new(key.to_string(), &labels)
             .appearance(SelectAppearance::Field)
-            .width(CONTROL)
+            .width(width)
+            .menu_width(width)
             .current(current)
             .placeholder(now.to_string())
             .open(open)

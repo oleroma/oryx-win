@@ -39,7 +39,22 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let now = config.amazon().unwrap_or_default();
     let control = ui.dropdown("amazon", stores, &now, |p, v| p.save(|c| c.set_text("amazon", v)));
     let amazon = ui.item("Amazon store", "Where Amazon searches go.", control);
-    vec![ui.group("", note, vec![hotkey, login, tray, shell, amazon])]
+    let showing = showing_and_closing(ui);
+    let typing = typing_and_scrolling(ui);
+    let popup = popup_items(ui, &config);
+    let moving = moving_items(ui, &config);
+    vec![
+        ui.group("", note, vec![hotkey, login, tray, shell, amazon]),
+        ui.group("Showing and closing", "", showing),
+        ui.group("Typing and scrolling", "", typing),
+        ui.group("Answer popup", "", popup),
+        ui.group(
+            "Moving the launcher",
+            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
+             Double-click the handle to put it back.",
+            moving,
+        ),
+    ]
 }
 
 pub(super) fn search(ui: &mut Ui) -> Vec<El> {
@@ -716,37 +731,28 @@ fn own_gap(config: &Config, key: &str) -> u64 {
 
 pub(super) fn look(ui: &mut Ui) -> Vec<El> {
     let config = ui.config().clone();
-    let general = general_look(ui, &config);
-    let popup = popup_items(ui, &config);
-    let keep_bottom = ui.switch(
-        "Moving sets the popup's length",
-        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
-         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
-         to the length its own handle set.",
-        Config::move_sets_height,
-        "moveSetsHeight",
+    let theme =
+        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+    let esc_stick = ui.number_choice(
+        "Side buttons stick out",
+        "The esc button (closing on Esc) and the open button sit beside the input row as half pills; this is how far \
+         they reach out from the launcher's sides.",
+        "escStickOut",
+        &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
+        config.esc_stick_out() as u64,
     );
     let deck = deck_look(ui);
     let corners = corners_and_gaps(ui, &config);
     vec![
-        ui.group("", "", general),
-        ui.group("Answer popup", "", popup),
-        ui.group(
-            "Moving the launcher",
-            "Drag the handle above the launcher to put it anywhere on its display; it opens there from then on. \
-             Double-click the handle to put it back.",
-            vec![keep_bottom],
-        ),
+        ui.group("", "", vec![theme, esc_stick]),
         ui.group("Deck icons", "", deck),
         ui.group("Corners and gaps", "", corners),
         glow_group(ui),
     ]
 }
 
-/// The theme, where the launcher shows, when it closes, and how it takes keys and long prompts.
-fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
-    let theme =
-        ui.pick("Theme", "", &[(Theme::System, "Follow Windows"), (Theme::Light, "Light"), (Theme::Dark, "Dark")]);
+/// Where the launcher shows, what closes it, and what Esc does.
+fn showing_and_closing(ui: &mut Ui) -> Vec<El> {
     let show_on = ui.pick(
         "Show the launcher on",
         "With the desktop in front and no window in use, the cursor decides.",
@@ -756,21 +762,20 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
             (ShowOn::Main, "The main display"),
         ],
     );
-    let stay = ui.pick(
-        "When you click elsewhere",
-        "Staying open, the launcher keeps its place over other windows; click it or press the hotkey to type again. \
-         Esc, or opening something from it, closes it. Staying open until Esc, a round esc button beside the input \
-         does the same as the key.",
+    let close_on = ui.pick(
+        "Close on",
+        "The hotkey always closes it, and opening something from it does too. Closing on Esc, a round esc button \
+         beside the input does the same as the key.",
         &[
-            (StayOpen::Never, "The launcher closes"),
-            (StayOpen::OtherDisplay, "It stays open if the click is on another display"),
-            (StayOpen::Always, "It stays open until Esc"),
+            (StayOpen::Never, "Click elsewhere or Esc"),
+            (StayOpen::Always, "Esc"),
+            (StayOpen::Hotkey, "Only the hotkey"),
         ],
     );
     let esc_closes = ui.pick(
         "Esc closes",
         "The popup is the page, card or answer under the input. A pinned item keeps its popup while the launcher \
-         hides.",
+         hides. Closing only on the hotkey, Esc closes only the popup.",
         &[
             (EscCloses::Steps, "The popup first, then the launcher"),
             (EscCloses::All, "The popup and the launcher at once"),
@@ -780,18 +785,15 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
     let esc_anywhere = ui.switch(
         "Catch Esc in other apps",
         "While the launcher shows, Esc works as above even when another app is in front; that app doesn't get it. \
-         Esc is that app's again once the launcher hides.",
+         Off, Esc in another app is that app's.",
         Config::esc_anywhere,
         "escAnywhere",
     );
-    let esc_stick = ui.number_choice(
-        "Side buttons stick out",
-        "The esc button (staying open until Esc) and the open button sit beside the input row as half pills; this is \
-         how far they reach out from the launcher's sides.",
-        "escStickOut",
-        &[("28", "28 px"), ("36", "36 px"), ("44", "44 px"), ("56", "56 px"), ("72", "72 px")],
-        config.esc_stick_out() as u64,
-    );
+    vec![show_on, close_on, esc_closes, esc_anywhere]
+}
+
+/// How long prompts wrap and what the mouse wheel does.
+fn typing_and_scrolling(ui: &mut Ui) -> Vec<El> {
     let wrap = ui.switch(
         "Wrap long prompts",
         "A prompt longer than the input wraps onto more lines at the launcher's width, up to 8, instead of running on \
@@ -807,10 +809,10 @@ fn general_look(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::wheel_steps,
         "wheelSteps",
     );
-    vec![theme, show_on, stay, esc_closes, esc_anywhere, esc_stick, wrap, wheel]
+    vec![wrap, wheel]
 }
 
-/// The answer popup: websites in it, phone pages, the open button, and dragging its handle.
+/// The answer popup: websites in it, phone pages and the open button.
 fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
     let popup = ui.switch(
         "Websites open in the answer popup",
@@ -841,6 +843,19 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::open_button,
         "openButton",
     );
+    vec![popup, mobile, open_button]
+}
+
+/// Moving the launcher: what moving does to the popup, the push zone, and dragging it sideways.
+fn moving_items(ui: &mut Ui, config: &Config) -> Vec<El> {
+    let keep_bottom = ui.switch(
+        "Moving sets the popup's length",
+        "The handle above the launcher moves it with its popup. At the bottom margin, moving further down shortens the \
+         popup. On: that shorter length is kept, so moving back up moves the shorter popup. Off: the popup grows back \
+         to the length its own handle set.",
+        Config::move_sets_height,
+        "moveSetsHeight",
+    );
     let push = ui.number_choice(
         "Push the launcher up",
         "Dragging the handle under the answer down to this line stops its bottom edge and the cursor there; dragging \
@@ -863,7 +878,7 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::side_drag,
         "sideDrag",
     );
-    vec![popup, mobile, open_button, push, side]
+    vec![keep_bottom, push, side]
 }
 
 /// The deck's names and its pills' corners.

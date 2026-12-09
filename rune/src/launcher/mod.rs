@@ -267,6 +267,9 @@ pub struct State {
     /// its fresh frame for the next time is drawn.
     opened: Option<Instant>,
     pub parked: Option<Instant>,
+    /// Whether the launcher has been in front since it last showed, so another app coming in
+    /// front afterwards is a click elsewhere.
+    was_front: bool,
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
@@ -409,6 +412,7 @@ impl State {
             out: false,
             opened: None,
             parked: None,
+            was_front: false,
             gov: new_governor(),
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
@@ -446,6 +450,31 @@ impl State {
 
     // ---- showing and hiding ------------------------------------------------------------------
 
+    /// A click elsewhere: once the launcher has been in front since it showed, another app
+    /// coming in front hides it, unless Settings → General keeps it open (on Esc or the hotkey
+    /// only, or for a click on another display). Oryx's own windows (its settings, the page)
+    /// don't count.
+    fn follow_front(&mut self, tx: &mut Tx) {
+        if !self.out || self.parked.is_some() || self.booting.is_some() || self.hwnd == 0 {
+            return;
+        }
+        if crate::window::front_is_ours() {
+            self.was_front = true;
+            return;
+        }
+        if !self.was_front {
+            return;
+        }
+        let keep = match self.store.config.stay_open() {
+            StayOpen::Always | StayOpen::Hotkey => true,
+            StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(self.hwnd()),
+            StayOpen::Never => false,
+        };
+        if !keep {
+            self.hide(tx);
+        }
+    }
+
     /// The hotkey: shows the launcher, or hides it when it shows. Its frame is ready, drawn
     /// while it was away, so it comes in one frame: only the cloak lifts.
     pub fn toggle(&mut self, tx: &mut Tx) {
@@ -481,8 +510,10 @@ impl State {
         self.restore_pin(tx);
         self.out = true;
         self.shared.showing.store(true, Ordering::Relaxed);
-        // Esc pressed in another app while it shows closes it, when Settings → Look says so.
-        oryx_win::sys::shell::launcher_shown(self.store.config.esc_anywhere());
+        // Esc pressed in another app while it shows closes it, when Settings → General says so.
+        oryx_win::sys::shell::set_esc_anywhere(self.store.config.esc_anywhere());
+        oryx_win::sys::shell::launcher_shown(true);
+        self.was_front = false;
         self.shared.stir(Stir::Burst);
         self.query.focused = true;
         // It comes first; what it readies for what's typed next follows.
@@ -572,7 +603,12 @@ impl State {
     /// launcher, unless Esc only closes popups.
     pub fn dismiss(&mut self, tx: &mut Tx) {
         let popup = self.page.is_some() || self.card.is_some() || self.reply.is_some();
-        match (self.store.config.esc_closes(), self.pinned, popup) {
+        // Closing only on the hotkey, Esc closes only the popup.
+        let closes = match self.store.config.stay_open() {
+            StayOpen::Hotkey => EscCloses::Popup,
+            _ => self.store.config.esc_closes(),
+        };
+        match (closes, self.pinned, popup) {
             (EscCloses::Popup, true, _) | (EscCloses::Popup, false, false) => {}
             (EscCloses::Steps | EscCloses::Popup, false, true) => self.close_popup(),
             (EscCloses::Steps | EscCloses::All, _, _) => self.hide(tx),
@@ -754,6 +790,7 @@ impl State {
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.boot(tx);
+        self.follow_front(tx);
         if let Some(at) = self.tighten_at {
             let now = Instant::now();
             if now >= at {

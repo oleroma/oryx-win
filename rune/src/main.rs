@@ -209,6 +209,7 @@ mod app {
             loop {
                 let ours = keys_ours();
                 let config = crate::store::Store::load().config;
+                oryx_win::sys::shell::set_esc_anywhere(config.esc_anywhere());
                 let taps = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
                 let now = (ours, config.active_remaps(), taps, config.space_tap_gap(), hotkey(&config));
                 if was.as_ref() != Some(&now) {
