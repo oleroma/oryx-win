@@ -252,11 +252,13 @@ class Merge:
             now = c.git("rev-parse", "--short=7", "origin/main")
             c.status(f"📜 The rules changed on main since this feature started: [changes]({c.url(f'/compare/{old[:7]}...{now}')}).")
             rules = [f"rules-changed: AGENTS.md changed on main since {old[:7]}. Read AGENTS.md again before more work."]
+        # The PC's merge runs in a worktree under build/merge/: merge_pc moves the repo itself.
+        back = [] if os.environ.get("PIPE_MERGE_WORKTREE") else [c.back_to_main(lock=False)]
         if self.unbuilt:
             raise Finish("done", f"Merged {c.branch} into main unbuilt: {pr_url}",
                          "Listed in .agents/unbuilt: every build warns about it until a later feature's build covers it.",
-                         "The feature branch is kept.", *rules)
-        raise Finish("done", f"Merged {c.branch} into main: {pr_url}", "The feature branch is kept.", *rules)
+                         "The feature branch is kept.", *back, *rules)
+        raise Finish("done", f"Merged {c.branch} into main: {pr_url}", "The feature branch is kept.", *back, *rules)
 
     def run(self):
         c = self.c
@@ -364,7 +366,7 @@ def merge_pc(c, args):
     own = wt / ".agents" / "py"
     cmd = ([sys.executable, "-B", str(own), "merge", *flags] if own.is_dir()
            else [c.bash, str(wt / ".agents" / "agent-merge"), *flags])
-    env = dict(os.environ, PIPE_ROOT=str(c.root))
+    env = dict(os.environ, PIPE_ROOT=str(c.root), PIPE_MERGE_WORKTREE="1")
     p = subprocess.Popen(cmd, cwd=str(wt), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL)
     c.child = p
@@ -382,7 +384,23 @@ def merge_pc(c, args):
     c.child = None
     if word in ("conflicts", "stuck", "needs-testing"):
         lines.append("Merging from Pipe stops here: ask the feature's agent to resolve it and merge.")
+    if word == "done":
+        remove_worktree()
+        lines.append(c.back_to_main())
     raise Finish(word, *lines)
+
+
+def main_park(args):
+    """park: puts the PC repo's checkout back on main once what it holds is merged. Pipe runs it
+    for an idle repo that isn't on main, so a merge done from the cloud lands on the PC too."""
+    ctx = Ctx("agent-park")
+    os.chdir(ctx.repo)
+
+    def park():
+        line = ctx.back_to_main()
+        raise Finish("done" if "back on main" in line else "kept", line)
+
+    ctx.main(park)
 
 
 def main_merge(args):

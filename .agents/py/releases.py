@@ -16,7 +16,9 @@ NUMBER_TRIES = 5
 NOTES_LOOKBACK = 20
 NOTES_MAX_LINES = 30
 RECORD_WAIT_SECONDS = 30
-REPO = Path(__file__).resolve().parent.parent.parent
+# The repo these helpers work on: the one holding this pipeline, or PIPE_REPO, which Pipe sets when
+# it asks its own (newest) copy about another repo (info, repo-settings).
+REPO = Path(os.environ.get("PIPE_REPO") or Path(__file__).resolve().parent.parent.parent)
 
 
 def sh(*args, check=False, quiet=False):

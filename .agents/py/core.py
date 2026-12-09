@@ -144,7 +144,8 @@ class Ctx:
         self.script = script
         self.agents_dir = Path(__file__).resolve().parent.parent
         self.started = time.time()
-        top = subprocess.run(["git", "-C", str(self.agents_dir), "rev-parse", "--show-toplevel"],
+        # PIPE_REPO: Pipe runs its own copy of the pipeline on another repo (park).
+        top = subprocess.run(["git", "-C", os.environ.get("PIPE_REPO") or str(self.agents_dir), "rev-parse", "--show-toplevel"],
                              capture_output=True, text=True)
         if top.returncode != 0:
             print(f"result: failed\n{self.agents_dir} isn't in a git repo.", flush=True)
@@ -1050,6 +1051,44 @@ class Ctx:
         self.git("worktree", "prune", check=False)
         self.git("checkout", "--detach", f"origin/{branch}", msg=f"Couldn't check out {branch} in {self.repo}.")
         self.git("fetch", "-q", "origin", "main:main", check=False)
+
+    def back_to_main(self, lock=True):
+        """Puts the repo's checkout back on an up-to-date main once what it holds is merged, so the
+        folder (and every tool that reads it) shows main again. Leaves it alone when it holds work
+        that isn't on main, has changes, or (with lock) a build holds the build lock. Returns a line
+        saying what it did or why not."""
+        self.git("fetch", "-q", "origin", "main", check=False)
+        if not self.git_ok("rev-parse", "-q", "--verify", "origin/main"):
+            return "Couldn't fetch main."
+        if not self.git_ok("merge-base", "--is-ancestor", "HEAD", "origin/main"):
+            return "The checkout holds work that isn't on main yet, so it stays."
+        if self.git("status", "--porcelain", "--untracked-files=no", check=False):
+            return f"{self.repo} has changes, so it stays where it is."
+        if lock:
+            try:
+                fd = os.open(str(self.lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{self.lock_pid} {self.repo.name} main\n".encode())
+                os.close(fd)
+            except FileExistsError:
+                return "A build is running, so the checkout stays for now."
+            except OSError as e:
+                return f"Couldn't take the build lock: {e}"
+        try:
+            if self.git("symbolic-ref", "-q", "--short", "HEAD", check=False) == "main":
+                ok = self.git_ok("merge", "-q", "--ff-only", "origin/main")
+            else:
+                # Moves the local main up to origin/main only when that's a fast-forward.
+                self.git("fetch", "-q", ".", "origin/main:main", check=False)
+                ok = self.git_ok("checkout", "-q", "main")
+            same = self.git("rev-parse", "HEAD", check=False) == self.git("rev-parse", "origin/main", check=False)
+        finally:
+            if lock:
+                self.release_lock()
+        if not ok:
+            return "Couldn't switch the checkout to main."
+        if not same:
+            return "Switched to main, but the local main has commits that aren't on GitHub."
+        return f"{self.repo.name} is back on main ({self.git('rev-parse', '--short', 'HEAD', check=False)})."
 
     def hand_on(self, command, *args):
         """After checking out a branch, runs that branch's own scripts for the rest of the run and

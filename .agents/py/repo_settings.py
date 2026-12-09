@@ -28,6 +28,7 @@ import base64
 import json
 import re
 import sys
+from pathlib import Path
 
 import releases
 
@@ -143,7 +144,9 @@ def main(args):
             if re.match(r"^build/\d+$", r.get("tag_name", "")) and r.get("assets"):
                 names = sorted({target_name(a["name"]) for a in r["assets"]})
                 break
-        print(json.dumps({"settings": old, "targets": names, "sha": sha}))
+        releases.sh("git", "fetch", "-q", "origin", "main", quiet=True)
+        rc, _ = releases.sh("git", "cat-file", "-e", f"origin/main:.agents/py/{Path(__file__).name}", quiet=True)
+        print(json.dumps({"settings": old, "targets": names, "sha": sha, "applies": rc == 0}))
         return 0
     if cmd == "set":
         try:

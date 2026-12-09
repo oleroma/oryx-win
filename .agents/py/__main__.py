@@ -32,6 +32,7 @@ COMMANDS = {
     "start": branch.main_start,
     "commit": branch.main_commit,
     "merge": branch.main_merge,
+    "park": branch.main_park,
     "build": build.main,
     "check": check.main,
     "install": install.main,
