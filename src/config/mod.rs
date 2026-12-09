@@ -1,7 +1,7 @@
 //! The user config: one hand-editable JSON file. Fields Oryx doesn't know are kept as they are.
 
 use crate::deck::{DEFAULT_ROWS, Deck, DeckItem, MAX_ROWS};
-use crate::hotkey::Hotkey;
+use crate::hotkey::{Hotkey, HotkeyFor};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -74,18 +74,18 @@ impl Config {
         fs::rename(&temp, path)
     }
 
-    /// The launcher hotkey as written, "Alt+Space" when unset.
-    pub fn hotkey_text(&self) -> String {
-        self.root.get("hotkey").and_then(Value::as_str).unwrap_or(Hotkey::DEFAULT).to_string()
+    /// The launcher hotkey of one Oryx as written, its default when unset.
+    pub fn hotkey_text(&self, of: HotkeyFor) -> String {
+        self.root.get(of.key()).and_then(Value::as_str).unwrap_or(of.default_text()).to_string()
     }
 
-    /// The launcher hotkey; the default when the written one doesn't parse.
-    pub fn hotkey(&self) -> Hotkey {
-        Hotkey::parse(&self.hotkey_text()).unwrap_or_else(|| Hotkey::parse(Hotkey::DEFAULT).unwrap())
+    /// The launcher hotkey of one Oryx; its default when the written one doesn't parse.
+    pub fn hotkey(&self, of: HotkeyFor) -> Hotkey {
+        Hotkey::parse(&self.hotkey_text(of)).unwrap_or_else(|| Hotkey::parse(of.default_text()).unwrap())
     }
 
-    pub fn set_hotkey_text(&mut self, text: &str) {
-        self.root.insert("hotkey".into(), Value::from(text.trim()));
+    pub fn set_hotkey_text(&mut self, of: HotkeyFor, text: &str) {
+        self.root.insert(of.key().into(), Value::from(text.trim()));
     }
 
     /// Sets a true/false setting such as "suggestions" or "shortcuts".
@@ -216,6 +216,11 @@ impl Config {
     /// that app never gets it: "escAnywhere", on unless set.
     pub fn esc_anywhere(&self) -> bool {
         self.root.get("escAnywhere").and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// What one press of Esc closes while the launcher shows.
+    pub fn esc_closes(&self) -> EscCloses {
+        self.choice()
     }
 
     /// The room between the panel and what sits beside it (the side buttons, the handles'
@@ -809,7 +814,8 @@ mod tests {
     #[test]
     fn defaults_when_empty() {
         let config = Config::parse("{}").unwrap();
-        assert_eq!(config.hotkey_text(), "Alt+Space");
+        assert_eq!(config.hotkey_text(HotkeyFor::Gpui), "Alt+Space");
+        assert_eq!(config.hotkey_text(HotkeyFor::Rune), "Ctrl+Alt+Space");
         assert!(config.autostart());
         assert!(!config.suggestions() && !config.suggestions_when_no_match() && !config.settings_search_row());
         assert!(!config.currency_conversion());
@@ -874,9 +880,18 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_default_hotkey_when_unparsable() {
-        let config = Config::parse(r#"{"hotkey": "Nonsense"}"#).unwrap();
-        assert_eq!(config.hotkey_text(), "Nonsense");
-        assert_eq!(config.hotkey().to_string(), "Alt+Space");
+        let config = Config::parse(r#"{"hotkey": "Nonsense", "runeHotkey": "Nonsense"}"#).unwrap();
+        assert_eq!(config.hotkey_text(HotkeyFor::Gpui), "Nonsense");
+        assert_eq!(config.hotkey(HotkeyFor::Gpui).to_string(), "Alt+Space");
+        assert_eq!(config.hotkey(HotkeyFor::Rune).to_string(), "Ctrl+Alt+Space");
+    }
+
+    #[test]
+    fn each_oryx_keeps_its_own_hotkey() {
+        let mut config = Config::parse("{}").unwrap();
+        config.set_hotkey_text(HotkeyFor::Rune, "Alt+Shift+K");
+        assert_eq!(config.hotkey_text(HotkeyFor::Rune), "Alt+Shift+K");
+        assert_eq!(config.hotkey_text(HotkeyFor::Gpui), "Alt+Space");
     }
 
     #[test]

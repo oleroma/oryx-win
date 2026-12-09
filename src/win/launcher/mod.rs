@@ -806,7 +806,7 @@ impl Launcher {
                 return;
             }
             let keep = match Store::get(cx).config.stay_open() {
-                StayOpen::Always => true,
+                StayOpen::Always | StayOpen::Hotkey => true,
                 StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(this.hwnd()),
                 StayOpen::Never => false,
             };

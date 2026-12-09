@@ -66,17 +66,20 @@ pub enum StayOpen {
     OtherDisplay,
     /// It stays until Esc.
     Always,
+    /// It stays until the hotkey: Esc closes only the popup.
+    Hotkey,
 }
 
 impl Choice for StayOpen {
     const NAME: &'static str = "stayOpen";
-    const ALL: &'static [Self] = &[StayOpen::Never, StayOpen::OtherDisplay, StayOpen::Always];
+    const ALL: &'static [Self] = &[StayOpen::Never, StayOpen::OtherDisplay, StayOpen::Always, StayOpen::Hotkey];
 
     fn key(self) -> &'static str {
         match self {
             StayOpen::Never => "",
             StayOpen::OtherDisplay => "display",
             StayOpen::Always => "always",
+            StayOpen::Hotkey => "hotkey",
         }
     }
 }
@@ -124,6 +127,31 @@ impl Choice for SpaceTaps {
         match self {
             SpaceTaps::Settings => "settings",
             SpaceTaps::Off => "off",
+        }
+    }
+}
+
+/// What one press of Esc closes while the launcher shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EscCloses {
+    /// The popup (a page, a card, an answer) first; with none, the launcher.
+    #[default]
+    Steps,
+    /// The popup and the launcher together.
+    All,
+    /// Only the popup: the launcher stays until the hotkey or a click elsewhere.
+    Popup,
+}
+
+impl Choice for EscCloses {
+    const NAME: &'static str = "escCloses";
+    const ALL: &'static [Self] = &[EscCloses::Steps, EscCloses::All, EscCloses::Popup];
+
+    fn key(self) -> &'static str {
+        match self {
+            EscCloses::Steps => "steps",
+            EscCloses::All => "all",
+            EscCloses::Popup => "popup",
         }
     }
 }
@@ -252,6 +280,7 @@ mod tests {
         round_trips::<StayOpen>();
         round_trips::<ShowOn>();
         round_trips::<SpaceTaps>();
+        round_trips::<EscCloses>();
         round_trips::<TrayDoubleClick>();
         round_trips::<AiLoad>();
         round_trips::<AsYouType>();

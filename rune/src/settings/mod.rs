@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use oryx_win::config::{Choice, Config, Theme};
+use oryx_win::hotkey::HotkeyFor;
 use oryx_win::sys::{ai, kiwix};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, KeyEvent, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, WindowSpec, col, el, row,
@@ -104,6 +105,16 @@ pub(crate) struct Dragging {
     pub slot: Option<(usize, usize)>,
 }
 
+
+/// What a shortcut pressed in Settings is recorded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recording {
+    /// One side of a remap: its place in the list, and whether it's the "to" side.
+    Remap { index: usize, to: bool },
+    /// One Oryx's launcher hotkey.
+    Hotkey(HotkeyFor),
+}
+
 pub struct Page {
     pub(crate) store: Store,
     pub(crate) tab: Tab,
@@ -114,8 +125,6 @@ pub struct Page {
     pub(crate) selected: Option<String>,
     /// The dropdown or popover that's open, by key.
     pub(crate) open: Option<String>,
-    /// The hotkey as typed so far; saved once it reads as a hotkey.
-    pub(crate) hotkey: TextEdit,
     pub(crate) server: TextEdit,
     pub(crate) instruction: TextEdit,
     /// A Hugging Face model name typed to download, like `unsloth/Qwen3-8B-GGUF:Q4_K_M`.
@@ -133,10 +142,10 @@ pub struct Page {
     pub(crate) exact: HashMap<&'static str, TextEdit>,
     /// The search box of the remap app checklist that's open.
     pub(crate) app_search: TextEdit,
-    /// The remap side waiting for a shortcut to be pressed: (place in the list, the "to" side).
-    pub(crate) recording: Option<(usize, bool)>,
+    /// What waits for a shortcut to be pressed.
+    pub(crate) recording: Option<Recording>,
     /// Says why the last recorded shortcut wasn't taken.
-    pub(crate) remap_note: Option<&'static str>,
+    pub(crate) key_note: Option<&'static str>,
     /// The remap whose Delete is waiting to be confirmed.
     pub(crate) deleting: Option<usize>,
     /// A slider being moved whose setting is saved once it's let go: its key and value.
@@ -165,7 +174,6 @@ impl Page {
             .map(|knob| (knob.key, TextEdit::new(format!("{:.0}", (knob.get)(&store.config.goo_physics())))))
             .collect();
         Page {
-            hotkey: TextEdit::new(store.config.hotkey_text()),
             server: TextEdit::new(store.config.ai_server()),
             instruction: TextEdit::new(store.config.ai_instruction_text()),
             store,
@@ -184,7 +192,7 @@ impl Page {
             exact,
             app_search: TextEdit::new(""),
             recording: None,
-            remap_note: None,
+            key_note: None,
             deleting: None,
             sliding: None,
             drag: None,
@@ -238,6 +246,17 @@ const HEADING: TextStyle = TextStyle::new(20.0, 600.0);
 const GROUP: TextStyle = TextStyle::new(13.0, 600.0);
 /// How wide the controls on the right are.
 pub(crate) const CONTROL: f32 = 280.0;
+/// The widest a dropdown grows to show its longest choice whole, and roughly how wide a letter
+/// of `BODY` and the room round the text and its arrow are, in points.
+const DROPDOWN_MAX: f32 = 460.0;
+const BODY_LETTER: f32 = 7.4;
+const DROPDOWN_ROOM: f32 = 56.0;
+
+/// A dropdown's width: enough for its longest choice, between `CONTROL` and `DROPDOWN_MAX`.
+fn dropdown_width(labels: &[&str]) -> f32 {
+    let longest = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    (longest as f32 * BODY_LETTER + DROPDOWN_ROOM).clamp(CONTROL, DROPDOWN_MAX)
+}
 
 /// What a page is built with: the page, the kit, and the popups that open over it.
 pub(crate) struct Ui<'a> {
@@ -254,7 +273,8 @@ impl Ui<'_> {
     /// One setting: its name and what it does on the left, its control on the right.
     pub fn item(&self, title: &str, description: &str, control: El) -> El {
         let k = self.k;
-        let mut words = col().grow(1.0).gap(2.0).child(text(title.to_string()).font(BODY).color(k.c.text_base));
+        let mut words =
+            col().grow(1.0).gap(2.0).child(text(title.to_string()).font(BODY).color(k.c.text_base).wrap());
         if !description.is_empty() {
             words = words.child(text(description.to_string()).font(SMALL).color(k.c.text_muted).wrap());
         }
@@ -329,9 +349,11 @@ impl Ui<'_> {
         let open = self.p.open.as_deref() == Some(key);
         let toggle_key = key.to_string();
         let pick = choices.clone();
+        let width = dropdown_width(&labels);
         Select::new(key.to_string(), &labels)
             .appearance(SelectAppearance::Field)
-            .width(CONTROL)
+            .width(width)
+            .menu_width(width)
             .current(current)
             .placeholder(now.to_string())
             .open(open)
@@ -501,6 +523,7 @@ fn view(page: &Page, cx: &mut Cx<Page>) -> El {
                 p.tab = tab;
                 p.open = None;
                 p.recording = None;
+                p.key_note = None;
                 p.deleting = None;
             });
         if on {

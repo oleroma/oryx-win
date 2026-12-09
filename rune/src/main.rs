@@ -3,7 +3,7 @@
 //! The same launcher as the GPUI Oryx's, on Oryx's own library: search, the deck, answers as
 //! you type, Ask items, the page popup, the answer page and Settings, with the input's goo, its
 //! tab to the chosen pill and its glow drawn by the graphics card inside Rune's frame. It opens
-//! on its own hotkey (Ctrl+Alt+Space) and shares the GPUI Oryx's settings and caches. It runs
+//! on its own hotkey (Ctrl+Alt+Space unless set) and shares the GPUI Oryx's settings and caches. It runs
 //! the GPUI Oryx's shell under its own name (tray, hotkey, Esc in other apps, one instance, start
 //! at login); key remaps and Space taps are its own only while the GPUI Oryx isn't running, so
 //! they never fire twice.
@@ -47,7 +47,7 @@ mod app {
     use std::time::Instant;
 
     use oryx_win::config::{AiLoad, SpaceTaps, TrayDoubleClick};
-    use oryx_win::hotkey::Hotkey;
+    use oryx_win::hotkey::{Hotkey, HotkeyFor};
     use oryx_win::sys::catalog::{self, Scanner};
     use oryx_win::sys::instance::{self, Start};
     use oryx_win::sys::shell::{Shell, ShellEvent};
@@ -57,8 +57,6 @@ mod app {
     use crate::launcher::State;
     use crate::{gfx, goo, gpu, log};
     use oryx_win::sys::reveal;
-
-    const HOTKEY: &str = "ctrl+alt+space";
 
     static SCANNER: OnceLock<Scanner> = OnceLock::new();
 
@@ -99,30 +97,17 @@ mod app {
         run_value: "Oryx (Rune)",
     };
 
-    fn hotkey() -> Hotkey {
-        Hotkey::parse(HOTKEY).expect("the hotkey reads")
+    fn hotkey(config: &oryx_win::config::Config) -> Hotkey {
+        config.hotkey(HotkeyFor::Rune)
     }
 
     /// What the shell hears (the hotkey, the tray, Esc in other apps, a remap, a second start),
     /// done in the launcher, as the GPUI Oryx's event loop does.
     fn follow_shell(me: AppHandle<State>, shell: Shell, events: futures::channel::mpsc::UnboundedReceiver<ShellEvent>) {
         std::thread::spawn(move || {
-            // The hotkey's last press: presses that follow within the taps' gap are taps toward
-            // the taps shortcut, so they don't hide the launcher again.
-            let mut last_toggle: Option<Instant> = None;
+            // Every press of the hotkey shows or hides the launcher at once, however quick: taps
+            // toward the taps shortcut do too, and the last one opens settings.
             for event in futures::executor::block_on_stream(events) {
-                if let ShellEvent::Toggle(heard) = event {
-                    let config = crate::store::Store::load().config;
-                    let taps = config.space_taps() == SpaceTaps::Settings && keys_ours();
-                    let tapping = taps
-                        && last_toggle.is_some_and(|last| {
-                            heard.duration_since(last).as_millis() <= u128::from(config.space_tap_gap())
-                        });
-                    last_toggle = Some(heard);
-                    if tapping {
-                        continue;
-                    }
-                }
                 match event {
                     ShellEvent::Toggle(_) => me.update(|s, tx| s.toggle(tx)),
                     ShellEvent::Show(_) => me.update(|s, tx| {
@@ -210,19 +195,29 @@ mod app {
         unsafe { FindWindowW(&gpui, None) }.is_err()
     }
 
+    /// What `follow_keys` follows: whether the remaps and taps are ours, the remaps, the taps
+    /// needed and their gap, and the hotkey.
+    type Keys = (bool, Vec<oryx_win::remap::RemapEntry>, u32, u32, Hotkey);
+
     /// Takes the remaps and Space taps up when the GPUI Oryx quits, and gives them back when it
-    /// starts; follows changes to them in the settings too. Looks every couple of seconds.
-    fn follow_keys() {
+    /// starts; follows changes to them and to the hotkey in the settings too. Looks every couple
+    /// of seconds.
+    fn follow_keys(shell: Shell) {
         remapper::start(Vec::new());
-        std::thread::spawn(|| {
-            let mut was: Option<(bool, Vec<oryx_win::remap::RemapEntry>, u32, u32)> = None;
+        std::thread::spawn(move || {
+            let mut was: Option<Keys> = None;
             loop {
                 let ours = keys_ours();
                 let config = crate::store::Store::load().config;
+                oryx_win::sys::shell::set_esc_anywhere(config.esc_anywhere());
                 let taps = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
-                let now = (ours, config.active_remaps(), taps, config.space_tap_gap());
+                let now = (ours, config.active_remaps(), taps, config.space_tap_gap(), hotkey(&config));
                 if was.as_ref() != Some(&now) {
-                    let (ours, remaps, taps, gap) = now.clone();
+                    let (ours, remaps, taps, gap, hotkey) = now.clone();
+                    if was.as_ref().is_some_and(|was| was.4 != hotkey) {
+                        crate::log::line(&format!("keys: the hotkey is now {hotkey}"));
+                        shell.set_hotkey(hotkey);
+                    }
                     if was.as_ref().is_none_or(|was| was.0 != ours) {
                         crate::log::line(if ours {
                             "keys: remaps and Space taps are Oryx (Rune)'s"
@@ -231,7 +226,7 @@ mod app {
                         });
                     }
                     remapper::set(if ours { remaps } else { Vec::new() });
-                    remapper::set_taps(if ours { taps } else { 0 }, gap, hotkey());
+                    remapper::set_taps(if ours { taps } else { 0 }, gap, hotkey);
                     was = Some(now);
                 }
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -296,9 +291,9 @@ mod app {
         if start == Start::Show {
             let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
         }
-        let shell = Shell::start(events_tx, hotkey(), config.autostart());
+        let shell = Shell::start(events_tx, hotkey(&config), config.autostart());
         let events = std::sync::Mutex::new(Some(events));
-        follow_keys();
+        follow_keys(shell);
 
         let (cached, icons) = catalog::load_cached();
         let (scans_tx, scans) = futures::channel::mpsc::unbounded();
@@ -396,6 +391,8 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .expect("the goo shader validates");
+        let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(entries, ["vs", "fs_plate", "fs_goo"], "a box quad, then the plate and the goo");
     }
 
     #[test]

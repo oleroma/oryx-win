@@ -479,10 +479,8 @@ impl State {
             me.update(move |s, tx| match event {
                 page::PageEvent::Open(url) | page::PageEvent::Failed(url) => s.handoff(Job::Open(url), tx),
                 page::PageEvent::OpenBehind(url) => launch::open_behind(&url),
-                page::PageEvent::Close => {
-                    s.close_page();
-                    s.query.focused = true;
-                }
+                // Esc pressed in the page: as Esc in the launcher.
+                page::PageEvent::Close => s.dismiss(tx),
             });
         }
     }
@@ -492,5 +490,6 @@ impl State {
             page::close();
         }
         self.page_placed = None;
+        crate::window::set_page_area(None);
     }
 }
