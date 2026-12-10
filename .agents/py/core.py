@@ -912,8 +912,8 @@ class Ctx:
         return self._repo_settings
 
     def pick_mode(self, branch, pc_state, kind="build"):
-        """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py; the
-        PC when unset). Returns "ci" when this run goes on in CI; otherwise ends the run."""
+        """For "auto" (AGENTS.md step 3): where the repo's build settings say (repo_settings.py: the
+        repo's own choice, else the one for every repo, else the PC). Returns "ci" when this run goes on in CI; otherwise ends the run."""
         import repo_settings
         where = repo_settings.where(self.repo_settings(), kind)
         if where == "ci" or (where == "pc-or-ci" and pc_state == "--pc-offline"):
