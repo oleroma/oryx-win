@@ -25,3 +25,4 @@ rustc-ice-*.txt
 
 # Everything made by building, testing or running the program
 /build/
+__pycache__/
