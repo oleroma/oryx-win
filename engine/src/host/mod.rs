@@ -193,6 +193,10 @@ pub struct Host {
     /// device px it was made for.
     text: bool,
     floor: Option<((f32, f32), Arc<Floor>)>,
+    /// The liquid runs on the graphics chip (`engine::gpu::liquid`): a step only works out its
+    /// input, kept for [`Host::take_fed`], and the processor's liquid stands still.
+    pub gpu: bool,
+    fed: Vec<FluidInput>,
 }
 
 impl Default for Host {
@@ -215,6 +219,8 @@ impl Default for Host {
             maps: Default::default(),
             text: false,
             floor: None,
+            gpu: false,
+            fed: Vec::new(),
         };
         h.maps[4].fill(1, 1, None, 0, false);
         h.make_maps();
@@ -241,13 +247,14 @@ impl Host {
     /// The liquid anew, settings and text kept.
     pub fn reset(&mut self) {
         let vals = std::mem::take(&mut self.vals);
-        let (dpr, back, text) = (self.dpr, self.back, self.text);
+        let (dpr, back, text, gpu) = (self.dpr, self.back, self.text, self.gpu);
         let mask = std::mem::take(&mut self.maps[4]);
         *self = Host {
             vals,
             dpr,
             back,
             text,
+            gpu,
             ..Host::default()
         };
         self.maps[4] = mask;
@@ -597,11 +604,21 @@ impl Host {
             },
             ..FluidLook::default()
         };
-        self.core.step(&self.input, &mut self.out);
+        if self.gpu {
+            self.fed.push(self.input.clone());
+        } else {
+            self.core.step(&self.input, &mut self.out);
+        }
         self.input.fresh = false;
         self.input.forget = false;
         self.grid = Pushes::measured(&self.out);
         self.steps += 1;
+    }
+
+    /// The steps' input since the last call, oldest first, for the liquid on the graphics chip
+    /// ([`Host::gpu`]).
+    pub fn take_fed(&mut self) -> Vec<FluidInput> {
+        std::mem::take(&mut self.fed)
     }
 
     /// The engine's maps as swipely's goo shader reads them.

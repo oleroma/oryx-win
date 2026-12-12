@@ -3,7 +3,7 @@
 use super::*;
 
 impl FluidCore {
-    pub(super) fn dye_of(color: i32, alpha: f32, out: &mut [f32; 4]) {
+    pub(crate) fn dye_of(color: i32, alpha: f32, out: &mut [f32; 4]) {
         let q = Self::amount_of(alpha);
         out[0] = q * Self::absorb_of(ch(color, 16));
         out[1] = q * Self::absorb_of(ch(color, 8));
