@@ -13,11 +13,14 @@
     clippy::manual_range_contains
 )]
 
+mod feed;
 mod flow;
 mod ink;
 mod sparkles;
 mod step;
 mod surface;
+
+pub use feed::Feed;
 
 use crate::blocks::field::{Depth, Ink, Liquid, Sparkles};
 pub use crate::blocks::grid::Domain;
@@ -424,6 +427,8 @@ pub struct FluidCore {
     sparkles: Sparkles,
     dot: DotShape,
     shallows: Shallows,
+    /// [`FluidCore::feed`]'s own output, which it only sizes.
+    feed_out: FluidOutput,
 }
 
 impl Default for FluidCore {
@@ -613,6 +618,7 @@ impl FluidCore {
             sparkles: Sparkles::new(Self::DOMAIN_MAXP),
             dot: DotShape::new(),
             shallows: Shallows::default(),
+            feed_out: FluidOutput::default(),
         }
     }
 

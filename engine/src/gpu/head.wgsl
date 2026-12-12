@@ -1,6 +1,9 @@
-// The fluid on the graphics card: the grid's own uniforms, the two grids a pass reads, and the
-// full-grid triangle. The app's WGSL adds binding 0 (its own uniforms) and
-// `fn gas_source(p: vec2<f32>) -> vec4<f32>`. Made with engine/rust/src/gpu/mod.rs.
+// The fluid on the graphics card: the grid's own uniforms and the grids a pass reads (the
+// grid a pass writes, and each pass's entry point, follow the solver). The app's WGSL adds
+// binding 0 (its own uniforms) and
+// `fn gas_source(p: vec2<f32>) -> vec4<f32>`, and may add `fn gas_colour(p: vec2<f32>) -> vec4<f32>`
+// (the colour of the gas poured at `p`, linear, and how much of it is coloured). Made with
+// engine/rust/src/gpu/mod.rs.
 struct FluidSim {
     // cells across and down, the step in seconds, a cell's size in design units
     grid: vec4<f32>,
@@ -24,13 +27,36 @@ struct FluidSim {
     // the body's centre (design units), this step's length over the last's, how wide the eddies
     // kept spinning are (cells)
     k5: vec4<f32>,
+    // the way the gas rises on the screen (its length the share of the lift that way), and
+    // whether it does (1; 0: along the grid's y), how fast the gas's colours mix besides its
+    // spread (design units² a second)
+    k6: vec4<f32>,
+    // how fast the gas settles toward the body (design units a second at its edge, as 1 / r²
+    // further out), the body's radius (design units; 0: no body)
+    k7: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> u_sim: FluidSim;
 @group(0) @binding(2) var t_a: texture_2d<f32>;
+@group(0) @binding(3) var t_c: texture_2d<f32>;
 @group(0) @binding(4) var t_b: texture_2d<f32>;
 
-@vertex
-fn sim_vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+// What the app feeds the fluid, four floats a cell (`engine::gpu::Fluid::feed`; nothing fed: 0).
+@group(0) @binding(9) var t_feed: texture_2d<f32>;
+// What the app fed for the cell at `p` (design units) of a box grid.
+fn sim_feed(p: vec2<f32>) -> vec4<f32> {
+    let n = vec2<i32>(textureDimensions(t_feed));
+    let c = vec2<i32>(floor((p - u_sim.rect.xy) / u_sim.grid.w));
+    if (n.x < 2 || any(c < vec2<i32>(0)) || any(c >= n)) {
+        return vec4<f32>(0.0);
+    }
+    return textureLoad(t_feed, c, 0);
+}
+
+// The picture the app handed over (`engine::gpu::Fluid::picture`; none: 0), for the source.
+@group(0) @binding(10) var t_picture: texture_2d<f32>;
+@group(0) @binding(11) var s_picture: sampler;
+// The picture at `uv` (0 to 1 across and down; past its edges, the edge's): linear colour,
+// straight alpha.
+fn sim_picture(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_picture, s_picture, uv, 0.0);
 }

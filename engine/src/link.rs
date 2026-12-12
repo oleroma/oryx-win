@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The engine release this crate is: `engine/VERSION` (a test keeps them the same).
-pub const VERSION: &str = "0.20.0";
+pub const VERSION: &str = "0.25.2";
 
 /// The table an engine file gives. `call` returns 0 when it worked; its output stays valid until
 /// the next call on the same object.
