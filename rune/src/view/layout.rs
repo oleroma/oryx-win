@@ -527,18 +527,20 @@ impl State {
         let last = lines.last().cloned().unwrap_or(0..0);
         let caret = (x + crate::words::text_width(&text[last], INPUT_STYLE), bottom);
         let shown = (g.field_extra / INPUT_LINE).round() as usize + 1;
-        let mut lying = crate::words::Lying::default();
-        lying.lines = lines
-            .iter()
-            .rev()
-            .take(shown)
-            .enumerate()
-            .map(|(n, range)| {
-                let line = text[range.clone()].trim_end_matches('\n').to_string();
-                (line, x, bottom - n as f32 * INPUT_LINE, INPUT_SIZE)
-            })
-            .filter(|(t, ..)| !t.trim().is_empty())
-            .collect();
+        let mut lying = crate::words::Lying {
+            lines: lines
+                .iter()
+                .rev()
+                .take(shown)
+                .enumerate()
+                .map(|(n, range)| {
+                    let line = text[range.clone()].trim_end_matches('\n').to_string();
+                    (line, x, bottom - n as f32 * INPUT_LINE, INPUT_SIZE)
+                })
+                .filter(|(t, ..)| !t.trim().is_empty())
+                .collect(),
+            ..Default::default()
+        };
         // The chosen pill's face (`pill_face`): its icon, then its label as far as it shows.
         if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
             let look = self.look;
