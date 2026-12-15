@@ -993,6 +993,9 @@ fn glow_group(ui: &Ui) -> El {
 /// The surface patterns, by Surface › Surface pattern's value (as Goo lab's list).
 const SURFACES: [&str; 8] = ["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"];
 
+/// How many category buttons the Animation page puts in a row.
+const TABS_A_ROW: usize = 5;
+
 /// Oryx's own group after the engine's: the gel the chosen tab is made of.
 const TAB_GROUP: &str = "Tab";
 
@@ -1097,15 +1100,21 @@ fn liquids_rows(ui: &mut Ui) -> Vec<El> {
 pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
     let groups = liquid_groups();
     let group = groups.iter().copied().find(|g| *g == ui.p.liquid_group).unwrap_or(groups[0]);
-    let mut tabs = row().w_full().flex_wrap().gap(6.0).py(2.0);
-    for g in &groups {
-        let g = *g;
-        tabs = tabs.child(
-            Button::new(g)
-                .variant(if g == group { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
-                .on_press(move |p: &mut Page| p.liquid_group = g)
-                .build(ui.k),
-        );
+    // The categories in rows of a few each, every one in view at any window width (a row that
+    // was to wrap ran off the page's edge: Olex 2026-12-15, "where is text category i dont see").
+    let mut tabs = col().w_full().gap(6.0).py(2.0);
+    for line in groups.chunks(TABS_A_ROW) {
+        let mut buttons = row().gap(6.0);
+        for g in line {
+            let g = *g;
+            buttons = buttons.child(
+                Button::new(g)
+                    .variant(if g == group { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .on_press(move |p: &mut Page| p.liquid_group = g)
+                    .build(ui.k),
+            );
+        }
+        tabs = tabs.child(buttons);
     }
     let reset = row().py(8.0).child(ui.button("Back to the default liquid", |p, _| p.save(|c| c.reset_goo())));
     let shown = if group == LIQUIDS_GROUP {
