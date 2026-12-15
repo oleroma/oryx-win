@@ -49,6 +49,8 @@ pub struct Look {
     pub caret: (f32, f32),
     /// The goo's settings (Settings → Animation) as the governor lets them run.
     pub physics: oryx_win::goo::Physics,
+    /// The engine's settings (Settings → Animation, Goo lab's).
+    pub engine: Vec<f32>,
     /// How many lobes the tab's rim wobbles in, as the governor lets it.
     pub lobes: i32,
     pub glow: GlowState,
@@ -75,6 +77,7 @@ impl Default for Look {
             marks: Vec::new(),
             caret: (0.0, 0.0),
             physics: oryx_win::goo::Physics::profiled(),
+            engine: oryx_win::liquid::engine_settings(),
             lobes: oryx_win::spring::RIM_LOBES,
             glow: GlowState::new(),
             back: [0.04, 0.04, 0.04],

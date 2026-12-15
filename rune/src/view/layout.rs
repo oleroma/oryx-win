@@ -288,7 +288,6 @@ impl State {
         };
         let palette = Palette::of(self);
         let rim = self.rim(&config, &palette, geo.tab.is_some(), (top + body_top, top + well_top), [left, top, left + width, top + height], round);
-        let chosen = geo.pills.iter().find(|p| p.chosen).map(|p| p.index);
         let frame = crate::launcher::FrameAt {
             panel: [left, top, width],
             well: (well_top, well_bottom),
@@ -296,7 +295,7 @@ impl State {
             extra: input_row - INPUT_HEIGHT,
         };
         self.geo = geo;
-        let (marks, caret) = self.shallow_marks(chosen);
+        let (marks, caret) = self.shallow_marks();
         self.publish(frame, (marks, caret), rim, &palette);
         self.clip();
         self.place_page_view();
@@ -513,11 +512,10 @@ impl State {
         }
     }
 
-    /// What lies on the liquid, for Shallows, in window points, as the GPUI Oryx's
-    /// `shallow_marks`: the letters typed (where the input sets them) and the chosen tab's icon and
-    /// label (where its pill sets them); and where the caret is.
-    pub(super) fn shallow_marks(&self, chosen: Option<usize>) -> (Vec<oryx_win::shallows::Mark>, (f32, f32)) {
-        use oryx_win::shallows::{Mark, glyph};
+    /// What lies on the liquid, for Shallows, in window points: the letters typed (where the
+    /// input sets them); and where the caret is.
+    pub(super) fn shallow_marks(&self) -> (Vec<oryx_win::shallows::Mark>, (f32, f32)) {
+        use oryx_win::shallows::glyph;
         let g = &self.geo;
         let x = g.left + g.row_pad.0;
         // The typed line is the last, at the row's bottom; the earlier ones above it, as far
@@ -550,30 +548,10 @@ impl State {
                 }
             }
         }
-        if let Some((left, right, top)) = g.tab {
-            let look = self.look;
-            let middle = top + look.pill_height() / 2.0;
-            let icon = left + look.room - PILL_GAP / 2.0;
-            let half = look.tile / 2.0;
-            marks.push(Mark {
-                left: icon,
-                top: middle - half,
-                right: icon + look.tile,
-                bottom: middle + half,
-                round: look.tile_round(),
-            });
-            if look.labels {
-                let label = chosen.map_or_else(|| SEARCH_LABEL.to_string(), |i| self.pill_label(i));
-                let end = right - (look.room - PILL_GAP / 2.0);
-                let from = icon + look.tile + look.room;
-                for (ch, l, r) in crate::words::letters(&label, SMALL.size) {
-                    if from + r > end {
-                        break;
-                    }
-                    marks.extend(glyph(ch, from + l, from + r, middle, SMALL.size));
-                }
-            }
-        }
+        // Only the typed text: on the graphics chip each line of marks keeps the liquid out of
+        // a whole box round it (Text › Margin, as Goo lab's), so the chosen tab's icon and label
+        // emptied the tab and joined the input's box, and the tab read as a pill stuck onto
+        // the frame (Olex 2026-12-15: "liquid dont go into tab").
         (marks, caret)
     }
 

@@ -18,7 +18,7 @@ pub struct Chip {
     pub device: wgpu::Device,
     liquid: Liquid,
     /// The engine's settings it runs with (Goo lab's Oryx profile).
-    vals: Vec<f32>,
+    pub vals: Vec<f32>,
     back: Option<Back>,
     /// Whether it stepped since the last read-back was asked.
     stepped: bool,

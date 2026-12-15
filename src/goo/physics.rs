@@ -1,6 +1,7 @@
 //! The liquid's settings: how it behaves and looks, and the knobs Settings → Animation shows.
 
 use super::*;
+use engine::host::settings::S;
 
 /// How the liquid behaves and looks, as Settings → Animation sets it; the defaults are Olex's
 /// swipely settings.
@@ -273,16 +274,30 @@ impl Physics {
     /// in the engine, or in a newer engine file): each of [`KNOBS`] the profile holds, the rest
     /// as [`Physics::default`] (Oryx's own: the gel body, frame rates, saver mode).
     pub fn profiled() -> Physics {
+        Physics::from_engine(&crate::liquid::engine_settings())
+    }
+
+    /// The liquid as the engine's settings `vals` make it (Settings → Animation, Goo lab's
+    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size and
+    /// its grid as Feature size over Detail; the rest (Oryx's own: the gel body, frame rates)
+    /// as [`Physics::default`].
+    pub fn from_engine(vals: &[f32]) -> Physics {
         let mut p = Physics::default();
-        if let Some(vals) = engine::link::profile("oryx-win") {
-            for knob in &KNOBS {
-                if let Some(v) = engine::host::profile::app_value("oryx-win", knob.key, &vals) {
-                    (knob.set)(&mut p, v.clamp(knob.min, knob.max));
-                }
+        for knob in &KNOBS {
+            if let Some(v) = engine::host::profile::app_value("oryx-win", knob.key, vals) {
+                (knob.set)(&mut p, v.clamp(knob.min, knob.max));
             }
         }
+        p.ripple = crate::liquid::setting(vals, S::FEATURE);
+        p.detail = crate::liquid::grid_cells(vals) as f32;
         p
     }
+}
+
+/// Whether `knob` is one of Oryx's own settings, none of the engine's: the gel body the tab is
+/// made of. Settings → Animation shows these after the engine's groups.
+pub fn oryx_own(knob: &Knob) -> bool {
+    knob.group == "Body"
 }
 
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its

@@ -598,6 +598,7 @@ impl GooPaint {
         let from = (pl + l, pt + t);
         let mut goo = self.shared.goo.lock().unwrap();
         goo.set_physics(look.physics);
+        goo.set_engine(&look.engine);
         goo.fit(&shape, at, (one_line / 2.0).max(4.0));
         // What lies on the liquid, from the frame's box's top left.
         let marks = if goo.physics().shallow >= 1.0 {
@@ -893,6 +894,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         if let Some(chip) = self.chip.as_mut() {
             let mut goo = shared.goo.lock().unwrap();
             goo.set_chip(true);
+            chip.vals.clone_from(&look.engine);
             let fed = goo.take_fed();
             chip.run(queue, &fed);
             chip.read(queue, &goo);

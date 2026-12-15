@@ -854,6 +854,7 @@ impl State {
         {
             let mut look = self.shared.look.lock().unwrap();
             look.physics = physics;
+            look.engine = self.store.config.engine_vals();
             look.lobes = lobes;
         }
         let plan_fps = self.gov.plan().fps.max(24) as f32;

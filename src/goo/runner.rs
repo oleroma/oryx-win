@@ -15,9 +15,10 @@ impl Default for Runner {
             fed: std::sync::Mutex::new(Vec::new()),
         });
         let physics = goo.physics;
+        let engine = goo.vals.clone();
         let work = shared.clone();
         _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
-        Runner { shared, physics, sent: None, marks: Vec::new(), chip: false }
+        Runner { shared, physics, engine, sent: None, marks: Vec::new(), chip: false }
     }
 }
 
@@ -86,6 +87,14 @@ impl Runner {
         if physics != self.physics {
             self.physics = physics;
             self.ask(Ask::Physics(physics));
+        }
+    }
+
+    /// The engine's settings (Settings → Animation, Goo lab's), sent on only when they changed.
+    pub fn set_engine(&mut self, vals: &[f32]) {
+        if vals != self.engine.as_slice() {
+            self.engine = vals.to_vec();
+            self.ask(Ask::Engine(vals.to_vec()));
         }
     }
 
@@ -165,6 +174,7 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Typed(at, added) => goo.typed(at, added),
                 Ask::Switch(forward, at, colour) => goo.switch(forward, at, colour),
                 Ask::Physics(physics) => goo.set_physics(physics),
+                Ask::Engine(vals) => goo.set_engine(&vals),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
                 Ask::Burst => goo.burst(),
                 Ask::Marks(marks) => goo.set_marks(marks),

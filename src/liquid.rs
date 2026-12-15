@@ -132,6 +132,15 @@ pub fn base_liquid(vals: &[f32]) -> Bucket {
     }
 }
 
+/// The engine's cells across its dot (5.2 ripples) as Goo lab's (`engine::host::Host::dot_cells`):
+/// as many cells a ripple as Feature size holds cells of Detail (px a cell), 3.1 to 40.
+pub fn grid_cells(vals: &[f32]) -> i32 {
+    let a_ripple = (setting(vals, S::FEATURE) / setting(vals, S::DETAIL).max(0.05)).clamp(3.1, 40.0);
+    (a_ripple * 2.0 * engine::fluid::FluidCore::MIN_R)
+        .round()
+        .clamp(engine::fluid::FluidCore::MIN_N as f32, engine::fluid::FluidCore::MAX_N_SHAPE as f32) as i32
+}
+
 /// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
 /// speed; Base liquid › Glow), as Goo lab's.
 pub fn glw(vals: &[f32]) -> [f32; 4] {
@@ -303,6 +312,15 @@ impl EngineGoo {
         self.stirred = self.stirred.max(level.clamp(0.0, 1.0));
     }
 
+    /// The engine's settings (Settings → Animation, Goo lab's): the liquid layer, colours,
+    /// pouring, glow and the look.
+    pub fn set_engine(&mut self, vals: &[f32]) {
+        if vals.len() == SETTINGS.len() && vals != self.vals.as_slice() {
+            self.vals = vals.to_vec();
+            self.gel = Gel::from_engine(vals);
+        }
+    }
+
     pub fn set_physics(&mut self, physics: Physics) {
         let regrid = physics.ripple != self.physics.ripple;
         let reblend = physics.shallow_blend != self.physics.shallow_blend
@@ -449,10 +467,16 @@ impl EngineGoo {
         };
         self.pushes.step(dt, &feel, None, None, &mut motion, &self.grid, &mut self.input);
         let i = &mut self.input;
-        i.cells = p.detail.round() as i32;
-        // Full detail up to an area in DIPs: as many of the engine's cells as fit in it.
-        let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
-        i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
+        if self.chip {
+            // As Goo lab's: the cells Feature size and Detail make, held only by the chip's cost limit.
+            i.cells = grid_cells(&self.vals);
+            i.most_cells = engine::host::CHIP_MOST_CELLS;
+        } else {
+            i.cells = p.detail.round() as i32;
+            // Full detail up to an area in DIPs: as many of the engine's cells as fit in it.
+            let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
+            i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
+        }
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
         // The liquids, as Goo lab's: the base liquid, and pours of it in the tab's colour.
         i.base = base_liquid(&self.vals);
@@ -988,9 +1012,15 @@ impl Gel {
     /// The look as the engine's Oryx profile has it (Goo lab's Look and Lamp settings), the rest
     /// as [`Gel::default`].
     pub fn profiled() -> Gel {
-        let Some(vals) = engine::link::profile("oryx-win") else {
-            return Gel::default();
-        };
+        match engine::link::profile("oryx-win") {
+            Some(vals) if vals.len() == SETTINGS.len() => Gel::from_engine(&vals),
+            _ => Gel::default(),
+        }
+    }
+
+    /// The look as the engine's settings `vals` make it (Body, Skin, Light, Glow, Sparkles), the
+    /// rest as [`Gel::default`].
+    pub fn from_engine(vals: &[f32]) -> Gel {
         let v =
             |name: &str| engine::host::settings::SETTINGS.iter().position(|s| s.name == name).map_or(0.0, |i| vals[i]);
         let d = Gel::default();
@@ -1290,7 +1320,43 @@ mod tests {
     #[test]
     fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
         assert_eq!(Gel::profiled(), Gel::default());
-        assert_eq!(Physics::profiled(), Physics::default());
+        // All but the grid, which is now Feature size over Detail (as Goo lab's).
+        let vals = engine_settings();
+        assert_eq!(Physics::profiled(), Physics { detail: grid_cells(&vals) as f32, ..Physics::default() });
+    }
+
+    #[test]
+    fn the_grid_is_feature_size_over_detail_as_in_goo_lab() {
+        let mut vals = engine_settings();
+        vals[S::FEATURE as usize] = 14.0;
+        vals[S::DETAIL as usize] = 1.82;
+        // 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
+        assert_eq!(grid_cells(&vals), 40);
+        vals[S::DETAIL as usize] = 0.91;
+        assert_eq!(grid_cells(&vals), 80, "half the px a cell, twice the cells");
+        vals[S::DETAIL as usize] = 8.0;
+        assert_eq!(grid_cells(&vals), 16, "held at 3.1 cells a ripple");
+        let p = Physics::from_engine(&vals);
+        assert_eq!((p.ripple, p.detail), (14.0, 16.0));
+    }
+
+    #[test]
+    fn engine_settings_saved_in_oryx_reach_its_liquid() {
+        let mut config = crate::config::Config::default();
+        config.set_engine("detail", 0.91);
+        config.set_engine("feature", 20.0);
+        config.set_engine("nu", 1e9);
+        let vals = config.engine_vals();
+        assert_eq!(vals[S::DETAIL as usize], 0.91);
+        assert_eq!(vals[S::NU as usize], SETTINGS[S::NU as usize].max, "held to its range");
+        let p = config.goo_physics();
+        assert_eq!(p.ripple, 20.0);
+        assert_eq!(p.detail, grid_cells(&vals) as f32);
+        let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
+        g.set_engine(&vals);
+        assert_eq!(g.vals, vals);
+        config.reset_goo();
+        assert_eq!(config.engine_vals(), engine_settings());
     }
 
     #[test]

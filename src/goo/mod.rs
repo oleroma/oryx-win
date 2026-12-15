@@ -30,7 +30,7 @@ mod tests;
 
 use self::grid::*;
 use self::physics::*;
-pub use self::physics::{KNOBS, Knob, Physics, quality_for};
+pub use self::physics::{KNOBS, Knob, Physics, oryx_own, quality_for};
 
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
@@ -360,6 +360,8 @@ enum Ask {
     Typed((f32, f32), bool),
     Switch(bool, (f32, f32), Option<[f32; 3]>),
     Physics(Physics),
+    /// The engine's settings (see `EngineGoo::set_engine`).
+    Engine(Vec<f32>),
     KeepStirred(f32),
     Burst,
     Marks(Vec<crate::shallows::Mark>),
@@ -398,6 +400,7 @@ struct Shared {
 pub struct Runner {
     shared: Arc<Shared>,
     physics: Physics,
+    engine: Vec<f32>,
     sent: Option<Fitted>,
     marks: Vec<crate::shallows::Mark>,
     chip: bool,
