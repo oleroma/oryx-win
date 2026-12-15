@@ -625,11 +625,13 @@ impl GooPaint {
         let lying = crate::words::Lying {
             lines: look.text.lines.iter().map(|(t, x, y, size)| (t.clone(), x - from.0, y - from.1, *size)).collect(),
             boxes: look.text.boxes.iter().map(|&[x, y, w, h]| [x - from.0, y - from.1, w, h]).collect(),
+            parts: look.text.parts.iter().map(|&([x, y, w, h], c)| ([x - from.0, y - from.1, w, h], c)).collect(),
         };
         let key = (lying, (r - l, b - t), scale);
         if self.text_drawn.as_ref() != Some(&key) {
             let (tw, th, cover) = crate::words::cover(&key.0, key.1, scale);
-            goo.text(tw, th, cover, scale);
+            let parts = crate::words::parts(&key.0, scale, look.physics.tab_margin);
+            goo.text(tw, th, cover, scale, parts);
             self.text_drawn = Some(key);
         }
         for stir in stirs {

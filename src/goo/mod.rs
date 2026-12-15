@@ -367,8 +367,9 @@ enum Ask {
     Engine(Vec<f32>),
     KeepStirred(f32),
     Burst,
-    /// The text on the liquid: device px of cover, its size, and device px a DIP.
-    Text(u32, u32, Vec<u8>, f32),
+    /// The text on the liquid: device px of cover, its size, device px a DIP, and its parts
+    /// with zones of their own (the tab's icon and label).
+    Text(u32, u32, Vec<u8>, f32, Vec<engine::host::Part>),
     /// Run on the graphics chip (see `EngineGoo::chip`), or on the processor.
     Chip(bool),
     /// The graphics chip's maps, read back after a step.
@@ -407,6 +408,6 @@ pub struct Runner {
     engine: Vec<f32>,
     sent: Option<Fitted>,
     /// The text last sent: its size, device px a DIP (bits) and cover.
-    text: Option<(u32, u32, u32, Vec<u8>)>,
+    text: Option<(u32, u32, u32, Vec<u8>, Vec<engine::host::Part>)>,
     chip: bool,
 }

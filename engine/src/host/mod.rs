@@ -11,7 +11,7 @@ pub mod profile;
 pub mod settings;
 
 use crate::fluid::FluidCore;
-use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
+use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput, TextPart};
 use crate::frame::{glow, lamp::Lamp};
 use crate::link::{Fluid, LinkedPushes};
 use crate::material::LiquidPhysics;
@@ -234,6 +234,8 @@ pub struct Host {
     /// device px it was made for.
     text: bool,
     floor: Option<((f32, f32), Arc<Floor>)>,
+    /// Parts of the text with zones of their own ([`Host::set_text_parts`]).
+    parts: Vec<Part>,
     /// The liquid runs on the graphics chip (`engine::gpu::liquid`): a step only works out its
     /// input, kept for [`Host::take_fed`], and the processor's liquid stands still.
     pub gpu: bool,
@@ -272,6 +274,7 @@ impl Default for Host {
             maps: Default::default(),
             text: false,
             floor: None,
+            parts: Vec::new(),
             gpu: false,
             fed: Vec::new(),
             chip_step: 1.0 / 60.0,
@@ -417,6 +420,15 @@ impl Host {
         self.floor = None;
     }
 
+    /// Parts of the text that keep a zone of their own rather than joining the lines round them
+    /// (an app's icon and its label), in the text's device px ([`Host::set_text`]).
+    pub fn set_text_parts(&mut self, parts: &[Part]) {
+        if parts != self.parts.as_slice() {
+            self.parts = parts.to_vec();
+            self.floor = None;
+        }
+    }
+
     /// The floor under the text, in ripples from the shape's middle: one spot a device px.
     fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
         if !self.text {
@@ -437,6 +449,18 @@ impl Host {
             cols: m.w as usize,
             rows: m.h as usize,
             cover: m.rgba.chunks(4).map(|p| p[3] as f32 / 255.0).collect(),
+            parts: self
+                .parts
+                .iter()
+                .map(|p| TextPart {
+                    x0: -(m.w as f32) / 2.0 * step + p.x0 * step,
+                    y0: -(m.h as f32) / 2.0 * step + p.y0 * step,
+                    x1: -(m.w as f32) / 2.0 * step + p.x1 * step,
+                    y1: -(m.h as f32) / 2.0 * step + p.y1 * step,
+                    circle: p.circle,
+                    margin: p.margin / key.0,
+                })
+                .collect(),
         });
         self.floor = Some((key, f.clone()));
         Some(f)
@@ -1129,4 +1153,17 @@ impl Host {
             [b.hx * s, b.hy * s, half, if self.text { 1.0 } else { 0.0 }],
         ]
     }
+}
+
+/// A part of the text with a zone of its own ([`Host::set_text_parts`]): the box `x0..x1`,
+/// `y0..y1` (the text's device px) holding it, a circle round that box (an icon's round
+/// backplate) or a box round what the cover holds in it (a label), out to `margin` CSS px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub circle: bool,
+    pub margin: f32,
 }

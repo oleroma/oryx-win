@@ -63,11 +63,12 @@ impl Runner {
     }
 
     /// The text on the liquid as Goo lab gives it: `w` × `h` device px of cover (0..255),
-    /// centred on the frame's box, `scale` device px a DIP; sent on only when it changed.
-    pub fn text(&mut self, w: u32, h: u32, cover: Vec<u8>, scale: f32) {
-        let key = (w, h, scale.to_bits(), cover);
+    /// centred on the frame's box, `scale` device px a DIP, and the parts of it with zones of
+    /// their own (`engine::host::Host::set_text_parts`); sent on only when it changed.
+    pub fn text(&mut self, w: u32, h: u32, cover: Vec<u8>, scale: f32, parts: Vec<engine::host::Part>) {
+        let key = (w, h, scale.to_bits(), cover, parts);
         if self.text.as_ref() != Some(&key) {
-            self.ask(Ask::Text(w, h, key.3.clone(), scale));
+            self.ask(Ask::Text(w, h, key.3.clone(), scale, key.4.clone()));
             self.text = Some(key);
         }
     }
@@ -85,7 +86,7 @@ impl Runner {
                 ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8
             })
             .collect();
-        self.text(w, h, cover, 1.0);
+        self.text(w, h, cover, 1.0, Vec::new());
     }
 
     pub fn switch(&self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
@@ -195,7 +196,7 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Engine(vals) => goo.set_engine(&vals),
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
                 Ask::Burst => goo.burst(),
-                Ask::Text(w, h, cover, scale) => goo.set_text(w, h, &cover, scale),
+                Ask::Text(w, h, cover, scale, parts) => goo.set_text(w, h, &cover, scale, &parts),
                 Ask::Chip(on) => {
                     goo.chip = on;
                 }

@@ -42,6 +42,10 @@ pub struct Lying {
     pub lines: Vec<(String, f32, f32, f32)>,
     /// Boxes (an icon's tile): left, top, width, height, points.
     pub boxes: Vec<[f32; 4]>,
+    /// Parts with shallow zones of their own (`engine::host::Host::set_text_parts`): the box
+    /// holding each (left, top, width, height, points), and whether its zone is a circle round
+    /// that box (an icon's round backplate) or a box round what the cover holds there (a label).
+    pub parts: Vec<([f32; 4], bool)>,
 }
 
 /// The cover of what lies on the liquid: its letters (as Rune sets them) and boxes drawn at
@@ -64,8 +68,31 @@ pub fn cover(lying: &Lying, size_of: (f32, f32), scale: f32) -> (u32, u32, Vec<u
     (w, h, out)
 }
 
+/// The parts of what lies on the liquid with zones of their own, in the cover's device px
+/// (`scale` a point), each kept `margin` points round.
+pub fn parts(lying: &Lying, scale: f32, margin: f32) -> Vec<engine::host::Part> {
+    lying
+        .parts
+        .iter()
+        .map(|&([x, y, w, h], circle)| engine::host::Part {
+            x0: x * scale,
+            y0: y * scale,
+            x1: (x + w) * scale,
+            y1: (y + h) * scale,
+            circle,
+            margin,
+        })
+        .collect()
+}
+
 /// One line's letters (its text, left, middle and size, points) drawn into `out` (`w` × `h`).
-fn letters(font: &FontRef<'_>, (text, left, middle, size): (&str, f32, f32, f32), scale: f32, (w, h): (u32, u32), out: &mut [u8]) {
+fn letters(
+    font: &FontRef<'_>,
+    (text, left, middle, size): (&str, f32, f32, f32),
+    scale: f32,
+    (w, h): (u32, u32),
+    out: &mut [u8],
+) {
     let f = font.as_scaled(em(font, size * scale));
     let style = TextStyle::new(size, INPUT_WEIGHT);
     // The line's letters sit with their ascent and descent round its middle, each where
@@ -98,7 +125,7 @@ mod tests {
     #[test]
     fn the_texts_cover_is_its_letters_in_the_boxs_device_px() {
         let _fonts = fonts();
-        let lying = Lying { lines: vec![("oryx".into(), 10.0, 20.0, 18.0)], boxes: Vec::new() };
+        let lying = Lying { lines: vec![("oryx".into(), 10.0, 20.0, 18.0)], ..Lying::default() };
         let (w, h, c) = cover(&lying, (100.0, 40.0), 1.5);
         assert_eq!((w, h), (150, 60));
         let covered = |x0: u32, x1: u32| (x0..x1).any(|x| (0..h).any(|y| c[(y * w + x) as usize] > 128));
@@ -120,7 +147,7 @@ mod tests {
         let text = "how far does a long prompt typed into oryx reach before its shallows stop";
         let style = TextStyle::new(INPUT_SIZE, INPUT_WEIGHT);
         let drawn = text_width(text, style);
-        let lying = Lying { lines: vec![(text.into(), 0.0, 20.0, INPUT_SIZE)], boxes: Vec::new() };
+        let lying = Lying { lines: vec![(text.into(), 0.0, 20.0, INPUT_SIZE)], ..Lying::default() };
         let (w, h, c) = cover(&lying, (drawn + 40.0, 40.0), 1.0);
         let last = (0..w).rev().find(|&x| (0..h).any(|y| c[(y * w + x) as usize] > 64)).unwrap() as f32;
         assert!((last - drawn).abs() < 3.0, "the cover ends at {last}, the text at {drawn}");

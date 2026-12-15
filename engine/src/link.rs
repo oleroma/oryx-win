@@ -285,6 +285,7 @@ fn take_shared(i: &mut FluidInput, name: &str, v: &Val) -> bool {
                     cols: f[3] as usize,
                     rows: f[4] as usize,
                     cover: f[5..].to_vec(),
+                    parts: Vec::new(),
                 })
             })
         }

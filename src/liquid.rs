@@ -251,9 +251,10 @@ impl EngineGoo {
 
     /// The text on the liquid, as Goo lab's: `w` × `h` device px of cover (0..255), centred on
     /// the frame's box, `scale` device px a DIP. The water over it is held Text depth deep.
-    pub fn set_text(&mut self, w: u32, h: u32, cover: &[u8], scale: f32) {
+    pub fn set_text(&mut self, w: u32, h: u32, cover: &[u8], scale: f32, parts: &[engine::host::Part]) {
         self.host.dpr = scale.max(0.1);
         self.host.set_text(w, h, cover);
+        self.host.set_text_parts(parts);
     }
 
     /// A character typed (`added`) or taken away at `at` (DIPs in the box): it pushes the liquid
@@ -856,7 +857,7 @@ mod tests {
         lab.set_outline(Some(&outline));
         let shape = HostShape { cx: w / 2.0, cy: h / 2.0, hx: w / 2.0, hy: h / 2.0, rc: 0.0 };
         let cover: Vec<u8> = (0..(w * h) as usize).map(|k| if (k % w as usize) < 120 { 255 } else { 0 }).collect();
-        oryx.set_text(w as u32, h as u32, &cover, 1.0);
+        oryx.set_text(w as u32, h as u32, &cover, 1.0, &[]);
         lab.set_text(w as u32, h as u32, &cover);
         let same = |oryx: &EngineGoo, lab: &Host, when: &str| {
             let strip = |i: &FluidInput| format!("{:?}", FluidInput { domain: None, ..i.clone() });
@@ -943,7 +944,7 @@ mod tests {
             let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
             g.set_engine(vals);
             g.fit(&frame(w, h), (0.0, 0.0), h / 2.0);
-            g.set_text(w as u32, h as u32, &cover, 1.0);
+            g.set_text(w as u32, h as u32, &cover, 1.0, &[]);
             let mut out = String::new();
             for n in 0..12 {
                 if n == 2 {

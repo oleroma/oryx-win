@@ -28,7 +28,7 @@ use crate::blocks::grid::{self, sample, Grid};
 use crate::blocks::look::{picture, readings};
 use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
-pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows};
+pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows, TextPart};
 use crate::blocks::push::{
     calm, carry, friction, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };

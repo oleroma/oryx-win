@@ -460,11 +460,14 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!inside(c)) {
         return;
     }
-    let s = nearest(c);
+    // Dry land under the text (Text depth 0, `LAND` in liquid.rs) shows as land to its edge:
+    // only the shape's own walls take their nearest open cell's water, or land within three cells
+    // of water looked wet and a small zone (a label at Margin 0) vanished.
+    let s = select(nearest(c), vec2<i32>(-1), !open(c) && cover_at(c) >= 0.999);
     if (s.x < 0) {
         textureStore(o_flow, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
         textureStore(o_ink, c, vec4<f32>(0.0));
-        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
+        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0 - cover_at(c)));
         return;
     }
     let soft = u.k.z;

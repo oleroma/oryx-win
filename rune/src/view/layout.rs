@@ -544,7 +544,12 @@ impl State {
             let look = self.look;
             let middle = pill.y + pill.h / 2.0;
             let icon = pill.x + look.room - PILL_GAP / 2.0;
-            lying.boxes.push([icon, middle - look.tile / 2.0, look.tile, look.tile]);
+            let plate = [icon, middle - look.tile / 2.0, look.tile, look.tile];
+            lying.boxes.push(plate);
+            // The icon's own zone, a circle round its backplate, and the label's its own
+            // (Olex 2026-12-15: "icon ... should have separate shallow zone that goes all around
+            // its circle backplate").
+            lying.parts.push((plate, true));
             if look.labels {
                 let from = icon + look.tile + look.room;
                 let end = pill.x + pill.w - (look.room - PILL_GAP / 2.0);
@@ -556,6 +561,7 @@ impl State {
                     .last()
                     .unwrap_or(0);
                 lying.lines.push((label[..fits].to_string(), from, middle, SMALL.size));
+                lying.parts.push(([from - look.room / 2.0, pill.y, end - from + look.room / 2.0, pill.h], false));
             }
         }
         (lying, caret)

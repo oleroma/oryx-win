@@ -308,21 +308,24 @@ mod tests {
             .collect()
     }
 
-    /// Olex 2026-12-15 (build 278): the tab's shallow area "does not look centered correctly
-    /// around icon and label". Oryx's own chain, as the frame runs it: its frame with a tab, the
-    /// cover drawn from what lies on it, the steps the goo's thread works out, run on the chip,
-    /// and the zone read where the look reads it (the frame's middle and one radius, the chip's
-    /// grid): the dry land a box makes lies on that box.
+    /// Olex 2026-12-15: the tab's shallows "completely misaligned"; the icon "should have
+    /// separate shallow zone that goes all around its circle backplate", the label its own, with
+    /// the tab's own margin. Oryx's own chain, as the frame runs it: its frame with a tab, the
+    /// cover and parts drawn from what lies on it, the steps the goo's thread works out, run on
+    /// the chip, and the land read where the look reads it (the frame's middle and one radius,
+    /// the chip's grid): at Text depth 0 a circle of land round the icon, a box round the label,
+    /// water between them and round them inside the tab.
     #[test]
-    fn the_tabs_shallows_lie_on_its_icon() {
+    fn the_tabs_icon_and_label_lie_on_their_own_shallows() {
         let (device, queue) = device();
         let mut vals = oryx_win::liquid::engine_settings();
-        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 0.0), (S::SHALLOW_SOFT, 0.0), (S::SHALLOW_ROUND, 0.0)] {
+        // The input's text margin is wide; the tab's parts keep their own.
+        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 14.0), (S::SHALLOW_SOFT, 0.0), (S::SHALLOW_ROUND, 0.0)] {
             vals[s as usize] = v;
         }
-        // An input 600 × 70 points with a tab 120 wide, 34 tall over its left part.
+        // An input 600 × 70 points with a tab 140 wide, 34 tall over its left part.
         let well =
-            oryx_win::shape::inset_tab_frame(600.0, (34.0, 104.0), Some((60.0, 180.0, 0.0)), (20.0, 6.0), 12.0, 0.0);
+            oryx_win::shape::inset_tab_frame(600.0, (34.0, 104.0), Some((60.0, 200.0, 0.0)), (20.0, 6.0), 12.0, 0.0);
         let (l, t) = well.iter().fold((f32::MAX, f32::MAX), |(l, t), &(x, y)| (l.min(x), t.min(y)));
         let shape: Vec<(f32, f32)> = well.iter().map(|&(x, y)| (x - l, y - t)).collect();
         let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
@@ -330,16 +333,25 @@ mod tests {
         goo.chip = true;
         goo.set_engine(&vals);
         goo.fit(&shape, (0.0, 0.0), 35.0);
-        // The icon: a box 20 points square in the tab, its middle at (90, 17) in the frame's box.
+        // The icon's backplate 20 points square, its middle at (90, 17); the label 50 × 10 from
+        // x 112, in its part's box from 106 to 190 (in the frame's box).
         let icon = (90.0 - l, 17.0 - t);
-        let lying = crate::words::Lying { lines: Vec::new(), boxes: vec![[icon.0 - 10.0, icon.1 - 10.0, 20.0, 20.0]] };
+        let label = (112.0 - l, 17.0 - t);
+        let lying = crate::words::Lying {
+            lines: Vec::new(),
+            boxes: vec![[icon.0 - 10.0, icon.1 - 10.0, 20.0, 20.0], [label.0, label.1 - 5.0, 50.0, 10.0]],
+            parts: vec![
+                ([icon.0 - 10.0, icon.1 - 10.0, 20.0, 20.0], true),
+                ([label.0 - 6.0, icon.1 - 15.0, 84.0, 30.0], false),
+            ],
+        };
         let scale = 1.0;
         let (tw, th, cover) = crate::words::cover(&lying, size, scale);
-        goo.set_text(tw, th, &cover, scale);
+        goo.set_text(tw, th, &cover, scale, &crate::words::parts(&lying, scale, 3.0));
         let mut chip = Chip::new(&device);
         chip.set_vals(&vals);
         let mut ripple = 0.0;
-        for _ in 0..12 {
+        for _ in 0..18 {
             goo.advance(1.0 / 60.0);
             let fed = goo.take_fed();
             ripple = fed.last().map_or(ripple, |i| i.r);
@@ -349,25 +361,22 @@ mod tests {
         let [rx, ry, nx, ny] = chip.grid();
         // As the look reads the maps (host.wgsl's gridAt, gel_shader's middle and radius).
         let middle = (size.0 / 2.0, size.1 / 2.0);
-        let (mut sum, mut n) = ((0.0, 0.0), 0.0);
-        for (j, row) in height.iter().enumerate() {
-            for (i, texel) in row.iter().enumerate() {
-                let x = middle.0 + ((i as f32 - 0.5) / nx * 2.0 - 1.0) * rx * ripple;
-                let y = middle.1 + ((j as f32 - 0.5) / ny * 2.0 - 1.0) * ry * ripple;
-                let inside = oryx_win::shape::span_at(&shape, y).is_some_and(|(a, b)| x > a + 2.0 && x < b - 2.0);
-                if inside && texel[2] == 0 {
-                    sum = (sum.0 + x, sum.1 + y);
-                    n += 1.0;
-                }
-            }
-        }
-        assert!(n > 0.0, "no dry land");
-        let dry = (sum.0 / n, sum.1 / n);
+        let dry = |x: f32, y: f32| {
+            let i = (((x - middle.0) / ripple / rx + 1.0) / 2.0 * nx + 0.5).round() as usize;
+            let j = (((y - middle.1) / ripple / ry + 1.0) / 2.0 * ny + 0.5).round() as usize;
+            height[j][i][2] == 0
+        };
         let cell = 2.0 * rx * ripple / nx;
-        eprintln!("dry land's middle {dry:?}, the icon's {icon:?}, a cell {cell} points, ripple {ripple}");
+        assert!(cell < 2.5, "{cell} points a cell");
+        let (ix, iy) = icon;
+        assert!(dry(ix, iy) && dry(ix + 12.0, iy) && dry(ix, iy - 12.0), "land round the icon");
+        assert!(!dry(ix + 10.0, iy + 10.0 + 2.0 * cell) || !dry(ix - 11.0, iy + 11.0), "a circle, not a box");
+        assert!(!dry(ix - 17.0, iy), "water past the icon's 3 points");
         assert!(
-            (dry.0 - icon.0).abs() < 1.5 * cell && (dry.1 - icon.1).abs() < 1.5 * cell,
-            "the zone's middle is at {dry:?}, the icon's at {icon:?}"
+            dry(label.0 + 25.0, label.1) && dry(label.0 - 2.0, label.1) && dry(label.0 + 52.0, label.1),
+            "land round the label"
         );
+        assert!(!dry(label.0 + 25.0, label.1 + 10.0), "water below the label, past its 3 points");
+        assert!(!dry(label.0 + 25.0, label.1 - 10.0), "water above the label, inside the tab");
     }
 }

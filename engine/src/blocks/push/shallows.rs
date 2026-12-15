@@ -40,6 +40,23 @@ pub struct Floor {
     pub cols: usize,
     pub rows: usize,
     pub cover: Vec<f32>,
+    /// Parts of what lies on the liquid that keep a zone of their own (an app's icon and its
+    /// label), rather than joining the lines round them.
+    pub parts: Vec<TextPart>,
+}
+
+/// A part of what lies on the liquid with its own zone: whatever the cover holds in the box
+/// `x0..x1`, `y0..y1` (radii from the shape's middle, as the floor's spots), round that out to
+/// `margin` radii; a circle round the box (`circle`: an icon's round backplate) or a box round
+/// what the cover holds there (a label).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextPart {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub circle: bool,
+    pub margin: f32,
 }
 
 impl Floor {
@@ -52,6 +69,7 @@ impl Floor {
             cols: 0,
             rows: 0,
             cover: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -499,6 +517,7 @@ mod tests {
             cols: n,
             rows: n,
             cover,
+            parts: Vec::new(),
         })
     }
 
