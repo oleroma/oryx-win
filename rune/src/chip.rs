@@ -7,18 +7,40 @@
 use engine::fluid::FluidInput;
 use engine::gpu::liquid::Liquid;
 use oryx_win::liquid::ChipMaps;
-use std::sync::Arc;
+use engine::host::settings::S;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// The flow, dye and surface maps (the chip's first three), read back.
 const READ: usize = 3;
+
+/// What the liquid did since the readout was last made, and the readout: as Goo lab's under its
+/// liquid, made twice a second.
+struct Counts {
+    since: Option<Instant>,
+    frames: u32,
+    steps: usize,
+    busy: f64,
+    line: String,
+}
+
+static COUNTS: Mutex<Counts> = Mutex::new(Counts { since: None, frames: 0, steps: 0, busy: 0.0, line: String::new() });
+
+/// Goo lab's readout of the liquid: frames and steps a second, a step's time, the grid and the
+/// Detail and Feature size it's drawn at (and why, when not the ones asked for). Empty until the
+/// liquid has run half a second.
+pub fn readout() -> String {
+    COUNTS.lock().map(|c| c.line.clone()).unwrap_or_default()
+}
 
 /// The liquid on one device, and a read-back of its maps on its way.
 pub struct Chip {
     pub device: wgpu::Device,
     liquid: Liquid,
-    /// The engine's settings it runs with (Goo lab's Oryx profile).
-    pub vals: Vec<f32>,
+    /// The liquid layer it steps (`engine::host::Host::layer`, as Goo lab's), and the settings
+    /// it was worked out from.
+    layer: (Vec<f32>, engine::material::Layer),
     back: Option<Back>,
     /// Whether it stepped since the last read-back was asked.
     stepped: bool,
@@ -43,7 +65,11 @@ impl Chip {
         Chip {
             device: device.clone(),
             liquid: Liquid::new(device),
-            vals: oryx_win::liquid::engine_settings(),
+            layer: {
+                let vals = oryx_win::liquid::engine_settings();
+                let layer = oryx_win::liquid::layer(&vals);
+                (vals, layer)
+            },
             back: None,
             stepped: false,
             failed: false,
@@ -52,7 +78,7 @@ impl Chip {
 
     /// Runs the steps `fed` (oldest first). True when it stepped.
     pub fn run(&mut self, queue: &wgpu::Queue, fed: &[FluidInput]) -> bool {
-        let layer = oryx_win::liquid::layer(&self.vals);
+        let (layer, t0) = (self.layer.1, Instant::now());
         for i in fed {
             if let Err(e) = self.liquid.step(&self.device, queue, i, &layer)
                 && !self.failed
@@ -62,7 +88,49 @@ impl Chip {
             }
         }
         self.stepped |= !fed.is_empty();
+        self.count(fed, t0.elapsed().as_secs_f64());
         !fed.is_empty()
+    }
+
+    /// Counts a frame that ran `fed` in `busy` seconds, and twice a second makes the readout.
+    fn count(&self, fed: &[FluidInput], busy: f64) {
+        let Ok(mut c) = COUNTS.lock() else { return };
+        let now = Instant::now();
+        let since = *c.since.get_or_insert(now);
+        c.frames += 1;
+        c.steps += fed.len();
+        c.busy += busy;
+        let secs = now.duration_since(since).as_secs_f64();
+        if secs < 0.5 {
+            return;
+        }
+        let vals = &self.layer.0;
+        let get = |s: S| vals.get(s as usize).copied().unwrap_or(0.0);
+        let [_, _, nx, ny] = self.liquid.grid();
+        let ripple = fed.last().map_or(0.0, |i| i.r);
+        let (cell, asked) = (self.liquid.cell() * ripple, get(S::DETAIL));
+        let coarser = if cell > asked * 1.01 && nx > 0.0 {
+            format!(" (asked {asked:.2}: at most {} cells)", engine::host::CHIP_MOST_CELLS)
+        } else {
+            String::new()
+        };
+        let why = if ripple > 0.0 && ripple < get(S::FEATURE) * 0.99 { " (capped: half the shape)" } else { "" };
+        let per = if c.steps > 0 { format!(" · {:.2} ms a step", c.busy * 1000.0 / c.steps as f64) } else { String::new() };
+        c.line = format!(
+            "{:.0} fps · {:.0} steps/s{per} · grid {}×{} · detail {cell:.2} px a cell{coarser} · feature {ripple:.1} px{why}",
+            c.frames as f64 / secs,
+            c.steps as f64 / secs,
+            nx as i32,
+            ny as i32
+        );
+        (c.since, c.frames, c.steps, c.busy) = (Some(now), 0, 0, 0.0);
+    }
+
+    /// The engine's settings it runs with (Settings → Animation).
+    pub fn set_vals(&mut self, vals: &[f32]) {
+        if vals != self.layer.0.as_slice() {
+            self.layer = (vals.to_vec(), oryx_win::liquid::layer(vals));
+        }
     }
 
     /// The flow, dye, surface and sparkles' maps, once it stepped.

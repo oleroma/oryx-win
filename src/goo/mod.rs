@@ -186,6 +186,9 @@ pub struct Field {
     /// How the liquid moves, for its sound: its surface's energy, its flow (radii a second,
     /// across and down), and its mean |curl| and strain rate (the liquid on the engine; the old one none).
     pub churn: [f32; 5],
+    /// The look's uniforms as Goo lab sets them (`engine::host::Host::uniforms`), four floats
+    /// each in the engine's WGSL look's order.
+    pub look: Vec<f32>,
 }
 
 impl Field {
@@ -364,7 +367,8 @@ enum Ask {
     Engine(Vec<f32>),
     KeepStirred(f32),
     Burst,
-    Marks(Vec<crate::shallows::Mark>),
+    /// The text on the liquid: device px of cover, its size, and device px a DIP.
+    Text(u32, u32, Vec<u8>, f32),
     /// Run on the graphics chip (see `EngineGoo::chip`), or on the processor.
     Chip(bool),
     /// The graphics chip's maps, read back after a step.
@@ -402,6 +406,7 @@ pub struct Runner {
     physics: Physics,
     engine: Vec<f32>,
     sent: Option<Fitted>,
-    marks: Vec<crate::shallows::Mark>,
+    /// The text last sent: its size, device px a DIP (bits) and cover.
+    text: Option<(u32, u32, u32, Vec<u8>)>,
     chip: bool,
 }

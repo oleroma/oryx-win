@@ -741,7 +741,7 @@ impl State {
     pub fn publish(
         &mut self,
         frame: FrameAt,
-        (marks, caret): (Vec<oryx_win::shallows::Mark>, (f32, f32)),
+        (text, caret): (Vec<(String, f32, f32)>, (f32, f32)),
         rim: crate::frame::Rim,
         palette: &crate::view::Palette,
     ) {
@@ -768,7 +768,7 @@ impl State {
         look.pill_height = self.look.pill_height();
         look.slid += std::mem::take(&mut self.slid);
         look.screen = screen;
-        look.marks = marks;
+        look.text = text;
         look.caret = caret;
         look.back = [palette.background.r, palette.background.g, palette.background.b];
         look.rim = rim;

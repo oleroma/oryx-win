@@ -421,46 +421,64 @@ fn extent(points: &[Point]) -> (f32, f32, f32, f32) {
 
 /// The look's uniform block (the engine's WGSL `Goo`, by name) from the GPUI Oryx's numbers for
 /// its HLSL shader (`gel_shader::uniforms`, in `goo.hlsl`'s order).
-fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, out: &mut Vec<f32>) {
+fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, host: &[f32], out: &mut Vec<f32>) {
     out.clear();
-    for name in names {
-        let v: [f32; 4] = match *name {
-            "fxA" => [h[0][0], h[0][1], 0.0, 0.0],
-            "fxB" => [h[0][2], 0.0, 0.0, 0.0],
-            "fxF" => [h[1][0], h[1][1], 0.0, 0.0],
-            "fullness" => [h[1][3], 0.0, 0.0, 0.0],
-            "lightCol" => h[2],
-            "lamp" => h[3],
-            "emitCol" => [h[4][0], h[4][1], h[4][2], 0.0],
-            "cloud" => [h[4][3], 0.0, 0.0, 0.0],
-            "clr" => [h[5][0], 0.0, 0.0, 0.0],
-            "thk" => [h[5][1], h[5][2], 0.0, 0.0],
-            "glowOver" => [h[5][3], 0.0, 0.0, 0.0],
-            "lqG" => h[6],
-            "edgeN" => [h[7][0], h[7][1], 0.0, 0.0],
-            "gelM" => [h[7][2], h[7][3], 0.0, 0.0],
-            "skinK" => [h[8][0], h[8][1], 0.0, 0.0],
-            "surfF" => [h[8][2], h[8][3], 0.0, 0.0],
-            "surf" => h[9],
-            "surfM" => [h[10][0], h[10][1], h[10][2], 0.0],
-            "flowAge" => [h[10][3], 0.0, 0.0, 0.0],
-            "surfK" => [h[11][0], h[11][1], 0.0, 0.0],
-            "liqK" => [h[11][2], h[11][3], 0.0, 0.0],
-            "surfD" => h[12],
-            "surfW" => h[13],
-            "flowK" => h[14],
-            "flowS" => [h[15][0], h[15][1], 0.0, 0.0],
-            "shoal" => [h[15][2], 0.0, 0.0, 0.0],
-            "mapSmooth" => [h[15][3], 0.0, 0.0, 0.0],
-            "flake" => [h[18][0], h[18][1], h[18][2], 0.0],
-            "hgtK" => [h[19][0], h[19][1], 0.0, 0.0],
-            "glw" => h[24],
-            "wdy" => [h[25][0], 0.0, 0.0, 0.0],
-            _ => [0.0; 4],
+    for (k, name) in names.iter().enumerate() {
+        // As Goo lab sets them (`engine::host::Host::uniforms`, worked out with each step), but
+        // where the frame is in the picture and what presses it: Oryx's own.
+        let set = host.get(k * 4..k * 4 + 4).map(|v| [v[0], v[1], v[2], v[3]]);
+        let v: [f32; 4] = match (*name, set) {
+            ("flowK", _) => h[14],
+            ("fxF", _) => [h[1][0], h[1][1], 0.0, 0.0],
+            ("surfF", _) => [h[8][2], h[8][3], 0.0, 0.0],
+            (_, Some(v)) => v,
+            (n, None) => oryx_look(n, h),
         };
         out.extend_from_slice(&v);
     }
 }
+
+/// Look uniform `name` as Oryx worked it out itself, before the liquid's first step.
+fn oryx_look(name: &str, h: &oryx_win::gel_shader::Uniforms) -> [f32; 4] {
+    match name {
+        "fxA" => [h[0][0], h[0][1], 0.0, 0.0],
+        "fxB" => [h[0][2], 0.0, 0.0, 0.0],
+        "fxF" => [h[1][0], h[1][1], 0.0, 0.0],
+        "fullness" => [h[1][3], 0.0, 0.0, 0.0],
+        "lightCol" => h[2],
+        "lamp" => h[3],
+        "emitCol" => [h[4][0], h[4][1], h[4][2], 0.0],
+        "cloud" => [h[4][3], 0.0, 0.0, 0.0],
+        "clr" => [h[5][0], 0.0, 0.0, 0.0],
+        "thk" => [h[5][1], h[5][2], 0.0, 0.0],
+        "glowOver" => [h[5][3], 0.0, 0.0, 0.0],
+        "lqG" => h[6],
+        "edgeN" => [h[7][0], h[7][1], 0.0, 0.0],
+        "gelM" => [h[7][2], h[7][3], 0.0, 0.0],
+        "skinK" => [h[8][0], h[8][1], 0.0, 0.0],
+        "surfF" => [h[8][2], h[8][3], 0.0, 0.0],
+        "surf" => h[9],
+        "surfM" => [h[10][0], h[10][1], h[10][2], 0.0],
+        "flowAge" => [h[10][3], 0.0, 0.0, 0.0],
+        "surfK" => [h[11][0], h[11][1], 0.0, 0.0],
+        "liqK" => [h[11][2], h[11][3], 0.0, 0.0],
+        "surfD" => h[12],
+        "surfW" => h[13],
+        "flowK" => h[14],
+        "flowS" => [h[15][0], h[15][1], 0.0, 0.0],
+        "shoal" => [h[15][2], 0.0, 0.0, 0.0],
+        "mapSmooth" => [h[15][3], 0.0, 0.0, 0.0],
+        "flake" => [h[18][0], h[18][1], h[18][2], 0.0],
+        "hgtK" => [h[19][0], h[19][1], 0.0, 0.0],
+        "glw" => h[24],
+        "wdy" => [h[25][0], 0.0, 0.0, 0.0],
+        _ => [0.0; 4],
+    }
+}
+
+/// The liquid's text as last drawn: its lines (text, left, middle), the frame's box (points)
+/// and the scale.
+type TextDrawn = (Vec<(String, f32, f32)>, (f32, f32), f32);
 
 /// The frame's block (host.wgsl's `Frame`).
 struct FrameBlock<'a> {
@@ -529,6 +547,8 @@ pub struct GooPaint {
     sent_maps: Option<Arc<oryx_win::liquid::Maps>>,
     /// The liquid on the graphics chip, on the device the frame draws with.
     chip: Option<crate::chip::Chip>,
+    /// The text last drawn as the liquid's text cover: its lines, the box (points) and scale.
+    text_drawn: Option<TextDrawn>,
     /// The format and blending the goo last drew into, for the log.
     target: Option<(wgpu::TextureFormat, bool)>,
 }
@@ -549,6 +569,7 @@ impl GooPaint {
             sent_field: None,
             sent_maps: None,
             chip: None,
+            text_drawn: None,
             target: None,
         }
     }
@@ -556,7 +577,7 @@ impl GooPaint {
     /// The frame as the GPUI Oryx's `render_launcher` works it out this frame, in window points:
     /// the tab moved on by its spring, the liquid pushing back; and the liquid fitted to it and
     /// told what happened. None when there's no room for it.
-    fn frame(&mut self, look: &Look, stirs: &[Stir], dt: f32) -> Option<Vec<Point>> {
+    fn frame(&mut self, look: &Look, stirs: &[Stir], dt: f32, scale: f32) -> Option<Vec<Point>> {
         let [pl, pt, width] = look.panel;
         let (well_top, well_bottom) = look.well;
         let liquid = &look.physics;
@@ -600,22 +621,15 @@ impl GooPaint {
         goo.set_physics(look.physics);
         goo.set_engine(&look.engine);
         goo.fit(&shape, at, (one_line / 2.0).max(4.0));
-        // What lies on the liquid, from the frame's box's top left.
-        let marks = if goo.physics().shallow >= 1.0 {
-            Vec::new()
-        } else {
-            look.marks
-                .iter()
-                .map(|m| oryx_win::shallows::Mark {
-                    left: m.left - from.0,
-                    top: m.top - from.1,
-                    right: m.right - from.0,
-                    bottom: m.bottom - from.1,
-                    round: m.round,
-                })
-                .collect()
-        };
-        goo.marks(marks);
+        // The text on the liquid, from the frame's box's top left, drawn as Goo lab gives it.
+        let lines: Vec<(String, f32, f32)> =
+            look.text.iter().map(|(t, x, y)| (t.clone(), x - from.0, y - from.1)).collect();
+        let key = (lines, (r - l, b - t), scale);
+        if self.text_drawn.as_ref() != Some(&key) {
+            let (tw, th, cover) = crate::words::cover(&key.0, crate::words::INPUT_SIZE, key.1, scale);
+            goo.text(tw, th, cover, scale);
+            self.text_drawn = Some(key);
+        }
         for stir in stirs {
             match *stir {
                 Stir::Typed(added) => goo.typed((look.caret.0 - from.0, look.caret.1 - from.1), added),
@@ -759,7 +773,7 @@ impl GooPaint {
             bytemuck::cast_slice(&relief_px),
         );
         card.bind(fresh, chip.map(|(m, _)| m));
-        look_block(&self.names, &numbers, &mut self.look_u);
+        look_block(&self.names, &numbers, &shown.look, &mut self.look_u);
         let block = FrameBlock {
             numbers: &numbers,
             lights: &lights,
@@ -873,7 +887,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         };
         let stirs = std::mem::take(&mut *shared.stirs.lock().unwrap());
         let dt = (f.dt as f32).clamp(0.0, 0.1);
-        let polygon = self.frame(&look, &stirs, dt);
+        let polygon = self.frame(&look, &stirs, dt, scale);
         let (device, queue) = (f.device, f.queue);
         if self.card.as_ref().is_none_or(|c| c.device != *device) {
             let warm = WARM.lock().unwrap().take().filter(|c| c.device == *device);
@@ -894,7 +908,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         if let Some(chip) = self.chip.as_mut() {
             let mut goo = shared.goo.lock().unwrap();
             goo.set_chip(true);
-            chip.vals.clone_from(&look.engine);
+            chip.set_vals(&look.engine);
             let fed = goo.take_fed();
             chip.run(queue, &fed);
             chip.read(queue, &goo);

@@ -242,6 +242,14 @@ pub struct Host {
     chip_step: f32,
     /// The bucket taken away since the last step, if one was (for the next step's input).
     removed: Option<usize>,
+    /// The shape's own outline, if it isn't the rounded box (CSS px from the shape's middle,
+    /// clockwise), and the engine's shape made of it for a ripple.
+    outline: Option<Vec<(f32, f32)>>,
+    outline_domain: Option<(f32, Arc<Domain>)>,
+    /// How far the shape's middle moved through the liquid since the last step, CSS px.
+    shift: (f32, f32),
+    /// How much the app keeps the liquid stirred now (0..1, as Kept stirred), till the next step.
+    stir: f32,
 }
 
 impl Default for Host {
@@ -268,6 +276,10 @@ impl Default for Host {
             fed: Vec::new(),
             chip_step: 1.0 / 60.0,
             removed: None,
+            outline: None,
+            outline_domain: None,
+            stir: 0.0,
+            shift: (0.0, 0.0),
         };
         h.maps[4].fill(1, 1, None, 0, false);
         h.make_maps();
@@ -296,12 +308,14 @@ impl Host {
         let vals = std::mem::take(&mut self.vals);
         let (dpr, back, text, gpu) = (self.dpr, self.back, self.text, self.gpu);
         let mask = std::mem::take(&mut self.maps[4]);
+        let outline = self.outline.take();
         *self = Host {
             vals,
             dpr,
             back,
             text,
             gpu,
+            outline,
             ..Host::default()
         };
         self.maps[4] = mask;
@@ -312,6 +326,29 @@ impl Host {
     pub fn typed(&mut self, at: (f32, f32), added: bool) {
         let rate = 1.0 / self.step_len();
         self.pushes.typed(at, added, rate);
+    }
+
+    /// The shape's outline when it isn't the rounded box (an app's own frame, as Oryx's tab and
+    /// input): CSS px from the shape's middle, clockwise; `None` the box again. The shape's box
+    /// still sizes the ripple (at most half its smaller side) and the sparkles' count.
+    pub fn set_outline(&mut self, outline: Option<&[(f32, f32)]>) {
+        if self.outline.as_deref() != outline {
+            self.outline = outline.map(<[_]>::to_vec);
+            self.outline_domain = None;
+        }
+    }
+
+    /// The shape's middle moved (dx, dy) CSS px through the liquid without the liquid feeling it
+    /// (an app's frame resized round it: the liquid stays where it is on the screen).
+    pub fn shifted(&mut self, dx: f32, dy: f32) {
+        self.shift.0 += dx;
+        self.shift.1 += dy;
+    }
+
+    /// The app keeps the liquid stirred at `level` (0..1) till the next step (as an answer being
+    /// written in Oryx), on top of Kept stirred.
+    pub fn stir(&mut self, level: f32) {
+        self.stir = self.stir.max(level.clamp(0.0, 1.0));
     }
 
     /// One burst of random swirls all through the liquid (a launcher opening).
@@ -472,6 +509,17 @@ impl Host {
     /// The shape, in ripples, made anew when its size in ripples changed: a rounded rectangle
     /// (a circle when its corners are as round as it is big).
     fn domain(&mut self, b: &Shape, r: f32) -> Arc<Domain> {
+        if let Some(outline) = &self.outline {
+            if let Some((was, d)) = &self.outline_domain {
+                if (was - r).abs() < 1e-4 {
+                    return d.clone();
+                }
+            }
+            let pts: Vec<(f32, f32)> = outline.iter().map(|&(x, y)| (x / r, y / r)).collect();
+            let d = Arc::new(Domain::polygon(&pts, 0.05));
+            self.outline_domain = Some((r, d.clone()));
+            return d;
+        }
         let key = [b.hx / r, b.hy / r, b.rc / r];
         match &self.domain {
             Some((was, d)) if was.iter().zip(&key).all(|(a, b)| (a - b).abs() < 1e-3) => d.clone(),
@@ -756,7 +804,7 @@ impl Host {
             carry: self.get(S::CARRY),
             move_swirls: self.get(S::MOVE_SWIRLS),
             typing: self.get(S::TYPING),
-            stirred: self.get(S::STIRRED),
+            stirred: self.get(S::STIRRED).max(std::mem::take(&mut self.stir)),
         };
         self.input.cx = b.cx;
         self.input.cy = b.cy;
@@ -784,6 +832,8 @@ impl Host {
             i.finger_vy += jy;
         }
         i.domain = Some(domain);
+        let shift = std::mem::take(&mut self.shift);
+        (i.shift_x, i.shift_y) = (shift.0 / r, shift.1 / r);
         // One grid: cells of Detail, coarsened (the ripple kept) only past the cost limit.
         i.cells = dot_cells;
         i.most_cells = most_cells;

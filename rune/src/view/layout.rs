@@ -295,7 +295,7 @@ impl State {
             extra: input_row - INPUT_HEIGHT,
         };
         self.geo = geo;
-        let (marks, caret) = self.shallow_marks();
+        let (marks, caret) = self.shallow_text();
         self.publish(frame, (marks, caret), rim, &palette);
         self.clip();
         self.place_page_view();
@@ -512,10 +512,10 @@ impl State {
         }
     }
 
-    /// What lies on the liquid, for Shallows, in window points: the letters typed (where the
-    /// input sets them); and where the caret is.
-    pub(super) fn shallow_marks(&self) -> (Vec<oryx_win::shallows::Mark>, (f32, f32)) {
-        use oryx_win::shallows::glyph;
+    /// The text on the liquid, as Goo lab's (its words, drawn as the engine's text cover): the
+    /// lines typed as the field shows them, each its text, its left and its line's middle, in
+    /// window points; and where the caret is.
+    pub(super) fn shallow_text(&self) -> (Vec<(String, f32, f32)>, (f32, f32)) {
         let g = &self.geo;
         let x = g.left + g.row_pad.0;
         // The typed line is the last, at the row's bottom; the earlier ones above it, as far
@@ -529,30 +529,16 @@ impl State {
         };
         let last = lines.last().cloned().unwrap_or(0..0);
         let caret = (x + crate::words::text_width(&text[last], INPUT_SIZE), bottom);
-        let mut marks = Vec::new();
-        if self.store.config.goo_physics().shallow >= 1.0 {
-            return (marks, caret);
-        }
-        let size = INPUT_LINE * INPUT_GLYPH_EM;
         let shown = (g.field_extra / INPUT_LINE).round() as usize + 1;
-        let mut left_to_lay = SHALLOW_MOST_LETTERS;
-        for (n, range) in lines.iter().rev().take(shown).enumerate() {
-            let middle = bottom - n as f32 * INPUT_LINE;
-            for (ch, left, right) in crate::words::letters(&text[range.clone()], INPUT_SIZE) {
-                if left_to_lay == 0 {
-                    break;
-                }
-                left_to_lay -= 1;
-                if !ch.is_whitespace() {
-                    marks.extend(glyph(ch, x + left, x + right, middle, size));
-                }
-            }
-        }
-        // Only the typed text: on the graphics chip each line of marks keeps the liquid out of
-        // a whole box round it (Text › Margin, as Goo lab's), so the chosen tab's icon and label
-        // emptied the tab and joined the input's box, and the tab read as a pill stuck onto
-        // the frame (Olex 2026-12-15: "liquid dont go into tab").
-        (marks, caret)
+        let out = lines
+            .iter()
+            .rev()
+            .take(shown)
+            .enumerate()
+            .map(|(n, range)| (text[range.clone()].trim_end_matches('\n').to_string(), x, bottom - n as f32 * INPUT_LINE))
+            .filter(|(t, ..)| !t.trim().is_empty())
+            .collect();
+        (out, caret)
     }
 
     pub fn pill_label(&self, index: usize) -> String {

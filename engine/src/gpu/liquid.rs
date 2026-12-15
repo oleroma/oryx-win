@@ -66,6 +66,8 @@ const MOST_PARTS: usize = 8;
 /// shallow and it does not allow too much stirring there": thin water rubs hard on its floor,
 /// as one over its depth squared and Drag as one over it, so swirls die down over the text.)
 const THINNEST: f32 = 0.02;
+/// At Text depth 0, how much of a cell the text's zone covers for it to be dry land.
+const LAND: f32 = 0.999;
 
 /// The liquid, its card's parts and what it was last stepped with.
 pub struct Liquid {
@@ -554,9 +556,18 @@ impl Liquid {
             }
         }
         // Each cell: whether it's a wall, what pushes it, and how much of it the text's zone
-        // covers.
+        // covers. At Text depth 0 the zone's floor stands at the water's surface: no layer, so
+        // nothing flows across it, dry land the liquid goes round (Olex 2026-12-15: "if that spot
+        // is 0 depth, how liquid pass there?"); its soft rim is a beach.
         let cover = |k: usize| zone.get(k).copied().unwrap_or(0.0);
-        let wall = |k: usize| if feed.solid[k] { 1.0 } else { 0.0 };
+        let dry = feed.cover.is_some() && i.shallow <= 0.0;
+        let wall = |k: usize| {
+            if feed.solid[k] || (dry && cover(k) >= LAND) {
+                1.0
+            } else {
+                0.0
+            }
+        };
         let mut cells = Vec::with_capacity(cols * rows * 4);
         for k in 0..cols * rows {
             cells.extend([wall(k), feed.push_u[k], feed.push_v[k], cover(k)]);

@@ -106,9 +106,10 @@ impl State {
         });
     }
 
-    /// The engine's debug line (Settings → Animation → Debug), as the GPUI Oryx has it.
+    /// The engine's debug line (Settings → Animation → Debug): Goo lab's readout of the liquid,
+    /// then the frame-time governor as the GPUI Oryx has it.
     pub(super) fn engine_debug_line(&self, clock: f64) -> String {
-        let mut line = format!("{}   {}", self.gov.line(), self.gov.recorder.countdown(clock));
+        let mut line = format!("{}   {}   {}", crate::chip::readout(), self.gov.line(), self.gov.recorder.countdown(clock));
         let tune = engine::tune::status();
         if !tune.is_empty() && !tune.contains("no file") {
             line = format!("{line}   {tune}");
