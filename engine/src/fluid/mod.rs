@@ -286,6 +286,9 @@ pub struct FluidInput {
     /// How far round what lies on the liquid the floor stands raised too, radii (the liquid on
     /// the graphics chip; 0 just under it).
     pub shallow_margin: f32,
+    /// How round the corners of what lies on the liquid's raised floor are, radii (the liquid on
+    /// the graphics chip; 0 square).
+    pub shallow_round: f32,
     /// How long the inks take to fade back to clear water, seconds (the liquid on the graphics
     /// chip; 0 never).
     pub ink_fade: f32,
@@ -355,6 +358,7 @@ impl Default for FluidInput {
             shallow_soft: 0.3,
             shallow_rise: 0.15,
             shallow_margin: 0.0,
+            shallow_round: 0.0,
             ink_fade: 0.0,
             base: Bucket::WATER,
             buckets: [Bucket::WATER; FluidInput::BUCKETS],

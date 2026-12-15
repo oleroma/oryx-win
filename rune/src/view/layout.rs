@@ -198,7 +198,7 @@ impl State {
         if !look.labels {
             return bare;
         }
-        let label = crate::words::text_width(&self.pill_label(index), SMALL.size).ceil().min(PILL_LABEL_MAX);
+        let label = crate::words::text_width(&self.pill_label(index), SMALL).ceil().min(PILL_LABEL_MAX);
         look.room * 2.0 + look.tile + label + PILL_GAP / 2.0 + look.pill_round()
     }
 
@@ -295,8 +295,8 @@ impl State {
             extra: input_row - INPUT_HEIGHT,
         };
         self.geo = geo;
-        let (marks, caret) = self.shallow_text();
-        self.publish(frame, (marks, caret), rim, &palette);
+        let lying = self.lying();
+        self.publish(frame, lying, rim, &palette);
         self.clip();
         self.place_page_view();
     }
@@ -512,33 +512,53 @@ impl State {
         }
     }
 
-    /// The text on the liquid, as Goo lab's (its words, drawn as the engine's text cover): the
-    /// lines typed as the field shows them, each its text, its left and its line's middle, in
-    /// window points; and where the caret is.
-    pub(super) fn shallow_text(&self) -> (Vec<(String, f32, f32)>, (f32, f32)) {
+    /// What lies on the liquid, as the view draws it, in window points: the typed lines the
+    /// field shows (wrapped as it wraps them, the last at its bottom) and the chosen pill's
+    /// icon and label (Olex 2026-12-15: "tab logo and label should also have same shallow
+    /// area"); and the caret.
+    pub(super) fn lying(&self) -> (crate::words::Lying, (f32, f32)) {
         let g = &self.geo;
         let x = g.left + g.row_pad.0;
         // The typed line is the last, at the row's bottom; the earlier ones above it, as far
         // as the field shows them.
         let bottom = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift + g.field_extra;
         let text = &self.query.text;
-        let lines = if g.field_extra > 0.0 || text.contains('\n') {
-            self.prompt_lines(self.field_width())
-        } else {
-            std::iter::once(0..text.len()).collect()
-        };
+        let lines = self.prompt_lines(self.field_width());
         let last = lines.last().cloned().unwrap_or(0..0);
-        let caret = (x + crate::words::text_width(&text[last], INPUT_SIZE), bottom);
+        let caret = (x + crate::words::text_width(&text[last], INPUT_STYLE), bottom);
         let shown = (g.field_extra / INPUT_LINE).round() as usize + 1;
-        let out = lines
+        let mut lying = crate::words::Lying::default();
+        lying.lines = lines
             .iter()
             .rev()
             .take(shown)
             .enumerate()
-            .map(|(n, range)| (text[range.clone()].trim_end_matches('\n').to_string(), x, bottom - n as f32 * INPUT_LINE))
+            .map(|(n, range)| {
+                let line = text[range.clone()].trim_end_matches('\n').to_string();
+                (line, x, bottom - n as f32 * INPUT_LINE, INPUT_SIZE)
+            })
             .filter(|(t, ..)| !t.trim().is_empty())
             .collect();
-        (out, caret)
+        // The chosen pill's face (`pill_face`): its icon, then its label as far as it shows.
+        if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
+            let look = self.look;
+            let middle = pill.y + pill.h / 2.0;
+            let icon = pill.x + look.room - PILL_GAP / 2.0;
+            lying.boxes.push([icon, middle - look.tile / 2.0, look.tile, look.tile]);
+            if look.labels {
+                let from = icon + look.tile + look.room;
+                let end = pill.x + pill.w - (look.room - PILL_GAP / 2.0);
+                let label = self.pill_label(pill.index);
+                let fits = label
+                    .char_indices()
+                    .map(|(at, c)| at + c.len_utf8())
+                    .take_while(|&to| from + crate::words::text_width(&label[..to], SMALL) <= end + 0.5)
+                    .last()
+                    .unwrap_or(0);
+                lying.lines.push((label[..fits].to_string(), from, middle, SMALL.size));
+            }
+        }
+        (lying, caret)
     }
 
     pub fn pill_label(&self, index: usize) -> String {

@@ -478,7 +478,7 @@ fn oryx_look(name: &str, h: &oryx_win::gel_shader::Uniforms) -> [f32; 4] {
 
 /// The liquid's text as last drawn: its lines (text, left, middle), the frame's box (points)
 /// and the scale.
-type TextDrawn = (Vec<(String, f32, f32)>, (f32, f32), f32);
+type TextDrawn = (crate::words::Lying, (f32, f32), f32);
 
 /// The frame's block (host.wgsl's `Frame`).
 struct FrameBlock<'a> {
@@ -622,11 +622,13 @@ impl GooPaint {
         goo.set_engine(&look.engine);
         goo.fit(&shape, at, (one_line / 2.0).max(4.0));
         // The text on the liquid, from the frame's box's top left, drawn as Goo lab gives it.
-        let lines: Vec<(String, f32, f32)> =
-            look.text.iter().map(|(t, x, y)| (t.clone(), x - from.0, y - from.1)).collect();
-        let key = (lines, (r - l, b - t), scale);
+        let lying = crate::words::Lying {
+            lines: look.text.lines.iter().map(|(t, x, y, size)| (t.clone(), x - from.0, y - from.1, *size)).collect(),
+            boxes: look.text.boxes.iter().map(|&[x, y, w, h]| [x - from.0, y - from.1, w, h]).collect(),
+        };
+        let key = (lying, (r - l, b - t), scale);
         if self.text_drawn.as_ref() != Some(&key) {
-            let (tw, th, cover) = crate::words::cover(&key.0, crate::words::INPUT_SIZE, key.1, scale);
+            let (tw, th, cover) = crate::words::cover(&key.0, key.1, scale);
             goo.text(tw, th, cover, scale);
             self.text_drawn = Some(key);
         }

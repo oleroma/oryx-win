@@ -236,6 +236,8 @@ settings! {
         "How hard the thin water over the letters rubs on them, so the flow slows there and curls round them.";
     SHALLOW_SOFT = "Text" "shallow_soft" "Edge softness" 0.3, 0.0, 1.0, 0.01,
         "How gently the water deepens from the text's depth to the liquid's across the margin: 0 a hard step at the margin's end, 1 easing all the way from the text out.";
+    SHALLOW_ROUND = "Text" "shallow_round" "Corner radius" 10.0, 0.0, 40.0, 1.0,
+        "How round the shallows' corners are, px: 0 square, up to half the zone's height (Olex 2026-12-15).";
     SHALLOW_RISE = "Text" "shallow_rise" "Rise time" 0.15, 0.0, 1.0, 0.01,
         "How long a new letter takes to push the water away, seconds.";
 }

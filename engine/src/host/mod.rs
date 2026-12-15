@@ -844,6 +844,7 @@ impl Host {
         i.shallow_soft = self.vals[S::SHALLOW_SOFT as usize].clamp(0.0, 1.0);
         i.shallow_rise = self.vals[S::SHALLOW_RISE as usize].max(0.0);
         i.shallow_margin = self.vals[S::SHALLOW_MARGIN as usize].max(0.0) / r.max(1e-3);
+        i.shallow_round = self.vals[S::SHALLOW_ROUND as usize].max(0.0) / r.max(1e-3);
         i.ink_fade = self.vals[S::INK_FADE as usize].max(0.0);
         i.base_color = argb(body, dye);
         i.sparkles = 1.0;

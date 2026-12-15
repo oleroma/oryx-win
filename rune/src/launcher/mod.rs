@@ -741,7 +741,7 @@ impl State {
     pub fn publish(
         &mut self,
         frame: FrameAt,
-        (text, caret): (Vec<(String, f32, f32)>, (f32, f32)),
+        (text, caret): (crate::words::Lying, (f32, f32)),
         rim: crate::frame::Rim,
         palette: &crate::view::Palette,
     ) {

@@ -43,9 +43,9 @@ pub struct Look {
     pub slid: f32,
     /// The window's top left on the screen, so moving it sloshes the liquid.
     pub screen: (f32, f32),
-    /// The text on the liquid (each typed line: its text, left and middle, window points), and
-    /// the caret.
-    pub text: Vec<(String, f32, f32)>,
+    /// What lies on the liquid (the typed lines, the chosen pill's icon and label, window
+    /// points), and the caret.
+    pub text: crate::words::Lying,
     pub caret: (f32, f32),
     /// The goo's settings (Settings → Animation) as the governor lets them run.
     pub physics: oryx_win::goo::Physics,
@@ -74,7 +74,7 @@ impl Default for Look {
             extra: 0.0,
             slid: 0.0,
             screen: (0.0, 0.0),
-            text: Vec::new(),
+            text: Default::default(),
             caret: (0.0, 0.0),
             physics: oryx_win::goo::Physics::profiled(),
             engine: oryx_win::liquid::engine_settings(),
