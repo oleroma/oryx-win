@@ -600,6 +600,8 @@ mod tests {
                 [scene.f("shape.sa"), scene.f("shape.ia"), r, scene.f("shape.pa")],
                 four("shape.ga"),
                 [c, c, c, c],
+                four("glw"),
+                [0.0; 4],
             ];
             let maps = golden::maps(cells as usize, scene.f("maps.seed") as u32);
             let argb: Vec<Vec<u32>> = maps

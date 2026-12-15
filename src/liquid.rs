@@ -6,7 +6,8 @@
 
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::blocks::shape::Shape;
-use engine::fluid::{Domain, FluidInput, FluidOutput, Marks, Placed};
+use engine::fluid::{Bucket, Domain, FluidInput, FluidOutput, Marks, Placed};
+use engine::host::settings::{S, SETTINGS};
 use engine::link::{Fluid, LinkedPushes};
 use engine::material::LiquidPhysics;
 use engine::pushes::{Feel, Pushes};
@@ -27,6 +28,12 @@ const MOST_STEPS: usize = 4;
 /// liquid's `FAST` and `SHEAR`).
 const FAST: f32 = 3.0;
 const SHEAR: f32 = 20.0;
+
+/// The graphics chip's steps (as `engine::host`'s): frames shorter than the first are stepped
+/// together, a step is at most the second long, and a gap longer than the third jumps.
+const CHIP_SHORTEST: f32 = 1.0 / 500.0;
+const CHIP_LONGEST: f32 = 1.0 / 50.0;
+const CHIP_FRAME: f32 = 1.0 / 20.0;
 
 /// The liquid's state: the engine's, and what it was last told.
 pub struct EngineGoo {
@@ -61,6 +68,14 @@ pub struct EngineGoo {
     pub steps: u64,
     pub left: f32,
     field: Arc<Field>,
+    /// The liquid runs on the graphics chip (`engine::gpu::liquid`, as Goo lab's): a step here
+    /// only makes its input, kept for [`EngineGoo::take_fed`], and the chip's maps, read back
+    /// ([`EngineGoo::read_back`]), make the field.
+    pub chip: bool,
+    fed: Vec<FluidInput>,
+    /// The engine's settings as Goo lab sets them for Oryx (its "oryx-win" profile): the
+    /// liquid layer, the base liquid's colour, dye and glow, pouring and the glow.
+    pub vals: Vec<f32>,
 }
 
 impl Default for EngineGoo {
@@ -87,7 +102,52 @@ impl Default for EngineGoo {
             steps: 0,
             left: 0.0,
             field: Arc::new(Field::default()),
+            chip: false,
+            fed: Vec::new(),
+            vals: engine_settings(),
         }
+    }
+}
+
+/// The engine's settings for Oryx: its "oryx-win" profile (Goo lab's Oryx tab), each setting
+/// the profile lacks as made.
+pub fn engine_settings() -> Vec<f32> {
+    engine::link::profile("oryx-win")
+        .filter(|v| v.len() == SETTINGS.len())
+        .unwrap_or_else(|| SETTINGS.iter().map(|s| s.default).collect())
+}
+
+/// Setting `s` of `vals`, held to its range.
+pub fn setting(vals: &[f32], s: S) -> f32 {
+    let d = &SETTINGS[s as usize];
+    vals.get(s as usize).copied().unwrap_or(d.default).clamp(d.min, d.max)
+}
+
+/// The base liquid as the engine's settings make it (Base liquid › Hue, Vividness, Dye, Glow).
+pub fn base_liquid(vals: &[f32]) -> Bucket {
+    Bucket {
+        colour: engine::host::hsv(setting(vals, S::LIQUID_HUE) / 360.0, setting(vals, S::LIQUID_SATURATION)),
+        dye: setting(vals, S::LIQUID_DYE) / 100.0,
+        glow: setting(vals, S::GLOW_LIQUID),
+    }
+}
+
+/// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
+/// speed; Base liquid › Glow), as Goo lab's.
+pub fn glw(vals: &[f32]) -> [f32; 4] {
+    let g = setting(vals, S::GLOW_LIQUID) - 1.0;
+    [1.0 - setting(vals, S::GLOW_DEPTH), setting(vals, S::GLOW_SPEED), g, g]
+}
+
+/// The liquid layer (Liquid › Viscosity, Flow, Depth, Gravity, Turbulence, Backscatter).
+pub fn layer(vals: &[f32]) -> engine::material::Layer {
+    engine::material::Layer {
+        nu: setting(vals, S::NU),
+        flow_index: setting(vals, S::FLOW),
+        depth: setting(vals, S::DEPTH),
+        gravity: setting(vals, S::GRAVITY),
+        turbulence: setting(vals, S::TURBULENCE),
+        backscatter: setting(vals, S::BACKSCATTER),
     }
 }
 
@@ -336,6 +396,23 @@ impl EngineGoo {
     /// Moves on by `dt` seconds, a step at a time at Liquid rate.
     pub fn advance(&mut self, dt: f32) {
         const SLACK: f32 = 1e-4;
+        if self.chip {
+            // On the graphics chip, as Goo lab's (`engine::host::Host::due`): one step a frame,
+            // as long as the frame took (frames quicker than CHIP_SHORTEST together; one longer
+            // than CHIP_LONGEST in equal parts, at most CHIP_FRAME of it).
+            let left = self.left + dt.max(0.0);
+            if left < CHIP_SHORTEST {
+                self.left = left;
+                return;
+            }
+            self.left = 0.0;
+            let frame = left.min(CHIP_FRAME);
+            let n = (frame / CHIP_LONGEST - 1e-3).ceil().max(1.0);
+            for _ in 0..n as usize {
+                self.step(frame / n);
+            }
+            return;
+        }
         let step = 1.0 / self.physics.rate.clamp(15.0, 480.0);
         let mut left = self.left + dt.clamp(0.0, step * MOST_STEPS as f32);
         let mut moved = false;
@@ -377,6 +454,12 @@ impl EngineGoo {
         let cell = r * 2.0 * 2.6 / p.detail.max(1.0);
         i.most_cells = ((p.full_detail / cell).powi(2).round() as i32).max(16);
         i.base_color = argb(BODY_DYE, BODY_ALPHA);
+        // The liquids, as Goo lab's: the base liquid, and pours of it in the tab's colour.
+        i.base = base_liquid(&self.vals);
+        i.bucket_count = 0;
+        i.pour_from = 0;
+        i.ink_fade = setting(&self.vals, S::INK_FADE);
+        i.shallow_margin = setting(&self.vals, S::SHALLOW_MARGIN) / r.max(1e-3);
         i.sparkles = 1.0;
         // Shallows: the water under the letters and the tab's icon and label held thin.
         i.marks = self.floor.clone();
@@ -410,9 +493,14 @@ impl EngineGoo {
             cloud: if self.gel.fullness > 0.0 { self.gel.cloud } else { 0.0 },
             ..engine::fluid::FluidLook::default()
         };
-        let before = InkTrace::of(&self.input, &self.out, self.size, self.steps);
-        self.core.step(&self.input, &mut self.out);
-        self.trace_ink(before);
+        if self.chip {
+            self.input.dt = dt;
+            self.fed.push(self.input.clone());
+        } else {
+            let before = InkTrace::of(&self.input, &self.out, self.size, self.steps);
+            self.core.step(&self.input, &mut self.out);
+            self.trace_ink(before);
+        }
         // The engine took the new shape, and where it moved, with this step.
         self.input.shift_x = 0.0;
         self.input.shift_y = 0.0;
@@ -443,6 +531,44 @@ impl EngineGoo {
             #[cfg(not(windows))]
             eprintln!("{text}");
         }
+    }
+
+    /// The steps' input since the last call, oldest first, for the liquid on the graphics chip
+    /// ([`EngineGoo::chip`]).
+    pub fn take_fed(&mut self) -> Vec<FluidInput> {
+        std::mem::take(&mut self.fed)
+    }
+
+    /// The graphics chip's maps, read back after its last step, as the processor's liquid would
+    /// have drawn them: the field is made from them, and how the liquid moves (for the tab's
+    /// push back, the sound and how often it's drawn) measured from its flow.
+    pub fn read_back(&mut self, maps: ChipMaps) {
+        let (cols, rows) = (maps.cols as usize, maps.rows as usize);
+        let n = cols * rows;
+        if cols < 3 || rows < 3 || maps.liquid.len() < n || maps.ink.len() < n || maps.height.len() < n {
+            return;
+        }
+        let o = &mut self.out;
+        o.cells_x = cols as i32 - 2;
+        o.cells_y = rows as i32 - 2;
+        o.reach_x = maps.reach.0;
+        o.reach_y = maps.reach.1;
+        o.reach = maps.reach.0.max(maps.reach.1);
+        let put = |to: &mut Vec<i32>, from: &[u32]| {
+            to.clear();
+            to.extend(from[..n].iter().map(|&c| c as i32));
+        };
+        put(&mut o.liquid, &maps.liquid);
+        put(&mut o.ink, &maps.ink);
+        put(&mut o.height, &maps.height);
+        o.liquid_drawn = true;
+        o.ink_drawn = true;
+        o.height_drawn = true;
+        o.glints_drawn = false;
+        measure(o, (self.input.pour_x, self.input.pour_y));
+        self.grid = Pushes::measured(&self.out);
+        self.steps += 1;
+        self.make_field();
     }
 
     /// The liquid as the frame draws it, made anew after each step.
@@ -485,7 +611,10 @@ impl EngineGoo {
                     let c = o.ink[k] as u32;
                     let a = ((c >> 24) & 0xFF) as f32 / 255.0;
                     let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
-                    if a > 0.0 { ([ch(16), ch(8), ch(0)], a) } else { (BODY_DYE, 0.0) }
+                    // (The chip's map holds the liquids mixed: their colours times their dye.)
+                    let un = if self.chip { 1.0 / a.max(1e-3) } else { 1.0 };
+                    let c3 = [ch(16) * un, ch(8) * un, ch(0) * un].map(|x| x.min(1.0));
+                    if a > 0.0 { (c3, a) } else { (BODY_DYE, 0.0) }
                 } else {
                     (BODY_DYE, BODY_ALPHA)
                 };
@@ -586,8 +715,80 @@ impl EngineGoo {
             base: (BODY_DYE, BODY_ALPHA),
             gel: self.gel,
             shoal: self.shoal.clone(),
+            glw: glw(&self.vals),
+            chip: self.chip,
         }
     }
+}
+
+/// The graphics chip's maps, read back (each texel as the processor's argb), and how far its
+/// grid reaches each way (radii): see [`EngineGoo::read_back`].
+#[derive(Clone, Debug, Default)]
+pub struct ChipMaps {
+    pub cols: u32,
+    pub rows: u32,
+    pub liquid: Vec<u32>,
+    pub ink: Vec<u32>,
+    pub height: Vec<u32>,
+    pub reach: (f32, f32),
+}
+
+/// How the liquid in `o`'s maps moves, as the processor's liquid reports it (`FluidCore`'s
+/// measures): its fastest speed, its mean |curl| and strain rate, its flow on the whole, the
+/// flow at the pour (`pour`, radii from the middle) and the push out and in round it. Only the
+/// cells the liquid stands in (the height map's depth) count.
+fn measure(o: &mut FluidOutput, pour: (f32, f32)) {
+    let (nx, ny) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
+    let w = nx + 2;
+    let h = 2.0 * o.reach_x / nx as f32;
+    let ev = 6.0 / 127.0;
+    let flow = |k: usize| {
+        let c = o.liquid[k] as u32;
+        ((((c >> 16) & 0xFF) as f32 - 128.0) * ev, (((c >> 8) & 0xFF) as f32 - 128.0) * ev)
+    };
+    let open = |k: usize| (o.height[k] as u32 & 0xFF) as f32 / 255.0 >= 0.1;
+    let (mut top, mut curl, mut shear, mut kin) = (0f32, 0f32, 0f32, 0f32);
+    let (mut sum, mut core, mut push) = ((0f32, 0f32), (0f32, 0f32, 0i32), (0f32, 0i32));
+    let mut count = 0i32;
+    for j in 1..=ny {
+        for i in 1..=nx {
+            let c = j * w + i;
+            if !open(c) {
+                continue;
+            }
+            let (u, v) = flow(c);
+            let (l, r, t, b) = (flow(c - 1), flow(c + 1), flow(c - w), flow(c + w));
+            let (dvx, duy) = (r.1 - l.1, b.0 - t.0);
+            let (dux, dvy) = (r.0 - l.0, b.1 - t.1);
+            curl += (dvx - duy).abs();
+            shear += (dux - dvy).hypot(duy + dvx);
+            kin += u * u + v * v;
+            top = top.max(u.hypot(v));
+            sum = (sum.0 + u, sum.1 + v);
+            count += 1;
+            let x = (i as f32 - 0.5) * h - o.reach_x - pour.0;
+            let y = (j as f32 - 0.5) * h - o.reach_y - pour.1;
+            let l2 = x * x + y * y;
+            if l2 < 0.25 {
+                core = (core.0 + u, core.1 + v, core.2 + 1);
+            }
+            if (0.36..=1.44).contains(&l2) {
+                let il = 1.0 / l2.sqrt();
+                let (ex, ey) = (x * il, y * il);
+                push = (push.0 + (u * ex + v * ey) * (ex * ex - ey * ey), push.1 + 1);
+            }
+        }
+    }
+    let per = |s: f32, n: i32| if n > 0 { s / n as f32 } else { 0.0 };
+    o.top = top;
+    o.curl = per(curl / (2.0 * h), count);
+    o.shear = per(shear / (2.0 * h), count);
+    o.kinetic = per(kin, count);
+    o.flow_x = per(sum.0, count);
+    o.flow_y = per(sum.1, count);
+    o.core_x = per(core.0, core.2);
+    o.core_y = per(core.1, core.2);
+    o.push[5] = per(2.0 * push.0, push.1);
 }
 
 /// An icon's ink as Ink saturation (`saturation`, 1 as it is) makes it: swipely's `InkColor.adjust`
@@ -711,6 +912,12 @@ pub struct Maps {
     pub gel: Gel,
     /// What lies on the liquid, for the look to draw the shallows' edge to the pixel.
     pub shoal: Option<Arc<crate::shallows::Shoal>>,
+    /// The look's Liquid glow (its `glw`: 1 less Glow from depth, Glow from speed, and the base
+    /// liquid's and the pours' Glow less 1).
+    pub glw: [f32; 4],
+    /// The liquid runs on the graphics chip: the dye map holds the liquids mixed (the look's
+    /// `wdy`), and the chip's own maps are drawn.
+    pub chip: bool,
 }
 
 /// How the goo is lit and what its skin and water do to the light: swipely's Goo and Lamp
@@ -784,12 +991,8 @@ impl Gel {
         let Some(vals) = engine::link::profile("oryx-win") else {
             return Gel::default();
         };
-        let v = |name: &str| {
-            engine::host::settings::SETTINGS
-                .iter()
-                .position(|s| s.name == name)
-                .map_or(0.0, |i| vals[i])
-        };
+        let v =
+            |name: &str| engine::host::settings::SETTINGS.iter().position(|s| s.name == name).map_or(0.0, |i| vals[i]);
         let d = Gel::default();
         let pct = v("lamp").round() as i32;
         Gel {
@@ -798,7 +1001,9 @@ impl Gel {
             cloud: v("cloud"),
             clear_thin: v("clear_thin"),
             skin_tight: v("skin_tight"),
-            liquid_glow: v("liquid_glow"),
+            // Liquid glow is the base liquid's Glow (Base liquid › Glow) since engine 0.37.0.
+            liquid_glow: v("glow_liquid"),
+            flow_glow: v("glow_stir"),
             flow_clear: v("flow_clear"),
             surface: v("surface").round() as i32,
             surface_strength: v("surface_strength"),
@@ -1049,6 +1254,37 @@ mod tests {
         };
         let (left, right) = (third(0, f.width / 3), third(2 * f.width / 3, f.width));
         assert!(left > right + 0.05, "{left} {right}");
+    }
+
+    #[test]
+    fn on_the_graphics_chip_a_switch_pours_the_base_liquid_in_the_tabs_colour() {
+        // 2026-12-15: Oryx on engine 0.38 showed no ink: the chip's liquids are the base liquid
+        // and buckets, and Oryx gave neither, so its pours were clear water. Its steps now carry
+        // the base liquid as Goo lab's Oryx settings make it, its pours in the tab's colour.
+        let mut g = goo();
+        g.chip = true;
+        g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
+        g.advance(1.0 / 60.0);
+        let fed = g.take_fed();
+        let i = fed.last().expect("a step for the chip");
+        let base = base_liquid(&engine_settings());
+        assert!(i.base.dye > 0.3 && i.base == base, "{:?}", i.base);
+        assert_eq!(i.pour_from, 0);
+        assert_eq!((i.ink_color as u32) >> 24, 0xFF, "the pour is the tab's colour, solid");
+        // Its maps read back make the field the frame draws.
+        let (cols, rows) = (12u32, 6u32);
+        let n = (cols * rows) as usize;
+        g.read_back(ChipMaps {
+            cols,
+            rows,
+            liquid: vec![0xFF80_8000; n],
+            ink: vec![0x7500_CC33; n],
+            height: vec![0xFF80_80C0; n],
+            reach: (6.0, 3.0),
+        });
+        let f = g.field();
+        assert!(f.maps.as_ref().is_some_and(|m| m.chip), "the field's maps say they're the chip's");
+        assert!(f.cells.iter().all(|c| (c.amount - 0x75 as f32 / 255.0).abs() < 1e-3));
     }
 
     #[test]

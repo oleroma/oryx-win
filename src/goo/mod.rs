@@ -29,8 +29,8 @@ mod sim;
 mod tests;
 
 use self::grid::*;
-pub use self::physics::{Knob, KNOBS, Physics, quality_for};
 use self::physics::*;
+pub use self::physics::{KNOBS, Knob, Physics, quality_for};
 
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
@@ -363,6 +363,10 @@ enum Ask {
     KeepStirred(f32),
     Burst,
     Marks(Vec<crate::shallows::Mark>),
+    /// Run on the graphics chip (see `EngineGoo::chip`), or on the processor.
+    Chip(bool),
+    /// The graphics chip's maps, read back after a step.
+    ReadBack(crate::liquid::ChipMaps),
 }
 
 struct Inbox {
@@ -384,6 +388,8 @@ struct Shared {
     /// What a step takes at each grid level (ms, measured once on the first shape), the area it
     /// was measured on and the shape's area now (DIPs²).
     costs: std::sync::Mutex<Costs>,
+    /// The steps' input for the liquid on the graphics chip, oldest first, for the frame to run.
+    fed: std::sync::Mutex<Vec<engine::fluid::FluidInput>>,
 }
 
 /// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
@@ -394,4 +400,5 @@ pub struct Runner {
     physics: Physics,
     sent: Option<Fitted>,
     marks: Vec<crate::shallows::Mark>,
+    chip: bool,
 }

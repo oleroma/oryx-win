@@ -12,11 +12,12 @@ impl Default for Runner {
             field: std::sync::Mutex::new(goo.field()),
             work_ns: std::sync::atomic::AtomicU64::new(0),
             costs: std::sync::Mutex::new((Vec::new(), 0.0, 0.0)),
+            fed: std::sync::Mutex::new(Vec::new()),
         });
         let physics = goo.physics;
         let work = shared.clone();
         _ = std::thread::Builder::new().name("goo".into()).spawn(move || run(goo, work));
-        Runner { shared, physics, sent: None, marks: Vec::new() }
+        Runner { shared, physics, sent: None, marks: Vec::new(), chip: false }
     }
 }
 
@@ -106,6 +107,27 @@ impl Runner {
         Some(if *measured > 0.0 { ms * now / measured } else { ms })
     }
 
+    /// Runs it on the graphics chip (`on`): its steps' input is then taken with
+    /// [`Runner::take_fed`] and run there, and the maps read back come in with
+    /// [`Runner::read_back`].
+    pub fn set_chip(&mut self, on: bool) {
+        if on != self.chip {
+            self.chip = on;
+            self.ask(Ask::Chip(on));
+        }
+    }
+
+    /// The steps' input since the last call, for the liquid on the graphics chip.
+    pub fn take_fed(&self) -> Vec<engine::fluid::FluidInput> {
+        self.shared.fed.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
+    }
+
+    /// The graphics chip's maps after a step, read back.
+    pub fn read_back(&self, maps: crate::liquid::ChipMaps) {
+        self.ask(Ask::ReadBack(maps));
+        self.shared.wake.notify_one();
+    }
+
     /// The newest liquid it has stepped to.
     pub fn field(&self) -> Arc<Field> {
         self.shared.field.lock().map(|f| f.clone()).unwrap_or_default()
@@ -146,6 +168,11 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::KeepStirred(level) => goo.keep_stirred(level),
                 Ask::Burst => goo.burst(),
                 Ask::Marks(marks) => goo.set_marks(marks),
+                Ask::Chip(on) => {
+                    goo.chip = on;
+                    goo.left = 0.0;
+                }
+                Ask::ReadBack(maps) => goo.read_back(maps),
             }
         }
         if fitted && let Ok(mut c) = shared.costs.lock() {
@@ -169,6 +196,17 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
         let before = goo.steps;
         goo.advance((now - last).as_secs_f32());
         last = now;
+        if goo.chip {
+            let made = goo.take_fed();
+            if !made.is_empty()
+                && let Ok(mut fed) = shared.fed.lock()
+            {
+                fed.extend(made);
+                // A frame that wasn't drawn for a while doesn't pile up steps: only the newest few.
+                let over = fed.len().saturating_sub(8);
+                fed.drain(..over);
+            }
+        }
         if asked || goo.steps != before {
             if asked && goo.steps == before {
                 goo.make_field();

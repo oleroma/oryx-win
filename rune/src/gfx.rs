@@ -266,14 +266,21 @@ impl Card {
     }
 
     /// The group binding everything, made again when a texture was.
-    fn bind(&mut self, fresh: bool) {
-        if self.group.is_some() && !fresh {
+    /// The group binding everything, made again when a texture was; `chip`: the liquid's maps
+    /// on the graphics chip, in place of the ones sent (bound anew each frame: they change as it
+    /// steps and regrids).
+    fn bind(&mut self, fresh: bool, chip: Option<[&wgpu::Texture; 4]>) {
+        if self.group.is_some() && !fresh && chip.is_none() {
             return;
         }
         let views = |all: &[Option<wgpu::Texture>]| -> Option<Vec<wgpu::TextureView>> {
             all.iter().map(|t| t.as_ref().map(|t| t.create_view(&Default::default()))).collect()
         };
-        let (Some(maps), Some(fields)) = (views(&self.maps), views(&self.fields)) else {
+        let maps = match chip {
+            Some(c) => Some(c.iter().map(|t| t.create_view(&Default::default())).collect()),
+            None => views(&self.maps),
+        };
+        let (Some(maps), Some(fields)) = (maps, views(&self.fields)) else {
             return;
         };
         self.group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -447,6 +454,8 @@ fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, out: &mut Vec<
             "mapSmooth" => [h[15][3], 0.0, 0.0, 0.0],
             "flake" => [h[18][0], h[18][1], h[18][2], 0.0],
             "hgtK" => [h[19][0], h[19][1], 0.0, 0.0],
+            "glw" => h[24],
+            "wdy" => [h[25][0], 0.0, 0.0, 0.0],
             _ => [0.0; 4],
         };
         out.extend_from_slice(&v);
@@ -518,6 +527,8 @@ pub struct GooPaint {
     /// What the field textures were last made from, so unchanged ones aren't sent again.
     sent_field: Option<SentField>,
     sent_maps: Option<Arc<oryx_win::liquid::Maps>>,
+    /// The liquid on the graphics chip, on the device the frame draws with.
+    chip: Option<crate::chip::Chip>,
     /// The format and blending the goo last drew into, for the log.
     target: Option<(wgpu::TextureFormat, bool)>,
 }
@@ -537,6 +548,7 @@ impl GooPaint {
             fields: FieldCache::default(),
             sent_field: None,
             sent_maps: None,
+            chip: None,
             target: None,
         }
     }
@@ -670,7 +682,13 @@ impl GooPaint {
         let (l, t, r, b) = extent(&placed);
         let cell = (shown.cell * scale, shown.cell * scale);
         let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: shown.half * cell.1 };
-        let numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
+        let mut numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
+        // On the graphics chip the look reads the chip's own maps: its grid as it is now.
+        let chip = self.chip.as_ref().filter(|_| maps.chip).and_then(|c| c.maps().map(|m| (m, c.grid())));
+        if let Some((m, grid)) = chip {
+            numbers[16] = grid;
+            numbers[17] = [m[3].width() as f32, m[3].height() as f32, 2.0 * grid[0] / m[3].width().max(1) as f32, 0.0];
+        }
         let shoal = maps.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t), scale));
         // The rim's light: its layers, how far it reaches, and its flicker.
         let lights = lights_of(look, scale);
@@ -679,8 +697,8 @@ impl GooPaint {
         let flicker = relief.amount > 0.0 && !lights.is_empty();
         let Some(card) = self.card.as_mut() else { return false };
         let mut fresh = false;
-        // The maps, when the liquid stepped.
-        if self.sent_maps.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &maps)) {
+        // The maps, when the liquid stepped (the chip's are its own).
+        if chip.is_none() && self.sent_maps.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &maps)) {
             fresh |= put_maps(device, queue, card, &maps);
             self.sent_maps = Some(maps.clone());
         }
@@ -739,7 +757,7 @@ impl GooPaint {
             (across as u32, down as u32),
             bytemuck::cast_slice(&relief_px),
         );
-        card.bind(fresh);
+        card.bind(fresh, chip.map(|(m, _)| m));
         look_block(&self.names, &numbers, &mut self.look_u);
         let block = FrameBlock {
             numbers: &numbers,
@@ -867,6 +885,18 @@ impl<St: 'static> Compositor<St> for GooPaint {
             self.sent_field = None;
             self.sent_maps = None;
         }
+        // The liquid on the graphics chip: the steps the goo's thread made, run here, and its
+        // maps read back for it.
+        if self.chip.as_ref().is_none_or(|c| c.device != *device) {
+            self.chip = Some(crate::chip::Chip::new(device));
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            let mut goo = shared.goo.lock().unwrap();
+            goo.set_chip(true);
+            let fed = goo.take_fed();
+            chip.run(queue, &fed);
+            chip.read(queue, &goo);
+        }
         let drawn = polygon.is_some_and(|p| self.upload(device, queue, &look, &p, origin, scale, size));
         let Some(card) = self.card.as_mut() else { return f.draw_ui() };
         let target = &mut self.target;
@@ -904,6 +934,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
 
     fn release_gpu(&mut self) {
         self.card = None;
+        self.chip = None;
     }
 
     fn animating(&self) -> bool {

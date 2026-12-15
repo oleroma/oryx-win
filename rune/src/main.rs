@@ -15,6 +15,7 @@
 // Elsewhere only the tests run: the app's parts are there for them.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod chip;
 mod frame;
 mod gfx;
 mod goo;
