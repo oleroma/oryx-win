@@ -170,7 +170,8 @@ impl Costing {
         for &cells in engine::governor::CELLS.iter() {
             let mut g = EngineGoo::default();
             let mut vals = self.vals.clone();
-            vals[S::DETAIL as usize] = setting(&vals, S::FEATURE) * 2.0 * engine::fluid::FluidCore::MIN_R / cells as f32;
+            vals[S::DETAIL as usize] =
+                setting(&vals, S::FEATURE) * 2.0 * engine::fluid::FluidCore::MIN_R / cells as f32;
             g.set_engine(&vals);
             g.fit(&self.shape, self.at, self.half);
             g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
@@ -196,7 +197,13 @@ impl EngineGoo {
     /// The frame's box as the engine's shape: its middle, half its width and height (DIPs); the
     /// outline itself is set apart ([`Host::set_outline`]).
     fn shape_box(&self) -> HostShape {
-        HostShape { cx: self.size.0 / 2.0, cy: self.size.1 / 2.0, hx: self.size.0 / 2.0, hy: self.size.1 / 2.0, rc: 0.0 }
+        HostShape {
+            cx: self.size.0 / 2.0,
+            cy: self.size.1 / 2.0,
+            hx: self.size.0 / 2.0,
+            hy: self.size.1 / 2.0,
+            rc: 0.0,
+        }
     }
 
     /// DIPs to one of the engine's radii (a ripple): Feature size, at most half the box, as Goo
@@ -891,7 +898,9 @@ mod tests {
             }
             same(&oryx, &lab, &format!("after frame {n} (chip {chip})"));
             if chip {
-                let strip = |f: Vec<FluidInput>| format!("{:?}", f.into_iter().map(|i| FluidInput { domain: None, ..i }).collect::<Vec<_>>());
+                let strip = |f: Vec<FluidInput>| {
+                    format!("{:?}", f.into_iter().map(|i| FluidInput { domain: None, ..i }).collect::<Vec<_>>())
+                };
                 assert!(strip(oryx.take_fed()) == strip(lab.take_fed()), "the chip's steps after frame {n}");
             }
         }
@@ -917,6 +926,67 @@ mod tests {
         let fed = g.take_fed();
         assert_eq!(fed.first().and_then(|i| i.removed), Some(2), "the chip's first step after takes bucket 2 away");
         assert_eq!(removed_bucket(&made.vals, &made.vals), None, "no bucket went when none did");
+    }
+
+    /// Every engine setting Settings → Animation shows reaches Oryx's running liquid: changed,
+    /// the steps the chip runs, the look or the layer change (Olex 2026-12-15: "make sure margins
+    /// and all other settings are working").
+    #[test]
+    fn every_setting_oryx_shows_reaches_its_liquid() {
+        let (w, h) = (560.0, 40.0);
+        let cover: Vec<u8> = (0..(w * h) as usize)
+            .map(
+                |k| if (40..160).contains(&(k % w as usize)) && (10..30).contains(&(k / w as usize)) { 255 } else { 0 },
+            )
+            .collect();
+        let run = |vals: &[f32]| {
+            let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
+            g.set_engine(vals);
+            g.fit(&frame(w, h), (0.0, 0.0), h / 2.0);
+            g.set_text(w as u32, h as u32, &cover, 1.0);
+            let mut out = String::new();
+            for n in 0..12 {
+                if n == 2 {
+                    g.typed((150.0, 20.0), true);
+                    g.switch(true, (400.0, 20.0), Some([0.1, 0.5, 0.9]));
+                }
+                g.advance(1.0 / 60.0);
+                for i in g.take_fed() {
+                    out += &format!("{:?}", FluidInput { domain: None, ..i });
+                }
+            }
+            out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
+            out
+        };
+        // A surface pattern on, so its own settings do something.
+        let mut base = engine_settings();
+        base[S::SURFACE as usize] = 1.0;
+        base[S::SURFACE_STRENGTH as usize] = 0.5;
+        let mut dead = Vec::new();
+        for (i, d) in SETTINGS.iter().enumerate() {
+            // Rings under the stream rings under Goo lab's pointer pour; Oryx has no pointer on
+            // its liquid.
+            if engine::host::settings::lab_only(d.name)
+                || !engine::host::settings::shown(i, &base)
+                || i == S::SURFACE_FINGER as usize
+            {
+                continue;
+            }
+            // A bucket's setting, poured from that bucket.
+            let mut from = base.clone();
+            let first = S::B1_HUE as usize;
+            if i >= first && i < first + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS {
+                from[S::INK_BUCKET as usize] = ((i - first) / engine::host::settings::BUCKET_SETTINGS + 1) as f32;
+            }
+            let mut vals = from.clone();
+            let far = if from[i] - d.min > d.max - from[i] { d.min } else { d.max };
+            // Halfway; a switch (step 1, a checkbox) all the way.
+            vals[i] = if d.step >= 1.0 { far } else { from[i] + (far - from[i]) * 0.5 };
+            if run(&vals) == run(&from) {
+                dead.push(d.name);
+            }
+        }
+        assert!(dead.is_empty(), "settings that change nothing in Oryx's liquid: {dead:?}");
     }
 
     fn goo() -> EngineGoo {

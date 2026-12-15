@@ -6,8 +6,8 @@
 
 use engine::fluid::FluidInput;
 use engine::gpu::liquid::Liquid;
-use oryx_win::liquid::ChipMaps;
 use engine::host::settings::S;
+use oryx_win::liquid::ChipMaps;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -115,7 +115,8 @@ impl Chip {
             String::new()
         };
         let why = if ripple > 0.0 && ripple < get(S::FEATURE) * 0.99 { " (capped: half the shape)" } else { "" };
-        let per = if c.steps > 0 { format!(" · {:.2} ms a step", c.busy * 1000.0 / c.steps as f64) } else { String::new() };
+        let per =
+            if c.steps > 0 { format!(" · {:.2} ms a step", c.busy * 1000.0 / c.steps as f64) } else { String::new() };
         c.line = format!(
             "{:.0} fps · {:.0} steps/s{per} · grid {}×{} · detail {cell:.2} px a cell{coarser} · feature {ripple:.1} px{why}",
             c.frames as f64 / secs,
@@ -246,5 +247,127 @@ impl Chip {
             });
         }
         self.stepped = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oryx_win::liquid::EngineGoo;
+
+    fn pollster<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster(instance.request_adapter(&Default::default()))
+            .expect("a graphics device (on Linux without one, Mesa's lavapipe)");
+        pollster(adapter.request_device(&Default::default())).expect("a device")
+    }
+
+    /// Texture `tex`'s texels, row by row.
+    fn texels(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<Vec<[u8; 4]>> {
+        let (w, h) = (tex.width(), tex.height());
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            tex.size(),
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        (0..h as usize)
+            .map(|j| {
+                (0..w as usize)
+                    .map(|i| {
+                        let k = j * row as usize + i * 4;
+                        [data[k], data[k + 1], data[k + 2], data[k + 3]]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Olex 2026-12-15 (build 278): the tab's shallow area "does not look centered correctly
+    /// around icon and label". Oryx's own chain, as the frame runs it: its frame with a tab, the
+    /// cover drawn from what lies on it, the steps the goo's thread works out, run on the chip,
+    /// and the zone read where the look reads it (the frame's middle and one radius, the chip's
+    /// grid): the dry land a box makes lies on that box.
+    #[test]
+    fn the_tabs_shallows_lie_on_its_icon() {
+        let (device, queue) = device();
+        let mut vals = oryx_win::liquid::engine_settings();
+        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 0.0), (S::SHALLOW_SOFT, 0.0), (S::SHALLOW_ROUND, 0.0)] {
+            vals[s as usize] = v;
+        }
+        // An input 600 × 70 points with a tab 120 wide, 34 tall over its left part.
+        let well =
+            oryx_win::shape::inset_tab_frame(600.0, (34.0, 104.0), Some((60.0, 180.0, 0.0)), (20.0, 6.0), 12.0, 0.0);
+        let (l, t) = well.iter().fold((f32::MAX, f32::MAX), |(l, t), &(x, y)| (l.min(x), t.min(y)));
+        let shape: Vec<(f32, f32)> = well.iter().map(|&(x, y)| (x - l, y - t)).collect();
+        let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+        let mut goo = EngineGoo::default();
+        goo.chip = true;
+        goo.set_engine(&vals);
+        goo.fit(&shape, (0.0, 0.0), 35.0);
+        // The icon: a box 20 points square in the tab, its middle at (90, 17) in the frame's box.
+        let icon = (90.0 - l, 17.0 - t);
+        let lying = crate::words::Lying { lines: Vec::new(), boxes: vec![[icon.0 - 10.0, icon.1 - 10.0, 20.0, 20.0]] };
+        let scale = 1.0;
+        let (tw, th, cover) = crate::words::cover(&lying, size, scale);
+        goo.set_text(tw, th, &cover, scale);
+        let mut chip = Chip::new(&device);
+        chip.set_vals(&vals);
+        let mut ripple = 0.0;
+        for _ in 0..12 {
+            goo.advance(1.0 / 60.0);
+            let fed = goo.take_fed();
+            ripple = fed.last().map_or(ripple, |i| i.r);
+            chip.run(&queue, &fed);
+        }
+        let height = texels(&device, &queue, chip.maps().expect("maps")[2]);
+        let [rx, ry, nx, ny] = chip.grid();
+        // As the look reads the maps (host.wgsl's gridAt, gel_shader's middle and radius).
+        let middle = (size.0 / 2.0, size.1 / 2.0);
+        let (mut sum, mut n) = ((0.0, 0.0), 0.0);
+        for (j, row) in height.iter().enumerate() {
+            for (i, texel) in row.iter().enumerate() {
+                let x = middle.0 + ((i as f32 - 0.5) / nx * 2.0 - 1.0) * rx * ripple;
+                let y = middle.1 + ((j as f32 - 0.5) / ny * 2.0 - 1.0) * ry * ripple;
+                let inside = oryx_win::shape::span_at(&shape, y).is_some_and(|(a, b)| x > a + 2.0 && x < b - 2.0);
+                if inside && texel[2] == 0 {
+                    sum = (sum.0 + x, sum.1 + y);
+                    n += 1.0;
+                }
+            }
+        }
+        assert!(n > 0.0, "no dry land");
+        let dry = (sum.0 / n, sum.1 / n);
+        let cell = 2.0 * rx * ripple / nx;
+        eprintln!("dry land's middle {dry:?}, the icon's {icon:?}, a cell {cell} points, ripple {ripple}");
+        assert!(
+            (dry.0 - icon.0).abs() < 1.5 * cell && (dry.1 - icon.1).abs() < 1.5 * cell,
+            "the zone's middle is at {dry:?}, the icon's at {icon:?}"
+        );
     }
 }
