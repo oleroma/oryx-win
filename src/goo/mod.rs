@@ -402,12 +402,16 @@ struct Shared {
 /// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
 /// the launcher hands it what happens (a fit, a key, a switch) and draws the newest liquid
 /// there is.
+/// Text sent to the liquid: its size, device px a DIP (bits), cover and parts with zones of
+/// their own.
+type SentText = (u32, u32, u32, Vec<u8>, Vec<engine::host::Part>);
+
 pub struct Runner {
     shared: Arc<Shared>,
     physics: Physics,
     engine: Vec<f32>,
     sent: Option<Fitted>,
-    /// The text last sent: its size, device px a DIP (bits) and cover.
-    text: Option<(u32, u32, u32, Vec<u8>, Vec<engine::host::Part>)>,
+    /// The text last sent.
+    text: Option<SentText>,
     chip: bool,
 }
