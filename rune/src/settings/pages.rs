@@ -1075,7 +1075,8 @@ fn liquids_rows(ui: &mut Ui) -> Vec<El> {
         "The base liquid the shape holds, and the buckets you pour from: each mixes into the water by its share.",
         vec![pour],
     ));
-    out.push(ui.group("Base liquid", "", engine_rows(ui, "Base liquid")));
+    let base = engine_rows(ui, "Base liquid");
+    out.push(ui.group("Base liquid", "", base));
     for k in 1..=n {
         let title = format!("Bucket {k}");
         let mut rows = engine_rows(ui, &title);
