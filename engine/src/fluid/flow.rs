@@ -55,15 +55,10 @@ impl FluidCore {
                 * (1.0 - crate::tune::get(crate::tune::K::WALL_SLIP) * coerce(m.slosh, 0.0, 1.0)),
         );
         if f.compress > 0.0 {
-            self.weigh(dt, f.compress);
-            self.shallows.lift(
-                &self.g,
-                &mut self.liquid,
-                &self.depth,
-                i.shallow,
-                dt,
-                f.compress,
-            );
+            let stiff = f.stiffness();
+            pile::weigh_by(&self.g, &mut self.liquid, &self.depth, dt, stiff);
+            self.shallows
+                .lift_by(&self.g, &mut self.liquid, &self.depth, i.shallow, dt, stiff);
         }
         self.shallows
             .drag(&self.g, &mut self.liquid, &self.depth, i.shallow_drag, dt);
@@ -84,6 +79,16 @@ impl FluidCore {
         let calm = jm::exp(-dt * m.calm_rate(e));
         self.calm_loss = 1.0 - calm * calm;
         calm::calm(&self.g, &mut self.liquid, calm);
+        if f.drag > 0.0 || f.viscosity > 0.0 {
+            let layer = friction::Friction {
+                drag: jm::max(f.drag, 0.0),
+                viscosity: jm::max(f.viscosity, 0.0),
+                flow_index: f.flow_index,
+                shear: f.shear,
+                shear_time: f.shear_time,
+            };
+            friction::friction(&self.g, &mut self.liquid, &layer, dt);
+        }
         if f.compress > 0.0 {
             self.pile(dt);
             let take = 1.0 - jm::exp(-dt / jm::max(i.shallow_rise, shallows::RISE_MIN_S));
@@ -201,8 +206,14 @@ impl FluidCore {
         }
     }
 
-    pub(super) fn weigh(&mut self, dt: f32, c0: f32) {
-        pile::weigh(&self.g, &mut self.liquid, &self.depth, dt, c0);
+    /// The parts a flow step of `dt` is taken in so `f`'s waves cross at most half a cell a
+    /// part (what Weigh can carry): 1 for the liquid as `compress` has it.
+    pub(super) fn wave_parts(&self, f: &FluidLook, dt: f32) -> usize {
+        if !(f.wave > 0.0 && f.compress > 0.0) {
+            return 1;
+        }
+        let parts = (f.wave * dt / (0.5 * self.g.h) - 1e-3).ceil();
+        coerce(parts, 1.0, Self::WAVE_PARTS as f32) as usize
     }
 
     pub(super) fn pile(&mut self, dt: f32) {

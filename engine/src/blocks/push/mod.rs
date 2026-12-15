@@ -11,6 +11,7 @@
 pub mod calm;
 pub mod carry;
 pub mod drift;
+pub mod friction;
 pub mod grip;
 pub mod pile;
 pub mod rim;

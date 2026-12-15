@@ -2,6 +2,12 @@
 //! oryx-win's `Physics` and `Gel` have them, with their defaults: Olex's swipely settings of
 //! 2026-11-30), so a value found here means the same there. The engine's hidden numbers (tune.json)
 //! are listed by the engine itself (`engine::tune::knobs_json`), not here.
+//!
+//! The liquid runs on the processor (as the apps run it today) or on the graphics chip
+//! (`engine::gpu::liquid`, the physically based one), and both read the same six settings, each
+//! a real quantity in real units, none doing what another does: the grid's Feature size and
+//! Detail, and the liquid's Viscosity, Flow index, Layer depth and Gravity. So the same settings
+//! are the same liquid wherever it runs.
 
 /// One slider.
 pub struct Setting {
@@ -30,28 +36,22 @@ macro_rules! settings {
 }
 
 settings! {
-    CELL = "Grid" "cell" "Cell size" 1.82, 0.5, 26.0, 0.01,
-        "How big one of the liquid's grid cells is, px: the one grid everything is worked out from. Oryx's 1.82.";
-    MOST_CELLS = "Grid" "most_cells" "Most cells" 12000.0, 2000.0, 400000.0, 1000.0,
-        "The cost limit: the grid never has more cells than this. A shape too big for it gets bigger cells, and its ripples with them (the stats show the grid in use).";
-    RIPPLE = "Grid" "ripple" "Swirl size" 7.7, 3.1, 40.0, 0.1,
-        "How big the swirls, waves and sparkles are, in cells (the engine's unit of length; the stats show it in px). Swipely's and Oryx's 7.7 (past 15 untested: more cells a ripple let finer swirls live inside each, and the solver does more passes).";
-    DENSITY = "Liquid" "density" "Density" 1.37, 0.5, 3.0, 0.01,
-        "How heavy the liquid is, times water's.";
-    VISCOSITY = "Liquid" "viscosity" "Viscosity" -35.0, -100.0, 100.0, 1.0,
-        "How thick it is, in log steps: 0 water, 100 honey, below 0 thinner than water.";
+    FEATURE = "Grid" "feature" "Feature size" 14.0, 4.0, 60.0, 0.1,
+        "How big what touches the liquid is, px (1 px is 0.159 mm): how far a finger and a pour reach, and the scale of the sparkles and the shine. It never changes the grid or the liquid itself.";
+    DETAIL = "Grid" "detail" "Detail" 1.82, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1, and coarser when the shape would need too many cells (the stats show the detail in use).";
+    NU = "Liquid" "nu" "Viscosity" 0.012, 0.005, 5000.0, 0.0,
+        "How thick the liquid is, mm² a second: water 1, olive oil 90, honey a few thousand; below 1 thinner than water. A thick liquid's eddies die sooner (one a millimetre wide lasts a tenth of a second in water, seconds only in a liquid a hundred times thinner) and the glass under it holds it harder.";
     FLOW = "Liquid" "flow" "Flow index" 2.0, 0.5, 2.0, 0.01,
-        "1 plain; more thickens when stirred hard, less thins.";
-    TEMPERATURE = "Liquid" "temperature" "Temperature" 100.0, 0.0, 100.0, 1.0,
-        "How warm it is, °C: warmer is thinner.";
-    EDDIES = "Liquid" "eddies" "Eddies" 2.0, 0.0, 2.0, 0.01,
-        "How much of the swirling its density and thinness give it.";
-    SLIP = "Liquid" "slip" "Slip" 1.0, 0.0, 1.0, 0.01,
-        "How freely it slides against the edge.";
-    COMPRESS = "Liquid" "compress" "Squeeze" 1.0, 0.0, 1.0, 0.01,
-        "How soft it is to squeeze: lets it heap up and fall back.";
-    RATE = "Liquid" "rate" "Steps a second" 120.0, 30.0, 240.0, 1.0,
-        "How many times a second the liquid moves on.";
+        "1 plain (as water or oil); more thickens when stirred hard (as wet starch), less thins (as paint).";
+    DEPTH = "Liquid" "depth" "Layer depth" 1.5, 0.2, 30.0, 0.1,
+        "How deep the liquid is at rest, mm: the glass under it slows a thin layer (by 3 × viscosity / depth², and a liquid that thickens when stirred the harder the faster it slides), and a deeper layer's waves run faster.";
+    GRAVITY = "Liquid" "gravity" "Gravity" 0.003, 0.001, 1.0, 0.0,
+        "How hard the liquid is pulled flat, as a share of Earth's gravity: with Layer depth it sets how fast its waves run, √(9.81 m/s² × this × depth). At 1 a real layer, almost flat; at 0.003 soft, heaping high where pushed and sloshing slowly.";
+    TURBULENCE = "Liquid" "turbulence" "Turbulence" 1.0, 0.0, 5.0, 0.01,
+        "How hard the layer's own 3D eddies (as big as it is deep) break its flow up, so big swirls fray instead of living on: 1 is real physics (the textbook model, Elder's), 0 a purely 2D flow, more is a cheat.";
+    BACKSCATTER = "Liquid" "backscatter" "Backscatter" 0.3, 0.0, 2.0, 0.01,
+        "How much of what Turbulence takes comes back as small swirls where the flow tears, so it stays lively: a model (stochastic backscatter), real turbulence gives some back, how much is a guess; 0 none, 1 all it took, more a cheat.";
     SPARKLES = "Sparkles" "sparkles" "Brightness" 1.4, 0.0, 3.0, 0.01,
         "How bright the sparkles are.";
     SPARKLE_COUNT = "Sparkles" "sparkle_count" "How many" 2500.0, 0.0, 8000.0, 50.0,
@@ -62,50 +62,140 @@ settings! {
         "How far the liquid tumbles each flake from lying flat.";
     FLAKE_GLOW = "Sparkles" "flake_glow" "Glow" 3.0, 0.0, 6.0, 0.01,
         "How much light they give off themselves.";
-    LIQUID_HUE = "Ink" "liquid_hue" "Liquid hue" 303.2, 0.0, 360.0, 1.0,
-        "The water's own colour, degrees round the colour wheel (Oryx's pink 303; swipely: each item's colour).";
-    LIQUID_SATURATION = "Ink" "liquid_saturation" "Liquid saturation" 0.584, 0.0, 1.0, 0.01,
-        "How strong the water's own colour is (Oryx's pink 0.58; 0 white).";
-    INK_HUE = "Ink" "ink_hue" "Ink hue" -1.0, -1.0, 360.0, 1.0,
-        "The colour each pour takes, degrees (as a swipely item's own ink); -1 a new colour every pour.";
-    INK_POUR = "Ink" "ink_pour" "Pour" 1.0, 0.0, 2.0, 0.01,
-        "How fast a new colour pours in where you tap.";
-    INK_SPREAD = "Ink" "ink_spread" "Spread" 1.0, 0.0, 3.0, 0.01,
-        "How fast the ink blurs into the liquid round it.";
-    INK_SATURATION = "Ink" "ink_saturation" "Saturation" 0.93, 0.0, 2.0, 0.01,
-        "How vivid the ink is.";
-    LIQUID_GLOW = "Look" "liquid_glow" "Liquid glow" 1.29, 0.0, 3.0, 0.01,
-        "How much the liquid glows from inside.";
-    FLOW_CLEAR = "Look" "flow_clear" "Flow clearness" -1.0, -1.0, 1.0, 0.01,
-        "How moving liquid changes its colour's thickness (-1 thicker, 1 clearer).";
-    CLOUD = "Look" "cloud" "Milky" 0.0, 0.0, 1.0, 0.01,
+    LIQUID_HUE = "Base liquid" "liquid_hue" "Hue" 303.2, 0.0, 360.0, 1.0,
+        "The colour of the liquid the shape holds, degrees round the colour wheel (Oryx's pink 303; swipely: each item's colour). The base liquid is a bucket like the others: what you pour takes its place by its share of the water, and what is left of it changes as you change it.";
+    LIQUID_SATURATION = "Base liquid" "liquid_saturation" "Vividness" 0.584, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue (Oryx's pink 0.58).";
+    LIQUID_DYE = "Base liquid" "liquid_dye" "Dye" 46.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink (its colour, solid).";
+    GLOW_LIQUID = "Base liquid" "glow_liquid" "Glow" 1.29, 0.0, 4.0, 0.01,
+        "How much its dye glows: it is fluorescent and gives off light in its colour as much as there is of it (0 none; with Dye 0 there is no dye to glow).";
+    B1_HUE = "Bucket 1" "b1_hue" "Hue" 190.0, 0.0, 360.0, 1.0,
+        "Bucket 1's colour, degrees round the colour wheel. As made: Plain ink.";
+    B1_VIVID = "Bucket 1" "b1_vivid" "Vividness" 0.8, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B1_DYE = "Bucket 1" "b1_dye" "Dye" 70.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B1_GLOW = "Bucket 1" "b1_glow" "Glow" 1.3, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B1_RANDOM = "Bucket 1" "b1_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B2_HUE = "Bucket 2" "b2_hue" "Hue" 38.0, 0.0, 360.0, 1.0,
+        "Bucket 2's colour, degrees round the colour wheel. As made: Amber ink.";
+    B2_VIVID = "Bucket 2" "b2_vivid" "Vividness" 0.9, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B2_DYE = "Bucket 2" "b2_dye" "Dye" 85.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B2_GLOW = "Bucket 2" "b2_glow" "Glow" 0.4, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B2_RANDOM = "Bucket 2" "b2_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B3_HUE = "Bucket 3" "b3_hue" "Hue" 110.0, 0.0, 360.0, 1.0,
+        "Bucket 3's colour, degrees round the colour wheel. As made: Green ink.";
+    B3_VIVID = "Bucket 3" "b3_vivid" "Vividness" 0.75, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B3_DYE = "Bucket 3" "b3_dye" "Dye" 55.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B3_GLOW = "Bucket 3" "b3_glow" "Glow" 2.2, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B3_RANDOM = "Bucket 3" "b3_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B4_HUE = "Bucket 4" "b4_hue" "Hue" 280.0, 0.0, 360.0, 1.0,
+        "Bucket 4's colour, degrees round the colour wheel. As made: Violet ink.";
+    B4_VIVID = "Bucket 4" "b4_vivid" "Vividness" 0.6, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B4_DYE = "Bucket 4" "b4_dye" "Dye" 40.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B4_GLOW = "Bucket 4" "b4_glow" "Glow" 1.0, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B4_RANDOM = "Bucket 4" "b4_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B5_HUE = "Bucket 5" "b5_hue" "Hue" 0.0, 0.0, 360.0, 1.0,
+        "Bucket 5's colour, degrees round the colour wheel. As made: Red ink.";
+    B5_VIVID = "Bucket 5" "b5_vivid" "Vividness" 0.85, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B5_DYE = "Bucket 5" "b5_dye" "Dye" 70.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B5_GLOW = "Bucket 5" "b5_glow" "Glow" 0.5, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B5_RANDOM = "Bucket 5" "b5_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B6_HUE = "Bucket 6" "b6_hue" "Hue" 140.0, 0.0, 360.0, 1.0,
+        "Bucket 6's colour, degrees round the colour wheel. As made: Green ink.";
+    B6_VIVID = "Bucket 6" "b6_vivid" "Vividness" 0.75, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B6_DYE = "Bucket 6" "b6_dye" "Dye" 70.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B6_GLOW = "Bucket 6" "b6_glow" "Glow" 0.5, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B6_RANDOM = "Bucket 6" "b6_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B7_HUE = "Bucket 7" "b7_hue" "Hue" 225.0, 0.0, 360.0, 1.0,
+        "Bucket 7's colour, degrees round the colour wheel. As made: Blue ink.";
+    B7_VIVID = "Bucket 7" "b7_vivid" "Vividness" 0.8, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B7_DYE = "Bucket 7" "b7_dye" "Dye" 70.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B7_GLOW = "Bucket 7" "b7_glow" "Glow" 0.5, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B7_RANDOM = "Bucket 7" "b7_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    B8_HUE = "Bucket 8" "b8_hue" "Hue" 55.0, 0.0, 360.0, 1.0,
+        "Bucket 8's colour, degrees round the colour wheel. As made: Yellow ink.";
+    B8_VIVID = "Bucket 8" "b8_vivid" "Vividness" 0.9, 0.0, 1.0, 0.01,
+        "How vivid its colour is: 0 white, 1 the pure hue.";
+    B8_DYE = "Bucket 8" "b8_dye" "Dye" 70.0, 0.0, 100.0, 1.0,
+        "How much dye it holds, %: 0 clear water, 100 full ink.";
+    B8_GLOW = "Bucket 8" "b8_glow" "Glow" 0.5, 0.0, 4.0, 0.01,
+        "How much its dye glows (fluorescent; 0 none).";
+    B8_RANDOM = "Bucket 8" "b8_random" "Random colours" 0.0, 0.0, 1.0, 1.0,
+        "On: each pour from it takes a new hue, as far from its last as can be, and keeps the rest of the bucket. Off: its own Hue.";
+    BUCKETS = "Pouring" "buckets" "Buckets" 4.0, 1.0, 8.0, 1.0,
+        "How many buckets there are (Goo lab adds and takes them away): taking one away turns its liquid in the water back into base liquid.";
+    INK_BUCKET = "Pouring" "ink_bucket" "From bucket" 1.0, 1.0, 8.0, 1.0,
+        "Which bucket a tap pours from.";
+    INK_POUR = "Pouring" "ink_pour" "Pour" 1.0, 0.0, 2.0, 0.01,
+        "How fast a pour comes in where you tap.";
+    INK_SPREAD = "Pouring" "ink_spread" "Spread" 1.0, 0.0, 3.0, 0.01,
+        "How fast the liquids blur into each other where they meet.";
+    INK_FADE = "Pouring" "ink_fade" "Fade" 0.0, 0.0, 60.0, 0.1,
+        "How long what's poured takes to turn back into base liquid, seconds (0 never: it only spreads).";
+    GLOW_DEPTH = "Glow" "glow_depth" "From depth" 1.0, 0.0, 1.0, 0.01,
+        "How much the glow follows the liquid's depth: 1 brighter where it heaps up and dimmer where it thins, as a real fluorescent layer; 0 even, whatever the depth.";
+    GLOW_STIR = "Glow" "glow_stir" "From stirring" 3.0, 0.0, 6.0, 0.01,
+        "How much brighter it glows where the water is stretched and sheared, as glowing plankton lights up where the sea is churned: what the water went through over the last half second, levelling off.";
+    GLOW_SPEED = "Glow" "glow_speed" "From speed" 0.0, 0.0, 6.0, 0.01,
+        "How much brighter it glows where the liquid moves fast, levelling off: a look, not physics (0 none).";
+    CLOUD = "Body" "cloud" "Milky" 0.0, 0.0, 1.0, 0.01,
         "How milky the gel is.";
-    SKIN_TIGHT = "Look" "skin_tight" "Skin tightness" 0.5, 0.0, 1.0, 0.01,
-        "How tight the membrane over the gel is.";
-    FULLNESS = "Look" "fullness" "Fullness" 1.0, 0.0, 1.0, 0.01,
+    FULLNESS = "Body" "fullness" "Fullness" 1.0, 0.0, 1.0, 0.01,
         "How full the gel's dome is.";
-    GLOW = "Look" "glow" "Skin glow" 0.88, 0.0, 2.0, 0.01,
-        "How bright the glowing shell at the skin is.";
-    GLOW_THICKNESS = "Look" "glow_thickness" "Skin glow thickness" 0.005, 0.001, 0.1, 0.001,
-        "How thick that shell is, as a share of the dot's radius.";
-    GLOW_CLARITY = "Look" "glow_clarity" "Skin glow clarity" 1.0, 0.0, 1.0, 0.01,
-        "How clear the shell is (less is hazier along the edge).";
-    BLOOM = "Look" "bloom" "Edge bloom" 0.0, 0.0, 1.0, 0.01,
-        "How much the edge blooms.";
-    LAMP = "Lamp" "lamp" "Lamp" 0.0, 0.0, 100.0, 1.0,
-        "How bright the lamp is, % (0 off: the goo shows only its own light).";
-    LAMP_DIRECTION = "Lamp" "lamp_direction" "Direction" 359.0, 0.0, 359.0, 1.0,
-        "Where the lamp stands round the dot, degrees.";
-    LAMP_HEIGHT = "Lamp" "lamp_height" "Height" 13.0, 0.0, 90.0, 1.0,
-        "How high the lamp stands, degrees.";
-    AMBIENT = "Lamp" "ambient" "Room light" 0.0, 0.0, 100.0, 1.0,
-        "How much light the room gives, %.";
-    REFLECT = "Lamp" "reflect" "Metal" 1.0, 0.0, 1.0, 0.01,
-        "How metallic its reflections are (needs Lamp).";
-    FLAKE_REFLECT = "Lamp" "flake_reflect" "Sparkle mirror" 1.0, 0.0, 1.0, 0.01,
-        "How much the sparkles mirror the lamp (needs Lamp).";
-    CLEAR_THIN = "Lamp" "clear_thin" "Clear where thin" 3.0, 0.0, 3.0, 0.01,
+    FLOW_CLEAR = "Body" "flow_clear" "Flow clearness" -1.0, -1.0, 1.0, 0.01,
+        "How moving liquid changes its colour's thickness (-1 thicker, 1 clearer).";
+    CLEAR_THIN = "Body" "clear_thin" "Clear where thin" 3.0, 0.0, 3.0, 0.01,
         "How see-through the gel is where it is thin, in the lamp's light (needs Lamp).";
+    SKIN_TIGHT = "Skin" "skin_tight" "Tightness" 0.5, 0.0, 1.0, 0.01,
+        "How tight the membrane over the gel is.";
+    GLOW = "Skin" "glow" "Skin glow" 0.88, 0.0, 2.0, 0.01,
+        "How bright the glowing shell at the skin is.";
+    GLOW_THICKNESS = "Skin" "glow_thickness" "Skin glow thickness" 0.005, 0.001, 0.1, 0.001,
+        "How thick that shell is, as a share of the dot's radius.";
+    GLOW_CLARITY = "Skin" "glow_clarity" "Skin glow clarity" 1.0, 0.0, 1.0, 0.01,
+        "How clear the shell is (less is hazier along the edge).";
+    BLOOM = "Skin" "bloom" "Edge bloom" 0.0, 0.0, 1.0, 0.01,
+        "How much the edge blooms.";
+    LAMP = "Light" "lamp" "Lamp" 0.0, 0.0, 100.0, 1.0,
+        "How bright the lamp is, % (0 off: the goo shows only its own light).";
+    LAMP_DIRECTION = "Light" "lamp_direction" "Direction" 359.0, 0.0, 359.0, 1.0,
+        "Where the lamp stands round the dot, degrees.";
+    LAMP_HEIGHT = "Light" "lamp_height" "Height" 13.0, 0.0, 90.0, 1.0,
+        "How high the lamp stands, degrees.";
+    AMBIENT = "Light" "ambient" "Room light" 0.0, 0.0, 100.0, 1.0,
+        "How much light the room gives, %.";
+    REFLECT = "Light" "reflect" "Metal" 1.0, 0.0, 1.0, 0.01,
+        "How metallic its reflections are (needs Lamp).";
+    FLAKE_REFLECT = "Light" "flake_reflect" "Sparkle mirror" 1.0, 0.0, 1.0, 0.01,
+        "How much the sparkles mirror the lamp (needs Lamp).";
     SHAPE = "Shape" "shape" "Shape" 3.0, 0.0, 3.0, 1.0,
         "Circle, rounded square, pill, or Oryx's input as it opens (680 × 56 px, corners 28 px: Size leaves it as it is).";
     ZOOM = "Shape" "zoom" "Zoom" 1.0, 1.0, 8.0, 1.0,
@@ -138,15 +228,24 @@ settings! {
         "How big the letters in the shape are, px (smaller when they wouldn't fit).";
     TYPING = "Text" "typing" "Typing push" 1.0, 0.0, 3.0, 0.01,
         "How hard each typed character pushes the liquid at the caret and swirls it (Oryx's, 1 as made).";
-    SHALLOW = "Text" "shallow" "Shallows" 0.4, 0.0, 1.0, 0.01,
-        "How deep the water stays over the letters: 1 off (full depth), 0 as thin as it gets (Oryx's default 40 %).";
+    SHALLOW = "Text" "shallow" "Text depth" 0.4, 0.0, 1.0, 0.01,
+        "How deep the water is round the text, of its full depth: 1 unchanged, 0 none (the water keeps out of the text's zone, its edges soft). Thin water rubs hard on the floor, so the less there is the more the flow goes round (Oryx's default 40 %).";
+    SHALLOW_MARGIN = "Text" "shallow_margin" "Margin" 6.0, 0.0, 40.0, 1.0,
+        "How far round the text the shallows reach, px, easing back to full depth across it.";
     SHALLOW_DRAG = "Text" "shallow_drag" "Drag" 0.5, 0.0, 1.0, 0.01,
         "How hard the thin water over the letters rubs on them, so the flow slows there and curls round them.";
-    SHALLOW_SOFT = "Text" "shallow_soft" "Softness" 0.3, 0.0, 1.0, 0.01,
-        "How blurred the shallows' edges are for the liquid.";
+    SHALLOW_SOFT = "Text" "shallow_soft" "Edge softness" 0.3, 0.0, 1.0, 0.01,
+        "How gently the water deepens from the text's depth to the liquid's across the margin: 0 a hard step at the margin's end, 1 easing all the way from the text out.";
     SHALLOW_RISE = "Text" "shallow_rise" "Rise time" 0.15, 0.0, 1.0, 0.01,
         "How long a new letter takes to push the water away, seconds.";
 }
+
+/// Each bucket's settings, in order from its Hue (Bucket 1's at [`S::B1_HUE`], the next's after).
+pub const BUCKET_SETTINGS: usize = 5;
+/// Where a bucket's Random colours sits among its settings (after its Hue).
+pub const RANDOM: usize = 4;
+/// The most buckets there may be (each has its settings, Bucket 1 to 8).
+pub const MOST_BUCKETS: usize = 8;
 
 impl S {
     pub fn of(i: usize) -> Option<S> {
@@ -173,14 +272,23 @@ pub fn lab_only(name: &str) -> bool {
     LAB_ONLY.contains(&name)
 }
 
-/// Every setting as JSON: a list of {group, name, label, default, min, max, step, about}.
+/// Settings whose slider runs evenly over the value's logarithm (they span decades).
+const LOG: [&str; 2] = ["nu", "gravity"];
+
+/// Whether setting `name`'s slider runs over its logarithm.
+pub fn log_scale(name: &str) -> bool {
+    LOG.contains(&name)
+}
+
+/// Every setting as JSON: a list of {group, name, label, default, min, max, step, about, log
+/// (its slider runs over its logarithm)}.
 pub fn json() -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let items: Vec<String> = SETTINGS
         .iter()
         .map(|s| {
             format!(
-                "{{\"group\":\"{}\",\"name\":\"{}\",\"label\":\"{}\",\"default\":{},\"min\":{},\"max\":{},\"step\":{},\"about\":\"{}\"{}}}",
+                "{{\"group\":\"{}\",\"name\":\"{}\",\"label\":\"{}\",\"default\":{},\"min\":{},\"max\":{},\"step\":{},\"about\":\"{}\",\"log\":{}{}}}",
                 esc(s.group),
                 esc(s.name),
                 esc(s.label),
@@ -189,6 +297,7 @@ pub fn json() -> String {
                 s.max,
                 s.step,
                 esc(s.about),
+                log_scale(s.name),
                 if s.name == "shape" { ",\"options\":[\"Circle\",\"Square\",\"Pill\",\"Oryx\"]" } else { "" }
             )
         })
@@ -196,12 +305,20 @@ pub fn json() -> String {
     format!("[{}]", items.join(","))
 }
 
-/// Whether setting `i` does anything with the settings `vals`: what only shows in the lamp's
-/// light is hidden while the lamp is off, and a surface pattern's strength, size and rings while
-/// there's no pattern.
+/// Whether setting `i` does anything with the settings `vals`, wherever the liquid runs: what
+/// only shows in the lamp's light is hidden while the lamp is off, and a surface pattern's
+/// strength, size and rings while there's no pattern.
 pub fn shown(i: usize, vals: &[f32]) -> bool {
     let lamp = vals[S::LAMP as usize] > 0.0;
     let pattern = vals[S::SURFACE as usize].round() > 0.0;
+    // A bucket past how many there are does nothing.
+    let first = S::B1_HUE as usize;
+    if (first..first + MOST_BUCKETS * BUCKET_SETTINGS).contains(&i) {
+        let n = vals[S::BUCKETS as usize].round() as usize;
+        let (k, j) = ((i - first) / BUCKET_SETTINGS, (i - first) % BUCKET_SETTINGS);
+        // Its Hue does nothing while its pours take random colours.
+        return k < n && !(j == 0 && vals[first + k * BUCKET_SETTINGS + RANDOM] > 0.5);
+    }
     match SETTINGS[i].name {
         "lamp_direction" | "lamp_height" | "reflect" | "flake_reflect" | "clear_thin" => lamp,
         "surface_strength" | "surface_size" | "surface_finger" => pattern,

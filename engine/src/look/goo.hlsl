@@ -25,7 +25,8 @@
 // @host uniform float cloud       how milky the gel is
 // @host uniform float clr         Clear where thin
 // @host uniform float2 thk        x: thickness's reach; y: Flow clearness (-1..1)
-// @host uniform float4 lqG        Liquid glow: x strength, y the skin's thickness, w Flow glow
+// @host uniform float4 lqG        Liquid glow: x strength, y the skin's thickness, w Glow from stirring
+// @host uniform float4 glw        Liquid glow: x how little it follows the liquid's depth (1 - Glow from depth: 0 all of it), y Glow from speed, z the liquid's own dye's glow less 1, w the inks' glow less 1
 // @host uniform float2 edgeN      the skin's shell: x its exponent
 // @host uniform float2 gelM       the gel's gloss (x) and metal (y)
 // @host uniform float2 skinK      Skin tightness: x on, y how tight
@@ -48,6 +49,7 @@
 // @host uniform float glowOver    1: the skin's glow is drawn by another pass
 // @host optional uniform float shoal       Shallows to the pixel: how much thinner (in the map's depth, 2 · thickness) water fully over a shape is; 0 off (an app may leave it out)
 // @host optional float shoalAt(float2 p)   Shallows' cover at p (px), 0..1, from the app's shapes, exact at every pixel; an app may leave it out (0)
+// @host optional uniform float wdy       1: the dye map holds the water's liquids mixed (alpha: their dye, 0 clear water to 1 full ink; rgb: their colours times it, a straight blend) and the flow map's blue how much they glow for their dye, a quarter (the liquid on the graphics chip); 0: the map holds the dye itself (an app may leave it out)
 // @host optional uniform float mapSmooth   1: the flow and height maps read smooth (liqSmooth, hgtSmooth), 0: straight; an app may leave it out (0)
 // @host float2 flowN2()           the liquid's cells across (x) and down (y)
 // @host float2 reach2()           the liquid's reach each way from its middle, radii
@@ -342,6 +344,29 @@ float4 hgtSmooth(float2 g) {
     return v;
 }
 
+// One cell of the dye map (its texel centre [c]), held to the liquid's cells.
+float4 inkTap(float2 c) {
+    return inkAt(clamp(c, ((float2)(0.5)), flowN2() + 1.5));
+}
+// The dye map at g, smooth where mapSmooth asks.
+float4 inkSmooth(float2 g) {
+    // One return, after both ways (HLSL warns of an early one as maybe uninitialized).
+    float4 v = ((float4)(0.0));
+    if (mapSmooth < 0.5) {
+        float2 b = floor(g - 0.5) + 0.5;
+        float2 f = g - b;
+        v = lerp(lerp(inkTap(b), inkTap(b + float2(1.0, 0.0)), f.x),
+            lerp(inkTap(b + float2(0.0, 1.0)), inkTap(b + float2(1.0, 1.0)), f.x), f.y);
+    } else {
+        float4 t = smoothTaps(g);
+        float2 s = smoothShare(g);
+        float4 top = lerp(inkTap(float2(t.z, t.y)), inkTap(t.xy), s.x);
+        float4 bot = lerp(inkTap(t.zw), inkTap(float2(t.x, t.w)), s.x);
+        v = lerp(bot, top, s.y);
+    }
+    return v;
+}
+
 // One cell of the dye map (its texel centre [c]) as dye: w how much there is (its optical depth
 // through the dot's middle), xyz that times its absorbance in red, green and blue (-ln of its colour).
 float4 dyeTap(float2 c) {
@@ -364,6 +389,37 @@ float4 dyeAt(float2 g, float3 none) {
         lerp(dyeTap(b + float2(0.0, 1.0)), dyeTap(b + float2(1.0, 1.0)), f.x), f.y);
     if (d.w < 0.0005) return float4(none, 0.0);
     return float4(exp(-d.xyz / d.w), clamp((1.0 - exp(-d.w)) / DYE_SHARE, 0.0, 1.0));
+}
+
+// How much of the dye at [g] is the inks', not the liquid's own (Liquid's and Ink's glow): its
+// share of all the light the dye swallows, past what the liquid's own colour [c0] alone, [a0]
+// solid, swallows (dyeTap's absorbances, summed over the three colours).
+float inkShareAt(float2 g, float3 c0, float a0) {
+    float2 b = floor(g - 0.5) + 0.5;
+    float2 f = g - b;
+    float4 d = lerp(lerp(dyeTap(b), dyeTap(b + float2(1.0, 0.0)), f.x),
+        lerp(dyeTap(b + float2(0.0, 1.0)), dyeTap(b + float2(1.0, 1.0)), f.x), f.y);
+    float q0 = -log(max(1.0 - clamp(a0, 0.0, 1.0) * DYE_SHARE, 1e-4));
+    float3 k0 = -log(clamp(c0, 0.004, 1.0)) * q0;
+    float all = d.x + d.y + d.z + d.w;
+    float mine = k0.x + k0.y + k0.z + q0;
+    return all > mine ? 1.0 - mine / all : 0.0;
+}
+
+// The water's own dye [c0] ([a0] solid through the dot's middle) as dye (dyeTap's): its absorbances
+// and amount.
+float4 ownDye(float3 c0, float a0) {
+    float q0 = -log(max(1.0 - clamp(a0, 0.0, 1.0) * DYE_SHARE, 1e-4));
+    return float4(-log(clamp(c0, 0.004, 1.0)) * q0, q0);
+}
+
+// The water's liquids at [g] (the dye map's cells), mixed (wdy): their colour and how much dye
+// they hold (0 clear water, 1 full ink), blended between cells as the liquids are, straight by
+// how much dye each brings (premultiplied in the map), as a body colour (dyeAt's).
+float4 liquidsAt(float2 g, float3 none) {
+    float4 d = inkSmooth(g);
+    if (d.a < 0.002) return float4(none, 0.0);
+    return float4(clamp(d.rgb / d.a, 0.0, 1.0), clamp(d.a, 0.0, 1.0));
 }
 
 // Where the lamp stands is [lamp].xyz, for everything lit: the gel's dome, its surface, the skin's glow.
@@ -811,7 +867,8 @@ float3 liquidLight(float4 c, float pa, float hgt, float2 dep, float cl) {
 // where it is stirred, as living light does, bioluminescent plankton flashing where the water shears past itself; the
 // light Liquid glow gives off is multiplied by 1 + lqG.w times the eased s, so 100 % lights the busiest eddies about
 // three quarters brighter and nothing burns out) and by Flow clearness (thk.y, flowClearAt). How hard it is stirred:
-// mostly its shear (how fast the flow changes across, per radius: the edges of eddies and the wakes behind them),
+// mostly its shear (how fast the flow slides past or stretches itself, per radius: the edges of eddies and the wakes
+// behind them; never its turning, so the middle of a swirl, which only spins and stirs nothing, stays as calm water),
 // against FLOW_SHEAR, and a quarter its speed against FLOW_FAST (the sloshing liquid's usual fast flow and shear, so 1 each is a fast stream). It reads the
 // flow alone, with no clock of its own, so it dies away just as the flow settles. Smooth: the flow is
 // read at FLOW_TAPS places round [g], FLOW_TAP of swipely's own cells off (CELL_REF radii, whatever the grid) and turned off the grid's axes (each
@@ -825,6 +882,13 @@ static const float FLOW_TAP = 1.0;
 // flow's glow and clearness look alike on a finer or coarser grid.
 static const float CELL_REF = 0.13;
 static const int FLOW_TAPS = 6;
+// The shear the liquid remembers (liqMap's alpha, from the liquid on the graphics chip): how hard the
+// water has been stretched lately as it travelled, the shear along its path eased over a moment
+// (engine::gpu::liquid's STIR_MEMORY), square-rooted against STIR_MOST. Ink shows how much it has been
+// stretched on its way, not the shear at one instant: a swirl's water flows on through the spots where
+// its own shear and a neighbour's cancel, and those spots no longer read as still water. 255 (the
+// liquid on the processor, which keeps no memory): the shear read here, now.
+static const float STIR_MOST = 80.0;
 float flowStirAt(float2 g) {
     float2 g0 = ((float2)(0.5));
     float2 g1 = flowN2() + 1.5;
@@ -845,8 +909,23 @@ float flowStirAt(float2 g) {
     float sc = 2.0 / (float(FLOW_TAPS) * r);
     dx *= sc;
     dy *= sc;
-    float s = 0.75 * sqrt(dot(dx, dx) + dot(dy, dy)) / FLOW_SHEAR + 0.25 * spd / (float(FLOW_TAPS) * FLOW_FAST);
+    // The shear alone: the flow's change less its plain turning. dx is how the flow changes to the right and dy
+    // downward; (dx.x, dy.y) is its stretching and dx.y + dy.x its sliding. A flow that slides past itself counts
+    // as its whole change, and one that only turns as nothing.
+    float slide = dx.y + dy.x;
+    float shear = sqrt(2.0 * (dx.x * dx.x + dy.y * dy.y) + slide * slide);
+    float kept = liqSmooth(clamp(g, g0, g1)).a * 255.0;
+    if (kept < 254.5) {
+        float m = kept / 254.0;
+        shear = STIR_MOST * m * m;
+    }
+    float s = 0.75 * shear / FLOW_SHEAR + 0.25 * spd / (float(FLOW_TAPS) * FLOW_FAST);
     return s;
+}
+// How fast the liquid moves at [g], in FLOW_FAST's (Glow from speed: glw.y).
+float flowSpeedAt(float2 g) {
+    float2 v = (liqSmooth(clamp(g, ((float2)(0.5)), flowN2() + 1.5)).rg * 255.0 - 128.0) / 127.0 * 6.0;
+    return length(v) / FLOW_FAST;
 }
 
 // Flow clearness (thk.y, -1..1): what the dye's thickness is multiplied by where the liquid is stirred [s] hard
@@ -910,6 +989,11 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
     float gdep = 1.0;
     // Flow glow's share of the liquid's light here (flowStirAt): 1 none.
     float fgl = 1.0;
+    // How much of the water's dye here is the inks', not the liquid's own (Ink's glow, glw.w).
+    float inkShare = 0.0;
+    // How much the water's dye glows here, as the liquids mixed say (wdy: the flow map's blue);
+    // below 0, by glw instead.
+    float mixGlow = -1.0;
     // Flow clearness's share of the dye's thickness here (flowClearAt): 1 none.
     float fcl = 1.0;
     bool maps = mapsOn();
@@ -947,7 +1031,8 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
         if (fls) {
             // The liquid's flow here.
             float4 lm = liqSmooth(g);
-            shed = lm.b;
+            // (With wdy the blue is the liquids' glow, not light shed.)
+            shed = wdy > 0.5 ? 0.0 : lm.b;
             // Little round dots: real particles the liquid carries, held in by the goo's own edge;
             // each where the flow has carried it since the liquid last stepped.
             float2 qp = q;
@@ -976,7 +1061,15 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                 // and how solid water that dyed is. It takes the flat colour's place as the body's
                 // dye over all of the liquid's own shapes, to their very edge and past the liquid's
                 // wall (the map holds the nearest liquid's dye there); nothing below tells the two apart.
-                float4 dy = dyeAt(g, ca.rgb);
+                float4 dy = ((float4)(0.0));
+                if (wdy > 0.5) {
+                    dy = liquidsAt(g, ca.rgb);
+                    mixGlow = lm.b * 4.0;
+                } else {
+                    dy = dyeAt(g, ca.rgb);
+                    if (glw.z != glw.w) inkShare = ow * inkShareAt(g, ca.rgb, ca.a);
+                }
+                // The flat colour is the liquid's own dye alone: what the dye holds past it is ink.
                 ca = lerp(ca, float4(dy.rgb, dy.a * pa), ow);
             }
             if (liqK.y > 0.0) {
@@ -1039,13 +1132,16 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
             }
             // The liquid's glow comes from all the dye along the way, so it follows the liquid's own depth
             // always (brighter where Compressibility piles it up), whatever See-through where thin says of the body's cover.
-            if (lqG.x > 0.0) gdep = lerp(1.0, max(bd, 0.04), inside);
+            if (lqG.x > 0.0) gdep = lerp(1.0, max(bd, 0.04), inside * (1.0 - clamp(glw.x, 0.0, 1.0)));
             // Only the liquid's own shapes ([ow]) take its flow's light and clearness; any other dot's liquid is as it is.
             // How hard it is stirred is read once for both.
-            bool fGlow = lqG.x > 0.0 && lqG.w > 0.0;
+            bool fGlow = lqG.x > 0.0 && (lqG.w > 0.0 || glw.y > 0.0);
             if ((fGlow || thk.y != 0.0) && ow > 0.0) {
                 float stir = flowStirAt(g);
-                if (fGlow) fgl = lerp(1.0, 1.0 + lqG.w * stir / sqrt(1.0 + stir * stir), ow);
+                if (fGlow) {
+                    float fast = glw.y > 0.0 ? flowSpeedAt(g) : 0.0;
+                    fgl = lerp(1.0, 1.0 + lqG.w * stir / sqrt(1.0 + stir * stir) + glw.y * fast / sqrt(1.0 + fast * fast), ow);
+                }
                 if (thk.y != 0.0) fcl = lerp(1.0, flowClearAt(stir), ow);
             }
         }
@@ -1186,7 +1282,9 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
     // linear light (so a dark body takes no more of it than it lets out), over the body and the skin's
     // own glow, burning toward white past what the colour can show, and as solid as it is bright where the body is clear.
     if (lqG.x > 0.0 && ac > AC_MIN) {
-        float3 lv = burn(toSrgb(toLin(o.rgb) + liquidLight(ca, pa, domeAt(da, wl), tgd, cloud * fullness) * (lqG.x * fgl * ac)));
+        // The liquid's own dye glows by Liquid's glow and the inks by Ink's glow, each by its share of the dye.
+        float own = mixGlow >= 0.0 ? mixGlow : lerp(1.0 + glw.z, 1.0 + glw.w, inkShare);
+        float3 lv = burn(toSrgb(toLin(o.rgb) + liquidLight(ca, pa, domeAt(da, wl), tgd, cloud * fullness) * (lqG.x * fgl * ac * own)));
         o = float4(lv, min(max(o.a, max(lv.r, max(lv.g, lv.b))), 1.0));
     }
     return o;

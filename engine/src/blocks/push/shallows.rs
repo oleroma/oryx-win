@@ -337,10 +337,15 @@ impl Shallows {
     /// Pushes the flow off the raised floor, down its slope, as hard as Pile's Weigh pushes it down
     /// the water's own slope (`c0` Compressibility): the water's top seeks level over the floor.
     pub fn lift(&self, g: &Grid, l: &mut Liquid, d: &Depth, level: f32, dt: f32, c0: f32) {
+        self.lift_by(g, l, d, level, dt, super::pile::stiffness(c0));
+    }
+
+    /// [`Shallows::lift`], as hard as Pile's Weigh at `stiff` (`pile::weigh_by`).
+    pub fn lift_by(&self, g: &Grid, l: &mut Liquid, d: &Depth, level: f32, dt: f32, stiff: f32) {
         if !self.on || level >= 1.0 {
             return;
         }
-        let c = 1.5 - coerce(c0, 0.0, 1.0);
+        let by = stiff;
         let k = dt / (2.0 * g.h);
         let most = 0.25 * g.h * g.h / (dt * dt);
         let w = g.w;
@@ -360,10 +365,7 @@ impl Shallows {
                     continue;
                 }
                 let h0 = d.dep[q];
-                let stiff = jm::min(
-                    super::pile::GRAVITY * c * (1.0 + 3.0 * (h0 - 1.0) * (h0 - 1.0)),
-                    most,
-                ) * k;
+                let stiff = jm::min(by * (1.0 + 3.0 * (h0 - 1.0) * (h0 - 1.0)), most) * k;
                 l.u[q] -= (xp - xm) * stiff;
                 l.v[q] -= (yp - ym) * stiff;
             }

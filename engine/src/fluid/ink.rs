@@ -109,9 +109,8 @@ impl FluidCore {
         }
         self.ink_dyes(f, base, ink, fresh);
         let d = dt / self.g.h;
-        let blur =
-            crate::tune::get(crate::tune::K::DIFFUSION) * f.ink_diffusion * f.ink_diffusion * dt
-                / (self.g.h * self.g.h);
+        let blur = crate::fluid::FluidCore::DIFFUSION * f.ink_diffusion * f.ink_diffusion * dt
+            / (self.g.h * self.g.h);
         for c in 0..4 {
             self.carry_dye(c, d, blur);
         }
