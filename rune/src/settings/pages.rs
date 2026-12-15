@@ -836,6 +836,22 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         ],
         config.mobile_below(),
     );
+    let wait = ui.number_choice(
+        "Wait after typing before a page loads",
+        "How long typing has to pause before the page in the popup loads what's typed, so it doesn't reload on \
+         every key. Tab to a website item and its page still shows at once.",
+        "pageDelay",
+        &[
+            ("0", "No wait"),
+            ("150", "0.15 seconds"),
+            ("300", "0.3 seconds"),
+            ("500", "0.5 seconds"),
+            ("800", "0.8 seconds"),
+            ("1200", "1.2 seconds"),
+            ("2000", "2 seconds"),
+        ],
+        config.page_delay(),
+    );
     let open_button = ui.switch(
         "Open button",
         "A round button outside the input row's end, while a page or an answer shows: it opens the page in the \
@@ -843,7 +859,7 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::open_button,
         "openButton",
     );
-    vec![popup, mobile, open_button]
+    vec![popup, wait, mobile, open_button]
 }
 
 /// Moving the launcher: what moving does to the popup, the push zone, and dragging it sideways.

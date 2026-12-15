@@ -62,7 +62,7 @@ impl State {
         self.waits.retain(|(_, w)| !matches!(w, Wait::Page(..)));
         match website {
             Some(item) if !query.is_empty() && (stale || self.page.is_none()) => {
-                self.wait(Duration::from_millis(300), Wait::Page(item.id.clone(), query.clone()));
+                self.wait(Duration::from_millis(config.page_delay()), Wait::Page(item.id.clone(), query.clone()));
                 if self.page.is_some() {
                     return;
                 }

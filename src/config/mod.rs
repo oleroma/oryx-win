@@ -16,6 +16,12 @@ pub const GAP_MAX: u64 = 40;
 /// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
 pub const PANEL_RADIUS_MIN: u64 = 8;
 
+/// How long typing pauses, in milliseconds, before a website page in the popup loads it, unless set.
+pub const PAGE_DELAY_MS: u64 = 300;
+
+/// The longest any of the launcher's waits can be set to, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 3000;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// The whole file, so saving never drops a field this version doesn't know.
@@ -714,11 +720,17 @@ impl Config {
         self.root.get("mobileBelow").and_then(Value::as_u64).map_or(560, |n| n.min(2000))
     }
 
+    /// How long, in milliseconds, typing must pause before a website page in the popup loads
+    /// the new text, so each key doesn't reload it. 300 unless set.
+    pub fn page_delay(&self) -> u64 {
+        self.root.get("pageDelay").and_then(Value::as_u64).map_or(PAGE_DELAY_MS, |n| n.min(MAX_WAIT_MS))
+    }
+
     /// How long Tab waits on an assistant before it starts answering, in milliseconds, so
     /// passing through the deck doesn't run every model. 400 unless set. Website pages show at
     /// once: they're cheap to start and stop.
     pub fn ask_delay(&self) -> u64 {
-        self.root.get("askDelay").and_then(Value::as_u64).map_or(400, |n| n.min(3000))
+        self.root.get("askDelay").and_then(Value::as_u64).map_or(400, |n| n.min(MAX_WAIT_MS))
     }
 
     /// The answer popup's height, dragged by its handle, in DIPs; 0 fits it to the text.
@@ -825,6 +837,13 @@ mod tests {
         assert!(config.ai_run_server());
         assert_eq!(config.ai_load(), AiLoad::Ask);
         assert_eq!(config.ai_instruction(), crate::ai::DEFAULT_INSTRUCTION);
+    }
+
+    #[test]
+    fn page_delay_defaults_and_caps() {
+        assert_eq!(Config::parse("{}").unwrap().page_delay(), PAGE_DELAY_MS);
+        assert_eq!(Config::parse(r#"{"pageDelay": 1000}"#).unwrap().page_delay(), 1000);
+        assert_eq!(Config::parse(r#"{"pageDelay": 99999}"#).unwrap().page_delay(), MAX_WAIT_MS);
     }
 
     #[test]
