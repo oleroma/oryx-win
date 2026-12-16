@@ -91,7 +91,11 @@ impl FluidCore {
         }
         if f.compress > 0.0 {
             self.pile(dt);
-            let take = 1.0 - jm::exp(-dt / jm::max(i.shallow_rise, shallows::RISE_MIN_S));
+            let take = if i.shallow_rise > 0.0 {
+                1.0 - jm::exp(-dt / i.shallow_rise)
+            } else {
+                1.0
+            };
             self.shallows
                 .hold(&self.g, &mut self.depth, &mut self.tmp, i.shallow, take);
         }

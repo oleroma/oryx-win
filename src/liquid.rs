@@ -49,6 +49,9 @@ pub struct EngineGoo {
     pub chip: bool,
     /// The next pour's hue, for a bucket with Random colours when the tab has none (as Goo lab's).
     hue: f32,
+    /// The text's shallows' zone as the look draws it to the pixel, and the host's zone it was
+    /// made from (`Host::zones_made`): new only when the host made a new one.
+    shoal: Option<(u64, Arc<crate::shallows::Shoal>)>,
 }
 
 impl Default for EngineGoo {
@@ -68,6 +71,7 @@ impl Default for EngineGoo {
             field: Arc::new(Field::default()),
             chip: false,
             hue: 0.12,
+            shoal: None,
         }
     }
 }
@@ -417,6 +421,7 @@ impl EngineGoo {
     /// Makes the [`Field`] from the engine's maps: on the frame's box, its cells as big as the
     /// engine's.
     pub fn make_field(&mut self) {
+        self.shoal_now();
         let o = &self.out;
         let r = self.radius();
         let (cx, cy) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
@@ -503,6 +508,29 @@ impl EngineGoo {
         });
     }
 
+    /// The text's zone for the look (the host's text map's alpha, device px, on the frame's box
+    /// as the text was drawn), made again only when the host made a new zone.
+    fn shoal_now(&mut self) {
+        let made = self.host.zones_made;
+        let amount = self.uniforms(&["shoal"]).first().copied().unwrap_or(0.0);
+        let m = &self.host.maps[4];
+        let text = m.w * m.h > 1;
+        match &mut self.shoal {
+            Some((was, s)) if *was == made => {
+                if s.amount != amount {
+                    Arc::make_mut(s).amount = amount;
+                }
+            }
+            _ => {
+                self.shoal = text.then(|| {
+                    let zone: Vec<u8> = m.rgba.chunks(4).map(|p| p[3]).collect();
+                    let picture = Some((m.w, m.h, Arc::new(zone)));
+                    (made, Arc::new(crate::shallows::Shoal { picture, amount, ..Default::default() }))
+                });
+            }
+        }
+    }
+
     /// The engine's maps as swipely's goo shader reads them.
     fn maps(&self) -> Maps {
         let o = &self.out;
@@ -546,7 +574,7 @@ impl EngineGoo {
             },
             base: (BODY_DYE, BODY_ALPHA),
             gel: self.gel,
-            shoal: None,
+            shoal: self.shoal.as_ref().map(|(_, s)| s.clone()),
             glw: glw(&self.host.vals),
             chip: self.chip,
         }
@@ -905,6 +933,46 @@ mod tests {
                 assert!(strip(oryx.take_fed()) == strip(lab.take_fed()), "the chip's steps after frame {n}");
             }
         }
+    }
+
+    /// The text's zone the engine makes (its letters grown, merged and shrunk) is what the look
+    /// draws its shallows from at every pixel, new each time the text changes (Olex 2026-12-16:
+    /// "our mask can follow our letters precisely").
+    #[test]
+    fn the_look_draws_the_shallows_from_the_engines_zone_of_the_text() {
+        let (w, h) = (300.0, 40.0);
+        let mut g = EngineGoo::default();
+        g.fit(&frame(w, h), (0.0, 0.0), h / 2.0);
+        // Two letters 4 px apart.
+        let cover = |gap: usize| -> Vec<u8> {
+            (0..(w * h) as usize)
+                .map(|k| {
+                    let (x, y) = (k % w as usize, k / w as usize);
+                    let letter = (100..110).contains(&x) || (110 + gap..120 + gap).contains(&x);
+                    if letter && (12..28).contains(&y) { 255 } else { 0 }
+                })
+                .collect()
+        };
+        g.set_text(w as u32, h as u32, &cover(4), 1.0, &[]);
+        g.advance(0.05);
+        g.make_field();
+        let maps = g.field.maps.clone().expect("maps");
+        let shoal = maps.shoal.clone().expect("the zone reaches the look");
+        assert!(shoal.amount > 0.0, "the look thins the water to it");
+        let (zw, zh, zone) = shoal.picture.clone().expect("as a picture");
+        assert_eq!((zw, zh), (w as u32, h as u32));
+        let m = &g.host.maps[4];
+        assert!(zone.iter().zip(m.rgba.chunks(4)).all(|(&z, p)| z == p[3]), "the engine's own zone");
+        assert_eq!(zone[20 * w as usize + 112], 255, "the gap between the letters closed");
+        g.advance(0.05);
+        g.make_field();
+        let again = g.field.maps.clone().and_then(|m| m.shoal.clone()).expect("still there");
+        assert!(Arc::ptr_eq(&shoal, &again), "the same zone kept while the text stays");
+        g.set_text(w as u32, h as u32, &cover(30), 1.0, &[]);
+        g.advance(0.05);
+        g.make_field();
+        let new = g.field.maps.clone().and_then(|m| m.shoal.clone()).expect("new text");
+        assert!(!Arc::ptr_eq(&shoal, &new), "a new zone for new text");
     }
 
     /// A bucket taken away in Settings turns its liquid in the water back into base liquid, as

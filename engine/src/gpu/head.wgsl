@@ -48,7 +48,8 @@ struct FluidSim {
     // that noise to the next (0..1), and the step's length in the noise's time (dt / SCATTER_TIME)
     k9: vec4<f32>,
     // how far the floor the app feeds (`sim_feed`'s w, 0 to 1) rises, as a share of the rest
-    // depth (0: none fed), and how hard it rubs besides (a second, over water a rest depth thin)
+    // depth (0: none fed), how hard it rubs besides (a second, over water a rest depth thin),
+    // and whether the walls give back the mass they hold the way the app fed (1)
     k10: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> u_sim: FluidSim;

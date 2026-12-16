@@ -3,10 +3,10 @@
   "settings": {
     "feature": 14,
     "detail": 1.82,
-    "nu": 0.23256655,
-    "flow": 1.4,
+    "nu": 0.012,
+    "flow": 2,
     "depth": 1.5,
-    "gravity": 0.009,
+    "gravity": 0.03,
     "turbulence": 1,
     "backscatter": 0.3,
     "sparkles": 0,
@@ -90,11 +90,12 @@
     "surface_size": 1,
     "surface_finger": 1,
     "typing": 1,
-    "shallow": 0.4,
-    "shallow_margin": 6,
+    "shallow": 0.5,
+    "shallow_margin": 12,
     "shallow_drag": 0.5,
-    "shallow_soft": 0.3,
-    "shallow_round": 10,
-    "shallow_rise": 0.15
+    "shallow_soft": 1,
+    "shallow_rise": 0,
+    "shallow_grow": 6,
+    "shallow_shrink": 4
   }
 }

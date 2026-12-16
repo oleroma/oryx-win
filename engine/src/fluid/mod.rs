@@ -20,7 +20,7 @@ mod sparkles;
 mod step;
 mod surface;
 
-pub use feed::Feed;
+pub use feed::{ChipBack, Feed};
 
 use crate::blocks::field::{Depth, Ink, Liquid, Sparkles};
 pub use crate::blocks::grid::Domain;
@@ -28,7 +28,7 @@ use crate::blocks::grid::{self, sample, Grid};
 use crate::blocks::look::{picture, readings};
 use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
-pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows, TextPart};
+pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows};
 use crate::blocks::push::{
     calm, carry, friction, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };
@@ -273,7 +273,8 @@ pub struct FluidInput {
     /// What lies on a [`Domain`]'s liquid (letters, icons, labels: [`Floor`]); `None` nothing.
     /// The floor rises under it so the water there is `shallow` deep (1 its usual depth, off; 0
     /// as thin as it gets), the water it lifts piling round it. `shallow_drag` 0..1: how hard thin
-    /// water rubs on the floor; `shallow_soft` 0..1: how blurred the shallows' edges are;
+    /// water rubs on the floor; `shallow_soft` 0..1: how blurred the marks' edges are (a floor
+    /// comes with its zone's soft edge already);
     /// `shallow_rise`: seconds the floor takes to rise. Needs `look.compress` above 0.
     pub floor: Option<std::sync::Arc<Floor>>,
     /// What lies on the liquid as shapes (a fast SDF: exact edges at any grid size), with or in
@@ -283,12 +284,6 @@ pub struct FluidInput {
     pub shallow_drag: f32,
     pub shallow_soft: f32,
     pub shallow_rise: f32,
-    /// How far round what lies on the liquid the floor stands raised too, radii (the liquid on
-    /// the graphics chip; 0 just under it).
-    pub shallow_margin: f32,
-    /// How round the corners of what lies on the liquid's raised floor are, radii (the liquid on
-    /// the graphics chip; 0 square).
-    pub shallow_round: f32,
     /// How long the inks take to fade back to clear water, seconds (the liquid on the graphics
     /// chip; 0 never).
     pub ink_fade: f32,
@@ -357,8 +352,6 @@ impl Default for FluidInput {
             shallow_drag: 0.5,
             shallow_soft: 0.3,
             shallow_rise: 0.15,
-            shallow_margin: 0.0,
-            shallow_round: 0.0,
             ink_fade: 0.0,
             base: Bucket::WATER,
             buckets: [Bucket::WATER; FluidInput::BUCKETS],
@@ -507,6 +500,9 @@ pub struct FluidCore {
     drift: Drift,
     flow_acc: f32,
     top_now: f32,
+    /// Each cell's dye as the graphics chip's liquid last gave it back ([`FluidCore::read_chip`]),
+    /// for how fast it still changes.
+    chip_dye: Vec<f32>,
     crowd_mean: f32,
     shed: Vec<f32>,
     count: Vec<f32>,
@@ -698,6 +694,7 @@ impl FluidCore {
             },
             flow_acc: 0.0,
             top_now: 0.0,
+            chip_dye: Vec::new(),
             crowd_mean: 0.0,
             shed: z(),
             count: z(),

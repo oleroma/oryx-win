@@ -23,8 +23,6 @@ pub const DRAG_RATE: f32 = 4.0;
 pub const BLOCK_RATE: f32 = 400.0;
 /// How far Softness 1 blurs a shallow's edge, radii.
 pub const SOFT_R: f32 = 0.2;
-/// How long the floor takes to rise at Rise time 0, seconds: a step or two, never a jump.
-pub const RISE_MIN_S: f32 = 0.01;
 /// The thinnest water a sparkle swims in, of the liquid's full depth: over a shallow thinner than
 /// that it can't pass, and turns off the shallow's slope as off a wall.
 pub const FLAKE_DEPTH: f32 = 0.7;
@@ -40,23 +38,6 @@ pub struct Floor {
     pub cols: usize,
     pub rows: usize,
     pub cover: Vec<f32>,
-    /// Parts of what lies on the liquid that keep a zone of their own (an app's icon and its
-    /// label), rather than joining the lines round them.
-    pub parts: Vec<TextPart>,
-}
-
-/// A part of what lies on the liquid with its own zone: whatever the cover holds in the box
-/// `x0..x1`, `y0..y1` (radii from the shape's middle, as the floor's spots), round that out to
-/// `margin` radii; a circle round the box (`circle`: an icon's round backplate) or a box round
-/// what the cover holds there (a label).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TextPart {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-    pub circle: bool,
-    pub margin: f32,
 }
 
 impl Floor {
@@ -69,14 +50,7 @@ impl Floor {
             cols: 0,
             rows: 0,
             cover: Vec::new(),
-            parts: Vec::new(),
         }
-    }
-
-    /// The cover's sum over spots `[c0, c1) × [r0, r1)` from the running sums `sat`.
-    fn sum(&self, sat: &[f32], c0: usize, r0: usize, c1: usize, r1: usize) -> f32 {
-        let w = self.cols + 1;
-        sat[r1 * w + c1] - sat[r0 * w + c1] - sat[r1 * w + c0] + sat[r0 * w + c0]
     }
 
     /// Running sums of the cover, one row and column of zeros first.
@@ -93,26 +67,38 @@ impl Floor {
         sat
     }
 
-    /// The mean cover over the box `half` radii each way round (`x`, `y`), radii.
+    /// The running sum `sat` at (`x`, `y`) spots from the floor's corner, between its corners
+    /// too: the cover is even across each spot, so its sum grows straight across one, both ways.
+    fn sum_to(&self, sat: &[f32], x: f32, y: f32) -> f32 {
+        let w = self.cols + 1;
+        let x = coerce(x, 0.0, self.cols as f32);
+        let y = coerce(y, 0.0, self.rows as f32);
+        let (c, r) = (
+            jm::min(x.floor(), (self.cols - 1) as f32) as usize,
+            jm::min(y.floor(), (self.rows - 1) as f32) as usize,
+        );
+        let (fx, fy) = (x - c as f32, y - r as f32);
+        let top = sat[r * w + c] * (1.0 - fx) + sat[r * w + c + 1] * fx;
+        let bottom = sat[(r + 1) * w + c] * (1.0 - fx) + sat[(r + 1) * w + c + 1] * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    /// The mean cover over the box `half` radii each way round (`x`, `y`), radii: each spot
+    /// counted by how much of it the box holds (past the floor's edge nothing is covered).
+    /// (Until 2026-12-16 every spot the box touched counted whole, against the box's own size:
+    /// a cell four spots wide summed five or six, so the cover read up to half again too much,
+    /// reached full well inside an icon's soft edge, and by more in some cells than in others,
+    /// as the grid fell across the spots: Swipely's lumpy edge round an icon.)
     fn mean(&self, sat: &[f32], x: f32, y: f32, half: f32) -> f32 {
-        if self.cols == 0 || self.rows == 0 {
+        if self.cols == 0 || self.rows == 0 || half <= 0.0 {
             return 0.0;
         }
         let s = self.step.max(1e-6);
-        let span = |lo: f32, hi: f32, o: f32, n: usize| {
-            let a = coerce(((lo - o) / s).floor(), 0.0, n as f32) as usize;
-            let b = coerce(((hi - o) / s).ceil(), 0.0, n as f32) as usize;
-            (a, b)
-        };
-        let (c0, c1) = span(x - half, x + half, self.x0, self.cols);
-        let (r0, r1) = span(y - half, y + half, self.y0, self.rows);
-        if c1 <= c0 || r1 <= r0 {
-            return 0.0;
-        }
-        // The spots the box touches, out of all the spots it would hold (those past the
-        // floor's edge are open).
-        let whole = jm::max((2.0 * half / s) * (2.0 * half / s), 1.0);
-        coerce(self.sum(sat, c0, r0, c1, r1) / whole, 0.0, 1.0)
+        let (x0, x1) = ((x - half - self.x0) / s, (x + half - self.x0) / s);
+        let (y0, y1) = ((y - half - self.y0) / s, (y + half - self.y0) / s);
+        let held = self.sum_to(sat, x1, y1) - self.sum_to(sat, x0, y1) - self.sum_to(sat, x1, y0)
+            + self.sum_to(sat, x0, y0);
+        coerce(held / ((x1 - x0) * (y1 - y0)), 0.0, 1.0)
     }
 }
 
@@ -170,6 +156,37 @@ pub fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     jm::min(a, b) - h * h * k * 0.25
 }
 
+/// `old` (a cover on the grid `laid`: columns, rows, cell size, reach) read at each of `g`'s
+/// cells by place, between its cells; none outside it or where there was none.
+fn carried(old: &[f32], laid: (usize, usize, f32, f32, f32), g: &Grid) -> Vec<f32> {
+    let (w, wy, h, rx, ry) = laid;
+    let mut now = vec![0.0; g.w * g.wy];
+    if old.len() != w * wy || w < 2 || wy < 2 || h <= 0.0 {
+        return now;
+    }
+    for j in 1..=g.ny {
+        for i in 1..=g.nx {
+            let q = j * g.w + i;
+            if g.solid[q] {
+                continue;
+            }
+            // The old grid's column and row there ([`Grid::at`] backwards).
+            let fx = (g.at(i) + rx) / h + 0.5;
+            let fy = (g.at_y(j) + ry) / h + 0.5;
+            if !(0.0..=(w - 1) as f32).contains(&fx) || !(0.0..=(wy - 1) as f32).contains(&fy) {
+                continue;
+            }
+            let i0 = (fx as usize).min(w - 2);
+            let j0 = (fy as usize).min(wy - 2);
+            let (s, t) = (fx - i0 as f32, fy - j0 as f32);
+            let at = |i: usize, j: usize| old[j * w + i];
+            now[q] = (1.0 - s) * ((1.0 - t) * at(i0, j0) + t * at(i0, j0 + 1))
+                + s * ((1.0 - t) * at(i0 + 1, j0) + t * at(i0 + 1, j0 + 1));
+        }
+    }
+    now
+}
+
 /// The Shallows block's own state: the cover each cell is heading for and has now.
 #[derive(Clone, Debug, Default)]
 pub struct Shallows {
@@ -186,6 +203,12 @@ pub struct Shallows {
     rows: (usize, usize),
     /// The depth asked for over the shallows this step (1 off).
     pub level: f32,
+    /// Set by a liquid already running: a cover laid where there was none eases in from none
+    /// (Rise time), and on a new grid the floor stays where it had risen (carried over by
+    /// place). Unset, a new grid starts with its floor already risen.
+    pub carry: bool,
+    /// The grid `now` lies on: columns and rows (with walls), cell size and reach (radii).
+    laid: (usize, usize, f32, f32, f32),
 }
 
 impl Shallows {
@@ -231,7 +254,12 @@ impl Shallows {
             (None, None) => true,
             _ => false,
         };
-        let regrid = self.now.len() != len || self.made.0 != g.w || self.made.1 != g.wy;
+        let here = (g.w, g.wy, g.h, g.rx, g.ry);
+        let regrid = if self.carry {
+            self.now.len() != len || self.laid != here
+        } else {
+            self.now.len() != len || self.made.0 != g.w || self.made.1 != g.wy
+        };
         if !same_floor || key != self.made || self.target.len() != len {
             self.floor = floor.cloned();
             self.marks = marks.cloned();
@@ -240,7 +268,8 @@ impl Shallows {
             self.target.resize(len, 0.0);
             if let Some(fl) = floor {
                 let sat = fl.running();
-                let half = 0.5 * g.h + coerce(soft, 0.0, 1.0) * SOFT_R;
+                // Its zone comes with its own soft edge: each cell the share of it it covers.
+                let half = 0.5 * g.h;
                 for j in 1..=g.ny {
                     for i in 1..=g.nx {
                         let q = j * g.w + i;
@@ -263,13 +292,24 @@ impl Shallows {
                 }
             }
         }
-        if regrid {
+        if regrid && self.carry {
+            // The liquid runs on: the floor stays where it had risen (none where there was
+            // none), so a new grid or a new cover never jolts the water.
+            self.now = carried(&self.now, self.laid, g);
+        } else if regrid {
             // A new grid starts with its floor already risen: only what's put on the liquid
             // afterwards pushes it.
             self.now.clear();
             self.now.extend_from_slice(&self.target);
         }
-        let k = 1.0 - jm::exp(-dt / jm::max(rise, RISE_MIN_S));
+        self.laid = here;
+        // Rise time 0: the floor is where it's heading at once (Olex 2026-12-16, Swipely's icons:
+        // "applied right away without any easing").
+        let k = if rise > 0.0 {
+            1.0 - jm::exp(-dt / rise)
+        } else {
+            1.0
+        };
         let (mut lo, mut hi) = (usize::MAX, 0);
         for q in 0..len {
             let n = self.now[q] + (self.target[q] - self.now[q]) * k;
@@ -517,8 +557,56 @@ mod tests {
             cols: n,
             rows: n,
             cover,
-            parts: Vec::new(),
         })
+    }
+
+    #[test]
+    fn a_cells_cover_is_the_share_of_it_the_floor_covers_wherever_the_cell_falls() {
+        // Swipely 2026-12-16: a cell 4.05 spots wide counted every spot it touched (five or six
+        // across) against its own size, so a floor half covered read 0.76 to 1 by where the
+        // cell fell, and an icon's soft edge went full depth too soon, lumpy cell to cell.
+        let n = 120;
+        let step = 0.05;
+        let half_covered = Floor {
+            x0: -3.0,
+            y0: -3.0,
+            step,
+            cols: n,
+            rows: n,
+            cover: vec![0.5; n * n],
+        };
+        let sat = half_covered.running();
+        for k in 0..40 {
+            let (x, y) = (-1.0 + 0.0137 * k as f32, 0.3 - 0.011 * k as f32);
+            let m = half_covered.mean(&sat, x, y, 0.5 * 4.05 * step);
+            assert!((m - 0.5).abs() < 1e-3, "at ({x}, {y}): {m}");
+        }
+        // A ramp, the cover rising straight left to right: a cell's mean is the cover at its
+        // middle, whatever its size or where it falls.
+        let ramp = Floor {
+            cover: (0..n * n).map(|k| (k % n) as f32 / n as f32).collect(),
+            ..half_covered
+        };
+        let sat = ramp.running();
+        for k in 0..40 {
+            let x = -2.0 + 0.0913 * k as f32;
+            let want = ((x - ramp.x0) / step - 0.5) / n as f32;
+            for half in [0.031, 0.1013, 0.2] {
+                let m = ramp.mean(&sat, x, 0.2, half);
+                assert!(
+                    (m - want).abs() < 2e-3,
+                    "at {x}, half {half}: {m} not {want}"
+                );
+            }
+        }
+        // Past the floor's edge nothing is covered: a box half off a full floor holds half.
+        let full = Floor {
+            cover: vec![1.0; n * n],
+            ..ramp
+        };
+        let sat = full.running();
+        let m = full.mean(&sat, -3.0, 0.0, 0.1);
+        assert!((m - 0.5).abs() < 1e-3, "half off the edge: {m}");
     }
 
     #[test]
@@ -588,7 +676,9 @@ mod tests {
     fn holding_keeps_the_total_and_thins_the_water_over_the_floor() {
         let g = grid(40);
         let mut s = Shallows::default();
-        s.rise(&g, Some(&square(0.5)), 0.0, 0.0, 1.0);
+        // Nothing else moves the water here, so all it gives piles in the cells round the
+        // floor; a floor small enough that the pile stays under the depth's most (3).
+        s.rise(&g, Some(&square(0.4)), 0.0, 0.0, 1.0);
         let mut d = Depth::new(g.w * g.wy);
         let mut tmp = vec![0f32; g.w * g.wy];
         let total = |d: &Depth| {
@@ -601,7 +691,7 @@ mod tests {
         for _ in 0..400 {
             s.hold(&g, &mut d, &mut tmp, 0.3, 0.5);
         }
-        assert!((total(&d) - was).abs() / was < 1e-3);
+        assert!((total(&d) - was).abs() / was < 1e-3, "{} {was}", total(&d));
         let mid = g.ix(20, 20);
         assert!(d.dep[mid] < 0.31, "{}", d.dep[mid]);
         // The water it lost piled round it.
@@ -676,7 +766,10 @@ mod tests {
                 s.block(&g, &mut l, level, 1.0 / 60.0);
                 super::super::squeeze::squeeze(&g, &mut l, 60, 1.8, 0.0, 1.0 / 60.0);
             }
-            (l.v[g.ix(20, 20)], l.v[g.ix(27, 20)])
+            // Through it: the mean flow over the cells it fully covers.
+            let full: Vec<usize> = (0..g.w * g.wy).filter(|&q| s.now[q] >= 0.999).collect();
+            let through = full.iter().map(|&q| l.v[q]).sum::<f32>() / full.len() as f32;
+            (through, l.v[g.ix(27, 20)])
         };
         let (open_mid, open_beside) = run(1.0);
         let (mid, beside) = run(0.0);

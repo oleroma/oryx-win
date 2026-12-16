@@ -448,6 +448,13 @@ pub struct Effects {
     /// How hard the raised floor rubs besides, a second, over water a whole rest depth thin, and
     /// as one over the water's depth thinner (a rough floor: the text's). 0: none.
     pub shallow_drag: f32,
+    /// Whether the walls give back what they hold (a liquid's vessel): each wall cell hands the
+    /// mass it holds a cell along the way the fed grid's second and third floats say there (a
+    /// whole cell across or down, toward the open fluid; none: it keeps it), a cell a step,
+    /// until it reaches the open fluid. So a part of the shape that closes gives its fluid back
+    /// to the fluid that stays, and a cell that opens starts at rest. Off, a wall holds the mean
+    /// of its open neighbours, so a cell a wall leaves starts as the fluid round it.
+    pub walls_give_back: bool,
 }
 
 impl Default for Effects {
@@ -473,6 +480,7 @@ impl Default for Effects {
             backscatter_size: 3.0,
             shallow: 0.0,
             shallow_drag: 0.0,
+            walls_give_back: false,
         }
     }
 }
@@ -702,7 +710,7 @@ impl Step {
             0.0,
             e.shallow.clamp(0.0, 0.99),
             e.shallow_drag.max(0.0),
-            0.0,
+            if e.walls_give_back { 1.0 } else { 0.0 },
             0.0,
         ]
     }
@@ -823,6 +831,11 @@ pub struct Fluid {
     /// The bindings and pipeline layout of the passes that write each kind of grid, by [`Out`].
     layouts: Vec<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     sims: HashMap<String, Made>,
+    /// Each fluid's passes, compiled once for its source: a new grid size makes only new grids
+    /// (a phone's graphics chip takes seconds to compile them all, Swipely 2026-12-15).
+    programs: HashMap<String, (String, Vec<wgpu::ComputePipeline>)>,
+    /// How many times a fluid's passes were compiled ([`Fluid::compiled`]).
+    compiled: u32,
     /// What each fluid is fed next step ([`Fluid::feed`]): the grid's size and its cells' four
     /// floats, row by row.
     feeds: HashMap<String, ([u32; 2], Vec<f32>)>,
@@ -931,6 +944,8 @@ impl Fluid {
         Fluid {
             layouts,
             sims: HashMap::new(),
+            programs: HashMap::new(),
+            compiled: 0,
             feeds: HashMap::new(),
             pictures: HashMap::new(),
             no_picture,
@@ -1101,7 +1116,9 @@ impl Fluid {
         let fresh = !matches!(self.sims.get(key),
             Some(Ok(sim)) if sim.size == size && sim.ring == ring);
         if fresh && !matches!(self.sims.get(key), Some(Err(_))) {
-            let made = self.make(device, key, wgsl, size, ring, s.uniforms.len());
+            let made = self
+                .program(device, key, wgsl)
+                .and_then(|p| self.make(device, p, size, ring, s.uniforms.len()));
             let failed = made.as_ref().err().cloned();
             self.sims.insert(key.to_owned(), made);
             if let Some(e) = failed {
@@ -1200,15 +1217,24 @@ impl Fluid {
         Ok(())
     }
 
-    fn make(
-        &self,
+    /// How many times a fluid's passes were compiled: once a fluid, whatever sizes it runs at.
+    pub fn compiled(&self) -> u32 {
+        self.compiled
+    }
+
+    /// Fluid `key`'s passes for source `wgsl`: compiled the first time, and again only when its
+    /// source changes.
+    fn program(
+        &mut self,
         device: &wgpu::Device,
         key: &str,
         wgsl: &str,
-        size: [u32; 2],
-        ring: bool,
-        app_bytes: usize,
-    ) -> Made {
+    ) -> Result<Vec<wgpu::ComputePipeline>, String> {
+        if let Some((src, pipelines)) = self.programs.get(key) {
+            if src == wgsl {
+                return Ok(pipelines.clone());
+            }
+        }
         let no_colour = if wgsl.contains("fn gas_colour(") {
             ""
         } else {
@@ -1235,6 +1261,21 @@ impl Fluid {
         if let Some(e) = pollster_block_on(scope.pop()) {
             return Err(format!("fluid {key} didn't compile: {e}"));
         }
+        self.compiled += 1;
+        self.programs
+            .insert(key.to_owned(), (wgsl.to_owned(), pipelines.clone()));
+        Ok(pipelines)
+    }
+
+    /// A fluid of `size` (a ring or not) running passes `pipelines`: its grids, all fresh.
+    fn make(
+        &self,
+        device: &wgpu::Device,
+        pipelines: Vec<wgpu::ComputePipeline>,
+        size: [u32; 2],
+        ring: bool,
+        app_bytes: usize,
+    ) -> Made {
         let mut grids: Vec<wgpu::Texture> = (0..GRIDS)
             .map(|i| {
                 grid(

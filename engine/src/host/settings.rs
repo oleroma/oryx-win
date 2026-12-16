@@ -231,15 +231,17 @@ settings! {
     SHALLOW = "Text" "shallow" "Text depth" 0.4, 0.0, 1.0, 0.01,
         "How deep the water is round the text, of its full depth: 1 unchanged, 0 none (the water keeps out of the text's zone, its edges soft). Thin water rubs hard on the floor, so the less there is the more the flow goes round (Oryx's default 40 %).";
     SHALLOW_MARGIN = "Text" "shallow_margin" "Margin" 6.0, 0.0, 40.0, 1.0,
-        "How far round the text the shallows reach, px, easing back to full depth across it.";
+        "How far round the text's shape (its letters grown and shrunk) the shallows reach, px, easing back to full depth across it.";
     SHALLOW_DRAG = "Text" "shallow_drag" "Drag" 0.5, 0.0, 1.0, 0.01,
         "How hard the thin water over the letters rubs on them, so the flow slows there and curls round them.";
     SHALLOW_SOFT = "Text" "shallow_soft" "Edge softness" 0.3, 0.0, 1.0, 0.01,
         "How gently the water deepens from the text's depth to the liquid's across the margin: 0 a hard step at the margin's end, 1 easing all the way from the text out.";
-    SHALLOW_ROUND = "Text" "shallow_round" "Corner radius" 10.0, 0.0, 40.0, 1.0,
-        "How round the shallows' corners are, px: 0 square, up to half the zone's height (Olex 2026-12-15).";
     SHALLOW_RISE = "Text" "shallow_rise" "Rise time" 0.15, 0.0, 1.0, 0.01,
         "How long a new letter takes to push the water away, seconds.";
+    SHALLOW_GROW = "Text" "shallow_grow" "Grow" 6.0, 0.0, 40.0, 0.5,
+        "The shallows grown out from the letters (or an icon's picture), px: their strokes thicken and merge, so the gaps between them and the holes in them close (Olex 2026-12-16). 0 follows each letter exactly.";
+    SHALLOW_SHRINK = "Text" "shallow_shrink" "Shrink" 6.0, 0.0, 40.0, 0.5,
+        "Then shrunk back, px: one clean shape with its gaps and holes closed; as much as Grow hugs the letters' own outline, less leaves a margin round them.";
 }
 
 /// Each bucket's settings, in order from its Hue (Bucket 1's at [`S::B1_HUE`], the next's after).
@@ -283,23 +285,32 @@ pub fn log_scale(name: &str) -> bool {
 }
 
 /// Every setting as JSON: a list of {group, name, label, default, min, max, step, about, log
-/// (its slider runs over its logarithm)}.
+/// (its slider runs over its logarithm), lab (one of Goo lab's own controls: [`lab_only`])}.
 pub fn json() -> String {
+    let defaults: Vec<f32> = SETTINGS.iter().map(|s| s.default).collect();
+    json_with(&defaults)
+}
+
+/// [`json`] with `defaults` (one a setting, in [`SETTINGS`]' order) as each one's default: an
+/// app's profile (`profile::values`), so a slider put back goes to the app's own value.
+pub fn json_with(defaults: &[f32]) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let items: Vec<String> = SETTINGS
         .iter()
-        .map(|s| {
+        .zip(defaults)
+        .map(|(s, d)| {
             format!(
-                "{{\"group\":\"{}\",\"name\":\"{}\",\"label\":\"{}\",\"default\":{},\"min\":{},\"max\":{},\"step\":{},\"about\":\"{}\",\"log\":{}{}}}",
+                "{{\"group\":\"{}\",\"name\":\"{}\",\"label\":\"{}\",\"default\":{},\"min\":{},\"max\":{},\"step\":{},\"about\":\"{}\",\"log\":{},\"lab\":{}{}}}",
                 esc(s.group),
                 esc(s.name),
                 esc(s.label),
-                s.default,
+                d,
                 s.min,
                 s.max,
                 s.step,
                 esc(s.about),
                 log_scale(s.name),
+                lab_only(s.name),
                 if s.name == "shape" { ",\"options\":[\"Circle\",\"Square\",\"Pill\",\"Oryx\"]" } else { "" }
             )
         })

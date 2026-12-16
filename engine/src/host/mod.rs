@@ -11,11 +11,11 @@ pub mod profile;
 pub mod settings;
 
 use crate::fluid::FluidCore;
-use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput, TextPart};
+use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
 use crate::frame::{glow, lamp::Lamp};
 use crate::link::{Fluid, LinkedPushes};
 use crate::material::LiquidPhysics;
-use crate::pushes::{Feel, Finger, Pushes};
+use crate::pushes::{Body, Feel, Finger, Pushes};
 use crate::slosh::{Grid, Slosh};
 use settings::{BUCKET_SETTINGS, S, SETTINGS};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const EDGE_SOFT: f32 = 1.0;
 const GLOSS: f32 = 0.0;
 const FLAKE_GLOSS: f32 = 0.72;
 /// The Emission colour: the skin's glow and the sparkles' own light.
-const EMISSION: f32 = 0x9d as f32 / 255.0;
+pub const EMISSION: f32 = 0x9d as f32 / 255.0;
 /// The gel body's squash (oryx-win's `Body` default): how the surface slosh feels it.
 const SQUASH: f32 = 0.32;
 /// What a map holds where the engine drew none: no flow, a flat surface.
@@ -227,8 +227,9 @@ pub struct Host {
     /// Steps taken, and the time since the last one (s).
     pub steps: u64,
     left: f32,
-    /// The maps: flow, dye, surface, sparkles, and the text (its cover, 0..255 in every channel,
-    /// device px, centred on the shape; 1 by 1 and empty with no text).
+    /// The maps: flow, dye, surface, sparkles, and the text (device px, centred on the shape; 1 by
+    /// 1 and empty with no text): its cover in red, green and blue, 0..255, and its shallows'
+    /// zone in alpha ([`Host::set_text`]).
     pub maps: [Map; 5],
     /// Whether there's any text, and the floor the engine raises under it, with the ripple and
     /// device px it was made for.
@@ -236,6 +237,12 @@ pub struct Host {
     floor: Option<((f32, f32), Arc<Floor>)>,
     /// Parts of the text with zones of their own ([`Host::set_text_parts`]).
     parts: Vec<Part>,
+    /// The text's cover as the app drew it (`w`, `h`, 0..255), and what its zone was last made
+    /// for (Margin, Edge softness, Grow, Shrink, device px a px), none once anything changed.
+    cover: (u32, u32, Vec<u8>),
+    zone_for: Option<[u32; 5]>,
+    /// Zones made so far: the text map's alpha is new when this changes ([`Host::zone`]).
+    pub zones_made: u64,
     /// The liquid runs on the graphics chip (`engine::gpu::liquid`): a step only works out its
     /// input, kept for [`Host::take_fed`], and the processor's liquid stands still.
     pub gpu: bool,
@@ -275,6 +282,9 @@ impl Default for Host {
             text: false,
             floor: None,
             parts: Vec::new(),
+            cover: (0, 0, Vec::new()),
+            zone_for: None,
+            zones_made: 0,
             gpu: false,
             fed: Vec::new(),
             chip_step: 1.0 / 60.0,
@@ -312,6 +322,12 @@ impl Host {
         let (dpr, back, text, gpu) = (self.dpr, self.back, self.text, self.gpu);
         let mask = std::mem::take(&mut self.maps[4]);
         let outline = self.outline.take();
+        let (cover, zone_for, parts, zones_made) = (
+            std::mem::take(&mut self.cover),
+            self.zone_for,
+            std::mem::take(&mut self.parts),
+            self.zones_made,
+        );
         *self = Host {
             vals,
             dpr,
@@ -319,6 +335,10 @@ impl Host {
             text,
             gpu,
             outline,
+            cover,
+            zone_for,
+            parts,
+            zones_made,
             ..Host::default()
         };
         self.maps[4] = mask;
@@ -403,21 +423,24 @@ impl Host {
     }
 
     /// The text in the shape, as the app draws it: `w` × `h` device px of cover (0..255), centred
-    /// on the shape. The water over it is held shallow (Shallows), and the look thins it there to
-    /// the pixel.
+    /// on the shape. The water over it is held shallow (Shallows) in its zone ([`Host::zone`]),
+    /// made at once, and the look thins it there to the pixel.
     pub fn set_text(&mut self, w: u32, h: u32, cover: &[u8]) {
         let n = (w * h) as usize;
         self.text = cover.len() >= n && cover[..n].iter().any(|&c| c > 0);
-        let m = &mut self.maps[4];
+        self.cover.2.clear();
         if self.text {
-            m.w = w;
-            m.h = h;
-            m.rgba.clear();
-            m.rgba.extend(cover[..n].iter().flat_map(|&c| [c, c, c, c]));
+            self.cover.0 = w;
+            self.cover.1 = h;
+            self.cover.2.extend_from_slice(&cover[..n]);
         } else {
-            m.fill(1, 1, None, 0, false);
+            self.cover.0 = 0;
+            self.cover.1 = 0;
+            self.maps[4].fill(1, 1, None, 0, false);
+            self.zones_made += 1;
         }
-        self.floor = None;
+        self.zone_for = None;
+        self.zone();
     }
 
     /// Parts of the text that keep a zone of their own rather than joining the lines round them
@@ -425,12 +448,90 @@ impl Host {
     pub fn set_text_parts(&mut self, parts: &[Part]) {
         if parts != self.parts.as_slice() {
             self.parts = parts.to_vec();
-            self.floor = None;
+            self.zone_for = None;
+            self.zone();
         }
     }
 
-    /// The floor under the text, in ripples from the shape's middle: one spot a device px.
+    /// The text's shallows' zone, made again when the text, its parts or the settings that shape
+    /// it changed: the letters as drawn, grown by Text › Grow so they merge and their holes
+    /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off over
+    /// Edge softness (`sdf::zone`), to the pixel. An icon's part is the circle round its box; a
+    /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`) and the floor.
+    pub fn zone(&mut self) {
+        if !self.text {
+            return;
+        }
+        let v = |s: S| self.vals[s as usize].max(0.0);
+        let key = [
+            v(S::SHALLOW_MARGIN).to_bits(),
+            v(S::SHALLOW_SOFT).min(1.0).to_bits(),
+            v(S::SHALLOW_GROW).to_bits(),
+            v(S::SHALLOW_SHRINK).to_bits(),
+            self.dpr.to_bits(),
+        ];
+        if self.zone_for == Some(key) {
+            return;
+        }
+        let dpr = self.dpr.max(0.1);
+        let (margin, soft) = (v(S::SHALLOW_MARGIN) * dpr, v(S::SHALLOW_SOFT).min(1.0));
+        let (grow, shrink) = (v(S::SHALLOW_GROW) * dpr, v(S::SHALLOW_SHRINK) * dpr);
+        let (w, h) = (self.cover.0 as usize, self.cover.1 as usize);
+        let mut cover = self.cover.2.clone();
+        // An icon's part: the circle round its box, in place of whatever lies in the box.
+        for p in self.parts.iter().filter(|p| p.circle) {
+            let (cx, cy) = (0.5 * (p.x0 + p.x1) - 0.5, 0.5 * (p.y0 + p.y1) - 0.5);
+            let r = 0.5 * (p.x1 - p.x0).max(p.y1 - p.y0);
+            let (x0, y0) = (
+                (p.x0.floor().max(0.0) as usize).min(w),
+                (p.y0.floor().max(0.0) as usize).min(h),
+            );
+            let (x1, y1) = (
+                (p.x1.ceil().max(0.0) as usize).min(w),
+                (p.y1.ceil().max(0.0) as usize).min(h),
+            );
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let d = (x as f32 - cx).hypot(y as f32 - cy) - r;
+                    cover[y * w + x] = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        let widest = self.parts.iter().fold(margin, |m, p| m.max(p.margin * dpr));
+        let d = crate::sdf::closed(&cover, w, h, grow, shrink, widest + 2.0);
+        // Each part's own margin, round its box as far as its zone reaches.
+        let margins: Vec<(f32, [f32; 4])> = self
+            .parts
+            .iter()
+            .map(|p| {
+                let m = p.margin * dpr;
+                let out = m + grow + 1.0;
+                (m, [p.x0 - out, p.y0 - out, p.x1 + out, p.y1 + out])
+            })
+            .collect();
+        let m = &mut self.maps[4];
+        m.w = w as u32;
+        m.h = h as u32;
+        m.rgba.clear();
+        m.rgba.reserve(4 * w * h);
+        for (k, (&c, &d)) in self.cover.2.iter().zip(&d).enumerate() {
+            let (x, y) = ((k % w) as f32 + 0.5, (k / w) as f32 + 0.5);
+            let reach = margins
+                .iter()
+                .find(|(_, b)| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
+                .map_or(margin, |&(m, _)| m);
+            let z = (crate::sdf::zone(d, reach, soft) * 255.0).round() as u8;
+            m.rgba.extend([c, c, c, z]);
+        }
+        self.zone_for = Some(key);
+        self.zones_made += 1;
+        self.floor = None;
+    }
+
+    /// The floor under the text, in ripples from the shape's middle: one spot a device px, as
+    /// much of it covered as the text's zone says.
     fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
+        self.zone();
         if !self.text {
             return None;
         }
@@ -449,18 +550,6 @@ impl Host {
             cols: m.w as usize,
             rows: m.h as usize,
             cover: m.rgba.chunks(4).map(|p| p[3] as f32 / 255.0).collect(),
-            parts: self
-                .parts
-                .iter()
-                .map(|p| TextPart {
-                    x0: -(m.w as f32) / 2.0 * step + p.x0 * step,
-                    y0: -(m.h as f32) / 2.0 * step + p.y0 * step,
-                    x1: -(m.w as f32) / 2.0 * step + p.x1 * step,
-                    y1: -(m.h as f32) / 2.0 * step + p.y1 * step,
-                    circle: p.circle,
-                    margin: p.margin / key.0,
-                })
-                .collect(),
         });
         self.floor = Some((key, f.clone()));
         Some(f)
@@ -670,6 +759,30 @@ impl Host {
         true
     }
 
+    /// Every setting at once (`vals`, in [`SETTINGS`]' order), as an app's settings page saved
+    /// them. When they are the old ones with one bucket taken away (as [`Host::remove_bucket`]
+    /// leaves them), that bucket's liquid in the water turns back into base liquid, as Goo lab's
+    /// Remove does; any other change only changes the settings.
+    pub fn set_vals(&mut self, vals: &[f32]) {
+        if vals.len() != self.vals.len() {
+            return;
+        }
+        let n = self.buckets();
+        let all = S::B1_HUE as usize..S::B1_HUE as usize + Self::BUCKETS * BUCKET_SETTINGS;
+        let fewer = (vals[S::BUCKETS as usize].round() as usize) + 1 == n;
+        let removed = (1..=n).filter(|_| fewer).find(|&k| {
+            let mut was = Host {
+                vals: self.vals.clone(),
+                ..Host::default()
+            };
+            was.remove_bucket(k) && was.vals[all.clone()] == vals[all.clone()]
+        });
+        self.vals.copy_from_slice(vals);
+        if removed.is_some() {
+            self.removed = removed;
+        }
+    }
+
     /// Bucket `k` pours in at `at` (from the shape's middle) from the next step on, its hue `hue`
     /// (0..1) if given.
     pub fn pour_from(&mut self, shape: &Shape, at: (f32, f32), k: usize, hue: Option<f32>) {
@@ -748,7 +861,8 @@ impl Host {
         )
     }
 
-    fn skin_glow(&self) -> glow::InnerFx {
+    /// The skin's glow as the settings make it (Skin glow, its thickness, clarity and bloom).
+    pub fn skin_glow(&self) -> glow::InnerFx {
         glow::InnerFx {
             thickness: self.get(S::GLOW_THICKNESS),
             strength: self.get(S::GLOW),
@@ -820,36 +934,17 @@ impl Host {
         let r = self.ripple(b);
         let domain = self.domain(b, r);
         let floor = self.floor(r);
-        let lp = self.liquid();
-        let mut motion = self.core.motion(&lp, 0.4, SQUASH);
-        // What the shape's moving, a finger, a switch, typing and a burst do to the liquid.
-        let feel = Feel {
-            r,
-            carry: self.get(S::CARRY),
-            move_swirls: self.get(S::MOVE_SWIRLS),
-            typing: self.get(S::TYPING),
-            stirred: self.get(S::STIRRED).max(std::mem::take(&mut self.stir)),
-        };
         self.input.cx = b.cx;
         self.input.cy = b.cy;
         self.input.r = r;
-        self.pushes.step(
-            dt,
-            &feel,
-            None,
-            finger.map(|f| f.0),
-            &mut motion,
-            &self.grid,
-            &mut self.input,
-        );
-        let body = self.body();
+        let mut i = std::mem::take(&mut self.input);
+        self.push(dt, r, None, finger.map(|f| f.0), &mut i);
+        self.input = i;
         let dot_cells = self.dot_cells(b);
         let most_cells = self.most_cells();
-        // The layer in the grid's units: a ripple is `r` px on the screen.
-        let layer = self.layer();
+        // Millimetres a grid unit: a ripple is `r` px on the screen.
         let mm = r.max(1e-3) * crate::material::MM_PER_DIP;
         self.liquids_in();
-        let dye = self.dye();
         let i = &mut self.input;
         if let Some((_, (jx, jy))) = finger {
             i.finger_vx += jx;
@@ -867,16 +962,70 @@ impl Host {
         i.shallow_drag = self.vals[S::SHALLOW_DRAG as usize].clamp(0.0, 1.0);
         i.shallow_soft = self.vals[S::SHALLOW_SOFT as usize].clamp(0.0, 1.0);
         i.shallow_rise = self.vals[S::SHALLOW_RISE as usize].max(0.0);
-        i.shallow_margin = self.vals[S::SHALLOW_MARGIN as usize].max(0.0) / r.max(1e-3);
-        i.shallow_round = self.vals[S::SHALLOW_ROUND as usize].max(0.0) / r.max(1e-3);
-        i.ink_fade = self.vals[S::INK_FADE as usize].max(0.0);
-        i.base_color = argb(body, dye);
         i.sparkles = 1.0;
-        let v = |s: S| self.vals[s as usize];
-        let lamp = self.lamp();
         // Sparkles' count over swipely's 260 a dot, for a shape as big as so many dots.
         let dots = b.area() / (std::f32::consts::PI * r * r);
-        self.input.look = FluidLook {
+        let mut i = std::mem::take(&mut self.input);
+        self.settled(&mut i, dots, mm);
+        self.input = i;
+        if self.gpu {
+            self.fed.push(self.input.clone());
+        } else {
+            self.core.step(&self.input, &mut self.out);
+        }
+        self.input.fresh = false;
+        self.input.forget = false;
+        self.grid = Pushes::measured(&self.out);
+        self.steps += 1;
+    }
+
+    /// What moves the liquid this step of `dt` s, into its input `i` (`i.cx`, `i.cy` set first):
+    /// the shape's moving (or `body`'s, a body that moves by itself, as swipely's dot), `finger`
+    /// (px from the shape's middle), a switch, typing, a burst and being kept stirred, as the
+    /// settings say; and the liquid's surface motion (`i.look.motion`). `r`: one ripple, px.
+    /// [`Host::step`] runs it; an app that steps its liquid itself runs it too, then hands
+    /// [`Host::measured`] what the step gave, so its liquid is pushed as every app's is.
+    pub fn push(
+        &mut self,
+        dt: f32,
+        r: f32,
+        body: Option<Body>,
+        finger: Option<Finger>,
+        i: &mut FluidInput,
+    ) {
+        let lp = self.liquid();
+        let mut motion = self.core.motion(&lp, 0.4, SQUASH);
+        let feel = Feel {
+            r,
+            carry: self.get(S::CARRY),
+            move_swirls: self.get(S::MOVE_SWIRLS),
+            typing: self.get(S::TYPING),
+            stirred: self.get(S::STIRRED).max(std::mem::take(&mut self.stir)),
+        };
+        self.pushes
+            .step(dt, &feel, body, finger, &mut motion, &self.grid, i);
+        i.look.motion = motion;
+    }
+
+    /// What the liquid measured in a step the app took itself ([`Host::push`]): the surface
+    /// liquid follows it from the next step on.
+    pub fn measured(&mut self, out: &FluidOutput) {
+        self.grid = Pushes::measured(out);
+    }
+
+    /// What the settings make of the liquid's `i`nput, wherever it runs: the base liquid (its
+    /// colour and dye), Pouring's Fade, and its look (Sparkles, Pouring, Glow, Body, Light),
+    /// keeping `i`'s own motion. `dots`: how many swipely dots the shape is as big as (sparkles
+    /// are counted a dot); `mm`: millimetres a grid unit (a ripple). An app that steps the
+    /// liquid itself (swipely's goo dot) runs its input through this, as [`Host::step`] does.
+    pub fn settled(&self, i: &mut FluidInput, dots: f32, mm: f32) {
+        let v = |s: S| self.vals[s as usize];
+        let layer = self.layer();
+        let lamp = self.lamp();
+        i.ink_fade = v(S::INK_FADE).max(0.0);
+        i.base_color = argb(self.body(), self.dye());
+        let motion = std::mem::take(&mut i.look.motion);
+        i.look = FluidLook {
             density: (v(S::SPARKLE_COUNT) / (260.0 * dots).max(1.0)).clamp(0.0, 400.0),
             brightness: v(S::SPARKLES),
             size: v(S::SPARKLE_SIZE),
@@ -914,15 +1063,12 @@ impl Host {
             },
             ..FluidLook::default()
         };
-        if self.gpu {
-            self.fed.push(self.input.clone());
-        } else {
-            self.core.step(&self.input, &mut self.out);
-        }
-        self.input.fresh = false;
-        self.input.forget = false;
-        self.grid = Pushes::measured(&self.out);
-        self.steps += 1;
+    }
+
+    /// The input the look's uniforms are worked out from ([`Host::uniforms`]): an app that
+    /// steps the liquid itself puts its last step's in here.
+    pub fn input_mut(&mut self) -> &mut FluidInput {
+        &mut self.input
     }
 
     /// The steps' input since the last call, oldest first, for the liquid on the graphics chip
@@ -1013,10 +1159,10 @@ impl Host {
             } else {
                 0.0
             },
-            // On the graphics chip the look reads the text's soft zone from the height map alone
-            // (Olex 2026-12-14: "we dont need exact outlines of text"); the processor's liquid
-            // thins it to the letters' exact outlines.
-            shoal: if self.text && shallow < 1.0 && !self.gpu {
+            // The look thins the water to the text's zone at every pixel (the text map's alpha),
+            // the liquid's cells being far coarser than a letter (Olex 2026-12-16: "our mask can
+            // follow our letters precisely").
+            shoal: if self.text && shallow < 1.0 {
                 1.6 * (1.0 - shallow.clamp(0.15, 1.0))
             } else {
                 0.0
@@ -1156,8 +1302,9 @@ impl Host {
 }
 
 /// A part of the text with a zone of its own ([`Host::set_text_parts`]): the box `x0..x1`,
-/// `y0..y1` (the text's device px) holding it, a circle round that box (an icon's round
-/// backplate) or a box round what the cover holds in it (a label), out to `margin` CSS px.
+/// `y0..y1` (the text's device px) holding it, the circle round that box in place of what lies
+/// in it (`circle`: an icon's round backplate) or the letters in it as they are (a label), out to
+/// `margin` CSS px.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
     pub x0: f32,

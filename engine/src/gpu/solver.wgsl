@@ -1483,14 +1483,48 @@ fn sim_carry_x(pos: vec4<f32>) -> vec4<f32> {
 fn sim_carry_y(pos: vec4<f32>) -> vec4<f32> {
     return sim_carry_first(pos, SIM_Y);
 }
+// Whether the walls give back the mass they hold (`Effects::walls_give_back`: a liquid's vessel).
+fn sim_walls_give_back() -> bool {
+    return u_sim.k10.z > 0.5;
+}
+// The way wall cell `c` gives back the mass it holds, a cell across or down toward the open
+// fluid, as the app fed it (none: it keeps it).
+fn sim_way_back(c: vec2<i32>) -> vec2<i32> {
+    if (!sim_inside(c) || !sim_walls_give_back()) {
+        return vec2<i32>(0);
+    }
+    return vec2<i32>(round(textureLoad(t_feed, c, 0).yz));
+}
+// The mass the walls beside cell `c` give it this step: all each holds whose way back leads to
+// `c`. a: the first sweep's mass, b: velocity (walls).
+fn sim_given_back(c: vec2<i32>) -> f32 {
+    let sides = array<vec2<i32>, 4>(SIM_X, -SIM_X, SIM_Y, -SIM_Y);
+    var given = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let q = c + sides[k];
+        if (sim_inside(q) && sim_ld(t_b, q).z > 0.5 && all(q + sim_way_back(q) == c)) {
+            given += sim_ld(t_a, q).x;
+        }
+    }
+    return given;
+}
 // The second sweep, along `o`: the mass after the flow has swept the fluid the first sweep left
-// across the cell's two sides that way. A wall holds the mean of its open neighbours, so a cell
-// a wall leaves starts as the fluid round it. a: the first sweep's mass and volume,
-// b: velocity (walls), c: the sides' reaches, uncrossed by volume.
+// across the cell's two sides that way. A wall that gives back (`sim_walls_give_back`) passes
+// all it holds a cell along its way back and holds what the walls behind it pass on, so the
+// fluid of a part of the shape that closes goes back to the fluid that stays, and a cell that
+// opens starts at rest. (Until 2026-12-15 a wall held the mean of its open neighbours, so a
+// cell a wall leaves started as the fluid round it: the fluid in Swipely's tail was lost as the
+// tail closed, the fluid it opened with made up from the dot's, and each swipe the finger had
+// packed the tail fuller than it opened, until the dot ran clear.) a: the first sweep's mass
+// and volume, b: velocity (walls), c: the sides' reaches, uncrossed by volume.
 fn sim_carry_second(pos: vec4<f32>, o: vec2<i32>) -> vec4<f32> {
     let c = vec2<i32>(floor(pos.xy));
     let sides = array<vec2<i32>, 4>(SIM_X, -SIM_X, SIM_Y, -SIM_Y);
     if (sim_ld(t_b, c).z > 0.5) {
+        if (sim_walls_give_back()) {
+            let kept = select(sim_ld(t_a, c).x, 0.0, any(sim_way_back(c) != vec2<i32>(0)));
+            return vec4<f32>(kept + sim_given_back(c), 0.0, 0.0, 1.0);
+        }
         var sum = 0.0;
         var n = 0.0;
         for (var k = 0; k < 4; k++) {
@@ -1505,8 +1539,12 @@ fn sim_carry_second(pos: vec4<f32>, o: vec2<i32>) -> vec4<f32> {
     let far = sim_sides_reach(c, o);
     let size = sim_place(pos.xy).size;
     let change = sim_swept(c - o, o, far.x, true) - sim_swept(c, o, far.y, true);
+    var mass = sim_ld(t_a, c).x + change / (size * size);
+    if (sim_walls_give_back()) {
+        mass += sim_given_back(c);
+    }
     // (No less than empty: the sums' rounding only.)
-    return vec4<f32>(max(sim_ld(t_a, c).x + change / (size * size), -1.0), 0.0, 0.0, 1.0);
+    return vec4<f32>(max(mass, -1.0), 0.0, 0.0, 1.0);
 }
 fn sim_carry2_x(pos: vec4<f32>) -> vec4<f32> {
     return sim_carry_second(pos, SIM_X);

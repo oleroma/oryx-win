@@ -320,7 +320,7 @@ mod tests {
         let (device, queue) = device();
         let mut vals = oryx_win::liquid::engine_settings();
         // The input's text margin is wide; the tab's parts keep their own.
-        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 14.0), (S::SHALLOW_SOFT, 0.0), (S::SHALLOW_ROUND, 0.0)] {
+        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 14.0), (S::SHALLOW_SOFT, 0.0)] {
             vals[s as usize] = v;
         }
         // An input 600 × 70 points with a tab 140 wide, 34 tall over its left part.
@@ -369,11 +369,12 @@ mod tests {
         let cell = 2.0 * rx * ripple / nx;
         assert!(cell < 2.5, "{cell} points a cell");
         let (ix, iy) = icon;
-        assert!(dry(ix, iy) && dry(ix + 12.0, iy) && dry(ix, iy - 12.0), "land round the icon");
+        // (Land to within a cell of the zone's edge: the cells it crosses are only part covered.)
+        assert!(dry(ix, iy) && dry(ix + 10.0, iy) && dry(ix, iy - 10.0), "land round the icon");
         assert!(!dry(ix + 10.0, iy + 10.0 + 2.0 * cell) || !dry(ix - 11.0, iy + 11.0), "a circle, not a box");
         assert!(!dry(ix - 17.0, iy), "water past the icon's 3 points");
         assert!(
-            dry(label.0 + 25.0, label.1) && dry(label.0 - 2.0, label.1) && dry(label.0 + 52.0, label.1),
+            dry(label.0 + 25.0, label.1) && dry(label.0 - 2.0, label.1) && dry(label.0 + 50.0, label.1),
             "land round the label"
         );
         assert!(!dry(label.0 + 25.0, label.1 + 10.0), "water below the label, past its 3 points");

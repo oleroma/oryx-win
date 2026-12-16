@@ -35,13 +35,20 @@ pub fn wgsl_uniforms() -> Vec<&'static str> {
         .collect()
 }
 
-/// Puts the look into an app's shader where it says "// @look" (alone on its line).
+/// Puts the look into an app's shader where it says "// @look" (alone on its line). What the look
+/// lets an app leave out (an optional uniform, or a function standing in with nothing: "@host
+/// optional" in goo.look) is left out of it where the app gives its own (Swipely's icons' dip:
+/// its own `shoal` and `shoalAt`).
 pub fn splice(app: &str, look: &str) -> String {
     let mut out = String::with_capacity(app.len() + look.len());
     let mut done = false;
     for line in app.split_inclusive('\n') {
         if !done && line.trim() == "// @look" {
-            out.push_str(look);
+            for l in look.split_inclusive('\n') {
+                if !stub_of(l).is_some_and(|name| declares(app, name)) {
+                    out.push_str(l);
+                }
+            }
             if !look.ends_with('\n') {
                 out.push('\n');
             }
@@ -52,4 +59,38 @@ pub fn splice(app: &str, look: &str) -> String {
     }
     assert!(done, "the app's shader has no \"// @look\" line");
     out
+}
+
+/// The name a line of the look declares when it is one an app may give instead: "uniform <type>
+/// <name>;" or a function on one line that only returns ("<type> <name>(…) { return …; }").
+fn stub_of(line: &str) -> Option<&str> {
+    let l = line.trim_end();
+    if l.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = l.strip_prefix("uniform ") {
+        return rest.strip_suffix(';')?.split_whitespace().nth(1);
+    }
+    let (head, body) = l.split_once(") { return ")?;
+    body.ends_with("; }").then_some(())?;
+    let name = head.split('(').next()?.split_whitespace().nth(1)?;
+    Some(name)
+}
+
+/// Whether the app's shader declares `name` itself (as a uniform, or a function).
+fn declares(app: &str, name: &str) -> bool {
+    app.lines().any(|l| {
+        let l = l.trim();
+        if l.starts_with("//") {
+            return false;
+        }
+        let mut w = l
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty());
+        match (w.next(), w.next(), w.next()) {
+            (Some("uniform"), Some(_), Some(n)) => n == name,
+            (Some(_), Some(n), _) => n == name && l.contains(&format!("{name}(")),
+            _ => false,
+        }
+    })
 }
