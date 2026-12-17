@@ -640,7 +640,7 @@ fn sim_floor(c: vec2<i32>) -> f32 {
 // Divergence, spin, solid and gas. What the pressure solve takes is the divergence less the mass
 // a cell holds past its rest (ρ − 1, as h² / dt of flow): the pressure then pushes the flow so the
 // cell ends the step with what the material lets it hold (∇²q − (h / c dt)² q = div −
-// (ρ − 1) h² / dt; over a raised floor ρ − 1 + its height). a: velocity, b: gas, c: mass (ρ − 1).
+// (ρ − 1) h² / dt). a: velocity, b: gas, c: mass (ρ − 1).
 fn sim_div(pos: vec4<f32>) -> vec4<f32> {
     let c = vec2<i32>(floor(pos.xy));
     let here = sim_ld(t_a, c);
@@ -663,10 +663,12 @@ fn sim_div(pos: vec4<f32>) -> vec4<f32> {
     // what the flow would pack.
     var packed = div;
     if (sim_squeezable()) {
-        // Over a raised floor the water at rest is thinner by the floor's height: what it holds
-        // past that is what the pressure pushes off, so it runs off the floor and piles round
-        // it, its top seeking level (the mass, kept, moves only by the pressure's push).
-        let over = sim_ld(t_c, c).x + sim_floor(c);
+        // The mass a cell holds past its rest, which the pressure pushes off (the mass, kept,
+        // moves only by the pressure's push). A raised floor only holds the water back
+        // (`sim_dragged`): it pushes none away, so no water piles round the text in a ring a
+        // cell coarse beside the letters' own edge, which the look draws at each pixel (Olex
+        // 2026-12-17: "same double depth problem swipely had", "banding").
+        let over = sim_ld(t_c, c).x;
         packed = mix(-over * size * size / max(u_sim.grid.z, 1e-6), div, here.z);
     }
     return vec4<f32>(packed, spin, here.z, sim_ld(t_b, c).x);

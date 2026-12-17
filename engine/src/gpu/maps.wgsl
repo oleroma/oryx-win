@@ -90,13 +90,9 @@ fn open(c: vec2<i32>) -> bool {
     return inside(c) && textureLoad(t_fed, c, 0).x < 0.5;
 }
 // Where cell `c`'s middle is, radii from the shape's middle.
-// How much of cell `c` the text's shallows cover (what was fed, w), and how high the floor
-// stands there, of the rest depth.
+// How much of cell `c` the text's shallows cover (what was fed, w).
 fn cover_at(c: vec2<i32>) -> f32 {
     return clamp(textureLoad(t_fed, c, 0).w, 0.0, 1.0);
-}
-fn floor_at(c: vec2<i32>) -> f32 {
-    return cover_at(c) * u.k3.z;
 }
 fn place(c: vec2<i32>) -> vec2<f32> {
     return (vec2<f32>(c) + 0.5) * u.grid.z - u.k2.xy - u.grid.z;
@@ -171,9 +167,9 @@ fn cs_step(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(o_hgt, c, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    // The surface, and the shear remembered. Over the text the floor stands higher by its share
-    // of the rest depth: the surface is the floor and the water over it.
-    let h = (textureLoad(t_read, c, 0).x - 1.0 + floor_at(c)) * u.k3.x;
+    // The surface, and the shear remembered: the water's own, which a floor under the text
+    // doesn't push off (`sim_div`); the look draws the text's dip at each pixel (`shoal`).
+    let h = (textureLoad(t_read, c, 0).x - 1.0) * u.k3.x;
     let flow = textureLoad(t_read, c, 0).yz;
     let trail = vec2<f32>(c) + 0.5 - flow * dt / u.grid.z;
     let was = between(t_hgt, trail, c).y;
@@ -465,9 +461,9 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     // of water looked wet and a small zone (a label at Margin 0) vanished.
     let s = select(nearest(c), vec2<i32>(-1), !open(c) && cover_at(c) >= 0.999);
     if (s.x < 0) {
-        // Its surface is the floor's top, no water on it: the look, taking the floor away again
-        // at each pixel, finds none there, its edge as sharp as the text's zone.
-        let land = 0.5 + soft_limit((floor_at(c) - 1.0) * 0.8, 0.5, u.k.z);
+        // Its surface is the water's at rest, level with the water round it: the look, drawing
+        // the text's dip at each pixel, finds it dry, its edge as sharp as the text's zone.
+        let land = 0.5;
         textureStore(o_flow, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
         textureStore(o_ink, c, vec4<f32>(0.0));
         textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, clamp(floor(64.0 + 191.0 * land), 64.0, 255.0) / 255.0, 1.0 - cover_at(c)));
@@ -525,12 +521,12 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     if (u.k2.w < 0.5) {
         tilt = vec2<f32>(128.0 / 255.0);
     }
-    // The surface's height (blue): the water and the floor under it, which seeks level and so
-    // is smooth across the text's edge whatever the cells; the look takes the floor away again
-    // at each pixel from the text's own zone (`shoal`), so the water's edge over the text is
-    // as sharp as the letters and never steps with the grid (Olex 2026-12-17: Oryx's rough
-    // edges "of depth map").
-    let thick = 0.5 + soft_limit((r.x - 1.0 + floor_at(s)) * 0.8, 0.5, soft);
+    // The surface's height (blue): the water's. A floor under the text pushes none off
+    // (`sim_div`), so it is smooth across the text's edge whatever the cells; the look draws the
+    // text's dip at each pixel from its own zone (`shoal`), its one depth there, so the water's
+    // edge over the text is as sharp as the letters and never steps with the grid (Olex
+    // 2026-12-17: Oryx's rough edges "of depth map", then a double ring).
+    let thick = 0.5 + soft_limit((r.x - 1.0) * 0.8, 0.5, soft);
     let b = clamp(floor(64.0 + 191.0 * thick), 64.0, 255.0) / 255.0;
     // Alpha: what of the cell the text's shallows don't cover (1 with none), so the look can
     // swap it for the app's shapes' at each pixel (`shoal`).
