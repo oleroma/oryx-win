@@ -20,7 +20,8 @@ so does a click elsewhere unless Settings > Look says otherwise.
   through the items that take text. The deck is edited in Settings > Deck.
 - **Answer popup.** Right below the input: a website item's results as a page (phone pages
   in a narrow popup), an article from the offline sources, or the local model's answer.
-  The popup keeps no sign-ins.
+  The popup keeps no sign-ins. A page waits for typing to pause (Settings > General, 0.3 s
+  unless set) before it loads the new text.
 - **Answer window.** A conversation with the local model, with follow-up questions, Deep
   answers that read many sources in the background, and a searchable history saved as
   Markdown.
