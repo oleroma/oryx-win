@@ -1006,100 +1006,218 @@ fn glow_group(ui: &Ui) -> El {
 
 // Animation
 
-/// How the liquid in the chosen tab's frame moves, as swipely's Animation tab: the liquid itself,
-/// what moves it, and what floats in it.
-pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
-    let groups = [
-        ("Body", "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."),
-        ("Liquid", "A real liquid, simulated inside the chosen tab's frame and held in by its outline."),
-        ("Motion", "What else moves it: each switch shakes it, moving the launcher sloshes it, and typing pushes it."),
-        (
-            "Shallows",
-            "The letters you type and the chosen tab's icon and label sit on the liquid: under them it runs shallow, \
-             and each new letter pushes it aside.",
-        ),
-        ("Sparkles and ink", "Flakes the liquid carries, and the ink each item pours in from its icon's colour."),
-        (
-            "Performance",
-            "What the liquid may spend in Windows' Balanced mode: how fine it is, how often it steps, and how often \
-             it's drawn. Best performance uses the same detail at 120 fps.",
-        ),
-        (
-            "Battery saver",
-            "What the liquid may spend while Windows saves energy (Energy saver or Best power efficiency). Default \
-             keeps Oryx's own choice.",
-        ),
-    ];
-    let physics = ui.config().goo_physics();
-    let mut out = Vec::new();
-    for (n, (group, description)) in groups.into_iter().enumerate() {
-        let mut items = Vec::new();
-        for knob in oryx_win::goo::KNOBS.iter().filter(|k| k.group == group) {
-            let (key, min, max) = (knob.key, knob.min, knob.max);
-            if knob.exact {
-                let Some(edit) = ui.p.exact.get(key) else { continue };
-                let field = text_field_for(ui, edit, key, min, max);
-                items.push(ui.item(knob.title, knob.description, field));
-                continue;
-            }
-            let (unit, show) = (knob.unit, knob.show);
-            let format = move |v: f32| show.map_or_else(|| format!("{v:.0}{unit}"), |show| show(v));
-            let control = ui.slider(key, (knob.get)(&physics), min, max, &format, 200.0, move |p, v, _| {
-                let value = v as i64;
-                if p.config().signed_of(key) != Some(value) {
-                    p.save(|c| c.set_signed(key, value));
-                }
-            });
-            items.push(ui.item(knob.title, knob.description, control));
+/// The surface patterns, by Surface › Surface pattern's value (as Goo lab's list).
+const SURFACES: [&str; 8] = ["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"];
+
+/// How many category buttons the Animation page puts in a row.
+const TABS_A_ROW: usize = 5;
+
+/// Oryx's own group after the engine's: the gel the chosen tab is made of.
+const TAB_GROUP: &str = "Tab";
+
+/// The category holding Goo lab's left panel: the base liquid and the buckets poured from.
+const LIQUIDS_GROUP: &str = "Liquids";
+
+/// Whether engine setting `d` has a row here, as in Goo lab: not Goo lab's own controls, nor how
+/// many buckets there are and which one pours (the Liquids category's own controls).
+fn shown_here(d: &engine::host::settings::Setting) -> bool {
+    !engine::host::settings::lab_only(d.name) && d.name != "buckets" && d.name != "ink_bucket"
+}
+
+/// The base liquid's and the buckets' groups: Goo lab's left panel, here the Liquids category.
+fn liquid_group(g: &str) -> bool {
+    g == "Base liquid" || g.starts_with("Bucket ")
+}
+
+/// The Animation page's categories: Goo lab's liquids panel, then its tabs (the engine's groups
+/// in its order), then Oryx's own.
+pub(super) fn liquid_groups() -> Vec<&'static str> {
+    let mut groups: Vec<&'static str> = vec![LIQUIDS_GROUP];
+    for d in engine::host::settings::SETTINGS {
+        if shown_here(d) && !liquid_group(d.group) && !groups.contains(&d.group) {
+            groups.push(d.group);
         }
-        if n == groups.len() - 1 {
-            items.push(row().py(8.0).child(ui.button("Back to the default liquid", |p, _| {
-                p.save(|c| c.reset_goo());
-                let physics = p.config().goo_physics();
-                for knob in oryx_win::goo::KNOBS.iter().filter(|k| k.exact) {
-                    p.exact.insert(knob.key, rune::TextEdit::new(format!("{:.0}", (knob.get)(&physics))));
-                }
-            })));
-        }
-        out.push(ui.group(group, description, items));
     }
+    groups.push(TAB_GROUP);
+    groups
+}
+
+/// How many buckets there are (Pouring › Buckets).
+fn bucket_count(vals: &[f32]) -> usize {
+    use engine::host::settings::{MOST_BUCKETS, S};
+    (vals[S::BUCKETS as usize].round() as usize).clamp(1, MOST_BUCKETS)
+}
+
+/// Changes the buckets as the engine does (`engine::host::Host::add_bucket`, `remove_bucket`)
+/// and saves every setting that changed; the running liquid sees a bucket taken away
+/// (`EngineGoo::set_engine`) and turns its liquid back into base liquid.
+fn change_buckets(p: &mut Page, f: impl FnOnce(&mut engine::host::Host) -> bool) {
+    let old = p.config().engine_vals();
+    let mut host = engine::host::Host::default();
+    host.vals = old.clone();
+    if !f(&mut host) {
+        return;
+    }
+    p.save(|c| {
+        for (i, d) in engine::host::settings::SETTINGS.iter().enumerate() {
+            if host.vals[i] != old[i] {
+                c.set_engine(d.name, host.vals[i]);
+            }
+        }
+    });
+}
+
+/// Goo lab's liquids panel: which bucket pours, the base liquid and every bucket with its
+/// settings, a bucket taken away or added.
+fn liquids_rows(ui: &mut Ui) -> Vec<El> {
+    use engine::host::settings::{MOST_BUCKETS, S};
+    let vals = ui.config().engine_vals();
+    let n = bucket_count(&vals);
+    let mut out = Vec::new();
+    let from = (vals[S::INK_BUCKET as usize].round() as usize).clamp(1, n);
+    let names: Vec<String> = (1..=n).map(|k| format!("Bucket {k}")).collect();
+    let choices: Vec<(&str, &str)> = names.iter().map(|b| (b.as_str(), b.as_str())).collect();
+    let pour = ui.choice(
+        "Pour from",
+        "The bucket a tab switch pours from, as Goo lab's \"Pour from\" over its liquid.",
+        "ink_bucket",
+        &choices,
+        &names[from - 1],
+        move |p, picked| {
+            if let Some(k) = picked.strip_prefix("Bucket ").and_then(|k| k.parse::<f32>().ok()) {
+                p.save(|c| c.set_engine("ink_bucket", k));
+            }
+        },
+    );
     out.push(ui.group(
-        "Debug",
         "",
-        vec![ui.switch(
-            "Engine debug line",
-            "Under the input, the frame-time governor as it runs (power mode, frame rate, step, liquid cells, the \
-             frame's work against its budget) and how far the frame record has got. The record itself is always kept, \
-             in %LOCALAPPDATA%\\Oryx\\engine-frames.csv.",
-            Config::engine_debug,
-            "engineDebug",
-        )],
+        "The base liquid the shape holds, and the buckets you pour from: each mixes into the water by its share.",
+        vec![pour],
     ));
+    let base = engine_rows(ui, "Base liquid");
+    out.push(ui.group("Base liquid", "", base));
+    for k in 1..=n {
+        let title = format!("Bucket {k}");
+        let mut rows = engine_rows(ui, &title);
+        if n > 1 {
+            rows.push(row().py(8.0).child(ui.button("Remove", move |p, _| change_buckets(p, |h| h.remove_bucket(k)))));
+        }
+        out.push(ui.group(&title, "", rows));
+    }
+    if n < MOST_BUCKETS {
+        out.push(row().py(8.0).child(ui.button("Add bucket", |p, _| change_buckets(p, |h| h.add_bucket().is_some()))));
+    }
     out
 }
 
-/// A liquid setting typed as an exact number, saved once it reads as one in its range.
-fn text_field_for(ui: &Ui, edit: &rune::TextEdit, key: &'static str, min: f32, max: f32) -> El {
-    let k = ui.k;
-    rune::text_input(edit, BODY)
-        .key(format!("exact-{key}"))
-        .label(key.to_string())
-        .single_line()
-        .w(140.0)
-        .px(8.0)
-        .py(6.0)
-        .radius(6.0)
-        .border(1.0, k.c.border_base)
-        .color(k.c.text_base)
-        .on_edit(move |p: &mut Page| p.exact.get_mut(key).expect("the exact knob's field"))
-        .on_input_change(move |p: &mut Page, _| {
-            let Some(typed) = p.exact.get(key).map(|e| e.text.trim().to_string()) else { return };
-            let Ok(value) = typed.parse::<f64>() else { return };
-            let value = value.round().clamp(min as f64, max as f64) as i64;
+/// The liquid in the chosen tab's frame, laid out as Goo lab's settings: a tab for each of the
+/// engine's categories (the same settings, names, units and steps, one list for both), and
+/// Oryx's own gel body.
+pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
+    let groups = liquid_groups();
+    let group = groups.iter().copied().find(|g| *g == ui.p.liquid_group).unwrap_or(groups[0]);
+    // The categories in rows of a few each, every one in view at any window width (a row that
+    // was to wrap ran off the page's edge: Olex 2026-12-15, "where is text category i dont see").
+    let mut tabs = col().w_full().gap(6.0).py(2.0);
+    for line in groups.chunks(TABS_A_ROW) {
+        let mut buttons = row().gap(6.0);
+        for g in line {
+            let g = *g;
+            buttons = buttons.child(
+                Button::new(g)
+                    .variant(if g == group { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                    .on_press(move |p: &mut Page| p.liquid_group = g)
+                    .build(ui.k),
+            );
+        }
+        tabs = tabs.child(buttons);
+    }
+    let reset = row().py(8.0).child(ui.button("Back to the default liquid", |p, _| p.save(|c| c.reset_goo())));
+    let shown = if group == LIQUIDS_GROUP {
+        let mut out = liquids_rows(ui);
+        out.push(reset);
+        out
+    } else {
+        let mut items = if group == TAB_GROUP { tab_rows(ui) } else { engine_rows(ui, group) };
+        items.push(reset);
+        let about = if group == TAB_GROUP {
+            "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."
+        } else {
+            "The engine's settings, as Goo lab shows them: one list for both."
+        };
+        vec![ui.group(group, about, items)]
+    };
+    let mut out = vec![tabs];
+    out.extend(shown);
+    out.push(
+        ui.group(
+            "Debug",
+            "",
+            vec![ui.switch(
+                "Engine debug line",
+                "Under the input, Goo lab's readout of the liquid (frames and steps a second, a step's time, the grid, \
+                 the Detail and Feature size it's drawn at), then the frame-time governor as it runs (power mode, frame \
+                 rate, liquid cells, the frame's work against its budget) and how far the frame record has got. The \
+                 record itself is always kept, in %LOCALAPPDATA%\\Oryx\\engine-frames.csv.",
+                Config::engine_debug,
+                "engineDebug",
+            )],
+        ),
+    );
+    out
+}
+
+/// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
+/// a switch for an on/off one, the surface pattern's list.
+fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
+    use engine::host::settings::{self, S, SETTINGS};
+    let vals = ui.config().engine_vals();
+    let mut items = Vec::new();
+    for (i, d) in SETTINGS.iter().enumerate() {
+        if d.group != group || !shown_here(d) || !settings::shown(i, &vals) {
+            continue;
+        }
+        let (name, v) = (d.name, vals[i]);
+        if i == S::SURFACE as usize {
+            let now = SURFACES[(v.round().max(0.0) as usize).min(SURFACES.len() - 1)];
+            let choices: Vec<(&str, &str)> = SURFACES.iter().map(|s| (*s, *s)).collect();
+            items.push(ui.choice(d.label, d.about, name, &choices, now, move |p, picked| {
+                if let Some(k) = SURFACES.iter().position(|s| *s == picked) {
+                    p.save(|c| c.set_engine(name, k as f32));
+                }
+            }));
+            continue;
+        }
+        if d.min == 0.0 && d.max == 1.0 && d.step == 1.0 {
+            items.push(ui.switch_with(d.label, d.about, v > 0.5, move |p, on| {
+                p.save(|c| c.set_engine(name, if on { 1.0 } else { 0.0 }))
+            }));
+            continue;
+        }
+        let control = ui.fine_slider(name, v, (d.min, d.max, d.step), settings::log_scale(name), move |p, v| {
+            p.save(|c| c.set_engine(name, v))
+        });
+        items.push(ui.item(d.label, d.about, control));
+    }
+    items
+}
+
+/// Oryx's own rows: the gel body (each a whole number in its units).
+fn tab_rows(ui: &mut Ui) -> Vec<El> {
+    let physics = ui.config().goo_physics();
+    let mut items = Vec::new();
+    for knob in oryx_win::goo::KNOBS.iter().filter(|k| oryx_win::goo::oryx_own(k)) {
+        let (key, unit) = (knob.key, knob.unit);
+        let format = move |v: f32| format!("{v:.0}{unit}");
+        let control = ui.slider(key, (knob.get)(&physics), knob.min, knob.max, &format, 200.0, move |p, v, _| {
+            let value = v as i64;
             if p.config().signed_of(key) != Some(value) {
                 p.save(|c| c.set_signed(key, value));
             }
-        })
+        });
+        items.push(ui.item(knob.title, knob.description, control));
+    }
+    items
 }
 
 // Files

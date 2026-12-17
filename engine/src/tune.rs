@@ -96,8 +96,6 @@ knobs! {
         "How quickly the liquid calms after the shape is squeezed.";
     JIGGLE = "liquid" "jiggle" FluidCore::JIGGLE, 0.0, 0.05,
         "Tiny random stirring that keeps the liquid alive when nothing touches it.";
-    DIFFUSION = "liquid" "ink_spread" FluidCore::DIFFUSION, 0.0, 5.0,
-        "How fast the ink blurs into the liquid around it.";
     EDDY_TURN = "liquid" "eddy_turn" FluidCore::EDDY_TURN, 0.0, 3.0,
         "How much the Turbulence setting changes the swirling: 0 not at all, 1 fully.";
     SWIRL_KEEP = "liquid" "swirl_keep" FluidCore::SWIRL_KEEP, 0.0, 20.0,

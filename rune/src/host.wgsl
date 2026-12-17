@@ -111,8 +111,7 @@ fn plate(px: vec2i, d: f32) -> vec4f {
     if (F.shade.z > 0.0 && depth > 0.0 && top.g >= 0.0 && y >= top.g) {
         let into = (y + 0.5 - top.r) / depth;
         if (into < 1.0) {
-            let below = clamp(y + 1.0 - F.shade.x, 0.0, 1.0);
-            let s = F.shade.z * pow(1.0 - max(into, 0.0), 2.0) * all * below;
+            let s = F.shade.z * pow(1.0 - max(into, 0.0), 2.0) * all;
             c = onto(vec4f(0.0, 0.0, 0.0, s), c);
         }
     }

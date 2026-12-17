@@ -163,11 +163,9 @@ impl Palette {
 
 /// Text sizes: the prompt's (`text_lg`), the rows' (the default), a pill's label and the status
 /// (`text_sm`).
-pub const INPUT_SIZE: f32 = 18.0;
-/// The input's line height, and how big a letter's mark on the liquid is in it (the GPUI Oryx's
-/// `INPUT_GLYPH_EM`); at most how many letters lie on it.
+pub const INPUT_SIZE: f32 = crate::words::INPUT_SIZE;
+/// The input's line height.
 const INPUT_LINE: f32 = 28.0;
-const INPUT_GLYPH_EM: f32 = 0.72;
 /// A wrapping prompt: at most how many lines it follows, how long the deck slides up to a new
 /// line, in seconds, and the input row's sizes (`oryx_win::prompt`).
 const INPUT_LINES: usize = 60;
@@ -176,7 +174,6 @@ const PROMPT: oryx_win::prompt::Sizes =
     oryx_win::prompt::Sizes { one: INPUT_HEIGHT, line: INPUT_LINE, split_room: SPLIT_ROOM };
 /// The prompt's text style.
 const INPUT_STYLE: TextStyle = TextStyle::new(INPUT_SIZE, 500.0).lh(INPUT_LINE);
-const SHALLOW_MOST_LETTERS: usize = 400;
 const BODY: TextStyle = TextStyle::new(16.0, 400.0);
 const SMALL: TextStyle = TextStyle::new(14.0, 400.0);
 const TINY: TextStyle = TextStyle::new(12.0, 400.0);

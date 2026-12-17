@@ -19,6 +19,7 @@ pub mod material;
 pub mod pack;
 pub mod physics;
 pub mod pushes;
+pub mod sdf;
 pub mod slosh;
 pub mod sound;
 pub mod taps;

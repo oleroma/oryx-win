@@ -8,6 +8,7 @@ struct Goo {
     clr: vec4f, // float
     thk: vec4f, // float2
     lqG: vec4f, // float4
+    glw: vec4f, // float4
     edgeN: vec4f, // float2
     gelM: vec4f, // float2
     skinK: vec4f, // float2
@@ -29,6 +30,7 @@ struct Goo {
     fxF: vec4f, // float2
     glowOver: vec4f, // float
     shoal: vec4f, // float
+    wdy: vec4f, // float
     mapSmooth: vec4f, // float
 };
 @group(0) @binding(0) var<uniform> U: Goo;
@@ -295,6 +297,28 @@ fn hgtSmooth(g_in: vec2f) -> vec4f {
     return v;
 }
 
+fn inkTap(c_in: vec2f) -> vec4f {
+    var c = c_in;
+    return inkAt(clamp(c, vec2f(0.5), flowN2() + 1.5));
+}
+
+fn inkSmooth(g_in: vec2f) -> vec4f {
+    var g = g_in;
+    var v: vec4f = vec4f(0.0);
+    if (U.mapSmooth.x < 0.5) {
+        var b: vec2f = floor(g - 0.5) + 0.5;
+        var f: vec2f = g - b;
+        v = mix(mix(inkTap(b), inkTap(b + vec2f(1.0, 0.0)), vec4f(f.x)), mix(inkTap(b + vec2f(0.0, 1.0)), inkTap(b + vec2f(1.0, 1.0)), vec4f(f.x)), vec4f(f.y));
+    } else {
+        var t: vec4f = smoothTaps(g);
+        var s: vec2f = smoothShare(g);
+        var top: vec4f = mix(inkTap(vec2f(t.z, t.y)), inkTap(t.xy), vec4f(s.x));
+        var bot: vec4f = mix(inkTap(t.zw), inkTap(vec2f(t.x, t.w)), vec4f(s.x));
+        v = mix(bot, top, vec4f(s.y));
+    }
+    return v;
+}
+
 fn dyeTap(c_in: vec2f) -> vec4f {
     var c = c_in;
     var dm: vec4f = inkAt(clamp(c, vec2f(0.5), flowN2() + 1.5));
@@ -316,6 +340,37 @@ fn dyeAt(g_in: vec2f, none_in: vec3f) -> vec4f {
         return vec4f(none, 0.0);
     }
     return vec4f(exp(-d.xyz / d.w), clamp((1.0 - exp(-d.w)) / DYE_SHARE, 0.0, 1.0));
+}
+
+fn inkShareAt(g_in: vec2f, c0_in: vec3f, a0_in: f32) -> f32 {
+    var g = g_in;
+    var c0 = c0_in;
+    var a0 = a0_in;
+    var b: vec2f = floor(g - 0.5) + 0.5;
+    var f: vec2f = g - b;
+    var d: vec4f = mix(mix(dyeTap(b), dyeTap(b + vec2f(1.0, 0.0)), vec4f(f.x)), mix(dyeTap(b + vec2f(0.0, 1.0)), dyeTap(b + vec2f(1.0, 1.0)), vec4f(f.x)), vec4f(f.y));
+    var q0: f32 = -log(max(1.0 - clamp(a0, 0.0, 1.0) * DYE_SHARE, 1e-4));
+    var k0: vec3f = -log(clamp(c0, vec3f(0.004), vec3f(1.0))) * q0;
+    var all: f32 = d.x + d.y + d.z + d.w;
+    var mine: f32 = k0.x + k0.y + k0.z + q0;
+    return select(0.0, 1.0 - mine / all, all > mine);
+}
+
+fn ownDye(c0_in: vec3f, a0_in: f32) -> vec4f {
+    var c0 = c0_in;
+    var a0 = a0_in;
+    var q0: f32 = -log(max(1.0 - clamp(a0, 0.0, 1.0) * DYE_SHARE, 1e-4));
+    return vec4f(-log(clamp(c0, vec3f(0.004), vec3f(1.0))) * q0, q0);
+}
+
+fn liquidsAt(g_in: vec2f, none_in: vec3f) -> vec4f {
+    var g = g_in;
+    var none = none_in;
+    var d: vec4f = inkSmooth(g);
+    if (d.a < 0.002) {
+        return vec4f(none, 0.0);
+    }
+    return vec4f(clamp(d.rgb / d.a, vec3f(0.0), vec3f(1.0)), clamp(d.a, 0.0, 1.0));
 }
 const LAMP_Z0: f32 = 0.66063;
 const LAMP_FLAT: f32 = 0.75071;
@@ -654,6 +709,7 @@ const FLOW_SHEAR: f32 = 20.0;
 const FLOW_TAP: f32 = 1.0;
 const CELL_REF: f32 = 0.13;
 const FLOW_TAPS: i32 = 6;
+const STIR_MOST: f32 = 80.0;
 
 fn flowStirAt(g_in: vec2f) -> f32 {
     var g = g_in;
@@ -675,8 +731,21 @@ fn flowStirAt(g_in: vec2f) -> f32 {
     var sc: f32 = 2.0 / (f32(FLOW_TAPS) * r);
     dx *= sc;
     dy *= sc;
-    var s: f32 = 0.75 * sqrt(dot(dx, dx) + dot(dy, dy)) / FLOW_SHEAR + 0.25 * spd / (f32(FLOW_TAPS) * FLOW_FAST);
+    var slide: f32 = dx.y + dy.x;
+    var shear: f32 = sqrt(2.0 * (dx.x * dx.x + dy.y * dy.y) + slide * slide);
+    var kept: f32 = liqSmooth(clamp(g, g0, g1)).a * 255.0;
+    if (kept < 254.5) {
+        var m: f32 = kept / 254.0;
+        shear = STIR_MOST * m * m;
+    }
+    var s: f32 = 0.75 * shear / FLOW_SHEAR + 0.25 * spd / (f32(FLOW_TAPS) * FLOW_FAST);
     return s;
+}
+
+fn flowSpeedAt(g_in: vec2f) -> f32 {
+    var g = g_in;
+    var v: vec2f = (liqSmooth(clamp(g, vec2f(0.5), flowN2() + 1.5)).rg * 255.0 - 128.0) / 127.0 * 6.0;
+    return length(v) / FLOW_FAST;
 }
 const FLOW_CLEAR_MIN: f32 = 0.04;
 const FLOW_CLEAR_FULL: f32 = 0.8;
@@ -732,6 +801,8 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
     var dep: f32 = 1.0;
     var gdep: f32 = 1.0;
     var fgl: f32 = 1.0;
+    var inkShare: f32 = 0.0;
+    var mixGlow: f32 = -1.0;
     var fcl: f32 = 1.0;
     var maps: bool = mapsOn();
     var liq: bool = maps && U.liqK.xy.x + U.liqK.xy.y > 0.0;
@@ -759,7 +830,7 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
         var g: vec2f = gridAt(q);
         if (fls) {
             var lm: vec4f = liqSmooth(g);
-            shed = lm.b;
+            shed = select(lm.b, 0.0, U.wdy.x > 0.5);
             var qp: vec2f = q;
             if (U.flowAge.x > 0.0) {
                 qp -= (lm.rg * 255.0 - 128.0) / 127.0 * 6.0 * U.flowAge.x;
@@ -777,7 +848,16 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
             var vel: vec2f = (lm.rg * 255.0 - 128.0) / 127.0 * 6.0;
             var spd: f32 = length(vel);
             if (U.liqK.xy.x > 0.0 && ow > 0.0) {
-                var dy: vec4f = dyeAt(g, ca.rgb);
+                var dy: vec4f = vec4f(0.0);
+                if (U.wdy.x > 0.5) {
+                    dy = liquidsAt(g, ca.rgb);
+                    mixGlow = lm.b * 4.0;
+                } else {
+                    dy = dyeAt(g, ca.rgb);
+                    if (U.glw.z != U.glw.w) {
+                        inkShare = ow * inkShareAt(g, ca.rgb, ca.a);
+                    }
+                }
                 ca = mix(ca, vec4f(dy.rgb, dy.a * pa), vec4f(ow));
             }
             if (U.liqK.xy.y > 0.0) {
@@ -792,6 +872,10 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
             var hm: vec4f = hgtSmooth(g);
             var b: f32 = hm.b;
             var inside: f32 = ow * step(0.1, b);
+            var bd: f32 = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+            if (U.shoal.x > 0.0) {
+                bd = bd - U.shoal.x * shoalAt(p) * inside;
+            }
             if (U.hgtK.xy.x > 0.0) {
                 var hs: vec2f = (hm.rg * 255.0 - 128.0) / 127.0 * 2.0 * inside;
                 var s0: f32 = ss;
@@ -815,10 +899,6 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
                     kr = (kr * s0 + hq * U.hgtK.xy.x / (1.0 + kh * kh)) / ss;
                 }
             }
-            var bd: f32 = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
-            if (U.shoal.x > 0.0) {
-                bd = bd - U.shoal.x * (shoalAt(p) - (1.0 - hm.a)) * inside;
-            }
             if (U.hgtK.xy.y > 0.0 && inside > 0.0) {
                 var w: f32 = U.hgtK.xy.y * inside;
                 dep = mix(1.0, max(bd, 0.04), w);
@@ -826,13 +906,14 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
                 cf = vec4f(cf.rgb, cf.a * (1.0 - 0.2 * w));
             }
             if (U.lqG.x > 0.0) {
-                gdep = mix(1.0, max(bd, 0.04), inside);
+                gdep = mix(1.0, max(bd, 0.04), inside * (1.0 - clamp(U.glw.x, 0.0, 1.0)));
             }
-            var fGlow: bool = U.lqG.x > 0.0 && U.lqG.w > 0.0;
+            var fGlow: bool = U.lqG.x > 0.0 && (U.lqG.w > 0.0 || U.glw.y > 0.0);
             if ((fGlow || U.thk.xy.y != 0.0) && ow > 0.0) {
                 var stir: f32 = flowStirAt(g);
                 if (fGlow) {
-                    fgl = mix(1.0, 1.0 + U.lqG.w * stir / sqrt(1.0 + stir * stir), ow);
+                    var fast: f32 = select(0.0, flowSpeedAt(g), U.glw.y > 0.0);
+                    fgl = mix(1.0, 1.0 + U.lqG.w * stir / sqrt(1.0 + stir * stir) + U.glw.y * fast / sqrt(1.0 + fast * fast), ow);
                 }
                 if (U.thk.xy.y != 0.0) {
                     fcl = mix(1.0, flowClearAt(stir), ow);
@@ -930,7 +1011,8 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
         o = glowOn(o, gF, 0.0);
     }
     if (U.lqG.x > 0.0 && ac > AC_MIN) {
-        var lv: vec3f = burn(toSrgb(toLin(o.rgb) + liquidLight(ca, pa, domeAt(da, wl), tgd, U.cloud.x * U.fullness.x) * (U.lqG.x * fgl * ac)));
+        var own: f32 = select(mix(1.0 + U.glw.z, 1.0 + U.glw.w, inkShare), mixGlow, mixGlow >= 0.0);
+        var lv: vec3f = burn(toSrgb(toLin(o.rgb) + liquidLight(ca, pa, domeAt(da, wl), tgd, U.cloud.x * U.fullness.x) * (U.lqG.x * fgl * ac * own)));
         o = vec4f(lv, min(max(o.a, max(lv.r, max(lv.g, lv.b))), 1.0));
     }
     return o;

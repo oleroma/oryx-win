@@ -274,6 +274,7 @@ fields!(FluidLook {
     f density, f brightness, f size, f twinkle, f ink, f ink_pour, f ink_diffusion, f flake_gloss,
     f flake_reflect, f flake_glow, f half_x, f half_y, f half_z, f pearl, f surface_from_liquid,
     f compress, f see_through, b depth_glow, b flow_glow, b flow_clear, f cloud, f soft_edges,
+    f wave, f drag, f viscosity, f flow_index, f shear, f shear_time,
 } nested { motion });
 
 // The input's shared shapes (domain, floor, marks, region) are sent apart, only when they change:

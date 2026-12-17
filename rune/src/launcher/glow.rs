@@ -61,44 +61,30 @@ impl State {
         tint
     }
 
-    /// The Animation settings as the frame-time governor lets them run now, as the GPUI Oryx's
-    /// `governed`: its frame rate and liquid rate, the grid picked for this PC from the liquid's
-    /// measured steps (never coarser on a busy PC), and its sparkles.
+    /// The Animation settings as the frame-time governor lets them run now: its frame rate,
+    /// and the grid as the engine's settings make it (Grid › Feature size and Detail, as Goo
+    /// lab's: the liquid runs on the graphics chip, whose cost limit holds it).
     pub(super) fn governed(&mut self, power: oryx_win::frame_gov::Power, hz: i32) -> oryx_win::goo::Physics {
         let mut physics = self.store.config.goo_physics();
-        let (fps, detail, rate) = oryx_win::goo::quality_for(&physics, power.mode());
-        let mode = fps.map_or(power.mode(), engine::governor::Mode::Custom);
-        let detail = detail.round() as i32;
-        let rate = rate.round() as i32;
-        let key = (detail, rate, power, hz, fps.unwrap_or(0));
-        let cells = match self.goo_cells {
-            Some((k, cells)) if k == key => cells,
-            _ => {
-                let goo = self.shared.goo.lock().unwrap();
-                if goo.step_ms(engine::governor::CELLS[0]).is_some() {
-                    let cells =
-                        engine::governor::pick_cells(mode, hz, detail, rate, |c| goo.step_ms(c).unwrap_or(f32::MAX));
-                    crate::log::line(&format!(
-                        "goo grid: {cells} cells (Liquid detail {detail}, rate {rate}, {power:?}, {mode:?}, {hz} Hz)"
-                    ));
-                    self.goo_cells = Some((key, cells));
-                    cells
-                } else {
-                    detail
-                }
-            }
-        };
+        let cells = physics.detail.round() as i32;
+        let key = (cells, 0, power, hz, 0);
+        if self.goo_cells.is_none_or(|(k, _)| k != key) {
+            crate::log::line(&format!(
+                "goo grid: {cells} cells across 5.2 ripples (Feature size {:.1} px, Detail {:.2} px a cell, {power:?}, {hz} Hz)",
+                physics.ripple,
+                physics.ripple * 2.0 * 2.6 / cells.max(1) as f32,
+            ));
+            self.goo_cells = Some((key, cells));
+        }
         let base = engine::governor::Base {
             liquid_cells: cells,
-            liquid_hz: rate,
+            liquid_hz: physics.rate.round() as i32,
             sparkles: 1.0,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        self.gov.set(power, fps, hz, base);
+        self.gov.set(power, None, hz, base);
         let plan = self.gov.plan();
         physics.fps = plan.fps as f32;
-        physics.rate = plan.liquid_hz as f32;
-        physics.detail = cells as f32;
         physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
         physics
     }
@@ -120,9 +106,10 @@ impl State {
         });
     }
 
-    /// The engine's debug line (Settings → Animation → Debug), as the GPUI Oryx has it.
+    /// The engine's debug line (Settings → Animation → Debug): Goo lab's readout of the liquid,
+    /// then the frame-time governor as the GPUI Oryx has it.
     pub(super) fn engine_debug_line(&self, clock: f64) -> String {
-        let mut line = format!("{}   {}", self.gov.line(), self.gov.recorder.countdown(clock));
+        let mut line = format!("{}   {}   {}", crate::chip::readout(), self.gov.line(), self.gov.recorder.countdown(clock));
         let tune = engine::tune::status();
         if !tune.is_empty() && !tune.contains("no file") {
             line = format!("{line}   {tune}");

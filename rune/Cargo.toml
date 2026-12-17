@@ -15,7 +15,7 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["std", "park
 bytemuck = { version = "1.25", features = ["derive"] }
 ab_glyph = "0.2"
 # The shared engine's copy in ../engine (never edited here): the liquid, its host part, the look.
-engine = { path = "../engine" }
+engine = { path = "../engine", features = ["gpu"] }
 # Oryx's library (search, deck, answers, settings, the Windows parts that draw nothing), without GPUI.
 oryx-win = { path = "..", default-features = false }
 

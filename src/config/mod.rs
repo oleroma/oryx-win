@@ -377,12 +377,39 @@ impl Config {
         .clamped()
     }
 
-    /// How the goo's liquid behaves and looks (Settings → Animation): each of `goo::KNOBS`, a
-    /// whole number in its units. One left unset takes the engine's Oryx profile (Goo lab's), so
-    /// a new engine moves it; "Back to the default liquid" unsets them all.
+    /// The engine's settings (Settings → Animation, as Goo lab's): the engine's Oryx profile,
+    /// each one saved under "engine" (by its name) instead, held to its range. Unsaved ones take
+    /// the profile, so a new engine moves them.
+    pub fn engine_vals(&self) -> Vec<f32> {
+        let mut vals = crate::liquid::engine_settings();
+        if let Some(saved) = self.root.get("engine").and_then(Value::as_object) {
+            for (v, d) in vals.iter_mut().zip(engine::host::settings::SETTINGS) {
+                if let Some(n) = saved.get(d.name).and_then(Value::as_f64) {
+                    *v = (n as f32).clamp(d.min, d.max);
+                }
+            }
+        }
+        vals
+    }
+
+    /// Saves engine setting `name` (see [`Config::engine_vals`]).
+    pub fn set_engine(&mut self, name: &str, value: f32) {
+        let saved = self.root.entry("engine").or_insert_with(|| Value::Object(Default::default()));
+        if !saved.is_object() {
+            *saved = Value::Object(Default::default());
+        }
+        if let Some(saved) = saved.as_object_mut()
+            && let Some(n) = serde_json::Number::from_f64(value as f64)
+        {
+            saved.insert(name.into(), Value::Number(n));
+        }
+    }
+
+    /// How the goo's liquid behaves and looks: as the engine's settings make it, with Oryx's own
+    /// (`goo::oryx_own`, the gel body: each a whole number in its units) as saved.
     pub fn goo_physics(&self) -> crate::goo::Physics {
-        let mut physics = crate::goo::Physics::profiled();
-        for knob in &crate::goo::KNOBS {
+        let mut physics = crate::goo::Physics::from_engine(&self.engine_vals());
+        for knob in crate::goo::KNOBS.iter().filter(|k| crate::goo::oryx_own(k)) {
             if let Some(n) = self.signed_of(knob.key) {
                 (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
             }
@@ -390,8 +417,9 @@ impl Config {
         physics
     }
 
-    /// Puts the liquid back to its defaults.
+    /// Puts the liquid back to its defaults: the engine's settings and Oryx's own.
     pub fn reset_goo(&mut self) {
+        self.root.remove("engine");
         for knob in &crate::goo::KNOBS {
             self.root.remove(knob.key);
         }

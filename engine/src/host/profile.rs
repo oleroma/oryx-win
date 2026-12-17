@@ -3,8 +3,9 @@
 //! changed takes its default from here, so a new engine (or a live engine push) brings new
 //! defaults, while a setting the user changed stays as set until "Reset to defaults".
 //!
-//! A profile is a JSON file in `profiles/` (`{"settings": {"density": 1.37, ...}}`, the names of
-//! [`SETTINGS`]); a setting it leaves out takes the list's own default. [`AppKey`] tables say
+//! A profile is a JSON file in `profiles/` (`{"settings": {"feature": 14, ...}}`, the names of
+//! [`SETTINGS`]); a setting it leaves out takes the list's own default, and a name that is no
+//! setting (an older engine's) is passed over. [`AppKey`] tables say
 //! how each app's own settings read from it.
 
 use super::settings::{lab_only, SETTINGS};
@@ -81,12 +82,14 @@ fn fmt(v: f32) -> String {
 pub type Made = fn(&dyn Fn(&str) -> f32) -> f32;
 
 /// One of an app's own settings and how it reads from a profile: the profile's value of
-/// `setting` times `scale`, or `from` when it's made of several.
+/// `setting` times `scale`, or `from` when it's made another way (of several, by a curve, or
+/// fixed), and then `back` is the way back: the profile's `setting` from the app's value.
 pub struct AppKey {
     pub key: &'static str,
     pub setting: &'static str,
     pub scale: f32,
     pub from: Option<Made>,
+    pub back: Option<fn(f32) -> f32>,
 }
 
 const fn k(key: &'static str, setting: &'static str, scale: f32) -> AppKey {
@@ -95,51 +98,164 @@ const fn k(key: &'static str, setting: &'static str, scale: f32) -> AppKey {
         setting,
         scale,
         from: None,
+        back: None,
+    }
+}
+
+/// An app's setting that no setting here makes any more: always `from`'s value (what the app
+/// has today), so the app's liquid stays as it is.
+const fn fixed(key: &'static str, from: Made) -> AppKey {
+    AppKey {
+        key,
+        setting: "",
+        scale: 1.0,
+        from: Some(from),
+        back: None,
+    }
+}
+
+/// An app's setting read from `setting` by the curve `from`, and `back` again.
+const fn curved(
+    key: &'static str,
+    setting: &'static str,
+    from: Made,
+    back: fn(f32) -> f32,
+) -> AppKey {
+    AppKey {
+        key,
+        setting,
+        scale: 1.0,
+        from: Some(from),
+        back: Some(back),
+    }
+}
+
+/// The apps' Viscosity step (`LiquidPhysics::viscosity`) and Viscosity (mm² a second). The
+/// apps' liquid calms at a rate its step gives (and its Density); the liquid here calms at its
+/// look rule's rate (Oryx's: step -35, Density 1.37) plus what the glass under it takes, 3 ×
+/// viscosity / depth². So a step is the viscosity that calms a liquid at rest as fast as the
+/// app's does, in a layer of the default depth, and Oryx's own step is the default viscosity.
+mod thick {
+    use crate::host::settings::{S, SETTINGS};
+    use crate::material::LiquidPhysics;
+
+    /// How fast an app's liquid at rest calms at Viscosity step `step`, a second.
+    fn calms(step: i32, density: i32) -> f32 {
+        let p = LiquidPhysics {
+            viscosity: step,
+            density,
+            ..LiquidPhysics::default()
+        };
+        1000.0 / p.settle_ms()
+    }
+
+    /// The drag of the default layer for each mm² a second: 3 / depth².
+    fn drag() -> f32 {
+        let d = SETTINGS[S::DEPTH as usize].default;
+        3.0 / (d * d)
+    }
+
+    /// The viscosity an app's `step` is, mm² a second, at the app's `density` (%).
+    pub fn nu(step: f32, density: i32) -> f32 {
+        let d = &SETTINGS[S::NU as usize];
+        let more = calms(step.round() as i32, density) - calms(-35, 137);
+        (d.default + more / drag()).clamp(d.min, d.max)
+    }
+
+    /// The app's step for a viscosity of `nu` mm² a second: the whole step that calms nearest
+    /// as fast.
+    pub fn step(nu: f32, density: i32) -> f32 {
+        let rate = calms(-35, 137) + (nu - SETTINGS[S::NU as usize].default) * drag();
+        let off = |s: &i32| (calms(*s, density) - rate).abs();
+        (LiquidPhysics::MIN_VISCOSITY..=LiquidPhysics::MAX_VISCOSITY)
+            .min_by(|a, b| off(a).total_cmp(&off(b)))
+            .unwrap_or(LiquidPhysics::VISCOSITY) as f32
+    }
+}
+
+/// The apps' Compressibility (0 sealed to 1 the softest) and Gravity. The apps' liquid heaps
+/// under waves of √(10 × (1.5 − Compressibility)) ripples a second; the default Gravity is where
+/// the liquid here heaps as Compressibility 1 does, and three times it is Compressibility 0's
+/// waves. (Compressibility 0 is also sealed in the apps, which no Gravity is.)
+mod heaps {
+    use crate::host::settings::{S, SETTINGS};
+
+    /// Compressibility (0 to 1) for a Gravity.
+    pub fn compress(gravity: f32) -> f32 {
+        (1.5 - 0.5 * gravity / SETTINGS[S::GRAVITY as usize].default).clamp(0.0, 1.0)
+    }
+
+    /// Gravity for a Compressibility (0 to 1).
+    pub fn gravity(compress: f32) -> f32 {
+        let d = &SETTINGS[S::GRAVITY as usize];
+        (d.default * 2.0 * (1.5 - compress.clamp(0.0, 1.0))).clamp(d.min, d.max)
     }
 }
 
 /// Oryx's settings (its config.json keys, Settings → Animation), each a whole number in its
 /// units. Those not here are Oryx's own: the gel body, frame rates, saver mode, and its grid
 /// (Liquid detail is the governor's most, Ripple in px), until Oryx takes the engine's grid.
+/// Its Viscosity step and Compressibility read from Viscosity and Gravity; its Density,
+/// Temperature, Slip, Eddies and Steps a second are no setting here any more and stay as Oryx
+/// has them.
 pub const ORYX: &[AppKey] = &[
-    k("gooDensity", "density", 100.0),
-    k("gooViscosity", "viscosity", 1.0),
+    fixed("gooDensity", |_| 137.0),
+    curved(
+        "gooViscosity",
+        "nu",
+        |v| thick::step(v("nu"), 137),
+        |step| thick::nu(step, 137),
+    ),
     k("gooFlowIndex", "flow", 100.0),
-    k("gooCompress", "compress", 100.0),
-    k("gooTemperature", "temperature", 1.0),
-    k("gooSlip", "slip", 100.0),
-    k("gooLiquidEddies", "eddies", 100.0),
+    curved(
+        "gooCompress",
+        "gravity",
+        |v| 100.0 * heaps::compress(v("gravity")),
+        |pct| heaps::gravity(pct / 100.0),
+    ),
+    fixed("gooTemperature", |_| 100.0),
+    fixed("gooSlip", |_| 100.0),
+    fixed("gooLiquidEddies", |_| 200.0),
     k("gooShake", "shake", 100.0),
     k("gooCarry", "carry", 100.0),
     k("gooMoveSwirls", "move_swirls", 100.0),
     k("gooTyping", "typing", 100.0),
     k("gooShallow", "shallow", 100.0),
-    k("gooShallowDrag", "shallow_drag", 100.0),
     k("gooShallowSoftness", "shallow_soft", 100.0),
-    k("gooShallowRise", "shallow_rise", 1000.0),
     k("gooSparkles", "sparkles", 100.0),
     k("gooSparkleNumber", "sparkle_count", 1.0),
     k("gooSparkleSize", "sparkle_size", 100.0),
     k("gooTwinkle", "twinkle", 100.0),
     k("gooInkPour", "ink_pour", 100.0),
     k("gooInkSpread", "ink_spread", 100.0),
-    k("gooInkSaturation", "ink_saturation", 100.0),
-    k("gooRate", "rate", 1.0),
+    fixed("gooRate", |_| 120.0),
 ];
 
 /// Swipely's global settings (its SharedPreferences keys, Settings → Goo and Lamp), each a whole
 /// number in its units; "lamp" is on (1) or off (0). Those not here are swipely's own: the gel
 /// body, the dot's size and colour, the sparkles' count (a share of 260 a dot), the surface
 /// pattern's name, the sparkles' own glow and metalness (they follow the skin's unless set), and each
-/// item's own look.
+/// item's own look. Its Viscosity step and Compressibility read from Viscosity and Gravity; its
+/// Density, Temperature, Eddies and Slosh are no setting here any more and stay as swipely has
+/// them.
 pub const SWIPELY: &[AppKey] = &[
-    k("goo_density_pct", "density", 100.0),
-    k("goo_viscosity_step", "viscosity", 1.0),
+    fixed("goo_density_pct", |_| 100.0),
+    curved(
+        "goo_viscosity_step",
+        "nu",
+        |v| thick::step(v("nu"), 100),
+        |step| thick::nu(step, 100),
+    ),
     k("goo_flow_index", "flow", 100.0),
-    k("goo_temperature_c", "temperature", 1.0),
-    k("goo_eddies_pct", "eddies", 100.0),
-    k("goo_slosh_pct", "slip", 100.0),
-    k("goo_compress_pct", "compress", 100.0),
+    fixed("goo_temperature_c", |_| 20.0),
+    fixed("goo_eddies_pct", |_| 100.0),
+    fixed("goo_slosh_pct", |_| 0.0),
+    curved(
+        "goo_compress_pct",
+        "gravity",
+        |v| 100.0 * heaps::compress(v("gravity")),
+        |pct| heaps::gravity(pct / 100.0),
+    ),
     k("goo_gel_pct", "fullness", 100.0),
     k("goo_cloudiness_pct", "cloud", 100.0),
     k("goo_clear_where_thin_pct", "clear_thin", 100.0),
@@ -152,20 +268,14 @@ pub const SWIPELY: &[AppKey] = &[
     k("skin_glow_thickness_pm", "glow_thickness", 1000.0),
     k("skin_clarity_pct", "glow_clarity", 100.0),
     k("selector_inner_bloom_pct", "bloom", 100.0),
-    k("goo_liquid_glow_pct", "liquid_glow", 100.0),
+    k("goo_liquid_glow_pct", "glow_liquid", 100.0),
     k("goo_sparkle_pct", "sparkles", 100.0),
     k("goo_sparkle_size_pct", "sparkle_size", 100.0),
     k("goo_sparkle_twinkle_pct", "twinkle", 100.0),
     k("goo_ink_pour_pct", "ink_pour", 100.0),
     // Swipely's ink diffusion is the engine's: 30 % at Spread 1.
     k("goo_ink_diffusion_pct", "ink_spread", 30.0),
-    k("goo_ink_saturation_pct", "ink_saturation", 100.0),
-    AppKey {
-        key: "lamp",
-        setting: "",
-        scale: 1.0,
-        from: Some(|v| if v("lamp") > 0.0 { 1.0 } else { 0.0 }),
-    },
+    fixed("lamp", |v| if v("lamp") > 0.0 { 1.0 } else { 0.0 }),
     k("lamp_brightness_pct", "lamp", 1.0),
     k("lamp_direction_deg", "lamp_direction", 1.0),
     k("lamp_height_deg", "lamp_height", 1.0),
@@ -199,13 +309,16 @@ pub fn app_value(app: &str, key: &str, vals: &[f32]) -> Option<f32> {
 }
 
 /// A profile value from one of the app's own settings (`v` in its units), the inverse of
-/// [`app_value`]: what Goo lab shows for an app's current setup. `None` for keys made of several.
+/// [`app_value`]: what Goo lab shows for an app's current setup. `None` for keys no one setting
+/// makes.
 pub fn from_app(app: &str, key: &str, v: f32) -> Option<(usize, f32)> {
-    let a = keys(app)
-        .iter()
-        .find(|a| a.key == key && a.from.is_none())?;
+    let a = keys(app).iter().find(|a| a.key == key)?;
     let i = SETTINGS.iter().position(|s| s.name == a.setting)?;
-    Some((i, v / a.scale))
+    match (a.from, a.back) {
+        (None, _) => Some((i, v / a.scale)),
+        (Some(_), Some(back)) => Some((i, back(v))),
+        (Some(_), None) => None,
+    }
 }
 
 /// Each of `app`'s own settings in the profile `vals`, as one JSON object (`{"key": value}`,

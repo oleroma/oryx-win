@@ -198,7 +198,7 @@ impl State {
         if !look.labels {
             return bare;
         }
-        let label = crate::words::text_width(&self.pill_label(index), SMALL.size).ceil().min(PILL_LABEL_MAX);
+        let label = crate::words::text_width(&self.pill_label(index), SMALL).ceil().min(PILL_LABEL_MAX);
         look.room * 2.0 + look.tile + label + PILL_GAP / 2.0 + look.pill_round()
     }
 
@@ -288,7 +288,6 @@ impl State {
         };
         let palette = Palette::of(self);
         let rim = self.rim(&config, &palette, geo.tab.is_some(), (top + body_top, top + well_top), [left, top, left + width, top + height], round);
-        let chosen = geo.pills.iter().find(|p| p.chosen).map(|p| p.index);
         let frame = crate::launcher::FrameAt {
             panel: [left, top, width],
             well: (well_top, well_bottom),
@@ -296,8 +295,8 @@ impl State {
             extra: input_row - INPUT_HEIGHT,
         };
         self.geo = geo;
-        let (marks, caret) = self.shallow_marks(chosen);
-        self.publish(frame, (marks, caret), rim, &palette);
+        let lying = self.lying();
+        self.publish(frame, lying, rim, &palette);
         self.clip();
         self.place_page_view();
     }
@@ -513,68 +512,61 @@ impl State {
         }
     }
 
-    /// What lies on the liquid, for Shallows, in window points, as the GPUI Oryx's
-    /// `shallow_marks`: the letters typed (where the input sets them) and the chosen tab's icon and
-    /// label (where its pill sets them); and where the caret is.
-    pub(super) fn shallow_marks(&self, chosen: Option<usize>) -> (Vec<oryx_win::shallows::Mark>, (f32, f32)) {
-        use oryx_win::shallows::{Mark, glyph};
+    /// What lies on the liquid, as the view draws it, in window points: the typed lines the
+    /// field shows (wrapped as it wraps them, the last at its bottom) and the chosen pill's
+    /// icon and label (Olex 2026-12-15: "tab logo and label should also have same shallow
+    /// area"); and the caret.
+    pub(super) fn lying(&self) -> (crate::words::Lying, (f32, f32)) {
         let g = &self.geo;
         let x = g.left + g.row_pad.0;
         // The typed line is the last, at the row's bottom; the earlier ones above it, as far
         // as the field shows them.
         let bottom = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift + g.field_extra;
         let text = &self.query.text;
-        let lines = if g.field_extra > 0.0 || text.contains('\n') {
-            self.prompt_lines(self.field_width())
-        } else {
-            std::iter::once(0..text.len()).collect()
-        };
+        let lines = self.prompt_lines(self.field_width());
         let last = lines.last().cloned().unwrap_or(0..0);
-        let caret = (x + crate::words::text_width(&text[last], INPUT_SIZE), bottom);
-        let mut marks = Vec::new();
-        if self.store.config.goo_physics().shallow >= 1.0 {
-            return (marks, caret);
-        }
-        let size = INPUT_LINE * INPUT_GLYPH_EM;
+        let caret = (x + crate::words::text_width(&text[last], INPUT_STYLE), bottom);
         let shown = (g.field_extra / INPUT_LINE).round() as usize + 1;
-        let mut left_to_lay = SHALLOW_MOST_LETTERS;
-        for (n, range) in lines.iter().rev().take(shown).enumerate() {
-            let middle = bottom - n as f32 * INPUT_LINE;
-            for (ch, left, right) in crate::words::letters(&text[range.clone()], INPUT_SIZE) {
-                if left_to_lay == 0 {
-                    break;
-                }
-                left_to_lay -= 1;
-                if !ch.is_whitespace() {
-                    marks.extend(glyph(ch, x + left, x + right, middle, size));
-                }
-            }
-        }
-        if let Some((left, right, top)) = g.tab {
+        let mut lying = crate::words::Lying {
+            lines: lines
+                .iter()
+                .rev()
+                .take(shown)
+                .enumerate()
+                .map(|(n, range)| {
+                    let line = text[range.clone()].trim_end_matches('\n').to_string();
+                    (line, x, bottom - n as f32 * INPUT_LINE, INPUT_SIZE)
+                })
+                .filter(|(t, ..)| !t.trim().is_empty())
+                .collect(),
+            ..Default::default()
+        };
+        // The chosen pill's face (`pill_face`): its icon, then its label as far as it shows.
+        if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
             let look = self.look;
-            let middle = top + look.pill_height() / 2.0;
-            let icon = left + look.room - PILL_GAP / 2.0;
-            let half = look.tile / 2.0;
-            marks.push(Mark {
-                left: icon,
-                top: middle - half,
-                right: icon + look.tile,
-                bottom: middle + half,
-                round: look.tile_round(),
-            });
+            let middle = pill.y + pill.h / 2.0;
+            let icon = pill.x + look.room - PILL_GAP / 2.0;
+            let plate = [icon, middle - look.tile / 2.0, look.tile, look.tile];
+            lying.boxes.push(plate);
+            // The icon's own zone, a circle round its backplate, and the label's its own
+            // (Olex 2026-12-15: "icon ... should have separate shallow zone that goes all around
+            // its circle backplate").
+            lying.parts.push((plate, true));
             if look.labels {
-                let label = chosen.map_or_else(|| SEARCH_LABEL.to_string(), |i| self.pill_label(i));
-                let end = right - (look.room - PILL_GAP / 2.0);
                 let from = icon + look.tile + look.room;
-                for (ch, l, r) in crate::words::letters(&label, SMALL.size) {
-                    if from + r > end {
-                        break;
-                    }
-                    marks.extend(glyph(ch, from + l, from + r, middle, SMALL.size));
-                }
+                let end = pill.x + pill.w - (look.room - PILL_GAP / 2.0);
+                let label = self.pill_label(pill.index);
+                let fits = label
+                    .char_indices()
+                    .map(|(at, c)| at + c.len_utf8())
+                    .take_while(|&to| from + crate::words::text_width(&label[..to], SMALL) <= end + 0.5)
+                    .last()
+                    .unwrap_or(0);
+                lying.lines.push((label[..fits].to_string(), from, middle, SMALL.size));
+                lying.parts.push(([from - look.room / 2.0, pill.y, end - from + look.room / 2.0, pill.h], false));
             }
         }
-        (marks, caret)
+        (lying, caret)
     }
 
     pub fn pill_label(&self, index: usize) -> String {

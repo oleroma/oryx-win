@@ -78,6 +78,11 @@ impl Store {
     /// Changes the config and saves it at once. The file is small and changes are rare (a pin,
     /// a deck edit), so it's written right here, which also keeps hand edits from racing it.
     pub fn update_config<R>(cx: &mut App, f: impl FnOnce(&mut Config) -> R) -> R {
+        // On top of what another window or Oryx (Rune) saved since: a stale copy written back
+        // would undo it.
+        if let Err(err) = Self::reload_if_changed(cx) {
+            log::warn!("config: {err}");
+        }
         let store = cx.global_mut::<Store>();
         let result = f(&mut store.config);
         if let Err(err) = store.config.save(&store.config_path) {

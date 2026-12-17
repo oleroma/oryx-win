@@ -138,8 +138,8 @@ pub struct Page {
     pub(crate) label: TextEdit,
     pub(crate) template: TextEdit,
     pub(crate) glyph: TextEdit,
-    /// The liquid's settings typed as exact numbers.
-    pub(crate) exact: HashMap<&'static str, TextEdit>,
+    /// The Animation page's category shown (its tab, as Goo lab's).
+    pub(crate) liquid_group: &'static str,
     /// The search box of the remap app checklist that's open.
     pub(crate) app_search: TextEdit,
     /// What waits for a shortcut to be pressed.
@@ -168,11 +168,6 @@ impl Page {
         if kiwix::state().catalog.is_none() {
             kiwix::search_catalog(String::new(), "eng".into());
         }
-        let exact = oryx_win::goo::KNOBS
-            .iter()
-            .filter(|knob| knob.exact)
-            .map(|knob| (knob.key, TextEdit::new(format!("{:.0}", (knob.get)(&store.config.goo_physics())))))
-            .collect();
         Page {
             server: TextEdit::new(store.config.ai_server()),
             instruction: TextEdit::new(store.config.ai_instruction_text()),
@@ -189,7 +184,7 @@ impl Page {
             label: TextEdit::new(""),
             template: TextEdit::new(""),
             glyph: TextEdit::new(""),
-            exact,
+            liquid_group: "Grid",
             app_search: TextEdit::new(""),
             recording: None,
             key_note: None,
@@ -253,6 +248,19 @@ const BODY_LETTER: f32 = 7.4;
 const DROPDOWN_ROOM: f32 = 56.0;
 
 /// A dropdown's width: enough for its longest choice, between `CONTROL` and `DROPDOWN_MAX`.
+/// `v` as Goo lab writes it: with as many decimals as `step` needs, or (None: a log slider's) to
+/// three figures, as 0.0082, 1.25, 340.
+fn fine_text(v: f32, step: Option<f32>) -> String {
+    let places = match step {
+        None => (2 - v.abs().max(1e-9).log10().floor() as i32).clamp(0, 4) as usize,
+        Some(s) if s < 0.01 => 3,
+        Some(s) if s < 0.1 => 2,
+        Some(s) if s < 1.0 => 1,
+        Some(_) => 0,
+    };
+    format!("{v:.places$}")
+}
+
 fn dropdown_width(labels: &[&str]) -> f32 {
     let longest = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     (longest as f32 * BODY_LETTER + DROPDOWN_ROOM).clamp(CONTROL, DROPDOWN_MAX)
@@ -492,6 +500,36 @@ impl Ui<'_> {
             .value_text(shown.clone())
             .width(width)
             .on_change(move |p: &mut Page, v: f32, done: bool| save(p, v.round(), done))
+            .build(k);
+        row().gap(12.0).items_center().child(slider).child(text(shown).font(SMALL).color(k.c.text_muted).w(132.0))
+    }
+
+    /// A slider over `lo..=hi` in steps of `step` (0: smooth), as Goo lab's: over the value's
+    /// logarithm when `log` (a hundredth of a tenfold a step), its value written with as many
+    /// decimals as the step needs. `save` runs as it moves.
+    pub fn fine_slider(
+        &self,
+        key: &'static str,
+        now: f32,
+        (lo, hi, step): (f32, f32, f32),
+        log: bool,
+        save: impl Fn(&mut Page, f32) + 'static,
+    ) -> El {
+        let k = self.k;
+        let fine = if step > 0.0 { step } else { (hi - lo) / 1000.0 };
+        let shown = fine_text(now, if log { None } else { Some(fine) });
+        let (at, from, to, by) =
+            if log { (now.max(lo).log10(), lo.log10(), hi.log10(), 0.01) } else { (now, lo, hi, fine) };
+        let slider = Slider::new(format!("slider-{key}"), at)
+            .range(from..=to)
+            .step(by)
+            .label(key.to_string())
+            .hide_label()
+            .value_text(shown.clone())
+            .width(200.0)
+            .on_change(move |p: &mut Page, v: f32, _| {
+                save(p, if log { 10f32.powf(v).clamp(lo, hi) } else { v.clamp(lo, hi) })
+            })
             .build(k);
         row().gap(12.0).items_center().child(slider).child(text(shown).font(SMALL).color(k.c.text_muted).w(132.0))
     }

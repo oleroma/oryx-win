@@ -29,8 +29,8 @@ mod sim;
 mod tests;
 
 use self::grid::*;
-pub use self::physics::{Knob, KNOBS, Physics, quality_for};
 use self::physics::*;
+pub use self::physics::{KNOBS, Knob, Physics, oryx_own, quality_for};
 
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;
@@ -186,6 +186,9 @@ pub struct Field {
     /// How the liquid moves, for its sound: its surface's energy, its flow (radii a second,
     /// across and down), and its mean |curl| and strain rate (the liquid on the engine; the old one none).
     pub churn: [f32; 5],
+    /// The look's uniforms as Goo lab sets them (`engine::host::Host::uniforms`), four floats
+    /// each in the engine's WGSL look's order.
+    pub look: Vec<f32>,
 }
 
 impl Field {
@@ -360,9 +363,17 @@ enum Ask {
     Typed((f32, f32), bool),
     Switch(bool, (f32, f32), Option<[f32; 3]>),
     Physics(Physics),
+    /// The engine's settings (see `EngineGoo::set_engine`).
+    Engine(Vec<f32>),
     KeepStirred(f32),
     Burst,
-    Marks(Vec<crate::shallows::Mark>),
+    /// The text on the liquid: device px of cover, its size, device px a DIP, and its parts
+    /// with zones of their own (the tab's icon and label).
+    Text(u32, u32, Vec<u8>, f32, Vec<engine::host::Part>),
+    /// Run on the graphics chip (see `EngineGoo::chip`), or on the processor.
+    Chip(bool),
+    /// The graphics chip's maps, read back after a step.
+    ReadBack(crate::liquid::ChipMaps),
 }
 
 struct Inbox {
@@ -384,14 +395,23 @@ struct Shared {
     /// What a step takes at each grid level (ms, measured once on the first shape), the area it
     /// was measured on and the shape's area now (DIPs²).
     costs: std::sync::Mutex<Costs>,
+    /// The steps' input for the liquid on the graphics chip, oldest first, for the frame to run.
+    fed: std::sync::Mutex<Vec<engine::fluid::FluidInput>>,
 }
 
 /// A [`Goo`] stepped on its own thread, at its own rate, so a step never holds up a frame:
 /// the launcher hands it what happens (a fit, a key, a switch) and draws the newest liquid
 /// there is.
+/// Text sent to the liquid: its size, device px a DIP (bits), cover and parts with zones of
+/// their own.
+type SentText = (u32, u32, u32, Vec<u8>, Vec<engine::host::Part>);
+
 pub struct Runner {
     shared: Arc<Shared>,
     physics: Physics,
+    engine: Vec<f32>,
     sent: Option<Fitted>,
-    marks: Vec<crate::shallows::Mark>,
+    /// The text last sent.
+    text: Option<SentText>,
+    chip: bool,
 }

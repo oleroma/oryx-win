@@ -9,16 +9,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryx_win::answers::CardPhase;
 use oryx_win::apps::{AppEntry, Catalog, ListState};
+use oryx_win::config::{AiLoad, AsYouType, EscCloses, ShowOn, StayOpen};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
 use oryx_win::shellcmd::{self, Shell};
 use oryx_win::sys::catalog::{self, ScanResult};
 use oryx_win::sys::handoff::{self, Job, Target};
-use oryx_win::config::{AiLoad, AsYouType, EscCloses, ShowOn, StayOpen};
+use oryx_win::sys::page::PageSource;
 use oryx_win::sys::reveal;
 use oryx_win::sys::{ai, answers, command, kiwix, launch, meaning, page, rates, suggest, timers};
-use oryx_win::sys::page::PageSource;
 use oryx_win::system::SystemAction;
 use oryx_win::{calc, duration, settings, units};
 use rune::{AppHandle, Key, KeyEvent, Pixels, TextEdit, Tx};
@@ -39,6 +39,8 @@ pub const ROW_HEIGHT: f32 = 40.0;
 pub const ICON: f32 = 28.0;
 pub const LIST_PADDING: f32 = 6.0;
 pub const STATUS_HEIGHT: f32 = 30.0;
+/// How often the open launcher looks at the settings file for changes another window saved.
+const CONFIG_CHECK: Duration = Duration::from_millis(250);
 /// Room between neighbouring deck pills, half each side, and round the deck.
 pub const PILL_GAP: f32 = 4.0;
 pub const DECK_PADDING: f32 = PILL_GAP / 2.0;
@@ -281,6 +283,8 @@ pub struct State {
     /// How many letters were typed, for the liquid to feel one added or taken away.
     typed_len: usize,
     last_frame: Option<Instant>,
+    /// When the settings file was last looked at for changes, while it shows.
+    config_checked: Option<Instant>,
     fonts: bool,
     /// The goo's sound: each switch clicks as swipely's items do, on the engine's synth, and the
     /// liquid's churn holds it on; and when its clock started.
@@ -421,6 +425,7 @@ impl State {
             goo_cells: None,
             typed_len: 0,
             last_frame: None,
+            config_checked: None,
             fonts: false,
             sound: oryx_win::sound::Sound::new(oryx_win::sys::audio::start()),
             sound_epoch: Instant::now(),
@@ -484,6 +489,20 @@ impl State {
         self.show(tx);
     }
 
+    /// Takes in settings another window saved (Settings, the GPUI Oryx).
+    fn settings_changed(&mut self) {
+        self.look = DeckLook::from(&self.store.config);
+        self.answer_size = self.store.config.answer_height() as f32;
+        self.place_window();
+        let settings = catalog::settings_entries(self.store.config.shortcuts());
+        if settings.len() != self.catalog.settings.len() {
+            let apps = std::mem::take(&mut self.catalog.apps);
+            self.catalog = Catalog::with_settings(apps, settings);
+        }
+        self.load_deck();
+        self.refresh();
+    }
+
     pub fn show(&mut self, tx: &mut Tx) {
         let Some(me) = self.me.clone() else { return };
         self.opened = Some(Instant::now());
@@ -496,16 +515,7 @@ impl State {
             self.place_window();
         }
         if self.store.reload_if_changed() {
-            self.look = DeckLook::from(&self.store.config);
-            self.answer_size = self.store.config.answer_height() as f32;
-            self.place_window();
-            let settings = catalog::settings_entries(self.store.config.shortcuts());
-            if settings.len() != self.catalog.settings.len() {
-                let apps = std::mem::take(&mut self.catalog.apps);
-                self.catalog = Catalog::with_settings(apps, settings);
-            }
-            self.load_deck();
-            self.refresh();
+            self.settings_changed();
         }
         self.restore_pin(tx);
         self.out = true;
@@ -741,7 +751,7 @@ impl State {
     pub fn publish(
         &mut self,
         frame: FrameAt,
-        (marks, caret): (Vec<oryx_win::shallows::Mark>, (f32, f32)),
+        (text, caret): (crate::words::Lying, (f32, f32)),
         rim: crate::frame::Rim,
         palette: &crate::view::Palette,
     ) {
@@ -768,7 +778,7 @@ impl State {
         look.pill_height = self.look.pill_height();
         look.slid += std::mem::take(&mut self.slid);
         look.screen = screen;
-        look.marks = marks;
+        look.text = text;
         look.caret = caret;
         look.back = [palette.background.r, palette.background.g, palette.background.b];
         look.rim = rim;
@@ -846,6 +856,16 @@ impl State {
         if !self.shared.showing.load(Ordering::Relaxed) {
             return changed;
         }
+        // Settings changed in the Settings window while it shows take effect at once, as Goo
+        // lab's do (Olex 2026-12-15: "margins and all other settings ... dont seem to work": they
+        // were read only when the launcher opened). Its file is looked at a few times a second.
+        if self.config_checked.is_none_or(|at| at.elapsed() >= CONFIG_CHECK) {
+            self.config_checked = Some(Instant::now());
+            if self.store.reload_if_changed() {
+                self.settings_changed();
+                changed = true;
+            }
+        }
         // The governor's frame rate: one frame each step, never faster.
         let (power, hz) =
             if self.hwnd != 0 { self.power.now(self.hwnd()) } else { (oryx_win::frame_gov::Power::Balanced, 60) };
@@ -854,6 +874,7 @@ impl State {
         {
             let mut look = self.shared.look.lock().unwrap();
             look.physics = physics;
+            look.engine = self.store.config.engine_vals();
             look.lobes = lobes;
         }
         let plan_fps = self.gov.plan().fps.max(24) as f32;
