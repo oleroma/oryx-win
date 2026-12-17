@@ -858,7 +858,8 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
                         inkShare = ow * inkShareAt(g, ca.rgb, ca.a);
                     }
                 }
-                ca = mix(ca, vec4f(dy.rgb, dy.a * pa), vec4f(ow));
+                var wet: f32 = clamp(1.0 - U.shoal.x * shoalAt(p), 0.0, 1.0);
+                ca = mix(ca, vec4f(dy.rgb, dy.a * pa), vec4f(ow * wet));
             }
             if (U.liqK.xy.y > 0.0) {
                 var align: f32 = smoothstep(0.03, 0.9, spd);

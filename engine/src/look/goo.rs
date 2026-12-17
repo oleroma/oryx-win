@@ -799,7 +799,8 @@ pub trait Goo {
                             inkShare = ow * self.inkShareAt(g, ca.xyz(), ca.w);
                         }
                     }
-                    ca = mix(ca, V4::make((dy.xyz(), dy.w * pa)), ow);
+                    let mut wet: f32 = clamp(1.0f32 - self.shoal() * self.shoalAt(p), 0.0f32, 1.0f32);
+                    ca = mix(ca, V4::make((dy.xyz(), dy.w * pa)), ow * wet);
                 }
                 if self.liqK().y > 0.0f32 {
                     let mut align: f32 = smoothstep(0.03f32, 0.9f32, spd);

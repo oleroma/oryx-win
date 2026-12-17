@@ -979,6 +979,61 @@ fn sim_red2(pos: vec4<f32>) -> vec4<f32> {
 fn sim_black2(pos: vec4<f32>) -> vec4<f32> {
     return sim_sweep2(pos, 1);
 }
+// The coarsest grid's pressure swept in one pass, by one workgroup (`cs_sim_bottom`): its
+// SIM_BOTTOM_SWEEPS sweeps (`sim_sweep2`, the red half then the black) on the grid held in the
+// workgroup's memory, twice (each half reads one and writes the other, as a pass reads a grid
+// and writes another). Each pass cost the graphics chip as much as a big grid's, and the
+// coarsest is a few dozen cells. The same arithmetic as the passes', to the bit.
+// a: its pressure (none), b: its aux.
+const SIM_BOTTOM_GROUP: i32 = 256;
+var<workgroup> sim_bottom: array<f32, 2 * SIM_BOTTOM_MOST>;
+// The pressure in cell `c` of the coarsest grid's copy at `src` (as `sim_coarse`: none past
+// the edge).
+fn sim_bottom_at(src: i32, c: vec2<i32>, n: vec2<i32>) -> f32 {
+    if (!sim_in(c, n)) {
+        return 0.0;
+    }
+    return sim_bottom[src + c.y * n.x + ((c.x % n.x) + n.x) % n.x];
+}
+@compute @workgroup_size(16, 16)
+fn cs_sim_bottom(@builtin(local_invocation_index) lid: u32) {
+    let n = sim_size(t_a);
+    let count = n.x * n.y;
+    for (var j = i32(lid); j < count; j += SIM_BOTTOM_GROUP) {
+        sim_bottom[j] = textureLoad(t_a, vec2<i32>(j % n.x, j / n.x), 0).x;
+    }
+    workgroupBarrier();
+    let over = select(u_sim.k3.y, u_sim.k4.y, n.x == i32(u_sim.k4.z));
+    for (var half = 0; half < 2 * SIM_BOTTOM_SWEEPS; half++) {
+        let src = (half & 1) * SIM_BOTTOM_MOST;
+        let dst = SIM_BOTTOM_MOST - src;
+        for (var j = i32(lid); j < count; j += SIM_BOTTOM_GROUP) {
+            let c = vec2<i32>(j % n.x, j / n.x);
+            let p = sim_bottom[src + j];
+            var now = p;
+            if (((c.x + c.y) & 1) == (half & 1)) {
+                let k = sim_sides(c);
+                let all = k.x + k.y + k.z + k.w;
+                let live = step(1e-4, all);
+                let asked = k.x * sim_bottom_at(src, c + SIM_X, n)
+                    + k.y * sim_bottom_at(src, c - SIM_X, n)
+                    + k.z * sim_bottom_at(src, c + SIM_Y, n)
+                    + k.w * sim_bottom_at(src, c - SIM_Y, n);
+                let soft = sim_soft(t_a, c);
+                let settled = (asked - textureLoad(t_b, c, 0).x) / max(all + soft, 1e-4);
+                now = mix(p, settled, over) * live;
+            }
+            sim_bottom[dst + j] = now;
+        }
+        workgroupBarrier();
+    }
+    for (var j = i32(lid); j < count; j += SIM_BOTTOM_GROUP) {
+        let c = vec2<i32>(j % n.x, j / n.x);
+        let k = sim_sides(c);
+        let live = step(1e-4, k.x + k.y + k.z + k.w);
+        textureStore(o_1, c, vec4<f32>(sim_bottom[j], live, 0.0, 0.0));
+    }
+}
 // What a coarser grid's pressure leaves unsettled in its cell `c` (none past the grid).
 // a: its pressure, b: its aux.
 fn sim_left2(c: vec2<i32>) -> f32 {
