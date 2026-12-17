@@ -6,12 +6,11 @@
 //! What the step's input says (the shape, its walls, what pushes the liquid) is worked out on the
 //! processor ([`FluidCore::feed`]: cheap, and the same as the processor's liquid) and handed to the
 //! card cell by cell ([`Fluid::feed`]), with the shallows under the text: the floor rises there
-//! ([`Effects::shallow`]), the water runs off it and piles round it, and what's left over it is
+//! ([`Effects::shallow`]), the water over it thinner, passing only as much as its depth, and what's over it is
 //! thin and rubs on the floor. The flow, its depth, the ink and the surface move on the card.
 //! Not here yet: sparkles (the glints map is empty), and readings for sound.
 
 use super::{Effects, Fluid, Step};
-use crate::blocks::push::shallows::DRAG_RATE;
 use crate::fluid::{Bucket, ChipBack, FluidCore, FluidInput, FluidOutput};
 use crate::material::{Layer, MM_PER_DIP};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -60,15 +59,6 @@ const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MOST_CELLS_A_STEP: f32 = 4.0;
 /// The most parts a frame is stepped in (the cost: each is a whole step).
 const MOST_PARTS: usize = 8;
-/// The thinnest the water over the text's zone gets, of the rest depth (Text depth 0: next to
-/// none, so the water keeps out). (Olex
-/// 2026-12-14: the zone is no hard island, "just zone where water never gets too deep, its
-/// shallow and it does not allow too much stirring there": thin water rubs hard on its floor,
-/// as one over its depth squared and Drag as one over it, so swirls die down over the text.)
-const THINNEST: f32 = crate::blocks::push::shallows::CHIP_THINNEST;
-/// At Text depth 0, how much of a cell the text's zone covers for it to be dry land.
-const LAND: f32 = 0.999;
-
 /// The liquid, its card's parts and what it was last stepped with.
 pub struct Liquid {
     fluid: Fluid,
@@ -580,25 +570,18 @@ impl Liquid {
         // How far the floor rises under the text (of the rest depth), and the text's zone as the
         // host made it (its letters grown and shrunk, its margin, its soft edge: Host::zone).
         let shallow = if feed.cover.is_some() {
-            1.0 - i.shallow.clamp(THINNEST, 1.0)
+            1.0 - i.shallow.clamp(0.0, 1.0)
         } else {
             0.0
         };
         text_zone(&mut self.zone, feed.cover, feed.solid);
         let zone = &self.zone;
         // Each cell: whether it's a wall, what pushes it, and how much of it the text's zone
-        // covers. At Text depth 0 the zone's floor stands at the water's surface: no layer, so
-        // nothing flows across it, dry land the liquid goes round (Olex 2026-12-15: "if that spot
-        // is 0 depth, how liquid pass there?"); its soft rim is a beach.
+        // covers: the floor there (`sim_floor`), which narrows the water and holds it back
+        // smoothly across the zone's edge, a wall to the flow only where Depth is 0 and the zone
+        // is whole (no cells made walls: their edge stepped with the grid).
         let cover = |k: usize| zone.get(k).copied().unwrap_or(0.0);
-        let dry = feed.cover.is_some() && i.shallow <= 0.0;
-        let wall = |k: usize| {
-            if feed.solid[k] || (dry && cover(k) >= LAND) {
-                1.0
-            } else {
-                0.0
-            }
-        };
+        let wall = |k: usize| if feed.solid[k] { 1.0 } else { 0.0 };
         // A wall cell's two pushes are the way it gives its liquid back instead (the flow in a
         // wall is the wall's own): a part of the shape that closes hands its liquid back to
         // the liquid that stays.
@@ -648,7 +631,6 @@ impl Liquid {
                 &step,
                 &Effects {
                     shallow,
-                    shallow_drag: DRAG_RATE * i.shallow_drag.clamp(0.0, 1.0),
                     ..effects(layer, mm, h)
                 },
                 self.t,

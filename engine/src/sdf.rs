@@ -358,7 +358,7 @@ pub fn shoal(depth: f32) -> f32 {
     1.0 - depth.clamp(0.0, 1.0)
 }
 
-/// How far a dip eases back to full depth at Edge softness 1, of its shape's radius (an icon's,
+/// How far a dip eases back to full depth at Depth slope 1, of its shape's radius (an icon's,
 /// or half a line of letters' height): as far out again as the shape reaches, so the water
 /// deepens gradually all round it.
 pub const SOFT_R: f32 = 1.0;

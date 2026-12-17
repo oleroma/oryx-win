@@ -11,7 +11,7 @@ pub mod profile;
 pub mod settings;
 
 use crate::fluid::FluidCore;
-use crate::fluid::{Bucket, Domain, FluidInput, FluidLook, FluidOutput};
+use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
 use crate::frame::{glow, lamp::Lamp};
 use crate::link::{Fluid, LinkedPushes};
 use crate::material::LiquidPhysics;
@@ -231,12 +231,14 @@ pub struct Host {
     /// 1 and empty with no text): its cover in red, green and blue, 0..255, and its shallows'
     /// zone in alpha ([`Host::set_text`]).
     pub maps: [Map; 5],
-    /// Whether there's any text.
+    /// Whether there's any text, and the floor it lays under the liquid, with the ripple and
+    /// device px it was made for.
     text: bool,
+    floor: Option<((f32, f32), Arc<Floor>)>,
     /// Parts of the text with zones of their own ([`Host::set_text_parts`]).
     parts: Vec<Part>,
     /// The text's cover as the app drew it (`w`, `h`, 0..255), and what its zone was last made
-    /// for (Margin, Edge softness, Grow, Shrink, device px a px), none once anything changed.
+    /// for (Margin, Depth slope, Grow, Shrink, device px a px), none once anything changed.
     cover: (u32, u32, Vec<u8>),
     zone_for: Option<[u32; 5]>,
     /// Zones made so far: the text map's alpha is new when this changes ([`Host::zone`]).
@@ -278,6 +280,7 @@ impl Default for Host {
             left: 0.0,
             maps: Default::default(),
             text: false,
+            floor: None,
             parts: Vec::new(),
             cover: (0, 0, Vec::new()),
             zone_for: None,
@@ -453,7 +456,7 @@ impl Host {
     /// The text's shallows' zone, made again when the text, its parts or the settings that shape
     /// it changed: the letters as drawn, grown by Text › Grow so they merge and their holes
     /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off past
-    /// it over Edge softness of the letters' radius (`sdf::eased`, as Swipely's icons), to the
+    /// it over Depth slope of the letters' radius (`sdf::eased`, as Swipely's icons), to the
     /// pixel. An icon's part is the circle round its box; a
     /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`).
     pub fn zone(&mut self) {
@@ -495,7 +498,7 @@ impl Host {
                 }
             }
         }
-        // The soft edge, as an icon's in Swipely (`sdf::eased`): Edge softness of the shape's
+        // The soft edge, as an icon's in Swipely (`sdf::eased`): Depth slope of the shape's
         // radius, the letters' being half their line's height (Olex 2026-12-17: "edge softness
         // does not work", "it must work like swipely").
         let rows = cover
@@ -542,6 +545,36 @@ impl Host {
         }
         self.zone_for = Some(key);
         self.zones_made += 1;
+        self.floor = None;
+    }
+
+    /// The floor the text lays under the liquid, in ripples from the shape's middle: its zone
+    /// as is, one spot a device px (the same per-pixel distance the look's dip is drawn from,
+    /// so the flow's edge and the drawn edge lie together); each liquid cell takes the share of
+    /// it it covers.
+    fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
+        self.zone();
+        if !self.text {
+            return None;
+        }
+        let key = (r, self.dpr);
+        if let Some((k, f)) = &self.floor {
+            if *k == key {
+                return Some(f.clone());
+            }
+        }
+        let m = &self.maps[4];
+        let step = 1.0 / (key.0 * key.1);
+        let f = Arc::new(Floor {
+            x0: -(m.w as f32) / 2.0 * step,
+            y0: -(m.h as f32) / 2.0 * step,
+            step,
+            cols: m.w as usize,
+            rows: m.h as usize,
+            cover: m.rgba.chunks(4).map(|p| p[3] as f32 / 255.0).collect(),
+        });
+        self.floor = Some((key, f.clone()));
+        Some(f)
     }
 
     /// The engine's cells across its dot (5.2 ripples) for so many cells a ripple.
@@ -922,6 +955,7 @@ impl Host {
     pub fn step(&mut self, dt: f32, b: &Shape, finger: Option<(Finger, (f32, f32))>) {
         let r = self.ripple(b);
         let domain = self.domain(b, r);
+        let floor = self.floor(r);
         self.input.cx = b.cx;
         self.input.cy = b.cy;
         self.input.r = r;
@@ -944,11 +978,15 @@ impl Host {
         // One grid: cells of Detail, coarsened (the ripple kept) only past the cost limit.
         i.cells = dot_cells;
         i.most_cells = most_cells;
-        // The text gives the liquid no floor: as Swipely's icons, it is a dip the look draws at
-        // every pixel (`shoal`), and the liquid flows on as if it weren't there (Olex 2026-12-17:
-        // "swipely has it correctly"; a floor on the liquid's cells made a coarse hard edge).
-        i.floor = None;
-        i.shallow = 1.0;
+        // The text's floor (Shallows › Depth): the water over its zone is that deep, so it
+        // passes there only as much as that depth lets it (none at 0: it goes round) and rubs
+        // on the floor as thin water does; its dip is drawn at every pixel from the same zone
+        // (`shoal`). No other knobs: no extra drag, and it is there at once (Olex 2026-12-17:
+        // "where depth is 0, water cant pass there"; "if depth is 1 ... disabled completely").
+        i.floor = floor;
+        i.shallow = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
+        i.shallow_drag = 0.0;
+        i.shallow_rise = 0.0;
         i.sparkles = 1.0;
         // Sparkles' count over swipely's 260 a dot, for a shape as big as so many dots.
         let dots = b.area() / (std::f32::consts::PI * r * r);

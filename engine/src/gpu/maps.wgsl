@@ -330,7 +330,10 @@ fn through(c: vec2<i32>, w: vec2<i32>, k: i32) -> vec4<f32> {
         let wet = 0.5 * (water(c) + water(n));
         f -= min(u.k.y, 0.24) / max(u.k5.y, 1.0) * wet * (share(n, k) - share(c, k));
     }
-    return f;
+    // A floor under the side (the text's or an icon's, `k3.z` of the rest depth where whole)
+    // passes only as much as the water's depth across it, as the flow's own sides do
+    // (`sim_face`): none at Depth 0, so no ink crosses into the zone.
+    return f * (1.0 - 0.5 * (cover_at(c) + cover_at(n)) * u.k3.z);
 }
 
 // Field `k` of cell `c` carried a substep along way `w`: what flowed in and out through its two
@@ -525,8 +528,11 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     // (`sim_div`), so it is smooth across the text's edge whatever the cells; the look draws the
     // text's dip at each pixel from its own zone (`shoal`), its one depth there, so the water's
     // edge over the text is as sharp as the letters and never steps with the grid (Olex
-    // 2026-12-17: Oryx's rough edges "of depth map", then a double ring).
-    let thick = 0.5 + soft_limit((r.x - 1.0) * 0.8, 0.5, soft);
+    // 2026-12-17: Oryx's rough edges "of depth map", then a double ring). Over a floor the
+    // cell's mass is of the thinner water there, so what it holds past its rest raises the
+    // surface only that share as high.
+    let room = 1.0 - cover_at(s) * u.k3.z;
+    let thick = 0.5 + soft_limit((r.x - 1.0) * room * 0.8, 0.5, soft);
     let b = clamp(floor(64.0 + 191.0 * thick), 64.0, 255.0) / 255.0;
     // Alpha: what of the cell the text's shallows don't cover (1 with none), so the look can
     // swap it for the app's shapes' at each pixel (`shoal`).

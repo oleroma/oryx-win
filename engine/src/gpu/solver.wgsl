@@ -385,16 +385,15 @@ fn sim_held_by(v: vec2<f32>) -> f32 {
 // end of the step, `sim_thick_set`).
 //
 // Over a raised floor (`sim_floor`) the water is thinner, and a layer's floor holds it as one
-// over its depth squared; a rough floor rubs besides, as one over its depth (`k10.y`). A thicker
-// fluid (`gas_thickness`) is held harder, as its viscosity is (a layer's floor drag is 3 ν / d²).
+// over its depth squared: thin water squeezes in only where the pressure pushes it hard. A
+// thicker fluid (`gas_thickness`) is held harder, as its viscosity is (a layer's floor drag is
+// 3 ν / d²).
 fn sim_dragged(v: vec2<f32>, c: vec2<i32>) -> vec2<f32> {
     let dt = u_sim.grid.z;
     if (u_sim.k8.x > 0.0) {
-        let bed = sim_floor(c);
-        let thin = max(1.0 - bed, 0.01);
-        let rough = u_sim.k10.y * bed / max(u_sim.k10.x, 1e-6) / thin;
+        let thin = max(1.0 - sim_floor(c), 0.01);
         let drag = u_sim.k.z * gas_thickness(c);
-        return v / (1.0 + (drag * sim_held_by(v) / (thin * thin) + rough) * dt);
+        return v / (1.0 + drag * sim_held_by(v) / (thin * thin) * dt);
     }
     if (u_sim.k7.w < 0.5) {
         return v * exp(-u_sim.k.z * gas_thickness(c) * dt);
@@ -736,15 +735,24 @@ fn sim_p(t: texture_2d<f32>, solid: texture_2d<f32>, c: vec2<i32>, own: f32, sol
 // a side by its difference there, and the push moves as much mass as the side holds: the
 // textbook shallow-water solve (Casulli), so where the fluid is packed the pressure moves more of
 // it, and a side running dry moves none. Sealed, the mass is at rest: every side 1.
+//
+// A floor under the side (`sim_floor`, the text's or an icon's, as deep as Depth leaves the water
+// there) narrows it: the water over it is that much thinner, and a side passes as much as the
+// water's depth across it (flux = speed × depth). At Depth 0 the floor stands at the surface and
+// the side passes nothing: the liquid goes round, as round a wall, but the floor slopes up to it
+// over the zone's soft edge (Depth slope), so the flow thins and slows smoothly on the way (Olex
+// 2026-12-17: "where depth is 0, water cant pass there, so it naturally avoids that zone"; "wall
+// but its still has smooth transition"). It pushes no water off: the drawn dip is the look's.
 fn sim_face(m: texture_2d<f32>, c: vec2<i32>, n: vec2<i32>) -> f32 {
+    let open = 1.0 - 0.5 * (sim_floor(c) + sim_floor(n));
     if (!sim_squeezable()) {
-        return 1.0;
+        return open;
     }
     let here = max(1.0 + sim_ld(m, c).x, 0.0);
     if (!sim_inside(n)) {
-        return here;
+        return here * open;
     }
-    return 0.5 * (here + max(1.0 + sim_ld(m, n).x, 0.0));
+    return 0.5 * (here + max(1.0 + sim_ld(m, n).x, 0.0)) * open;
 }
 fn sim_faces(m: texture_2d<f32>, c: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(sim_face(m, c, c + SIM_X), sim_face(m, c, c - SIM_X),
@@ -1450,7 +1458,9 @@ fn sim_swept(c: vec2<i32>, o: vec2<i32>, far: f32, by_volume: bool) -> f32 {
         left -= holds;
         at += back;
     }
-    return select(-swept, swept, far > 0.0);
+    // A floor under the side passes only as much as the water's depth across it (`sim_face`).
+    let open = 1.0 - 0.5 * (sim_floor(c) + sim_floor(next));
+    return select(-swept, swept, far > 0.0) * open;
 }
 // How far the flow reaches across cell `c`'s two sides along `o`: the side behind it (x) and
 // the side ahead (y), uncrossed. c: the sides' reaches, uncrossed (`sim_uncross`).
