@@ -459,17 +459,14 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!inside(c)) {
         return;
     }
-    // Dry land under the text (Text depth 0, `LAND` in liquid.rs) shows as land to its edge:
-    // only the shape's own walls take their nearest open cell's water, or land within three cells
-    // of water looked wet and a small zone (a label at Margin 0) vanished.
-    let s = select(nearest(c), vec2<i32>(-1), !open(c) && cover_at(c) >= 0.999);
+    // A wall far from any water (past the shape) shows none: no flow, no ink, no surface (blue
+    // 0, which the look and the tests read as no liquid). The text's zone makes no walls: its
+    // floor only narrows the water (`sim_face`).
+    let s = nearest(c);
     if (s.x < 0) {
-        // Its surface is the water's at rest, level with the water round it: the look, drawing
-        // the text's dip at each pixel, finds it dry, its edge as sharp as the text's zone.
-        let land = 0.5;
         textureStore(o_flow, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
         textureStore(o_ink, c, vec4<f32>(0.0));
-        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, clamp(floor(64.0 + 191.0 * land), 64.0, 255.0) / 255.0, 1.0 - cover_at(c)));
+        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
         return;
     }
     let soft = u.k.z;
