@@ -1025,6 +1025,8 @@ mod tests {
                 }
             }
             out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
+            // The text's zone, which the look draws its dip from (the text's settings work there).
+            out += &format!("{:?}", g.host.maps[4].rgba);
             out
         };
         // A surface pattern on, so its own settings do something.

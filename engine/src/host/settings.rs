@@ -229,15 +229,11 @@ settings! {
     TYPING = "Text" "typing" "Typing push" 1.0, 0.0, 3.0, 0.01,
         "How hard each typed character pushes the liquid at the caret and swirls it (Oryx's, 1 as made).";
     SHALLOW = "Text" "shallow" "Text depth" 0.4, 0.0, 1.0, 0.01,
-        "How deep the water is round the text, of its full depth: 1 unchanged, 0 none (the water keeps out of the text's zone, its edges soft). Thin water rubs hard on the floor, so the less there is the more the flow goes round (Oryx's default 40 %).";
+        "How deep the water is drawn over the text, of its full depth: 1 unchanged, 0 none, as Swipely's Icon depth: a dip drawn at every pixel; the liquid flows on as if the text weren't there (Oryx's default 40 %).";
     SHALLOW_MARGIN = "Text" "shallow_margin" "Margin" 6.0, 0.0, 40.0, 1.0,
-        "How far round the text's shape (its letters grown and shrunk) the shallows reach, px, easing back to full depth across it.";
-    SHALLOW_DRAG = "Text" "shallow_drag" "Drag" 0.5, 0.0, 1.0, 0.01,
-        "How hard the thin water over the letters rubs on them, so the flow slows there and curls round them.";
+        "How far round the text's shape (its letters grown and shrunk) the shallows reach whole, px (screen-independent, as Swipely's dp); Edge softness eases them off past it.";
     SHALLOW_SOFT = "Text" "shallow_soft" "Edge softness" 0.3, 0.0, 1.0, 0.01,
         "How gently the water deepens from the text's depth to the liquid's past the margin: 0 a hard step, 1 easing over as far again as the letters' radius (half their height), as Swipely's icons over theirs.";
-    SHALLOW_RISE = "Text" "shallow_rise" "Rise time" 0.15, 0.0, 1.0, 0.01,
-        "How long a new letter takes to push the water away, seconds.";
     SHALLOW_GROW = "Text" "shallow_grow" "Grow" 6.0, 0.0, 40.0, 0.5,
         "The shallows grown out from the letters (or an icon's picture), px: their strokes thicken and merge, so the gaps between them and the holes in them close (Olex 2026-12-16). 0 follows each letter exactly.";
     SHALLOW_SHRINK = "Text" "shallow_shrink" "Shrink" 6.0, 0.0, 40.0, 0.5,

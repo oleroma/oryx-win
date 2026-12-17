@@ -11,7 +11,7 @@ pub mod profile;
 pub mod settings;
 
 use crate::fluid::FluidCore;
-use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
+use crate::fluid::{Bucket, Domain, FluidInput, FluidLook, FluidOutput};
 use crate::frame::{glow, lamp::Lamp};
 use crate::link::{Fluid, LinkedPushes};
 use crate::material::LiquidPhysics;
@@ -231,10 +231,8 @@ pub struct Host {
     /// 1 and empty with no text): its cover in red, green and blue, 0..255, and its shallows'
     /// zone in alpha ([`Host::set_text`]).
     pub maps: [Map; 5],
-    /// Whether there's any text, and the floor the engine raises under it, with the ripple and
-    /// device px it was made for.
+    /// Whether there's any text.
     text: bool,
-    floor: Option<((f32, f32), Arc<Floor>)>,
     /// Parts of the text with zones of their own ([`Host::set_text_parts`]).
     parts: Vec<Part>,
     /// The text's cover as the app drew it (`w`, `h`, 0..255), and what its zone was last made
@@ -280,7 +278,6 @@ impl Default for Host {
             left: 0.0,
             maps: Default::default(),
             text: false,
-            floor: None,
             parts: Vec::new(),
             cover: (0, 0, Vec::new()),
             zone_for: None,
@@ -458,7 +455,7 @@ impl Host {
     /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off past
     /// it over Edge softness of the letters' radius (`sdf::eased`, as Swipely's icons), to the
     /// pixel. An icon's part is the circle round its box; a
-    /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`) and the floor.
+    /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`).
     pub fn zone(&mut self) {
         if !self.text {
             return;
@@ -545,34 +542,6 @@ impl Host {
         }
         self.zone_for = Some(key);
         self.zones_made += 1;
-        self.floor = None;
-    }
-
-    /// The floor under the text, in ripples from the shape's middle: one spot a device px, as
-    /// much of it covered as the text's zone says.
-    fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
-        self.zone();
-        if !self.text {
-            return None;
-        }
-        let key = (r, self.dpr);
-        if let Some((k, f)) = &self.floor {
-            if *k == key {
-                return Some(f.clone());
-            }
-        }
-        let m = &self.maps[4];
-        let step = 1.0 / (key.0 * key.1);
-        let f = Arc::new(Floor {
-            x0: -(m.w as f32) / 2.0 * step,
-            y0: -(m.h as f32) / 2.0 * step,
-            step,
-            cols: m.w as usize,
-            rows: m.h as usize,
-            cover: m.rgba.chunks(4).map(|p| p[3] as f32 / 255.0).collect(),
-        });
-        self.floor = Some((key, f.clone()));
-        Some(f)
     }
 
     /// The engine's cells across its dot (5.2 ripples) for so many cells a ripple.
@@ -953,7 +922,6 @@ impl Host {
     pub fn step(&mut self, dt: f32, b: &Shape, finger: Option<(Finger, (f32, f32))>) {
         let r = self.ripple(b);
         let domain = self.domain(b, r);
-        let floor = self.floor(r);
         self.input.cx = b.cx;
         self.input.cy = b.cy;
         self.input.r = r;
@@ -976,12 +944,11 @@ impl Host {
         // One grid: cells of Detail, coarsened (the ripple kept) only past the cost limit.
         i.cells = dot_cells;
         i.most_cells = most_cells;
-        // The text: the floor rises under it so the water there is Shallows deep.
-        i.floor = floor;
-        i.shallow = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
-        i.shallow_drag = self.vals[S::SHALLOW_DRAG as usize].clamp(0.0, 1.0);
-        i.shallow_soft = self.vals[S::SHALLOW_SOFT as usize].clamp(0.0, 1.0);
-        i.shallow_rise = self.vals[S::SHALLOW_RISE as usize].max(0.0);
+        // The text gives the liquid no floor: as Swipely's icons, it is a dip the look draws at
+        // every pixel (`shoal`), and the liquid flows on as if it weren't there (Olex 2026-12-17:
+        // "swipely has it correctly"; a floor on the liquid's cells made a coarse hard edge).
+        i.floor = None;
+        i.shallow = 1.0;
         i.sparkles = 1.0;
         // Sparkles' count over swipely's 260 a dot, for a shape as big as so many dots.
         let dots = b.area() / (std::f32::consts::PI * r * r);

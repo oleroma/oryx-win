@@ -317,7 +317,6 @@ mod tests {
     /// water between them and round them inside the tab.
     #[test]
     fn the_tabs_icon_and_label_lie_on_their_own_shallows() {
-        let (device, queue) = device();
         let mut vals = oryx_win::liquid::engine_settings();
         // The input's text margin is wide; the tab's parts keep their own.
         for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 14.0), (S::SHALLOW_SOFT, 0.0)] {
@@ -348,30 +347,14 @@ mod tests {
         let scale = 1.0;
         let (tw, th, cover) = crate::words::cover(&lying, size, scale);
         goo.set_text(tw, th, &cover, scale, &crate::words::parts(&lying, scale, 3.0));
-        let mut chip = Chip::new(&device);
-        chip.set_vals(&vals);
-        let mut ripple = 0.0;
-        for _ in 0..18 {
-            goo.advance(1.0 / 60.0);
-            let fed = goo.take_fed();
-            ripple = fed.last().map_or(ripple, |i| i.r);
-            chip.run(&queue, &fed);
-        }
-        let height = texels(&device, &queue, chip.maps().expect("maps")[2]);
-        let [rx, ry, nx, ny] = chip.grid();
-        // As the look reads the maps (host.wgsl's gridAt, gel_shader's middle and radius).
-        let middle = (size.0 / 2.0, size.1 / 2.0);
+        // In the text's zone (the look's dip, whole there) at (x, y) points in the frame's box.
+        let zone = goo.host.maps[4].clone();
         let dry = |x: f32, y: f32| {
-            let i = (((x - middle.0) / ripple / rx + 1.0) / 2.0 * nx + 0.5).round() as usize;
-            let j = (((y - middle.1) / ripple / ry + 1.0) / 2.0 * ny + 0.5).round() as usize;
-            // Land: the zone whole there (the height map's alpha, what of the cell it leaves; its
-            // blue is the surface, the floor's top over land).
-            height[j][i][3] == 0
+            let (i, j) = ((x * scale) as usize, (y * scale) as usize);
+            zone.rgba[(j * zone.w as usize + i) * 4 + 3] >= 128
         };
-        let cell = 2.0 * rx * ripple / nx;
-        assert!(cell < 2.5, "{cell} points a cell");
+        let cell = 1.0;
         let (ix, iy) = icon;
-        // (Land to within a cell of the zone's edge: the cells it crosses are only part covered.)
         assert!(dry(ix, iy) && dry(ix + 10.0, iy) && dry(ix, iy - 10.0), "land round the icon");
         assert!(!dry(ix + 10.0, iy + 10.0 + 2.0 * cell) || !dry(ix - 11.0, iy + 11.0), "a circle, not a box");
         assert!(!dry(ix - 17.0, iy), "water past the icon's 3 points");
