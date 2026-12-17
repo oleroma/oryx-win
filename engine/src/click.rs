@@ -7,7 +7,7 @@
 //! gets back go to [`SynthMixer::start`](crate::sound::SynthMixer::start).
 
 use crate::physics::GooPhysics;
-use crate::sound::{fx, Instrument, Patch};
+use crate::sound::{fx, Instrument, Patch, Tone};
 
 /// Which feedback a click is (swipely's `Haptic`, in its order).
 pub mod kind {
@@ -68,6 +68,8 @@ pub struct ClickTuning {
     pub wobble_alone: bool,
     pub octave: i32,
     pub instrument: String,
+    /// What a built sound is made of (instrument `built`).
+    pub tone: Tone,
     pub attack_ms: i32,
     pub hold_pct: i32,
     pub release_ms: i32,
@@ -95,6 +97,7 @@ impl Default for ClickTuning {
             wobble_alone: false,
             octave: 0,
             instrument: "ratchet".into(),
+            tone: Tone::default(),
             attack_ms: 0,
             hold_pct: 0,
             release_ms: 150,
@@ -157,6 +160,7 @@ pub fn fill(p: &mut Patch, t: &ClickTuning, k: i32, variant: i32, cents: f32) {
     let s = shape(k);
     let pitch_k = PICK[0] + (s[0] - PICK[0]) * c;
     p.instrument = instrument_of(&t.instrument);
+    p.tone = t.tone;
     p.hz = t.base_hz()
         * pitch_k
         * 2f64.powf((cents / 1200.0 + t.octave.clamp(-4, 4) as f32) as f64) as f32;
@@ -433,6 +437,36 @@ pub fn viscosity_of(mode_damp: f32) -> f32 {
     }
 }
 
+/// What the sound reads of the goo dot's gel body: its ring (Hz), its settling (ms) and how much
+/// sooner the liquid's viscosity settles it ([`GooPhysics::mode_damp`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goo {
+    pub hz: f32,
+    pub settle_ms: f32,
+    pub mode_damp: f32,
+}
+
+impl From<&GooPhysics> for Goo {
+    fn from(p: &GooPhysics) -> Self {
+        Self {
+            hz: p.hz,
+            settle_ms: p.settle_ms,
+            mode_damp: p.mode_damp,
+        }
+    }
+}
+
+impl Goo {
+    /// The goo's viscosity as the sound reads it (its step, 0..1), and its settling, ms; with no
+    /// goo, water and the default gel.
+    fn of(g: Option<&Goo>) -> (f32, f32) {
+        match g {
+            Some(w) => (viscosity_of(w.mode_damp), w.settle_ms),
+            None => (fx::WATER_VISCOSITY, fx::DEFAULT_SETTLE_MS),
+        }
+    }
+}
+
 /// Which feedback the click plays on, how loud and how it sounds (swipely `SoundSetup`, less its bank).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClickSetup {
@@ -443,8 +477,10 @@ pub struct ClickSetup {
     pub on_run: bool,
     pub tuning: ClickTuning,
     pub fx: SoundFx,
-    /// The goo's physics, when it has a body: the click's wobble and the goo it is in.
-    pub wobble: Option<GooPhysics>,
+    /// The goo's gel body, when it has one: the click's wobble and the goo it is in.
+    pub wobble: Option<Goo>,
+    /// Whether the menu drives sound at all (the sound bank's Menu part is on).
+    pub menu_on: bool,
     pub voices: i32,
     pub stereo_pct: i32,
     pub reverb_pct: i32,
@@ -462,6 +498,7 @@ impl Default for ClickSetup {
             tuning: ClickTuning::default(),
             fx: SoundFx::default(),
             wobble: None,
+            menu_on: true,
             voices: 6,
             stereo_pct: 0,
             reverb_pct: 0,
@@ -474,6 +511,7 @@ impl ClickSetup {
     /// Whether it plays for `k`.
     pub fn wants(&self, k: i32) -> bool {
         self.on
+            && self.menu_on
             && match k {
                 kind::TICK => self.on_pick,
                 kind::HEAVY => self.on_open,
@@ -483,10 +521,7 @@ impl ClickSetup {
 
     /// The mixer's own settings from these: (max voices, room, stereo, volume, viscosity, settle ms).
     pub fn mixer(&self) -> (i32, f32, f32, f32, f32, f32) {
-        let (v, s) = match &self.wobble {
-            Some(w) => (viscosity_of(w.mode_damp), w.settle_ms),
-            None => (fx::WATER_VISCOSITY, fx::DEFAULT_SETTLE_MS),
-        };
+        let (v, s) = Goo::of(self.wobble.as_ref());
         (
             self.voices.clamp(1, 16),
             self.room_pct.clamp(0, 100) as f32 / 100.0,
@@ -498,7 +533,7 @@ impl ClickSetup {
     }
 
     /// The tuning with the effects that shape each note (`ClickSound.withFx`).
-    pub fn with_fx(&self, wobble: Option<&GooPhysics>) -> ClickTuning {
+    pub fn with_fx(&self, wobble: Option<&Goo>) -> ClickTuning {
         let mut t = self.tuning.clone();
         t.variation_pct = self.fx.variation_pct;
         t.contrast_pct = self.fx.contrast_pct;
@@ -511,13 +546,27 @@ impl ClickSetup {
 }
 
 /// Where a click happens: its place `index` among `count` in its level, a stable hash of what it
-/// is (`key`), and each item's screen y (`ys`), for pitch that follows the screen.
+/// is (`key`), each item's screen y (`ys`), for pitch that follows the screen, the item's own note
+/// (`note`: semitones from the plain pitch, in place of any scale or tune), and the gel body of the
+/// level it is in when that level has its own (`goo`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClickAt<'a> {
     pub index: i32,
     pub count: i32,
     pub key: Option<i32>,
     pub ys: Option<&'a [f32]>,
+    pub note: Option<i32>,
+    pub goo: GooAt,
+}
+
+/// Which gel body a click's wobble and goo come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GooAt {
+    /// The global one ([`ClickSetup::wobble`]).
+    #[default]
+    Global,
+    /// Its level's own: a body, or none.
+    Own(Option<Goo>),
 }
 
 impl ClickAt<'_> {
@@ -587,12 +636,20 @@ impl Click {
         } else {
             fx.character_pct.clamp(0, 100) as f32 / 100.0
         };
-        let tune = melodies::notes(&fx.melody);
-        let tuned =
-            tune.is_some() || (fx.scale != SoundFx::SCALE_OFF && fx.scale != SoundFx::SCALE_SMOOTH);
-        let mut cents = match &tune {
-            Some(t) => self.melody_note(t, fx, at, m.now_ms) as f32,
-            None => at.map_or(0.0, |a| fx.step_of(a.place(&fx.direction), a.count)),
+        // On a scale the notes stay its own: character and speed then change tone and loudness, not pitch.
+        let own = at.and_then(|a| a.note);
+        let tune = if own.is_none() {
+            melodies::notes(&fx.melody)
+        } else {
+            None
+        };
+        let tuned = own.is_some()
+            || tune.is_some()
+            || (fx.scale != SoundFx::SCALE_OFF && fx.scale != SoundFx::SCALE_SMOOTH);
+        let mut cents = match (own, &tune) {
+            (Some(n), _) => n as f32 * 100.0,
+            (None, Some(t)) => self.melody_note(t, fx, at, m.now_ms) as f32,
+            (None, None) => at.map_or(0.0, |a| fx.step_of(a.place(&fx.direction), a.count)),
         };
         if !tuned {
             cents += ch * Self::CHARACTER_CENTS * unit(hash);
@@ -608,16 +665,17 @@ impl Click {
             bright = 0.3 * sp;
         }
         cents = cents.clamp(-SoundFx::RANGE_CENTS, SoundFx::RANGE_CENTS);
-        let physics = s.wobble.as_ref();
+        let goo_at = at.map_or(GooAt::Global, |a| a.goo);
+        let physics = match &goo_at {
+            GooAt::Global => s.wobble.as_ref(),
+            GooAt::Own(g) => g.as_ref(),
+        };
         let kick = if k == kind::TICK && physics.is_some() {
             m.kick
         } else {
             1.0
         };
-        let (viscosity, settle_ms) = match physics {
-            Some(w) => (viscosity_of(w.mode_damp), w.settle_ms),
-            None => (fx::WATER_VISCOSITY, fx::DEFAULT_SETTLE_MS),
-        };
+        let (viscosity, settle_ms) = Goo::of(physics);
         let voice = if ch > 0.0 {
             ((hash as u32 >> 8) as i32).rem_euclid(Self::VOICES)
         } else {
@@ -664,6 +722,27 @@ impl Click {
             }
         }
         k == kind::TICK
+    }
+
+    /// `k`'s click with `s` as the settings play it on their own: at its plain pitch, never held,
+    /// its wobble swinging as one plain snap leaves the body (`ClickSound.preview`).
+    pub fn preview(&mut self, s: &ClickSetup, k: i32, out: &mut Vec<Patch>) {
+        if !s.on {
+            return;
+        }
+        let mut t = s.with_fx(s.wobble.as_ref());
+        t.hold_pct = 0;
+        t.wobble_alone = true;
+        let (viscosity, settle_ms) = Goo::of(s.wobble.as_ref());
+        let n = Note {
+            vol: s.volume_pct.clamp(0, 100) as f32 / 100.0,
+            pan: 0.0,
+            bright: 0.0,
+            kick: 1.0,
+            viscosity,
+            settle_ms,
+        };
+        self.strike(&t, s, k, -1, 0.0, n, 0.0, 0, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -866,6 +945,7 @@ mod tests {
             count: 5,
             key: None,
             ys: None,
+            ..Default::default()
         };
         Click::new().play(&s, kind::TICK, Some(&at), m, &mut out);
         // C5 is 300 cents over the tune's middle: 3 semitones over note 42.
