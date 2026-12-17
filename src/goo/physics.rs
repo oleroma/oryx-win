@@ -1,6 +1,7 @@
 //! The liquid's settings: how it behaves and looks, and the knobs Settings → Animation shows.
 
 use super::*;
+use engine::host::settings::S;
 
 /// How the liquid behaves and looks, as Settings → Animation sets it; the defaults are Olex's
 /// swipely settings.
@@ -45,6 +46,10 @@ pub struct Physics {
     pub shallow_blend: f32,
     /// How far each letter's shallow reaches past its body, DIPs (below 0 inside it).
     pub shallow_size: f32,
+    /// How far the chosen tab's icon and label keep the water shallow round them, DIPs: the
+    /// tab's own margin (the text's Margin, wide for the input's text, would fill the small
+    /// tab; Olex 2026-12-15 chose "Tab gets its own margin").
+    pub tab_margin: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -105,6 +110,7 @@ impl Default for Physics {
             shallow_rise: 0.15,
             shallow_blend: 4.0,
             shallow_size: 0.0,
+            tab_margin: 3.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -273,16 +279,30 @@ impl Physics {
     /// in the engine, or in a newer engine file): each of [`KNOBS`] the profile holds, the rest
     /// as [`Physics::default`] (Oryx's own: the gel body, frame rates, saver mode).
     pub fn profiled() -> Physics {
+        Physics::from_engine(&crate::liquid::engine_settings())
+    }
+
+    /// The liquid as the engine's settings `vals` make it (Settings → Animation, Goo lab's
+    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size and
+    /// its grid as Feature size over Detail; the rest (Oryx's own: the gel body, frame rates)
+    /// as [`Physics::default`].
+    pub fn from_engine(vals: &[f32]) -> Physics {
         let mut p = Physics::default();
-        if let Some(vals) = engine::link::profile("oryx-win") {
-            for knob in &KNOBS {
-                if let Some(v) = engine::host::profile::app_value("oryx-win", knob.key, &vals) {
-                    (knob.set)(&mut p, v.clamp(knob.min, knob.max));
-                }
+        for knob in &KNOBS {
+            if let Some(v) = engine::host::profile::app_value("oryx-win", knob.key, vals) {
+                (knob.set)(&mut p, v.clamp(knob.min, knob.max));
             }
         }
+        p.ripple = crate::liquid::setting(vals, S::FEATURE);
+        p.detail = crate::liquid::grid_cells(vals) as f32;
         p
     }
+}
+
+/// Whether `knob` is one of Oryx's own settings, none of the engine's: the gel body the tab is
+/// made of. Settings → Animation shows these after the engine's groups.
+pub fn oryx_own(knob: &Knob) -> bool {
+    knob.group == "Body"
 }
 
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
@@ -305,7 +325,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 42] = [
+pub const KNOBS: [Knob; 43] = [
     Knob {
         key: "gooOvershoot",
         group: "Body",
@@ -318,6 +338,20 @@ pub const KNOBS: [Knob; 42] = [
         exact: false,
         get: |p| p.body.overshoot * 100.0,
         set: |p, v| p.body.overshoot = v / 100.0,
+    },
+    Knob {
+        key: "gooTabShallowMargin",
+        group: "Body",
+        title: "Shallow margin",
+        description: "How far round the chosen tab's icon (a circle round its backplate) and its label the water is kept \
+                      shallow, as Text › Margin does round the input's text.",
+        min: 0.0,
+        max: 20.0,
+        unit: " px",
+        show: None,
+        exact: false,
+        get: |p| p.tab_margin,
+        set: |p, v| p.tab_margin = v,
     },
     Knob {
         key: "gooSquash",

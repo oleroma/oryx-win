@@ -12,7 +12,7 @@ use engine::look::goo::Goo;
 use engine::look::rt::{V2, V3, V4};
 
 /// The shader's `Goo` constants: 24 float4s, in its order (see `goo.hlsl`).
-pub type Uniforms = [[f32; 4]; 24];
+pub type Uniforms = [[f32; 4]; 26];
 
 /// What a map holds where the engine drew none: no flow, a flat surface outside the liquid, no
 /// dye, no glint.
@@ -59,7 +59,12 @@ pub fn uniforms(maps: &Maps, gel: &Gel, place: Place, size: (u32, u32)) -> Unifo
         [lamp.x, lamp.y, lamp.z, lamp.ambient],
         [gel.emission[0], gel.emission[1], gel.emission[2], gel.cloud.clamp(0.0, 1.0)],
         [gel.clear_thin.clamp(0.0, 3.0), if gel.clear_thick { 1.0 } else { 0.0 }, flow_clr, 0.0],
-        [gel.liquid_glow.max(0.0), glow.thickness.clamp(engine::frame::glow::MIN_SHELL, 1.0), glow.tau(), flow_lit],
+        [
+            if maps.chip { 1.0 } else { gel.liquid_glow.max(0.0) },
+            glow.thickness.clamp(engine::frame::glow::MIN_SHELL, 1.0),
+            glow.tau(),
+            flow_lit,
+        ],
         [glow.edge_focus, glow.edge_focus, gel.gloss.clamp(0.0, 1.0), gel.reflect.clamp(0.0, 1.0)],
         [gel.skin_tight.clamp(0.0, 1.0), skin_reach(gel.skin_tight), -1e5, -1e5],
         [surface as f32, gel.surface_strength, gel.surface_size, st.time],
@@ -84,6 +89,10 @@ pub fn uniforms(maps: &Maps, gel: &Gel, place: Place, size: (u32, u32)) -> Unifo
         [sa, ia, half, 1.0],
         [gel.emission[0], gel.emission[1], gel.emission[2], 1.0],
         spine,
+        // The look's Liquid glow (glw), and the liquids mixed in the dye map (wdy: the liquid on
+        // the graphics chip).
+        maps.glw,
+        [if maps.chip { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
     ]
 }
 
@@ -321,6 +330,12 @@ impl Goo for Shader<'_> {
     fn surfK(&self) -> V2 {
         v2(self.u[11][0], self.u[11][1])
     }
+    fn glw(&self) -> V4 {
+        v4(self.u[24])
+    }
+    fn wdy(&self) -> f32 {
+        self.u[25][0]
+    }
     fn liqK(&self) -> V2 {
         v2(self.u[11][2], self.u[11][3])
     }
@@ -507,7 +522,7 @@ mod tests {
             Place { bounds: (4.0, 4.0, 84.0, 24.0), scale: 1.0, half: 10.0 },
             (88, 28),
         );
-        assert_eq!(std::mem::size_of_val(&u), 24 * 16);
+        assert_eq!(std::mem::size_of_val(&u), 26 * 16);
         // The liquid's middle, its radius, and the maps bound.
         assert_eq!(u[14], [44.0, 14.0, 10.0, 1.0]);
         // The spine: the box, its half width in from each side.

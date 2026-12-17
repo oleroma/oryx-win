@@ -159,6 +159,66 @@ impl LiquidPhysics {
     }
 }
 
+/// One design unit (a CSS px, a dp) on the screen, mm: Android's dp is 1/160 inch.
+pub const MM_PER_DIP: f32 = 25.4 / 160.0;
+/// Gravity, mm a second².
+pub const GRAVITY_MM: f32 = 9810.0;
+
+/// The liquid as a real layer: what the fluid on the graphics card is stepped from, every number
+/// in real units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layer {
+    /// How thick it flows, mm² a second (kinematic viscosity: water 1, olive oil about 90, honey
+    /// a few thousand).
+    pub nu: f32,
+    /// Flow index n: 1 plain, below thins when stirred hard, above thickens.
+    pub flow_index: f32,
+    /// How deep the layer is at rest, mm: the glass under it drags it (3 ν / d²) and its weight
+    /// sets how fast its waves run (√(g d)).
+    pub depth: f32,
+    /// Gravity, as a share of Earth's: how hard the layer's weight pulls it flat. Its waves run
+    /// at √(g × gravity × d): at 1 a real layer's (a 5 mm layer's 221 mm a second, hardly heaping
+    /// at all); at 0.01 a tenth as fast, heaping a hundred times as high. 0: sealed (it never
+    /// piles up), for a fluid shut between two plates.
+    pub gravity: f32,
+    /// How hard the layer's own 3D eddies break its flow up, a share of a real layer's: 1 the
+    /// textbook (Elder's depth-averaged eddy viscosity), 0 none (a flow that is only 2D), more a
+    /// cheat. They thicken the flow the faster and deeper it runs ([`Layer::eddy_mix`]).
+    pub turbulence: f32,
+    /// How much of what those eddies take comes back to the flow as small swirls where it
+    /// shears (stochastic backscatter), 0 to 1: a model's constant, not a measured one.
+    pub backscatter: f32,
+}
+
+impl Layer {
+    /// The time of a liquid that thickens or thins when sheared, seconds: it does so from a
+    /// shear rate of 4 a second, about a slow stir's.
+    pub const SHEAR_TIME: f32 = 0.25;
+    /// Elder's constant (1959): a layer's 3D eddies mix it as an eddy viscosity of this × the
+    /// friction velocity × its depth.
+    pub const ELDER: f32 = 0.067;
+    /// The glass's friction coefficient: the friction velocity is √ this × the layer's speed
+    /// (a smooth bed's, about 0.003).
+    pub const BED_FRICTION: f32 = 0.003;
+
+    /// The eddy viscosity's length, mm: ν_t = this × the layer's speed (Elder's, the friction
+    /// velocity √c_f |v|). The eddies a layer's flow breaks into are as big as it is deep.
+    pub fn eddy_mix(&self) -> f32 {
+        self.turbulence.max(0.0) * Self::ELDER * Self::BED_FRICTION.sqrt() * self.depth.max(0.05)
+    }
+
+    /// How fast the glass under it slows it, a second: a layer `depth` deep sliding over a wall
+    /// (its flow parabolic, the top free) loses 3 ν / d² of its speed a second.
+    pub fn drag(&self) -> f32 {
+        3.0 * self.nu.max(0.0) / (self.depth.max(0.05) * self.depth.max(0.05))
+    }
+
+    /// How fast its waves run, mm a second; 0 sealed.
+    pub fn wave(&self) -> f32 {
+        (GRAVITY_MM * self.gravity.max(0.0) * self.depth.max(0.05)).sqrt()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +262,35 @@ mod tests {
         assert_eq!(
             (m.finer, m.squash, m.settle_ms),
             (0.4, 0.3, thin.settle_ms())
+        );
+    }
+
+    #[test]
+    fn a_layers_waves_and_drag_are_its_depths_and_gravitys() {
+        let water = Layer {
+            nu: 1.0,
+            flow_index: 1.0,
+            depth: 5.0,
+            gravity: 1.0,
+            turbulence: 1.0,
+            backscatter: 0.0,
+        };
+        // √(9810 × 5) mm a second, and 3 ν / d².
+        assert!((water.wave() - 221.47).abs() < 0.01, "{}", water.wave());
+        assert!((water.drag() - 0.12).abs() < 1e-6);
+        // A hundredth of the gravity: waves a tenth as fast. None: sealed.
+        let soft = Layer {
+            gravity: 0.01,
+            ..water
+        };
+        assert!((soft.wave() - 22.147).abs() < 0.001, "{}", soft.wave());
+        assert_eq!(
+            Layer {
+                gravity: 0.0,
+                ..water
+            }
+            .wave(),
+            0.0
         );
     }
 }

@@ -1176,6 +1176,7 @@ impl Goo {
             push: self.push(),
             maps: None,
             churn: [0.0; 5],
+            look: Vec::new(),
         });
     }
 

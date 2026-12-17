@@ -238,26 +238,32 @@ pub(super) fn input(s: &State, p: &Palette, out: &mut Vec<El>) {
     let w = (g.width - g.row_pad.0 - g.row_pad.1).max(10.0);
     let middle = g.top + g.body_top + INPUT_HEIGHT / 2.0 - g.lift;
     let style = INPUT_STYLE;
-    // Lines past the first go on down from the first's place: the row grew upward for them.
+    // The text sits at the field's bottom, the line being typed where one line's would be at the
+    // row's bottom: a row made taller (its handle dragged) has room above the text, not below it
+    // (Olex 2026-12-15: "text should stay at the bottom of input filed"). Past what the row holds
+    // the field scrolls.
+    let room = line + g.field_extra;
+    let lines = s.prompt_lines(w).len().max(1) as f32;
+    let tall = (lines * line).min(room);
     let field = text_input(&s.query, style)
         .key("query")
         .label("Search")
         .wrap_anywhere()
         .w(w)
-        .h(line + g.field_extra)
+        .h(tall)
         .color(p.text)
         .placeholder(s.placeholder(), p.muted)
         .on_edit(|s: &mut State| &mut s.query)
         .on_input_change(|s: &mut State, _| s.typed())
         .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.key(ev, tx));
-    out.push(field.absolute(x, middle - line / 2.0));
+    out.push(field.absolute(x, middle - line / 2.0 + room - tall));
     if let Some(answer) = &s.answer
         && g.field_extra <= 0.0
         && !s.query.text.contains('\n')
     {
         let label = format!(" = {answer}");
-        let typed = crate::words::text_width(&s.query.text, INPUT_SIZE);
-        let width = crate::words::text_width(&label, INPUT_SIZE);
+        let typed = crate::words::text_width(&s.query.text, INPUT_STYLE);
+        let width = crate::words::text_width(&label, INPUT_STYLE);
         let after = x + typed;
         let at = if after + width + 24.0 < x + w { after } else { x + w - width };
         out.push(text(label).font(style).color(p.muted).absolute(at, middle - line / 2.0));

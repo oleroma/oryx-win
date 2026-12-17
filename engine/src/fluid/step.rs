@@ -49,7 +49,10 @@ impl FluidCore {
                 self.liquid.flow_v[k] += self.liquid.v0[k] * dt;
             }
             if s < steps {
-                self.flow(i, h, dt, rim_moves);
+                let parts = self.wave_parts(&f, h);
+                for _ in 0..parts {
+                    self.flow(i, h / parts as f32, dt, rim_moves);
+                }
             }
         }
         self.pictures(i, dt, fresh, sheds, o);
@@ -304,7 +307,7 @@ impl FluidCore {
         self.splat(
             lx,
             ly,
-            0.6,
+            Self::FINGER_REACH,
             mvx * m.drive * 0.8 * near,
             mvy * m.drive * 0.8 * near,
         );

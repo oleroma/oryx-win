@@ -39,9 +39,21 @@ pub fn settle(g: &Grid, l: &mut Liquid, k: f32) {
     }
 }
 
+/// How hard depth pushes the flow down its slope at Compressibility `c0`: the square of the speed
+/// the liquid's waves run at, radii a second.
+pub fn stiffness(c0: f32) -> f32 {
+    GRAVITY * (1.5 - coerce(c0, 0.0, 1.0))
+}
+
 /// Pushes the flow down the depth's slope (`c0` how squeezable it is).
 pub fn weigh(g: &Grid, l: &mut Liquid, d: &Depth, dt: f32, c0: f32) {
-    let c = 1.5 - coerce(c0, 0.0, 1.0);
+    weigh_by(g, l, d, dt, stiffness(c0));
+}
+
+/// Pushes the flow down the depth's slope, `stiff` hard ([`stiffness`]: its waves' speed, radii
+/// a second, squared). No harder than a step can carry: waves cross at most half a cell a step.
+pub fn weigh_by(g: &Grid, l: &mut Liquid, d: &Depth, dt: f32, stiff: f32) {
+    let by = stiff;
     let k = dt / (2.0 * g.h);
     let most = 0.25 * g.h * g.h / (dt * dt);
     let w = g.w;
@@ -58,7 +70,7 @@ pub fn weigh(g: &Grid, l: &mut Liquid, d: &Depth, dt: f32, c0: f32) {
             let xm = if solid[q - 1] { h0 } else { dep[q - 1] };
             let yp = if solid[q + w] { h0 } else { dep[q + w] };
             let ym = if solid[q - w] { h0 } else { dep[q - w] };
-            let stiff = jm::min(GRAVITY * c * (1.0 + 3.0 * (h0 - 1.0) * (h0 - 1.0)), most) * k;
+            let stiff = jm::min(by * (1.0 + 3.0 * (h0 - 1.0) * (h0 - 1.0)), most) * k;
             l.u[q] -= (xp - xm) * stiff;
             l.v[q] -= (yp - ym) * stiff;
         }

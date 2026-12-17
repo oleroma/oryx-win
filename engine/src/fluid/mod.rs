@@ -20,7 +20,7 @@ mod sparkles;
 mod step;
 mod surface;
 
-pub use feed::Feed;
+pub use feed::{ChipBack, Feed};
 
 use crate::blocks::field::{Depth, Ink, Liquid, Sparkles};
 pub use crate::blocks::grid::Domain;
@@ -30,7 +30,7 @@ use crate::blocks::push::drift::Drift;
 use crate::blocks::push::rim;
 pub use crate::blocks::push::shallows::{self, Floor, Marks, Placed, Shallows};
 use crate::blocks::push::{
-    calm, carry, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
+    calm, carry, friction, grip, pile, sparkle, splat, squeeze, swirl_keeper, tiles, walls,
 };
 use crate::blocks::shape::{self as dot_shape, DotShape};
 use crate::jm::{self, coerce, coerce_i, JRandom};
@@ -111,6 +111,24 @@ pub struct FluidLook {
     /// dot's look, its reference traces): fast swirls pressed against a limit show flat patches
     /// with hard edges. 1 bends them in from half the limit, so fast swirls stay smooth.
     pub soft_edges: f32,
+    /// The liquid as a real layer, each in the grid's units (radii, seconds), as `engine::host`
+    /// works them out from Viscosity, Flow index, Layer depth and Gravity. All 0: none, the
+    /// liquid is as its `motion` and `compress` have it (the apps' own, their reference traces).
+    ///
+    /// How fast its waves run, radii a second: the pile's weight, in place of `compress`'s own
+    /// (√(10 × (1.5 − compress))). Waves too fast for the grid are stepped in parts
+    /// ([`FluidCore::WAVE_PARTS`] at most; past that they run as fast as the grid carries).
+    pub wave: f32,
+    /// How fast the glass under the layer slows it, a second (3 × viscosity / depth²).
+    pub drag: f32,
+    /// Its viscosity, radii² a second.
+    pub viscosity: f32,
+    /// Its flow index for `drag` and `viscosity`: 1 plain, more thickens when sheared.
+    pub flow_index: f32,
+    /// 3 / its depth, a radius⁻¹: times the speed, how hard the layer is sheared at the glass.
+    pub shear: f32,
+    /// The time of a liquid that thickens or thins, seconds.
+    pub shear_time: f32,
 }
 
 impl Default for FluidLook {
@@ -139,15 +157,55 @@ impl Default for FluidLook {
             flow_clear: false,
             cloud: 0.0,
             soft_edges: 0.0,
+            wave: 0.0,
+            drag: 0.0,
+            viscosity: 0.0,
+            flow_index: 1.0,
+            shear: 0.0,
+            shear_time: 0.0,
         }
     }
 }
 
 impl FluidLook {
+    /// How hard the pile's weight pushes the flow down the depth's slope: its waves' speed
+    /// squared, `wave`'s when given, else `compress`'s own.
+    pub fn stiffness(&self) -> f32 {
+        if self.wave > 0.0 {
+            self.wave * self.wave
+        } else {
+            crate::blocks::push::pile::stiffness(self.compress)
+        }
+    }
+
     /// Whether any effect reads the flow and dye maps.
     pub fn reads(&self) -> bool {
         self.ink > 0.0 || self.pearl > 0.0
     }
+}
+
+/// One liquid you can pour (a bucket of it), or the base liquid the shape holds: every liquid is
+/// described alike, so the base is a bucket too. Liquids mix by their shares of the water: each
+/// cell's colour, dye and glow are its liquids' shares' (linear in the shares, so any number of
+/// liquids costs the same), as real mixtures' are. Every liquid moves as the base does.
+/// Read by the liquid on the graphics chip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bucket {
+    /// Its dye's colour, sRGB 0..1.
+    pub colour: [f32; 3],
+    /// How much dye it holds, 0 (clear water) to 1 (full ink: its colour, solid).
+    pub dye: f32,
+    /// How much its dye glows (fluorescent), 0 none.
+    pub glow: f32,
+}
+
+impl Bucket {
+    /// Clear water.
+    pub const WATER: Bucket = Bucket {
+        colour: [1.0, 1.0, 1.0],
+        dye: 0.0,
+        glow: 0.0,
+    };
 }
 
 /// What one step reads ([swipely `FluidInput`]).
@@ -215,7 +273,8 @@ pub struct FluidInput {
     /// What lies on a [`Domain`]'s liquid (letters, icons, labels: [`Floor`]); `None` nothing.
     /// The floor rises under it so the water there is `shallow` deep (1 its usual depth, off; 0
     /// as thin as it gets), the water it lifts piling round it. `shallow_drag` 0..1: how hard thin
-    /// water rubs on the floor; `shallow_soft` 0..1: how blurred the shallows' edges are;
+    /// water rubs on the floor; `shallow_soft` 0..1: how blurred the marks' edges are (a floor
+    /// comes with its zone's soft edge already);
     /// `shallow_rise`: seconds the floor takes to rise. Needs `look.compress` above 0.
     pub floor: Option<std::sync::Arc<Floor>>,
     /// What lies on the liquid as shapes (a fast SDF: exact edges at any grid size), with or in
@@ -225,6 +284,22 @@ pub struct FluidInput {
     pub shallow_drag: f32,
     pub shallow_soft: f32,
     pub shallow_rise: f32,
+    /// How long the inks take to fade back to clear water, seconds (the liquid on the graphics
+    /// chip; 0 never).
+    pub ink_fade: f32,
+    /// The base liquid and the buckets (the liquid on the graphics chip). The
+    /// water carries how much of each bucket each spot holds; what the liquids are is read from
+    /// these each step, so a change to one changes all of it in the water.
+    pub base: Bucket,
+    pub buckets: [Bucket; FluidInput::BUCKETS],
+    /// How many of `buckets` there are (the first so many), up to [`FluidInput::BUCKETS`].
+    pub bucket_count: usize,
+    /// Which liquid pours in (in `ink_color`'s colour, as much of it as its alpha says): 0 the
+    /// base liquid, 1 to `bucket_count` that bucket.
+    pub pour_from: usize,
+    /// The bucket taken away since the last step, if one was (1 on): its liquid in the water
+    /// turns into the base liquid, and those after it move down one.
+    pub removed: Option<usize>,
 }
 
 impl Default for FluidInput {
@@ -277,12 +352,20 @@ impl Default for FluidInput {
             shallow_drag: 0.5,
             shallow_soft: 0.3,
             shallow_rise: 0.15,
+            ink_fade: 0.0,
+            base: Bucket::WATER,
+            buckets: [Bucket::WATER; FluidInput::BUCKETS],
+            bucket_count: 0,
+            pour_from: 0,
+            removed: None,
         }
     }
 }
 
 impl FluidInput {
     pub const TICKS: usize = 8;
+    /// The most buckets you may pour from.
+    pub const BUCKETS: usize = 8;
 }
 
 /// What one step draws ([swipely `FluidOutput`]).
@@ -417,6 +500,9 @@ pub struct FluidCore {
     drift: Drift,
     flow_acc: f32,
     top_now: f32,
+    /// Each cell's dye as the graphics chip's liquid last gave it back ([`FluidCore::read_chip`]),
+    /// for how fast it still changes.
+    chip_dye: Vec<f32>,
     crowd_mean: f32,
     shed: Vec<f32>,
     count: Vec<f32>,
@@ -469,6 +555,9 @@ impl FluidCore {
     pub const SQUEEZE_S: f32 = squeeze::SQUEEZE_S;
     pub const SQUEEZE_DAMP: f32 = 0.25;
     pub const FLOW_S: f32 = 1.0 / 60.0;
+    /// The most parts one flow step is taken in for waves too fast for the grid
+    /// ([`FluidLook::wave`]: they may cross half a cell a part).
+    pub const WAVE_PARTS: usize = 6;
     pub const SLOPE: f32 = 2.0;
     pub const JIGGLE: f32 = 0.0068;
     pub const INK_SWEEPS: usize = 3;
@@ -499,6 +588,8 @@ impl FluidCore {
     pub const WALL_GRIP: f32 = 6.0;
     pub const WALL_SLIP: f32 = 0.7;
     pub const TURBULENCE: f32 = 0.6;
+    /// How far a finger's push reaches, radii.
+    pub const FINGER_REACH: f32 = 0.6;
     pub const EDDY_TURN: f32 = 0.5;
     pub const SWIRL_KEEP: f32 = 3.0;
     pub const SWIRL_SHARE: f32 = 0.5;
@@ -603,6 +694,7 @@ impl FluidCore {
             },
             flow_acc: 0.0,
             top_now: 0.0,
+            chip_dye: Vec::new(),
             crowd_mean: 0.0,
             shed: z(),
             count: z(),

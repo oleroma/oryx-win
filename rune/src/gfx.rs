@@ -266,14 +266,21 @@ impl Card {
     }
 
     /// The group binding everything, made again when a texture was.
-    fn bind(&mut self, fresh: bool) {
-        if self.group.is_some() && !fresh {
+    /// The group binding everything, made again when a texture was; `chip`: the liquid's maps
+    /// on the graphics chip, in place of the ones sent (bound anew each frame: they change as it
+    /// steps and regrids).
+    fn bind(&mut self, fresh: bool, chip: Option<[&wgpu::Texture; 4]>) {
+        if self.group.is_some() && !fresh && chip.is_none() {
             return;
         }
         let views = |all: &[Option<wgpu::Texture>]| -> Option<Vec<wgpu::TextureView>> {
             all.iter().map(|t| t.as_ref().map(|t| t.create_view(&Default::default()))).collect()
         };
-        let (Some(maps), Some(fields)) = (views(&self.maps), views(&self.fields)) else {
+        let maps = match chip {
+            Some(c) => Some(c.iter().map(|t| t.create_view(&Default::default())).collect()),
+            None => views(&self.maps),
+        };
+        let (Some(maps), Some(fields)) = (maps, views(&self.fields)) else {
             return;
         };
         self.group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -414,44 +421,64 @@ fn extent(points: &[Point]) -> (f32, f32, f32, f32) {
 
 /// The look's uniform block (the engine's WGSL `Goo`, by name) from the GPUI Oryx's numbers for
 /// its HLSL shader (`gel_shader::uniforms`, in `goo.hlsl`'s order).
-fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, out: &mut Vec<f32>) {
+fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, host: &[f32], out: &mut Vec<f32>) {
     out.clear();
-    for name in names {
-        let v: [f32; 4] = match *name {
-            "fxA" => [h[0][0], h[0][1], 0.0, 0.0],
-            "fxB" => [h[0][2], 0.0, 0.0, 0.0],
-            "fxF" => [h[1][0], h[1][1], 0.0, 0.0],
-            "fullness" => [h[1][3], 0.0, 0.0, 0.0],
-            "lightCol" => h[2],
-            "lamp" => h[3],
-            "emitCol" => [h[4][0], h[4][1], h[4][2], 0.0],
-            "cloud" => [h[4][3], 0.0, 0.0, 0.0],
-            "clr" => [h[5][0], 0.0, 0.0, 0.0],
-            "thk" => [h[5][1], h[5][2], 0.0, 0.0],
-            "glowOver" => [h[5][3], 0.0, 0.0, 0.0],
-            "lqG" => h[6],
-            "edgeN" => [h[7][0], h[7][1], 0.0, 0.0],
-            "gelM" => [h[7][2], h[7][3], 0.0, 0.0],
-            "skinK" => [h[8][0], h[8][1], 0.0, 0.0],
-            "surfF" => [h[8][2], h[8][3], 0.0, 0.0],
-            "surf" => h[9],
-            "surfM" => [h[10][0], h[10][1], h[10][2], 0.0],
-            "flowAge" => [h[10][3], 0.0, 0.0, 0.0],
-            "surfK" => [h[11][0], h[11][1], 0.0, 0.0],
-            "liqK" => [h[11][2], h[11][3], 0.0, 0.0],
-            "surfD" => h[12],
-            "surfW" => h[13],
-            "flowK" => h[14],
-            "flowS" => [h[15][0], h[15][1], 0.0, 0.0],
-            "shoal" => [h[15][2], 0.0, 0.0, 0.0],
-            "mapSmooth" => [h[15][3], 0.0, 0.0, 0.0],
-            "flake" => [h[18][0], h[18][1], h[18][2], 0.0],
-            "hgtK" => [h[19][0], h[19][1], 0.0, 0.0],
-            _ => [0.0; 4],
+    for (k, name) in names.iter().enumerate() {
+        // As Goo lab sets them (`engine::host::Host::uniforms`, worked out with each step), but
+        // where the frame is in the picture and what presses it: Oryx's own.
+        let set = host.get(k * 4..k * 4 + 4).map(|v| [v[0], v[1], v[2], v[3]]);
+        let v: [f32; 4] = match (*name, set) {
+            ("flowK", _) => h[14],
+            ("fxF", _) => [h[1][0], h[1][1], 0.0, 0.0],
+            ("surfF", _) => [h[8][2], h[8][3], 0.0, 0.0],
+            (_, Some(v)) => v,
+            (n, None) => oryx_look(n, h),
         };
         out.extend_from_slice(&v);
     }
 }
+
+/// Look uniform `name` as Oryx worked it out itself, before the liquid's first step.
+fn oryx_look(name: &str, h: &oryx_win::gel_shader::Uniforms) -> [f32; 4] {
+    match name {
+        "fxA" => [h[0][0], h[0][1], 0.0, 0.0],
+        "fxB" => [h[0][2], 0.0, 0.0, 0.0],
+        "fxF" => [h[1][0], h[1][1], 0.0, 0.0],
+        "fullness" => [h[1][3], 0.0, 0.0, 0.0],
+        "lightCol" => h[2],
+        "lamp" => h[3],
+        "emitCol" => [h[4][0], h[4][1], h[4][2], 0.0],
+        "cloud" => [h[4][3], 0.0, 0.0, 0.0],
+        "clr" => [h[5][0], 0.0, 0.0, 0.0],
+        "thk" => [h[5][1], h[5][2], 0.0, 0.0],
+        "glowOver" => [h[5][3], 0.0, 0.0, 0.0],
+        "lqG" => h[6],
+        "edgeN" => [h[7][0], h[7][1], 0.0, 0.0],
+        "gelM" => [h[7][2], h[7][3], 0.0, 0.0],
+        "skinK" => [h[8][0], h[8][1], 0.0, 0.0],
+        "surfF" => [h[8][2], h[8][3], 0.0, 0.0],
+        "surf" => h[9],
+        "surfM" => [h[10][0], h[10][1], h[10][2], 0.0],
+        "flowAge" => [h[10][3], 0.0, 0.0, 0.0],
+        "surfK" => [h[11][0], h[11][1], 0.0, 0.0],
+        "liqK" => [h[11][2], h[11][3], 0.0, 0.0],
+        "surfD" => h[12],
+        "surfW" => h[13],
+        "flowK" => h[14],
+        "flowS" => [h[15][0], h[15][1], 0.0, 0.0],
+        "shoal" => [h[15][2], 0.0, 0.0, 0.0],
+        "mapSmooth" => [h[15][3], 0.0, 0.0, 0.0],
+        "flake" => [h[18][0], h[18][1], h[18][2], 0.0],
+        "hgtK" => [h[19][0], h[19][1], 0.0, 0.0],
+        "glw" => h[24],
+        "wdy" => [h[25][0], 0.0, 0.0, 0.0],
+        _ => [0.0; 4],
+    }
+}
+
+/// The liquid's text as last drawn: its lines (text, left, middle), the frame's box (points)
+/// and the scale.
+type TextDrawn = (crate::words::Lying, (f32, f32), f32);
 
 /// The frame's block (host.wgsl's `Frame`).
 struct FrameBlock<'a> {
@@ -518,6 +545,10 @@ pub struct GooPaint {
     /// What the field textures were last made from, so unchanged ones aren't sent again.
     sent_field: Option<SentField>,
     sent_maps: Option<Arc<oryx_win::liquid::Maps>>,
+    /// The liquid on the graphics chip, on the device the frame draws with.
+    chip: Option<crate::chip::Chip>,
+    /// The text last drawn as the liquid's text cover: its lines, the box (points) and scale.
+    text_drawn: Option<TextDrawn>,
     /// The format and blending the goo last drew into, for the log.
     target: Option<(wgpu::TextureFormat, bool)>,
 }
@@ -537,6 +568,8 @@ impl GooPaint {
             fields: FieldCache::default(),
             sent_field: None,
             sent_maps: None,
+            chip: None,
+            text_drawn: None,
             target: None,
         }
     }
@@ -544,7 +577,7 @@ impl GooPaint {
     /// The frame as the GPUI Oryx's `render_launcher` works it out this frame, in window points:
     /// the tab moved on by its spring, the liquid pushing back; and the liquid fitted to it and
     /// told what happened. None when there's no room for it.
-    fn frame(&mut self, look: &Look, stirs: &[Stir], dt: f32) -> Option<Vec<Point>> {
+    fn frame(&mut self, look: &Look, stirs: &[Stir], dt: f32, scale: f32) -> Option<Vec<Point>> {
         let [pl, pt, width] = look.panel;
         let (well_top, well_bottom) = look.well;
         let liquid = &look.physics;
@@ -586,23 +619,21 @@ impl GooPaint {
         let from = (pl + l, pt + t);
         let mut goo = self.shared.goo.lock().unwrap();
         goo.set_physics(look.physics);
+        goo.set_engine(&look.engine);
         goo.fit(&shape, at, (one_line / 2.0).max(4.0));
-        // What lies on the liquid, from the frame's box's top left.
-        let marks = if goo.physics().shallow >= 1.0 {
-            Vec::new()
-        } else {
-            look.marks
-                .iter()
-                .map(|m| oryx_win::shallows::Mark {
-                    left: m.left - from.0,
-                    top: m.top - from.1,
-                    right: m.right - from.0,
-                    bottom: m.bottom - from.1,
-                    round: m.round,
-                })
-                .collect()
+        // The text on the liquid, from the frame's box's top left, drawn as Goo lab gives it.
+        let lying = crate::words::Lying {
+            lines: look.text.lines.iter().map(|(t, x, y, size)| (t.clone(), x - from.0, y - from.1, *size)).collect(),
+            boxes: look.text.boxes.iter().map(|&[x, y, w, h]| [x - from.0, y - from.1, w, h]).collect(),
+            parts: look.text.parts.iter().map(|&([x, y, w, h], c)| ([x - from.0, y - from.1, w, h], c)).collect(),
         };
-        goo.marks(marks);
+        let key = (lying, (r - l, b - t), scale);
+        if self.text_drawn.as_ref() != Some(&key) {
+            let (tw, th, cover) = crate::words::cover(&key.0, key.1, scale);
+            let parts = crate::words::parts(&key.0, scale, look.physics.tab_margin);
+            goo.text(tw, th, cover, scale, parts);
+            self.text_drawn = Some(key);
+        }
         for stir in stirs {
             match *stir {
                 Stir::Typed(added) => goo.typed((look.caret.0 - from.0, look.caret.1 - from.1), added),
@@ -670,7 +701,13 @@ impl GooPaint {
         let (l, t, r, b) = extent(&placed);
         let cell = (shown.cell * scale, shown.cell * scale);
         let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: shown.half * cell.1 };
-        let numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
+        let mut numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
+        // On the graphics chip the look reads the chip's own maps: its grid as it is now.
+        let chip = self.chip.as_ref().filter(|_| maps.chip).and_then(|c| c.maps().map(|m| (m, c.grid())));
+        if let Some((m, grid)) = chip {
+            numbers[16] = grid;
+            numbers[17] = [m[3].width() as f32, m[3].height() as f32, 2.0 * grid[0] / m[3].width().max(1) as f32, 0.0];
+        }
         let shoal = maps.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t), scale));
         // The rim's light: its layers, how far it reaches, and its flicker.
         let lights = lights_of(look, scale);
@@ -679,8 +716,8 @@ impl GooPaint {
         let flicker = relief.amount > 0.0 && !lights.is_empty();
         let Some(card) = self.card.as_mut() else { return false };
         let mut fresh = false;
-        // The maps, when the liquid stepped.
-        if self.sent_maps.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &maps)) {
+        // The maps, when the liquid stepped (the chip's are its own).
+        if chip.is_none() && self.sent_maps.as_ref().is_none_or(|m| !Arc::ptr_eq(m, &maps)) {
             fresh |= put_maps(device, queue, card, &maps);
             self.sent_maps = Some(maps.clone());
         }
@@ -717,9 +754,8 @@ impl GooPaint {
                 (pw, ph),
                 bytemuck::cast_slice(&made.1),
             );
-            // Where the deck's shade falls from down each column: where the shape starts, or the
-            // line it falls from below that (`raster::top_shade`).
-            let tops = column_tops(&made.0, (pw as usize, ph as usize), from);
+            // Where the deck's shade falls from down each column: where the shape starts.
+            let tops = column_tops(&made.0, (pw as usize, ph as usize));
             fresh |= Card::put(
                 device,
                 queue,
@@ -739,8 +775,8 @@ impl GooPaint {
             (across as u32, down as u32),
             bytemuck::cast_slice(&relief_px),
         );
-        card.bind(fresh);
-        look_block(&self.names, &numbers, &mut self.look_u);
+        card.bind(fresh, chip.map(|(m, _)| m));
+        look_block(&self.names, &numbers, &shown.look, &mut self.look_u);
         let block = FrameBlock {
             numbers: &numbers,
             lights: &lights,
@@ -795,14 +831,17 @@ fn put_maps(device: &wgpu::Device, queue: &wgpu::Queue, card: &mut Card, maps: &
 }
 
 /// Where the deck's shade falls from down each column of a `w` × `h` field: where the shape
-/// starts, or the line `from` below that (`raster::top_shade`); with the shape's first row, or
-/// 0 and -1 for a column it misses.
-fn column_tops(field: &[f32], (w, h): (usize, usize), from: f32) -> Vec<f32> {
+/// starts, the tab's top over the tab as the input's over the input, so the tab and the input
+/// are one shape with no line where they meet (Olex 2026-12-17: "very very subtle line
+/// separating tab area and input field ... we want completely seamless area"; the shade had
+/// started again at the deck's line `from` across the tab, inside the shape); with the shape's
+/// first row, or 0 and -1 for a column it misses.
+fn column_tops(field: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
     (0..w)
         .flat_map(|x| match (0..h).find(|&y| field[y * w + x] > -0.5) {
             Some(first) => {
                 let top = first as f32 + 0.5 - field[first * w + x].clamp(-0.5, 1.0);
-                [top.max(from), first as f32]
+                [top, first as f32]
             }
             None => [0.0, -1.0],
         })
@@ -854,7 +893,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
         };
         let stirs = std::mem::take(&mut *shared.stirs.lock().unwrap());
         let dt = (f.dt as f32).clamp(0.0, 0.1);
-        let polygon = self.frame(&look, &stirs, dt);
+        let polygon = self.frame(&look, &stirs, dt, scale);
         let (device, queue) = (f.device, f.queue);
         if self.card.as_ref().is_none_or(|c| c.device != *device) {
             let warm = WARM.lock().unwrap().take().filter(|c| c.device == *device);
@@ -866,6 +905,19 @@ impl<St: 'static> Compositor<St> for GooPaint {
             self.card = Some(warm.unwrap_or_else(|| Card::new(device, self.names.len() * 4)));
             self.sent_field = None;
             self.sent_maps = None;
+        }
+        // The liquid on the graphics chip: the steps the goo's thread made, run here, and its
+        // maps read back for it.
+        if self.chip.as_ref().is_none_or(|c| c.device != *device) {
+            self.chip = Some(crate::chip::Chip::new(device));
+        }
+        if let Some(chip) = self.chip.as_mut() {
+            let mut goo = shared.goo.lock().unwrap();
+            goo.set_chip(true);
+            chip.set_vals(&look.engine);
+            let fed = goo.take_fed();
+            chip.run(queue, &fed);
+            chip.read(queue, &goo);
         }
         let drawn = polygon.is_some_and(|p| self.upload(device, queue, &look, &p, origin, scale, size));
         let Some(card) = self.card.as_mut() else { return f.draw_ui() };
@@ -904,6 +956,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
 
     fn release_gpu(&mut self) {
         self.card = None;
+        self.chip = None;
     }
 
     fn animating(&self) -> bool {
@@ -927,8 +980,23 @@ mod tests {
         // A 2 × 3 field: column 0 is inside from row 1 (half a pixel in), column 1 never.
         let outside = -1.0;
         let field = [outside, outside, 0.0, outside, 1.0, outside];
-        assert_eq!(column_tops(&field, (2, 3), 0.0), vec![1.5, 1.0, 0.0, -1.0]);
-        // The line the shade falls from is lower: it starts there.
-        assert_eq!(column_tops(&field, (2, 3), 2.0)[0], 2.0);
+        assert_eq!(column_tops(&field, (2, 3)), vec![1.5, 1.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn the_shade_falls_from_the_tabs_top_with_no_line_where_it_meets_the_input() {
+        // Olex 2026-12-17: "very very subtle line separating tab area and input field". A tab
+        // (columns 1 and 2, from row 0) over an input (every column, from row 4): the shade
+        // starts at each column's own top, so it runs on down the tab into the input unbroken.
+        let (w, h) = (4usize, 8usize);
+        let field: Vec<f32> = (0..w * h)
+            .map(|k| {
+                let (x, y) = (k % w, k / w);
+                if y >= 4 || (1..3).contains(&x) { 1.0 } else { -1.0 }
+            })
+            .collect();
+        let tops = column_tops(&field, (w, h));
+        assert_eq!(tops[2], -0.5, "over the tab from its top");
+        assert_eq!(tops[0], 3.5, "beside it from the input's");
     }
 }

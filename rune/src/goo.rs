@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use oryx_win::shallows::Mark;
 
 use crate::frame::GlowState;
 
@@ -44,11 +43,14 @@ pub struct Look {
     pub slid: f32,
     /// The window's top left on the screen, so moving it sloshes the liquid.
     pub screen: (f32, f32),
-    /// What lies on the liquid (the letters typed, the tab's icon and label), and the caret.
-    pub marks: Vec<Mark>,
+    /// What lies on the liquid (the typed lines, the chosen pill's icon and label, window
+    /// points), and the caret.
+    pub text: crate::words::Lying,
     pub caret: (f32, f32),
     /// The goo's settings (Settings → Animation) as the governor lets them run.
     pub physics: oryx_win::goo::Physics,
+    /// The engine's settings (Settings → Animation, Goo lab's).
+    pub engine: Vec<f32>,
     /// How many lobes the tab's rim wobbles in, as the governor lets it.
     pub lobes: i32,
     pub glow: GlowState,
@@ -72,9 +74,10 @@ impl Default for Look {
             extra: 0.0,
             slid: 0.0,
             screen: (0.0, 0.0),
-            marks: Vec::new(),
+            text: Default::default(),
             caret: (0.0, 0.0),
             physics: oryx_win::goo::Physics::profiled(),
+            engine: oryx_win::liquid::engine_settings(),
             lobes: oryx_win::spring::RIM_LOBES,
             glow: GlowState::new(),
             back: [0.04, 0.04, 0.04],
