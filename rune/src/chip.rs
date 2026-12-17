@@ -255,59 +255,6 @@ mod tests {
     use super::*;
     use oryx_win::liquid::EngineGoo;
 
-    fn pollster<F: std::future::Future>(f: F) -> F::Output {
-        let mut f = std::pin::pin!(f);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        loop {
-            if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
-                return out;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    fn device() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster(instance.request_adapter(&Default::default()))
-            .expect("a graphics device (on Linux without one, Mesa's lavapipe)");
-        pollster(adapter.request_device(&Default::default())).expect("a device")
-    }
-
-    /// Texture `tex`'s texels, row by row.
-    fn texels(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<Vec<[u8; 4]>> {
-        let (w, h) = (tex.width(), tex.height());
-        let row = (w * 4).div_ceil(256) * 256;
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(row * h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            },
-            tex.size(),
-        );
-        queue.submit([enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = buf.slice(..).get_mapped_range().unwrap();
-        (0..h as usize)
-            .map(|j| {
-                (0..w as usize)
-                    .map(|i| {
-                        let k = j * row as usize + i * 4;
-                        [data[k], data[k + 1], data[k + 2], data[k + 3]]
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
     /// Olex 2026-12-15: the tab's shallows "completely misaligned"; the icon "should have
     /// separate shallow zone that goes all around its circle backplate", the label its own, with
     /// the tab's own margin. Oryx's own chain, as the frame runs it: its frame with a tab, the
