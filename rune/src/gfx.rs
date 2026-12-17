@@ -754,9 +754,8 @@ impl GooPaint {
                 (pw, ph),
                 bytemuck::cast_slice(&made.1),
             );
-            // Where the deck's shade falls from down each column: where the shape starts, or the
-            // line it falls from below that (`raster::top_shade`).
-            let tops = column_tops(&made.0, (pw as usize, ph as usize), from);
+            // Where the deck's shade falls from down each column: where the shape starts.
+            let tops = column_tops(&made.0, (pw as usize, ph as usize));
             fresh |= Card::put(
                 device,
                 queue,
@@ -832,14 +831,17 @@ fn put_maps(device: &wgpu::Device, queue: &wgpu::Queue, card: &mut Card, maps: &
 }
 
 /// Where the deck's shade falls from down each column of a `w` × `h` field: where the shape
-/// starts, or the line `from` below that (`raster::top_shade`); with the shape's first row, or
-/// 0 and -1 for a column it misses.
-fn column_tops(field: &[f32], (w, h): (usize, usize), from: f32) -> Vec<f32> {
+/// starts, the tab's top over the tab as the input's over the input, so the tab and the input
+/// are one shape with no line where they meet (Olex 2026-12-17: "very very subtle line
+/// separating tab area and input field ... we want completely seamless area"; the shade had
+/// started again at the deck's line `from` across the tab, inside the shape); with the shape's
+/// first row, or 0 and -1 for a column it misses.
+fn column_tops(field: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
     (0..w)
         .flat_map(|x| match (0..h).find(|&y| field[y * w + x] > -0.5) {
             Some(first) => {
                 let top = first as f32 + 0.5 - field[first * w + x].clamp(-0.5, 1.0);
-                [top.max(from), first as f32]
+                [top, first as f32]
             }
             None => [0.0, -1.0],
         })
@@ -978,8 +980,23 @@ mod tests {
         // A 2 × 3 field: column 0 is inside from row 1 (half a pixel in), column 1 never.
         let outside = -1.0;
         let field = [outside, outside, 0.0, outside, 1.0, outside];
-        assert_eq!(column_tops(&field, (2, 3), 0.0), vec![1.5, 1.0, 0.0, -1.0]);
-        // The line the shade falls from is lower: it starts there.
-        assert_eq!(column_tops(&field, (2, 3), 2.0)[0], 2.0);
+        assert_eq!(column_tops(&field, (2, 3)), vec![1.5, 1.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn the_shade_falls_from_the_tabs_top_with_no_line_where_it_meets_the_input() {
+        // Olex 2026-12-17: "very very subtle line separating tab area and input field". A tab
+        // (columns 1 and 2, from row 0) over an input (every column, from row 4): the shade
+        // starts at each column's own top, so it runs on down the tab into the input unbroken.
+        let (w, h) = (4usize, 8usize);
+        let field: Vec<f32> = (0..w * h)
+            .map(|k| {
+                let (x, y) = (k % w, k / w);
+                if y >= 4 || (1..3).contains(&x) { 1.0 } else { -1.0 }
+            })
+            .collect();
+        let tops = column_tops(&field, (w, h));
+        assert_eq!(tops[2], -0.5, "over the tab from its top");
+        assert_eq!(tops[0], 3.5, "beside it from the input's");
     }
 }
