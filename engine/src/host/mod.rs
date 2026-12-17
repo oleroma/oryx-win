@@ -238,9 +238,9 @@ pub struct Host {
     /// Parts of the text with zones of their own ([`Host::set_text_parts`]).
     parts: Vec<Part>,
     /// The text's cover as the app drew it (`w`, `h`, 0..255), and what its zone was last made
-    /// for (Margin, Depth slope, Grow, Shrink, device px a px), none once anything changed.
+    /// for (Margin, Depth slope, Merge, device px a px), none once anything changed.
     cover: (u32, u32, Vec<u8>),
-    zone_for: Option<[u32; 5]>,
+    zone_for: Option<[u32; 4]>,
     /// Zones made so far: the text map's alpha is new when this changes ([`Host::zone`]).
     pub zones_made: u64,
     /// The liquid runs on the graphics chip (`engine::gpu::liquid`): a step only works out its
@@ -454,8 +454,8 @@ impl Host {
     }
 
     /// The text's shallows' zone, made again when the text, its parts or the settings that shape
-    /// it changed: the letters as drawn, grown by Text › Grow so they merge and their holes
-    /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off past
+    /// it changed: the letters as drawn, grown by Shallows › Merge so they merge and their holes
+    /// close, shrunk back by as much (`sdf::closed`), out to Margin round that, easing off past
     /// it over Depth slope of the letters' radius (`sdf::eased`, as Swipely's icons), to the
     /// pixel. An icon's part is the circle round its box; a
     /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`).
@@ -467,8 +467,7 @@ impl Host {
         let key = [
             v(S::SHALLOW_MARGIN).to_bits(),
             v(S::SHALLOW_SOFT).min(1.0).to_bits(),
-            v(S::SHALLOW_GROW).to_bits(),
-            v(S::SHALLOW_SHRINK).to_bits(),
+            v(S::SHALLOW_MERGE).to_bits(),
             self.dpr.to_bits(),
         ];
         if self.zone_for == Some(key) {
@@ -476,7 +475,8 @@ impl Host {
         }
         let dpr = self.dpr.max(0.1);
         let (margin, soft) = (v(S::SHALLOW_MARGIN) * dpr, v(S::SHALLOW_SOFT).min(1.0));
-        let (grow, shrink) = (v(S::SHALLOW_GROW) * dpr, v(S::SHALLOW_SHRINK) * dpr);
+        // Merge: grown and shrunk back by as much (a closing).
+        let (grow, shrink) = (v(S::SHALLOW_MERGE) * dpr, v(S::SHALLOW_MERGE) * dpr);
         let (w, h) = (self.cover.0 as usize, self.cover.1 as usize);
         let mut cover = self.cover.2.clone();
         // An icon's part: the circle round its box, in place of whatever lies in the box.
@@ -498,10 +498,26 @@ impl Host {
                 }
             }
         }
+        // Which part, if any, each pixel of what's drawn belongs to (in its box).
+        let part_of = |x: usize, y: usize| {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            self.parts
+                .iter()
+                .position(|p| fx >= p.x0 && fx < p.x1 && fy >= p.y0 && fy < p.y1)
+        };
+        // The text less its parts: its own zone, with the text's margin and soft edge.
+        let mut text = cover.clone();
+        if !self.parts.is_empty() {
+            for (k, c) in text.iter_mut().enumerate() {
+                if part_of(k % w, k / w).is_some() {
+                    *c = 0;
+                }
+            }
+        }
         // The soft edge, as an icon's in Swipely (`sdf::eased`): Depth slope of the shape's
         // radius, the letters' being half their line's height (Olex 2026-12-17: "edge softness
         // does not work", "it must work like swipely").
-        let rows = cover
+        let rows = text
             .chunks(w.max(1))
             .enumerate()
             .filter(|(_, r)| r.iter().any(|&c| c >= 128))
@@ -509,39 +525,41 @@ impl Host {
         let (top, bottom) = rows.fold((usize::MAX, 0), |(a, b), j| (a.min(j), b.max(j + 1)));
         let letters = 0.5 * bottom.saturating_sub(top) as f32;
         let ease = soft * crate::sdf::SOFT_R * letters;
-        // Each part's own margin and soft edge, round its box as far as its zone reaches.
-        let margins: Vec<(f32, f32, [f32; 4])> = self
-            .parts
+        let d = crate::sdf::closed(&text, w, h, grow, shrink, margin + ease + 2.0);
+        let mut zone: Vec<f32> = d
             .iter()
-            .map(|p| {
-                let m = p.margin * dpr;
-                let r = if p.circle {
-                    0.5 * (p.x1 - p.x0).max(p.y1 - p.y0)
-                } else {
-                    0.5 * (p.y1 - p.y0)
-                };
-                let e = soft * crate::sdf::SOFT_R * r;
-                let out = m + e + grow + 1.0;
-                (m, e, [p.x0 - out, p.y0 - out, p.x1 + out, p.y1 + out])
-            })
+            .map(|&d| crate::sdf::eased(d - margin, ease, 1.0))
             .collect();
-        let widest = margins
-            .iter()
-            .fold(margin + ease, |w, &(m, e, _)| w.max(m + e));
-        let d = crate::sdf::closed(&cover, w, h, grow, shrink, widest + 2.0);
+        // Each part its own zone, with its own margin and soft edge, from its own distance; the
+        // zones melt into one where they meet (the most of them), so there is no edge but the
+        // zones' own (Olex 2026-12-17: lines between the tab and the input, "they must be one
+        // shape": a part's margin was taken inside a box round it, its edges straight steps).
+        for (i, p) in self.parts.iter().enumerate() {
+            let m = p.margin * dpr;
+            let r = if p.circle {
+                0.5 * (p.x1 - p.x0).max(p.y1 - p.y0)
+            } else {
+                0.5 * (p.y1 - p.y0)
+            };
+            let e = soft * crate::sdf::SOFT_R * r;
+            let mut own = vec![0u8; w * h];
+            for (k, c) in own.iter_mut().enumerate() {
+                if part_of(k % w, k / w) == Some(i) {
+                    *c = cover[k];
+                }
+            }
+            let d = crate::sdf::closed(&own, w, h, grow, shrink, m + e + 2.0);
+            for (z, &d) in zone.iter_mut().zip(&d) {
+                *z = z.max(crate::sdf::eased(d - m, e, 1.0));
+            }
+        }
         let m = &mut self.maps[4];
         m.w = w as u32;
         m.h = h as u32;
         m.rgba.clear();
         m.rgba.reserve(4 * w * h);
-        for (k, (&c, &d)) in self.cover.2.iter().zip(&d).enumerate() {
-            let (x, y) = ((k % w) as f32 + 0.5, (k / w) as f32 + 0.5);
-            let (reach, soft_px) = margins
-                .iter()
-                .find(|(_, _, b)| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
-                .map_or((margin, ease), |&(m, e, _)| (m, e));
-            let z = (crate::sdf::eased(d - reach, soft_px, 1.0) * 255.0).round() as u8;
-            m.rgba.extend([c, c, c, z]);
+        for (&c, &z) in self.cover.2.iter().zip(&zone) {
+            m.rgba.extend([c, c, c, (z * 255.0).round() as u8]);
         }
         self.zone_for = Some(key);
         self.zones_made += 1;

@@ -230,14 +230,12 @@ settings! {
         "How hard each typed character pushes the liquid at the caret and swirls it (Oryx's, 1 as made).";
     SHALLOW = "Shallows" "shallow" "Depth" 0.4, 0.0, 1.0, 0.01,
         "How deep the water is over the app's text or icons, of its full depth: 1 unchanged (off), 0 none. The liquid passes there only as much as that depth lets it: at 0 none, so it goes round them; shallow, it rubs hard on the floor and squeezes in only where it's pushed hard. Drawn as a dip at every pixel.";
+    SHALLOW_MERGE = "Shallows" "shallow_merge" "Merge" 6.0, 0.0, 40.0, 0.5,
+        "How far the letters or an icon's picture join up, px: the shape grown by this much and shrunk back by as much, so the gaps between strokes and the holes in them close up to twice it across while its outline stays where it was (Olex 2026-12-16; one setting since 2026-12-17). 0 follows the shape exactly.";
     SHALLOW_MARGIN = "Shallows" "shallow_margin" "Margin" 6.0, 0.0, 40.0, 1.0,
-        "How far round the shape (the letters or icon grown and shrunk) the shallows reach whole, px (screen-independent: dp on a phone); Depth slope takes them back to full depth past it.";
+        "How far round the shape (the letters or icon, merged) the shallows reach whole, px (screen-independent: dp on a phone); Depth slope takes them back to full depth past it.";
     SHALLOW_SOFT = "Shallows" "shallow_soft" "Depth slope" 0.3, 0.0, 1.0, 0.01,
         "How gently the floor slopes from the shallows' depth back to the liquid's full depth past the margin, for the flow and the drawn dip alike: 0 a hard step, 1 sloping over as far again as the shape's radius (an icon's, or half the letters' height).";
-    SHALLOW_GROW = "Shallows" "shallow_grow" "Grow" 6.0, 0.0, 40.0, 0.5,
-        "The shallows grown out from the letters or an icon's picture, px: their strokes thicken and merge, so the gaps between them and the holes in them close (Olex 2026-12-16). 0 follows the shape exactly.";
-    SHALLOW_SHRINK = "Shallows" "shallow_shrink" "Shrink" 6.0, 0.0, 40.0, 0.5,
-        "Then shrunk back, px: one clean shape with its gaps and holes closed; as much as Grow hugs the shape's own outline, less leaves a margin round it.";
 }
 
 /// Each bucket's settings, in order from its Hue (Bucket 1's at [`S::B1_HUE`], the next's after).

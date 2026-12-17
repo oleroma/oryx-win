@@ -91,9 +91,8 @@
     "surface_finger": 1,
     "typing": 1,
     "shallow": 0.4,
+    "shallow_merge": 6,
     "shallow_margin": 6,
-    "shallow_soft": 0.3,
-    "shallow_grow": 6,
-    "shallow_shrink": 6
+    "shallow_soft": 0.3
   }
 }
