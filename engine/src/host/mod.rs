@@ -455,8 +455,9 @@ impl Host {
 
     /// The text's shallows' zone, made again when the text, its parts or the settings that shape
     /// it changed: the letters as drawn, grown by Text › Grow so they merge and their holes
-    /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off over
-    /// Edge softness (`sdf::zone`), to the pixel. An icon's part is the circle round its box; a
+    /// close, shrunk back by Shrink (`sdf::closed`), out to Margin round that, easing off past
+    /// it over Edge softness of the letters' radius (`sdf::eased`, as Swipely's icons), to the
+    /// pixel. An icon's part is the circle round its box; a
     /// part keeps its own margin. Into the text map's alpha (the look's `shoalAt`) and the floor.
     pub fn zone(&mut self) {
         if !self.text {
@@ -497,18 +498,37 @@ impl Host {
                 }
             }
         }
-        let widest = self.parts.iter().fold(margin, |m, p| m.max(p.margin * dpr));
-        let d = crate::sdf::closed(&cover, w, h, grow, shrink, widest + 2.0);
-        // Each part's own margin, round its box as far as its zone reaches.
-        let margins: Vec<(f32, [f32; 4])> = self
+        // The soft edge, as an icon's in Swipely (`sdf::eased`): Edge softness of the shape's
+        // radius, the letters' being half their line's height (Olex 2026-12-17: "edge softness
+        // does not work", "it must work like swipely").
+        let rows = cover
+            .chunks(w.max(1))
+            .enumerate()
+            .filter(|(_, r)| r.iter().any(|&c| c >= 128))
+            .map(|(j, _)| j);
+        let (top, bottom) = rows.fold((usize::MAX, 0), |(a, b), j| (a.min(j), b.max(j + 1)));
+        let letters = 0.5 * bottom.saturating_sub(top) as f32;
+        let ease = soft * crate::sdf::SOFT_R * letters;
+        // Each part's own margin and soft edge, round its box as far as its zone reaches.
+        let margins: Vec<(f32, f32, [f32; 4])> = self
             .parts
             .iter()
             .map(|p| {
                 let m = p.margin * dpr;
-                let out = m + grow + 1.0;
-                (m, [p.x0 - out, p.y0 - out, p.x1 + out, p.y1 + out])
+                let r = if p.circle {
+                    0.5 * (p.x1 - p.x0).max(p.y1 - p.y0)
+                } else {
+                    0.5 * (p.y1 - p.y0)
+                };
+                let e = soft * crate::sdf::SOFT_R * r;
+                let out = m + e + grow + 1.0;
+                (m, e, [p.x0 - out, p.y0 - out, p.x1 + out, p.y1 + out])
             })
             .collect();
+        let widest = margins
+            .iter()
+            .fold(margin + ease, |w, &(m, e, _)| w.max(m + e));
+        let d = crate::sdf::closed(&cover, w, h, grow, shrink, widest + 2.0);
         let m = &mut self.maps[4];
         m.w = w as u32;
         m.h = h as u32;
@@ -516,11 +536,11 @@ impl Host {
         m.rgba.reserve(4 * w * h);
         for (k, (&c, &d)) in self.cover.2.iter().zip(&d).enumerate() {
             let (x, y) = ((k % w) as f32 + 0.5, (k / w) as f32 + 0.5);
-            let reach = margins
+            let (reach, soft_px) = margins
                 .iter()
-                .find(|(_, b)| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
-                .map_or(margin, |&(m, _)| m);
-            let z = (crate::sdf::zone(d, reach, soft) * 255.0).round() as u8;
+                .find(|(_, _, b)| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
+                .map_or((margin, ease), |&(m, e, _)| (m, e));
+            let z = (crate::sdf::eased(d - reach, soft_px, 1.0) * 255.0).round() as u8;
             m.rgba.extend([c, c, c, z]);
         }
         self.zone_for = Some(key);
@@ -1163,18 +1183,8 @@ impl Host {
             // the liquid's cells being far coarser than a letter (Olex 2026-12-16: "our mask can
             // follow our letters precisely").
             shoal: if self.text && shallow < 1.0 {
-                // The floor's rise in the map's depth (0.8 a rest depth, twice: `bd`), as the
-                // liquid raises it: the graphics chip's down to its thinnest, the processor's to
-                // its own.
-                1.6 * (1.0
-                    - shallow.clamp(
-                        if self.gpu {
-                            crate::fluid::shallows::CHIP_THINNEST
-                        } else {
-                            crate::fluid::shallows::THINNEST
-                        },
-                        1.0,
-                    ))
+                // The dip, as Swipely's icons' (`sdf::shoal`).
+                crate::sdf::shoal(shallow)
             } else {
                 0.0
             },

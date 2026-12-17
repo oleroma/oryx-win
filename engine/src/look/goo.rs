@@ -814,12 +814,8 @@ pub trait Goo {
                 let mut b: f32 = hm.z;
                 let mut inside: f32 = ow * step(0.1f32, b);
                 let mut bd: f32 = 2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32);
-                let mut wet: f32 = inside;
                 if self.shoal() > 0.0f32 {
-                    let mut zone: f32 = self.shoalAt(p);
-                    bd = bd - self.shoal() * zone * inside;
-                    let mut dry: f32 = max(smoothstep(0.96f32, 1.0f32, zone), 1.0f32 - smoothstep(0.0f32, 0.25f32, bd));
-                    inside = inside * (1.0f32 - step(1.56f32, self.shoal()) * dry);
+                    bd = bd - self.shoal() * self.shoalAt(p) * inside;
                 }
                 if self.hgtK().x > 0.0f32 {
                     let mut hs: V2 = (hm.xy() * 255.0f32 - 128.0f32) / 127.0f32 * 2.0f32 * inside;
@@ -844,14 +840,14 @@ pub trait Goo {
                         kr = (kr * s0 + hq * self.hgtK().x / (1.0f32 + kh * kh)) / ss;
                     }
                 }
-                if self.hgtK().y > 0.0f32 && wet > 0.0f32 {
-                    let mut w: f32 = self.hgtK().y * wet;
+                if self.hgtK().y > 0.0f32 && inside > 0.0f32 {
+                    let mut w: f32 = self.hgtK().y * inside;
                     dep = mix(1.0f32, max(bd, 0.04f32), w);
                     ca = V4::make((ca.xyz(), ca.w * (1.0f32 - 0.2f32 * w)));
                     cf = V4::make((cf.xyz(), cf.w * (1.0f32 - 0.2f32 * w)));
                 }
                 if self.lqG().x > 0.0f32 {
-                    gdep = mix(1.0f32, max(bd, 0.04f32), wet * (1.0f32 - clamp(self.glw().x, 0.0f32, 1.0f32)));
+                    gdep = mix(1.0f32, max(bd, 0.04f32), inside * (1.0f32 - clamp(self.glw().x, 0.0f32, 1.0f32)));
                 }
                 let mut fGlow: bool = self.lqG().x > 0.0f32 && (self.lqG().w > 0.0f32 || self.glw().y > 0.0f32);
                 if (fGlow || self.thk().y != 0.0f32) && ow > 0.0f32 {

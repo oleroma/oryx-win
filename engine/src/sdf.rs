@@ -339,21 +339,29 @@ pub fn closed(cover: &[u8], w: usize, h: usize, grow: f32, shrink: f32, reach: f
     out
 }
 
-/// How much of the zone's depth a spot `d` px from the shape's edge (below 0 inside) takes, 0..1:
-/// all of it out to `margin` px, easing off over the last `soft` (0..1) of the margin, so at 0 a
-/// hard edge at the margin's end (smoothed over a pixel) and at 1 easing all the way from the
-/// shape out.
-pub fn zone(d: f32, margin: f32, soft: f32) -> f32 {
-    let margin = margin.max(0.0);
-    let ease = soft.clamp(0.0, 1.0) * margin;
-    let d = d - (margin - ease);
-    if ease >= 1.0 {
+/// How much of a dip stands a spot `d` px from its zone's edge (below 0 inside), 0..1: all of it
+/// inside, easing back to none over `ease` px outside (a smoothstep); with no ease, a clean edge
+/// a spot (`spot` px) wide. Every app's dip the same way: Swipely's icons and Oryx's text (Olex
+/// 2026-12-17: "it must work like swipely", one engine).
+pub fn eased(d: f32, ease: f32, spot: f32) -> f32 {
+    if ease > 0.0 {
         let t = (1.0 - d / ease).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     } else {
-        (0.5 - d).clamp(0.0, 1.0)
+        (0.5 - d / spot.max(1e-3)).clamp(0.0, 1.0)
     }
 }
+
+/// How deep the look draws a dip (its `shoal`) whose water stands `depth` (0..1) of its usual
+/// depth: the rest of it taken away (Swipely's Icon depth, Oryx's Text depth: one rule).
+pub fn shoal(depth: f32) -> f32 {
+    1.0 - depth.clamp(0.0, 1.0)
+}
+
+/// How far a dip eases back to full depth at Edge softness 1, of its shape's radius (an icon's,
+/// or half a line of letters' height): as far out again as the shape reaches, so the water
+/// deepens gradually all round it.
+pub const SOFT_R: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
@@ -427,12 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn the_zone_eases_from_full_to_none_across_its_margin() {
-        assert_eq!(zone(-3.0, 6.0, 1.0), 1.0);
-        assert!((zone(3.0, 6.0, 1.0) - 0.5).abs() < 1e-6);
-        assert_eq!(zone(6.0, 6.0, 1.0), 0.0);
-        assert_eq!(zone(5.0, 6.0, 0.0), 1.0);
-        assert_eq!(zone(6.5, 6.0, 0.0), 0.0);
+    fn a_dip_is_whole_inside_and_eases_off_over_its_soft_edge() {
+        assert_eq!(eased(-3.0, 6.0, 1.0), 1.0);
+        assert!((eased(3.0, 6.0, 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(eased(6.0, 6.0, 1.0), 0.0);
+        assert_eq!(eased(-0.5, 0.0, 1.0), 1.0);
+        assert_eq!(eased(0.5, 0.0, 1.0), 0.0);
     }
 
     #[test]

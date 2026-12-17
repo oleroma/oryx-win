@@ -235,7 +235,7 @@ settings! {
     SHALLOW_DRAG = "Text" "shallow_drag" "Drag" 0.5, 0.0, 1.0, 0.01,
         "How hard the thin water over the letters rubs on them, so the flow slows there and curls round them.";
     SHALLOW_SOFT = "Text" "shallow_soft" "Edge softness" 0.3, 0.0, 1.0, 0.01,
-        "How gently the water deepens from the text's depth to the liquid's across the margin: 0 a hard step at the margin's end, 1 easing all the way from the text out.";
+        "How gently the water deepens from the text's depth to the liquid's past the margin: 0 a hard step, 1 easing over as far again as the letters' radius (half their height), as Swipely's icons over theirs.";
     SHALLOW_RISE = "Text" "shallow_rise" "Rise time" 0.15, 0.0, 1.0, 0.01,
         "How long a new letter takes to push the water away, seconds.";
     SHALLOW_GROW = "Text" "shallow_grow" "Grow" 6.0, 0.0, 40.0, 0.5,

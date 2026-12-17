@@ -1092,24 +1092,12 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
             // map holds the nearest liquid's surface past the wall, so nothing here steps with the grid's cells).
             float inside = ow * step(0.1, b);
             // The liquid's own depth, 1 even (the map's blue: the water's surface). With Shallows to
-            // the pixel ([shoal]) the floor's dip is drawn at this very pixel, from the app's shapes
-            // (the text's zone): the surface is smooth across the text's edge, so the water's edge over it is as sharp as the zone and never steps
-            // with the grid's cells (Olex 2026-12-17: rough edges "of depth map"). At Text depth 0
-            // (the floor risen its most: shoal 1.56 and up) the zone is dry land where it is whole,
-            // as the liquid's own cells are: no liquid at this pixel, its edge the zone's own.
+            // the pixel ([shoal]) the app's dip (Swipely's icons, Oryx's text: one rule) is drawn at
+            // this very pixel from its zone ([shoalAt]), never from the grid's cells, so its edge
+            // is as sharp or as soft as the zone (Olex 2026-12-17: "it must work like swipely").
             float bd = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
-            // Where the water's depth is drawn: all the liquid's own shapes, its dry land too, which
-            // is drawn as the thinnest water (the dip's floor), never back at full depth: dry land
-            // drawn full beside water drawn thin was a second, brighter edge inside a dark one
-            // (Olex 2026-12-17: "same double depth problem swipely had").
-            float wet = inside;
             if (shoal > 0.0) {
-                float zone = shoalAt(p);
-                bd = bd - shoal * zone * inside;
-                // The liquid's own looks (its tilt, flakes) fade out as its drawn depth runs to the
-                // film, not at a step of their own beside it.
-                float dry = max(smoothstep(0.96, 1.0, zone), 1.0 - smoothstep(0.0, 0.25, bd));
-                inside = inside * (1.0 - step(1.56, shoal) * dry);
+                bd = bd - shoal * shoalAt(p) * inside;
             }
             if (hgtK.x > 0.0) {
                 // The liquid's own surface joins the pattern's: one slope, one strength, for every light.
@@ -1138,20 +1126,20 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                     kr = (kr * s0 + hq * hgtK.x / (1.0 + kh * kh)) / ss;
                 }
             }
-            if (hgtK.y > 0.0 && wet > 0.0) {
+            if (hgtK.y > 0.0 && inside > 0.0) {
                 // See-through where thin: that share of the water's thickness is the liquid's own depth, as the
                 // map holds it: 1 even, down to a film where it has run thin and up to twice where it piles up.
                 // The water covers as that thickness says (thickAt, passAt), and everything that reads a
                 // thickness reads this one. Its dye is thinned with it (to four fifths of the body's at most),
                 // so a solid colour is water with a depth too. Only the dye: the skin's light is the lamp's, whatever is under it.
-                float w = hgtK.y * wet;
+                float w = hgtK.y * inside;
                 dep = mix(1.0, max(bd, 0.04), w);
                 ca = float4(ca.rgb, ca.a * (1.0 - 0.2 * w));
                 cf = float4(cf.rgb, cf.a * (1.0 - 0.2 * w));
             }
             // The liquid's glow comes from all the dye along the way, so it follows the liquid's own depth
             // always (brighter where Compressibility piles it up), whatever See-through where thin says of the body's cover.
-            if (lqG.x > 0.0) gdep = mix(1.0, max(bd, 0.04), wet * (1.0 - clamp(glw.x, 0.0, 1.0)));
+            if (lqG.x > 0.0) gdep = mix(1.0, max(bd, 0.04), inside * (1.0 - clamp(glw.x, 0.0, 1.0)));
             // Only the liquid's own shapes ([ow]) take its flow's light and clearness; any other dot's liquid is as it is.
             // How hard it is stirred is read once for both.
             bool fGlow = lqG.x > 0.0 && (lqG.w > 0.0 || glw.y > 0.0);
