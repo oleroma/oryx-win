@@ -873,10 +873,12 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
             var b: f32 = hm.b;
             var inside: f32 = ow * step(0.1, b);
             var bd: f32 = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+            var wet: f32 = inside;
             if (U.shoal.x > 0.0) {
                 var zone: f32 = shoalAt(p);
                 bd = bd - U.shoal.x * zone * inside;
-                inside = inside * (1.0 - step(1.56, U.shoal.x) * smoothstep(0.96, 1.0, zone));
+                var dry: f32 = max(smoothstep(0.96, 1.0, zone), 1.0 - smoothstep(0.0, 0.25, bd));
+                inside = inside * (1.0 - step(1.56, U.shoal.x) * dry);
             }
             if (U.hgtK.xy.x > 0.0) {
                 var hs: vec2f = (hm.rg * 255.0 - 128.0) / 127.0 * 2.0 * inside;
@@ -901,14 +903,14 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
                     kr = (kr * s0 + hq * U.hgtK.xy.x / (1.0 + kh * kh)) / ss;
                 }
             }
-            if (U.hgtK.xy.y > 0.0 && inside > 0.0) {
-                var w: f32 = U.hgtK.xy.y * inside;
+            if (U.hgtK.xy.y > 0.0 && wet > 0.0) {
+                var w: f32 = U.hgtK.xy.y * wet;
                 dep = mix(1.0, max(bd, 0.04), w);
                 ca = vec4f(ca.rgb, ca.a * (1.0 - 0.2 * w));
                 cf = vec4f(cf.rgb, cf.a * (1.0 - 0.2 * w));
             }
             if (U.lqG.x > 0.0) {
-                gdep = mix(1.0, max(bd, 0.04), inside * (1.0 - clamp(U.glw.x, 0.0, 1.0)));
+                gdep = mix(1.0, max(bd, 0.04), wet * (1.0 - clamp(U.glw.x, 0.0, 1.0)));
             }
             var fGlow: bool = U.lqG.x > 0.0 && (U.lqG.w > 0.0 || U.glw.y > 0.0);
             if ((fGlow || U.thk.xy.y != 0.0) && ow > 0.0) {
