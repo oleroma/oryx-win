@@ -1163,7 +1163,18 @@ impl Host {
             // the liquid's cells being far coarser than a letter (Olex 2026-12-16: "our mask can
             // follow our letters precisely").
             shoal: if self.text && shallow < 1.0 {
-                1.6 * (1.0 - shallow.clamp(0.15, 1.0))
+                // The floor's rise in the map's depth (0.8 a rest depth, twice: `bd`), as the
+                // liquid raises it: the graphics chip's down to its thinnest, the processor's to
+                // its own.
+                1.6 * (1.0
+                    - shallow.clamp(
+                        if self.gpu {
+                            crate::fluid::shallows::CHIP_THINNEST
+                        } else {
+                            crate::fluid::shallows::THINNEST
+                        },
+                        1.0,
+                    ))
             } else {
                 0.0
             },

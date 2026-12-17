@@ -465,9 +465,12 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     // of water looked wet and a small zone (a label at Margin 0) vanished.
     let s = select(nearest(c), vec2<i32>(-1), !open(c) && cover_at(c) >= 0.999);
     if (s.x < 0) {
+        // Its surface is the floor's top, no water on it: the look, taking the floor away again
+        // at each pixel, finds none there, its edge as sharp as the text's zone.
+        let land = 0.5 + soft_limit((floor_at(c) - 1.0) * 0.8, 0.5, u.k.z);
         textureStore(o_flow, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0));
         textureStore(o_ink, c, vec4<f32>(0.0));
-        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 0.0, 1.0 - cover_at(c)));
+        textureStore(o_height, c, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, clamp(floor(64.0 + 191.0 * land), 64.0, 255.0) / 255.0, 1.0 - cover_at(c)));
         return;
     }
     let soft = u.k.z;
@@ -522,7 +525,12 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     if (u.k2.w < 0.5) {
         tilt = vec2<f32>(128.0 / 255.0);
     }
-    let thick = 0.5 + soft_limit((r.x - 1.0) * 0.8, 0.5, soft);
+    // The surface's height (blue): the water and the floor under it, which seeks level and so
+    // is smooth across the text's edge whatever the cells; the look takes the floor away again
+    // at each pixel from the text's own zone (`shoal`), so the water's edge over the text is
+    // as sharp as the letters and never steps with the grid (Olex 2026-12-17: Oryx's rough
+    // edges "of depth map").
+    let thick = 0.5 + soft_limit((r.x - 1.0 + floor_at(s)) * 0.8, 0.5, soft);
     let b = clamp(floor(64.0 + 191.0 * thick), 64.0, 255.0) / 255.0;
     // Alpha: what of the cell the text's shallows don't cover (1 with none), so the look can
     // swap it for the app's shapes' at each pixel (`shoal`).

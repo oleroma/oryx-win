@@ -872,6 +872,12 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
             var hm: vec4f = hgtSmooth(g);
             var b: f32 = hm.b;
             var inside: f32 = ow * step(0.1, b);
+            var bd: f32 = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+            if (U.shoal.x > 0.0) {
+                var zone: f32 = shoalAt(p);
+                bd = bd - U.shoal.x * zone * inside;
+                inside = inside * (1.0 - step(1.56, U.shoal.x) * smoothstep(0.96, 1.0, zone));
+            }
             if (U.hgtK.xy.x > 0.0) {
                 var hs: vec2f = (hm.rg * 255.0 - 128.0) / 127.0 * 2.0 * inside;
                 var s0: f32 = ss;
@@ -894,10 +900,6 @@ fn look(p_in: vec2f, o_in: vec4f, da_in: f32, ca_in: vec4f, pa_in: f32, ow_in: f
                     var kh: f32 = U.skinK.xy.y * 3.1416;
                     kr = (kr * s0 + hq * U.hgtK.xy.x / (1.0 + kh * kh)) / ss;
                 }
-            }
-            var bd: f32 = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
-            if (U.shoal.x > 0.0) {
-                bd = bd - U.shoal.x * (shoalAt(p) - (1.0 - hm.a)) * inside;
             }
             if (U.hgtK.xy.y > 0.0 && inside > 0.0) {
                 var w: f32 = U.hgtK.xy.y * inside;

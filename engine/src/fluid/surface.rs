@@ -149,7 +149,15 @@ impl FluidCore {
         let inner = (1..=self.g.nx).contains(&i) && (1..=self.g.ny).contains(&j);
         let open = inner && !self.g.solid[c];
         let b = if open {
-            let thick = 0.5 + jm::soft_limit((self.depth.dep[c] - 1.0) * 0.8, 0.5, soft);
+            // The surface: the water and the floor the text's shallows raise under it (the look
+            // takes the floor away again at each pixel: `shoal`).
+            let floor = if self.shallows.on {
+                self.shallows.now.get(c).copied().unwrap_or(0.0)
+                    * (1.0 - coerce(self.shallows.level, crate::fluid::shallows::THINNEST, 1.0))
+            } else {
+                0.0
+            };
+            let thick = 0.5 + jm::soft_limit((self.depth.dep[c] - 1.0 + floor) * 0.8, 0.5, soft);
             coerce_i((64.0 + 191.0 * thick) as i32, 64, 255)
         } else {
             0

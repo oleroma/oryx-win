@@ -47,7 +47,7 @@
 // @host uniform float fxB         Finger dim
 // @host uniform float2 fxF        the finger, px
 // @host uniform float glowOver    1: the skin's glow is drawn by another pass
-// @host optional uniform float shoal       Shallows to the pixel: how much thinner (in the map's depth, 2 · thickness) water fully over a shape is; 0 off (an app may leave it out)
+// @host optional uniform float shoal       Shallows to the pixel: how high the floor under a shape stands (in the map's depth, 2 · thickness; the map's blue is the surface, water and floor), taken away at each pixel; 0 off (an app may leave it out)
 // @host optional float shoalAt(float2 p)   Shallows' cover at p (px), 0..1, from the app's shapes, exact at every pixel; an app may leave it out (0)
 // @host optional uniform float wdy       1: the dye map holds the water's liquids mixed (alpha: their dye, 0 clear water to 1 full ink; rgb: their colours times it, a straight blend) and the flow map's blue how much they glow for their dye, a quarter (the liquid on the graphics chip); 0: the map holds the dye itself (an app may leave it out)
 // @host optional uniform float mapSmooth   1: the flow and height maps read smooth (liqSmooth, hgtSmooth), 0: straight; an app may leave it out (0)
@@ -1087,6 +1087,19 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
             // The liquid's own shapes ([ow], exact to the pixel), wherever there is any liquid at all (the
             // map holds the nearest liquid's surface past the wall, so nothing here steps with the grid's cells).
             float inside = ow * step(0.1, b);
+            // The liquid's own depth, 1 even (the map's blue: the surface, the water and the floor
+            // under it). With Shallows to the pixel ([shoal]) the floor is taken away again at this
+            // very pixel, from the app's shapes (the text's zone): the surface is smooth across
+            // the text's edge, so the water's edge over it is as sharp as the zone and never steps
+            // with the grid's cells (Olex 2026-12-17: rough edges "of depth map"). At Text depth 0
+            // (the floor risen its most: shoal 1.56 and up) the zone is dry land where it is whole,
+            // as the liquid's own cells are: no liquid at this pixel, its edge the zone's own.
+            float bd = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+            if (shoal > 0.0) {
+                float zone = shoalAt(p);
+                bd = bd - shoal * zone * inside;
+                inside = inside * (1.0 - step(1.56, shoal) * smoothstep(0.96, 1.0, zone));
+            }
             if (hgtK.x > 0.0) {
                 // The liquid's own surface joins the pattern's: one slope, one strength, for every light.
                 float2 hs = (hm.rg * 255.0 - 128.0) / 127.0 * 2.0 * inside;
@@ -1114,11 +1127,6 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                     kr = (kr * s0 + hq * hgtK.x / (1.0 + kh * kh)) / ss;
                 }
             }
-            // The liquid's own depth, 1 even (the map's blue). With Shallows to the pixel ([shoal]), the
-            // cell's own share of the shallows (the map's alpha: 1 less it) gives way to the app's
-            // shapes' at this very pixel, so the water's edge over a letter is as sharp as the letter.
-            float bd = 2.0 * clamp((b * 255.0 - 64.0) / 191.0, 0.0, 1.0);
-            if (shoal > 0.0) bd = bd - shoal * (shoalAt(p) - (1.0 - hm.a)) * inside;
             if (hgtK.y > 0.0 && inside > 0.0) {
                 // See-through where thin: that share of the water's thickness is the liquid's own depth, as the
                 // map holds it: 1 even, down to a film where it has run thin and up to twice where it piles up.

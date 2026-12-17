@@ -813,6 +813,12 @@ pub trait Goo {
                 let mut hm: V4 = self.hgtSmooth(g);
                 let mut b: f32 = hm.z;
                 let mut inside: f32 = ow * step(0.1f32, b);
+                let mut bd: f32 = 2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32);
+                if self.shoal() > 0.0f32 {
+                    let mut zone: f32 = self.shoalAt(p);
+                    bd = bd - self.shoal() * zone * inside;
+                    inside = inside * (1.0f32 - step(1.56f32, self.shoal()) * smoothstep(0.96f32, 1.0f32, zone));
+                }
                 if self.hgtK().x > 0.0f32 {
                     let mut hs: V2 = (hm.xy() * 255.0f32 - 128.0f32) / 127.0f32 * 2.0f32 * inside;
                     let mut s0: f32 = ss;
@@ -835,10 +841,6 @@ pub trait Goo {
                         let mut kh: f32 = self.skinK().y * 3.1416f32;
                         kr = (kr * s0 + hq * self.hgtK().x / (1.0f32 + kh * kh)) / ss;
                     }
-                }
-                let mut bd: f32 = 2.0f32 * clamp((b * 255.0f32 - 64.0f32) / 191.0f32, 0.0f32, 1.0f32);
-                if self.shoal() > 0.0f32 {
-                    bd = bd - self.shoal() * (self.shoalAt(p) - (1.0f32 - hm.w)) * inside;
                 }
                 if self.hgtK().y > 0.0f32 && inside > 0.0f32 {
                     let mut w: f32 = self.hgtK().y * inside;

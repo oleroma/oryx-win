@@ -15,6 +15,8 @@ use crate::jm::{self, coerce};
 
 /// The thinnest the liquid gets ([`pile::heap`](super::pile::heap) keeps depth above it).
 pub const THINNEST: f32 = 0.15;
+/// The thinnest the liquid on the graphics chip lets the water over the text be (`gpu::liquid`).
+pub const CHIP_THINNEST: f32 = 0.02;
 /// How fast thin water rubs to a stop, a second, at Drag 1 over water a full depth thin
 /// (thinner water rubs harder, as one over its depth).
 pub const DRAG_RATE: f32 = 4.0;

@@ -364,7 +364,9 @@ mod tests {
         let dry = |x: f32, y: f32| {
             let i = (((x - middle.0) / ripple / rx + 1.0) / 2.0 * nx + 0.5).round() as usize;
             let j = (((y - middle.1) / ripple / ry + 1.0) / 2.0 * ny + 0.5).round() as usize;
-            height[j][i][2] == 0
+            // Land: the zone whole there (the height map's alpha, what of the cell it leaves; its
+            // blue is the surface, the floor's top over land).
+            height[j][i][3] == 0
         };
         let cell = 2.0 * rx * ripple / nx;
         assert!(cell < 2.5, "{cell} points a cell");

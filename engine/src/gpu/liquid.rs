@@ -65,7 +65,7 @@ const MOST_PARTS: usize = 8;
 /// 2026-12-14: the zone is no hard island, "just zone where water never gets too deep, its
 /// shallow and it does not allow too much stirring there": thin water rubs hard on its floor,
 /// as one over its depth squared and Drag as one over it, so swirls die down over the text.)
-const THINNEST: f32 = 0.02;
+const THINNEST: f32 = crate::blocks::push::shallows::CHIP_THINNEST;
 /// At Text depth 0, how much of a cell the text's zone covers for it to be dry land.
 const LAND: f32 = 0.999;
 
