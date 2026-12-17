@@ -6,6 +6,7 @@
 //! lands. This module only maps pills to the engine's items and back. Plain numbers, no drawing.
 
 use engine::body::GelBody;
+use engine::host::settings::S;
 use engine::physics::{GooPhysics, Settings};
 use engine::trail::GooTrail;
 
@@ -18,72 +19,35 @@ pub const RIM_LOBES: i32 = 4;
 /// Switches further apart than this, ms, are thrown as plain snaps (no finger speed).
 const THROW_GAP_MS: f32 = 1000.0;
 
-/// The gel body's settings (Settings → Animation), as swipely's.
+/// The gel body the tab is made of: the engine's (`engine::host::gel`), from its Gel body group
+/// (Settings → Animation, the same group as Goo lab's and Swipely's) and the liquid's Viscosity,
+/// Gravity and Skin › Tightness.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
-    /// How far a switch throws the tab past its pill, and how much it stretches and flattens.
-    pub overshoot: f32,
+    /// How much it stretches on its way and flattens as it lands (Softness, 0 to 1).
     pub squash: f32,
-    /// How stiff and heavy the gel is: its ring is `5·√(stiffness/density)` a second.
-    pub stiffness: f32,
-    pub density: f32,
-    /// How soon its wobble settles: `0.16 / damping` seconds to 1/e.
-    pub damping: f32,
-    /// How much the liquid inside pushes it back (swipely's Liquid pushes rim), 0 to 1.
-    pub liquid: f32,
-    /// Surface tension and skin tightness, 0 to 1: both pull its flattening back faster (the
-    /// squash rings faster), and a tight skin lets less of the liquid's push through.
-    pub tension: f32,
-    pub skin: f32,
-    /// Not on the Animation page yet (swipely's settings come in a later task): Throw from finger
-    /// speed, Momentum, Max build-up (in swings) and Rim wobble, as Olex has them in swipely.
-    pub throw: f32,
-    pub carry: f32,
-    pub build: f32,
-    pub rim: f32,
+    /// How it moves; `None` when it neither swings nor squashes.
+    pub physics: Option<GooPhysics>,
 }
 
 impl Body {
-    /// The engine's physics for these settings, as swipely's `GooPhysics.of` makes them from its
-    /// percentages, with the liquid's `viscosity` (a log step) and `compress` (0 to 1). `None` when
-    /// it neither swings nor squashes.
-    pub fn physics(&self, viscosity: f32, compress: f32) -> Option<GooPhysics> {
-        let pct = |x: f32| Some((x * 100.0).round() as i32);
-        GooPhysics::of(&Settings {
-            elasticity: pct(self.overshoot),
-            softness: pct(self.squash),
-            stiffness: pct(self.stiffness),
-            damping: pct(self.damping),
-            density: pct(self.density),
-            throw_pct: pct(self.throw),
-            carry_pct: pct(self.carry),
-            build_pct: pct(self.build),
-            tension_pct: pct(self.tension),
-            viscosity_step: Some(viscosity.round() as i32),
-            rim_pct: pct(self.rim),
-            compress_pct: pct(compress),
-            liquid_rim_pct: pct(self.liquid),
-            skin_pct: pct(self.skin),
-        })
+    /// The gel body the engine's settings `vals` make, with `over` standing over the group's
+    /// (`engine::host::gel::physics`).
+    pub fn new(vals: &[f32], over: &Settings) -> Body {
+        let softness = over.softness.map_or(vals[S::GEL_SOFTNESS as usize], |v| v as f32);
+        Body { squash: softness / 100.0, physics: engine::host::gel::physics(vals, over) }
+    }
+
+    /// As the engine's settings `vals` have it.
+    pub fn from_engine(vals: &[f32]) -> Body {
+        Body::new(vals, &Settings::default())
     }
 }
 
 impl Default for Body {
+    /// As the engine's Oryx profile has it.
     fn default() -> Self {
-        Body {
-            overshoot: 0.38,
-            squash: 0.32,
-            stiffness: 4.0,
-            density: 1.37,
-            damping: 1.51,
-            liquid: 0.4,
-            tension: 0.72,
-            skin: 0.5,
-            throw: 1.0,
-            carry: 1.0,
-            build: 4.0,
-            rim: 1.0,
-        }
+        Body::from_engine(&crate::liquid::engine_settings())
     }
 }
 
@@ -236,9 +200,8 @@ impl TabSpring {
         }
     }
 
-    /// Moves on by `dt` seconds, ringing as `body` with the liquid's `viscosity` (a log step)
-    /// and `compress` (0 to 1) has it.
-    pub fn step(&mut self, dt: f32, body: &Body, viscosity: f32, compress: f32) {
+    /// Moves on by `dt` seconds, ringing as `body` has it.
+    pub fn step(&mut self, dt: f32, body: &Body) {
         if dt.is_finite() && dt > 0.0 {
             self.clock += dt as f64 * 1000.0;
         }
@@ -246,7 +209,7 @@ impl TabSpring {
             self.moving = false;
             return;
         }
-        let physics = body.physics(viscosity, compress);
+        let physics = body.physics;
         let now = self.now();
         self.moving = self.trail.step(self.item, now, physics.as_ref(), self.speed, self.rim_lobes);
     }
@@ -255,9 +218,8 @@ impl TabSpring {
     /// fast it flows along the row and `flat` how it moves at the walls (see `goo::Field::push`),
     /// both in the frame's half thickness a second, for pills `pill` high, whose half height is
     /// that thickness (one of the engine's radii).
-    #[allow(clippy::too_many_arguments)]
-    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32, viscosity: f32, compress: f32) {
-        let (Some(to), Some(physics)) = (self.pill(), body.physics(viscosity, compress)) else {
+    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32) {
+        let (Some(to), Some(physics)) = (self.pill(), body.physics) else {
             return;
         };
         if pill <= 0.0 {
@@ -337,15 +299,11 @@ impl TabSpring {
 mod tests {
     use super::*;
 
-    /// The liquid as Olex has it: viscosity step and compressibility.
-    const VISC: f32 = -35.0;
-    const COMPRESS: f32 = 1.0;
-
     fn run(spring: &mut TabSpring, secs: f32, body: &Body) -> Vec<(f32, f32)> {
         let frames = (secs * 120.0) as usize;
         (0..frames)
             .map(|_| {
-                spring.step(1.0 / 120.0, body, VISC, COMPRESS);
+                spring.step(1.0 / 120.0, body);
                 spring.drawn(body, 36.0, 20.0, (0.0, 1000.0)).unwrap()
             })
             .collect()
@@ -441,13 +399,14 @@ mod tests {
 
     #[test]
     fn no_overshoot_or_squash_only_slides_and_stays_in_bounds() {
-        let body = Body { overshoot: 0.0, squash: 0.0, ..Body::default() };
+        let vals = crate::liquid::engine_settings();
+        let body = Body::new(&vals, &Settings { elasticity: Some(0), softness: Some(0), ..Settings::default() });
         let mut spring = TabSpring::default();
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((880.0, 990.0)), TabMove::Along, 0.0);
         let frames = run(&mut spring, 1.0, &body);
         assert!(frames.iter().all(|(l, r)| *l >= 99.9 && *r <= 990.01));
-        let lively = Body { overshoot: 1.0, squash: 1.0, ..Body::default() };
+        let lively = Body::new(&vals, &Settings { elasticity: Some(100), softness: Some(100), ..Settings::default() });
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((880.0, 995.0)), TabMove::Along, 0.0);
         assert!(run(&mut spring, 1.0, &lively).iter().all(|(l, r)| *l >= 0.0 && *r <= 1000.01));
@@ -460,16 +419,16 @@ mod tests {
         spring.aim(Some((100.0, 200.0)), TabMove::Carried, 0.0);
         // At rest, the liquid's restless drift leaves it be.
         for _ in 0..120 {
-            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
-            spring.step(1.0 / 60.0, &body, VISC, COMPRESS);
+            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0);
+            spring.step(1.0 / 60.0, &body);
         }
         assert!(!spring.moving());
         // Sloshing hard along the row, it throws the tab that way, never past a swing.
         spring.aim(Some((300.0, 400.0)), TabMove::Along, 0.0);
         let mut most: f32 = 0.0;
         for _ in 0..30 {
-            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0, VISC, COMPRESS);
-            spring.step(1.0 / 60.0, &body, VISC, COMPRESS);
+            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0);
+            spring.step(1.0 / 60.0, &body);
             most = most.max(spring.trail.body.swing().abs());
         }
         assert!(spring.trail.body.swing() > 0.0 || spring.trail.body.swing_vel() > 0.0);
@@ -477,7 +436,13 @@ mod tests {
         // None pushes nothing.
         let mut still = TabSpring::default();
         still.aim(Some((100.0, 200.0)), TabMove::Carried, 0.0);
-        still.liquid(40.0, 40.0, 1.0 / 60.0, &Body { liquid: 0.0, ..body }, 30.0, VISC, COMPRESS);
+        still.liquid(
+            40.0,
+            40.0,
+            1.0 / 60.0,
+            &Body::new(&crate::liquid::engine_settings(), &Settings { liquid_rim_pct: Some(0), ..Settings::default() }),
+            30.0,
+        );
         assert!(!still.moving());
     }
 }

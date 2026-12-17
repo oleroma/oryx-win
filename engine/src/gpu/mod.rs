@@ -75,10 +75,11 @@ enum Pass {
     Hue,
     Sink,
     SinkTint,
+    Bottom,
 }
 
 impl Pass {
-    const ALL: [Pass; 38] = [
+    const ALL: [Pass; 39] = [
         Pass::WhirlX,
         Pass::WhirlY,
         Pass::Force,
@@ -117,6 +118,7 @@ impl Pass {
         Pass::Hue,
         Pass::Sink,
         Pass::SinkTint,
+        Pass::Bottom,
     ];
 
     /// Its function in the solver's WGSL; its entry point is `cs_` and this.
@@ -160,6 +162,7 @@ impl Pass {
             Pass::Hue => "sim_hue",
             Pass::Sink => "sim_sink",
             Pass::SinkTint => "sim_sink_tint",
+            Pass::Bottom => "sim_bottom",
         }
     }
 
@@ -178,7 +181,8 @@ impl Pass {
             | Pass::ThickBlack
             | Pass::ThickLift
             | Pass::CarryX
-            | Pass::CarryY => Out::Pressure,
+            | Pass::CarryY
+            | Pass::Bottom => Out::Pressure,
             Pass::Dye
             | Pass::Carry2X
             | Pass::Carry2Y
@@ -273,7 +277,12 @@ fn entry_points() -> String {
             o.wgsl_format()
         );
     }
-    for pass in Pass::ALL {
+    // The coarsest grid's sweeps, all in one pass (solver.wgsl's own entry point).
+    out += &format!(
+        "const SIM_BOTTOM_SWEEPS: i32 = {BOTTOM_SWEEPS};\n\
+         const SIM_BOTTOM_MOST: i32 = {BOTTOM_MOST};\n"
+    );
+    for pass in Pass::ALL.into_iter().filter(|p| !matches!(p, Pass::Bottom)) {
         let (name, o) = (pass.name(), pass.writes() as u32);
         out += &format!(
             "@compute @workgroup_size({GROUP}, {GROUP})\n\
@@ -310,7 +319,9 @@ const MASS: [usize; 2] = [13, 14];
 const THICK: [usize; 2] = [15, 16];
 /// How far the flow on each cell's sides reaches this step, for the mass's carry.
 const REACH: usize = 17;
-const GRIDS: usize = 18;
+/// A grid that stays empty: what friction's sweeps start from ([`Sim::sweeps_from_none`]).
+const NONE: usize = 18;
+const GRIDS: usize = 19;
 
 /// The solver's grids: full floats, so nothing it holds overflows or drifts by rounding. The
 /// pressure (now and as the step started) and the gas take only the channels they use: the
@@ -325,6 +336,9 @@ const READ_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// cycle every step (the last step's pressure is where it starts), and each pass costs.
 const SWEEPS: [usize; 2] = [1, 1];
 const BOTTOM_SWEEPS: usize = 6;
+/// The most cells a coarsest grid has to be swept in one pass ([`Pass::Bottom`], by one
+/// workgroup, its pressure twice in the workgroup's memory); a bigger one is swept pass by pass.
+const BOTTOM_MOST: u32 = 1024;
 /// How far each cell moves past what its neighbours ask: 1, plain Gauss-Seidel, smooths best (the
 /// coarser grids settle what spans more than a few cells). The coarsest grid has no coarser one
 /// for what spans it (a ring's pressure as a whole, held only by the gas far outside): there the
@@ -770,6 +784,9 @@ struct Sim {
 struct Level {
     p: [usize; 2],
     aux: usize,
+    /// A grid of its size that stays empty: what its sweeps start from
+    /// ([`Sim::sweeps_from_none`]).
+    none: usize,
 }
 
 /// The sizes of the pressure solve's coarser grids for a grid of `size`, finest first: each half
@@ -1280,7 +1297,7 @@ impl Fluid {
                     size,
                     match i {
                         READ | HUE => READ_FORMAT,
-                        _ if P.contains(&i) || THICK.contains(&i) => PRESSURE_FORMAT,
+                        _ if P.contains(&i) || THICK.contains(&i) || i == NONE => PRESSURE_FORMAT,
                         _ if D.contains(&i) || WHIRL.contains(&i) || MASS.contains(&i) => {
                             GAS_FORMAT
                         }
@@ -1295,9 +1312,11 @@ impl Fluid {
             grids.push(grid(device, s, PRESSURE_FORMAT));
             grids.push(grid(device, s, PRESSURE_FORMAT));
             grids.push(grid(device, s, GRID_FORMAT));
+            grids.push(grid(device, s, PRESSURE_FORMAT));
             levels.push(Level {
                 p: [at, at + 1],
                 aux: at + 2,
+                none: at + 3,
             });
         }
         let views = grids
@@ -1579,24 +1598,27 @@ impl Sim {
         // (The aux grid is free from the forces to the divergence.)
         run.pass(self, Pass::ThickBy, V[v], V[v], WHIRL[0]);
         run.pass(self, Pass::ThickSet, V[v], WHIRL[0], AUX);
-        run.clear(self, THICK[0]);
         let levels: Vec<Level> = self.levels[..f.levels.min(self.levels.len())].to_vec();
         let sweep = [Pass::ThickRed, Pass::ThickBlack];
-        // Which of THICK holds the change.
+        // Which of THICK holds the change (none, the first cycle).
         let mut now = 0;
-        for _ in 0..f.cycles {
-            self.sweeps(run, sweep, [THICK[now], THICK[1 - now], AUX, AUX], f.sweeps);
+        for cycle in 0..f.cycles {
+            let g = [THICK[now], THICK[1 - now], AUX, AUX];
+            if cycle == 0 {
+                self.sweeps_from_none(run, sweep, NONE, g, f.sweeps);
+            } else {
+                self.sweeps(run, sweep, g, f.sweeps);
+            }
             // Down: each level's change ends in its first grid.
             let (mut from, mut aux) = (THICK[now], AUX);
             for (k, l) in levels.iter().enumerate() {
                 run.pass(self, Pass::ThickRest, from, aux, l.aux);
-                run.clear(self, l.p[0]);
                 let n = if k + 1 == levels.len() {
                     FRICTION_BOTTOM_SWEEPS
                 } else {
                     f.sweeps
                 };
-                self.sweeps(run, sweep, [l.p[0], l.p[1], l.aux, l.aux], n);
+                self.sweeps_from_none(run, sweep, l.none, [l.p[0], l.p[1], l.aux, l.aux], n);
                 (from, aux) = (l.p[0], l.aux);
             }
             // Up: each level's change, with the coarser answer added, lands in its other grid.
@@ -1651,9 +1673,13 @@ impl Sim {
                 [from, aux, if k == 0 { mass } else { aux }],
                 l.aux,
             );
-            run.clear(self, l.p[0]);
-            let n = if k + 1 == levels.len() { bottom } else { pre };
-            self.sweeps(run, coarse, [l.p[0], l.p[1], l.aux, l.aux], n);
+            let size = self.grids[l.p[0]].size();
+            if k + 1 == levels.len() && size.width * size.height <= BOTTOM_MOST {
+                run.pass_with(self, Pass::Bottom, [l.none, l.aux, l.aux], l.p[0]);
+            } else {
+                let n = if k + 1 == levels.len() { bottom } else { pre };
+                self.sweeps_from_none(run, coarse, l.none, [l.p[0], l.p[1], l.aux, l.aux], n);
+            }
             (from, aux) = (l.p[0], l.aux);
         }
         // Up: each level's pressure, with the coarser answer added, lands in its other grid.
@@ -1683,6 +1709,26 @@ impl Sim {
             run.pass_with(self, passes[0], [g[0], g[2], g[3]], g[1]);
             run.pass_with(self, passes[1], [g[1], g[2], g[3]], g[0]);
         }
+    }
+
+    /// `n` sweeps (as `sweeps`) of the pressure in grid `g[0]` started from none: the first half
+    /// reads `none`, a grid that stays empty, as it read `g[0]` emptied (the black half writes
+    /// every cell of it): a pass less each time.
+    fn sweeps_from_none(
+        &mut self,
+        run: &mut Run,
+        passes: [Pass; 2],
+        none: usize,
+        g: [usize; 4],
+        n: usize,
+    ) {
+        if n == 0 {
+            run.clear(self, g[0]);
+            return;
+        }
+        run.pass_with(self, passes[0], [none, g[2], g[3]], g[1]);
+        run.pass_with(self, passes[1], [g[1], g[2], g[3]], g[0]);
+        self.sweeps(run, passes, g, n - 1);
     }
 }
 
@@ -1794,13 +1840,13 @@ impl<'a> Run<'a> {
             })
         });
         let size = sim.grids[into].size();
+        let groups = match which {
+            Pass::Bottom => [1, 1],
+            _ => [size.width.div_ceil(GROUP), size.height.div_ceil(GROUP)],
+        };
         self.compute.set_pipeline(&sim.pipelines[which as usize]);
         self.compute.set_bind_group(0, &*bind, &[]);
-        self.compute.dispatch_workgroups(
-            size.width.div_ceil(GROUP),
-            size.height.div_ceil(GROUP),
-            1,
-        );
+        self.compute.dispatch_workgroups(groups[0], groups[1], 1);
     }
 }
 

@@ -135,7 +135,7 @@ const fn curved(
 /// look rule's rate (Oryx's: step -35, Density 1.37) plus what the glass under it takes, 3 ×
 /// viscosity / depth². So a step is the viscosity that calms a liquid at rest as fast as the
 /// app's does, in a layer of the default depth, and Oryx's own step is the default viscosity.
-mod thick {
+pub(super) mod thick {
     use crate::host::settings::{S, SETTINGS};
     use crate::material::LiquidPhysics;
 
@@ -177,7 +177,7 @@ mod thick {
 /// under waves of √(10 × (1.5 − Compressibility)) ripples a second; the default Gravity is where
 /// the liquid here heaps as Compressibility 1 does, and three times it is Compressibility 0's
 /// waves. (Compressibility 0 is also sealed in the apps, which no Gravity is.)
-mod heaps {
+pub(super) mod heaps {
     use crate::host::settings::{S, SETTINGS};
 
     /// Compressibility (0 to 1) for a Gravity.

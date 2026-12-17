@@ -371,34 +371,16 @@ impl EngineGoo {
         self.host.layer()
     }
 
-    /// The graphics chip's maps, read back after its last step, as the processor's liquid would
-    /// have drawn them: the field is made from them, and how the liquid moves (for the tab's
-    /// push back, the sound and how often it's drawn) measured from its flow.
-    pub fn read_back(&mut self, maps: ChipMaps) {
-        let (cols, rows) = (maps.cols as usize, maps.rows as usize);
-        let n = cols * rows;
-        if cols < 3 || rows < 3 || maps.liquid.len() < n || maps.ink.len() < n || maps.height.len() < n {
+    /// What the graphics chip's liquid did in its last step, read back
+    /// (`engine::host::Chip::run`): the host takes it as its own (`Host::take_out`: how the liquid
+    /// moves, for the tab's push back, the sound and how often it's drawn) and the field is made
+    /// from its maps.
+    pub fn read_back(&mut self, out: FluidOutput) {
+        if out.cells_x < 1 || out.cells_y < 1 {
             return;
         }
-        let o = &mut self.out;
-        o.cells_x = cols as i32 - 2;
-        o.cells_y = rows as i32 - 2;
-        o.reach_x = maps.reach.0;
-        o.reach_y = maps.reach.1;
-        o.reach = maps.reach.0.max(maps.reach.1);
-        let put = |to: &mut Vec<i32>, from: &[u32]| {
-            to.clear();
-            to.extend(from[..n].iter().map(|&c| c as i32));
-        };
-        put(&mut o.liquid, &maps.liquid);
-        put(&mut o.ink, &maps.ink);
-        put(&mut o.height, &maps.height);
-        o.liquid_drawn = true;
-        o.ink_drawn = true;
-        o.height_drawn = true;
-        o.glints_drawn = false;
-        let i = self.host.input();
-        measure(o, (i.pour_x, i.pour_y));
+        self.host.take_out(out);
+        self.out = self.host.out().clone();
         self.steps += 1;
         self.make_field();
     }
@@ -579,76 +561,6 @@ impl EngineGoo {
             chip: self.chip,
         }
     }
-}
-
-/// The graphics chip's maps, read back (each texel as the processor's argb), and how far its
-/// grid reaches each way (radii): see [`EngineGoo::read_back`].
-#[derive(Clone, Debug, Default)]
-pub struct ChipMaps {
-    pub cols: u32,
-    pub rows: u32,
-    pub liquid: Vec<u32>,
-    pub ink: Vec<u32>,
-    pub height: Vec<u32>,
-    pub reach: (f32, f32),
-}
-
-/// How the liquid in `o`'s maps moves, as the processor's liquid reports it (`FluidCore`'s
-/// measures): its fastest speed, its mean |curl| and strain rate, its flow on the whole, the
-/// flow at the pour (`pour`, radii from the middle) and the push out and in round it. Only the
-/// cells the liquid stands in (the height map's depth) count.
-fn measure(o: &mut FluidOutput, pour: (f32, f32)) {
-    let (nx, ny) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
-    let w = nx + 2;
-    let h = 2.0 * o.reach_x / nx as f32;
-    let ev = 6.0 / 127.0;
-    let flow = |k: usize| {
-        let c = o.liquid[k] as u32;
-        ((((c >> 16) & 0xFF) as f32 - 128.0) * ev, (((c >> 8) & 0xFF) as f32 - 128.0) * ev)
-    };
-    let open = |k: usize| (o.height[k] as u32 & 0xFF) as f32 / 255.0 >= 0.1;
-    let (mut top, mut curl, mut shear, mut kin) = (0f32, 0f32, 0f32, 0f32);
-    let (mut sum, mut core, mut push) = ((0f32, 0f32), (0f32, 0f32, 0i32), (0f32, 0i32));
-    let mut count = 0i32;
-    for j in 1..=ny {
-        for i in 1..=nx {
-            let c = j * w + i;
-            if !open(c) {
-                continue;
-            }
-            let (u, v) = flow(c);
-            let (l, r, t, b) = (flow(c - 1), flow(c + 1), flow(c - w), flow(c + w));
-            let (dvx, duy) = (r.1 - l.1, b.0 - t.0);
-            let (dux, dvy) = (r.0 - l.0, b.1 - t.1);
-            curl += (dvx - duy).abs();
-            shear += (dux - dvy).hypot(duy + dvx);
-            kin += u * u + v * v;
-            top = top.max(u.hypot(v));
-            sum = (sum.0 + u, sum.1 + v);
-            count += 1;
-            let x = (i as f32 - 0.5) * h - o.reach_x - pour.0;
-            let y = (j as f32 - 0.5) * h - o.reach_y - pour.1;
-            let l2 = x * x + y * y;
-            if l2 < 0.25 {
-                core = (core.0 + u, core.1 + v, core.2 + 1);
-            }
-            if (0.36..=1.44).contains(&l2) {
-                let il = 1.0 / l2.sqrt();
-                let (ex, ey) = (x * il, y * il);
-                push = (push.0 + (u * ex + v * ey) * (ex * ex - ey * ey), push.1 + 1);
-            }
-        }
-    }
-    let per = |s: f32, n: i32| if n > 0 { s / n as f32 } else { 0.0 };
-    o.top = top;
-    o.curl = per(curl / (2.0 * h), count);
-    o.shear = per(shear / (2.0 * h), count);
-    o.kinetic = per(kin, count);
-    o.flow_x = per(sum.0, count);
-    o.flow_y = per(sum.1, count);
-    o.core_x = per(core.0, core.2);
-    o.core_y = per(core.1, core.2);
-    o.push[5] = per(2.0 * push.0, push.1);
 }
 
 /// An argb colour premultiplied by its alpha, as Android's bitmaps hold it (Skia's rounding),
@@ -1027,6 +939,8 @@ mod tests {
             out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
             // The text's zone, which the look draws its dip from (the text's settings work there).
             out += &format!("{:?}", g.host.maps[4].rgba);
+            // The tab's gel body (the Gel body group), as the frame's spring takes it.
+            out += &format!("{:?}", crate::goo::Physics::from_engine(vals).body);
             out
         };
         // A surface pattern on, so its own settings do something.
@@ -1246,16 +1160,22 @@ mod tests {
             let hue = hue_of(rgb).expect("a coloured pour");
             assert!((hue - hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's hue: {hue}");
         }
-        // Its maps read back make the field the frame draws.
+        // What it did, read back, makes the field the frame draws.
         let (cols, rows) = (12u32, 6u32);
         let n = (cols * rows) as usize;
-        g.read_back(ChipMaps {
-            cols,
-            rows,
-            liquid: vec![0xFF80_8000; n],
+        g.read_back(FluidOutput {
+            cells_x: cols as i32 - 2,
+            cells_y: rows as i32 - 2,
+            reach_x: 6.0,
+            reach_y: 3.0,
+            reach: 6.0,
+            liquid: vec![0xFF80_8000u32 as i32; n],
             ink: vec![0x7500_CC33; n],
-            height: vec![0xFF80_80C0; n],
-            reach: (6.0, 3.0),
+            height: vec![0xFF80_80C0u32 as i32; n],
+            liquid_drawn: true,
+            ink_drawn: true,
+            height_drawn: true,
+            ..FluidOutput::default()
         });
         let f = g.field();
         assert!(f.maps.as_ref().is_some_and(|m| m.chip), "the field's maps say they're the chip's");

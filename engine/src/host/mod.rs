@@ -7,8 +7,20 @@
 //!
 //! Units: CSS px (DIPs), `dpr` device px each. A point is given from the shape's middle.
 
+#[cfg(feature = "gpu")]
+mod chip;
+#[cfg(feature = "gpu")]
+pub mod gas;
+pub mod gel;
+mod icons;
+mod pace;
 pub mod profile;
 pub mod settings;
+
+pub use crate::governor::{Mode, Step};
+#[cfg(feature = "gpu")]
+pub use chip::Chip;
+pub use icons::{Dip, Icon, Mask, DIP_MOST, ICONS_MOST};
 
 use crate::fluid::FluidCore;
 use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
@@ -259,6 +271,16 @@ pub struct Host {
     shift: (f32, f32),
     /// How much the app keeps the liquid stirred now (0..1, as Kept stirred), till the next step.
     stir: f32,
+    /// The graphics chip the liquid runs on, once the app hands one ([`Host::attach_chip`]).
+    #[cfg(feature = "gpu")]
+    chip: Option<Chip>,
+    /// Whether [`Host::run_chip`] reads what the chip's liquid did back into `out`.
+    #[cfg(feature = "gpu")]
+    reads_back: bool,
+    /// The frame-rate governor ([`Host::set_power`], [`Host::frame_time`]).
+    pace: crate::governor::Governor,
+    /// The icons lying on the liquid and the dip they make ([`Host::set_icons`]).
+    icons: icons::Icons,
 }
 
 impl Default for Host {
@@ -293,6 +315,12 @@ impl Default for Host {
             outline_domain: None,
             stir: 0.0,
             shift: (0.0, 0.0),
+            #[cfg(feature = "gpu")]
+            chip: None,
+            #[cfg(feature = "gpu")]
+            reads_back: false,
+            pace: pace::new_governor(),
+            icons: icons::Icons::default(),
         };
         h.maps[4].fill(1, 1, None, 0, false);
         h.make_maps();
@@ -605,7 +633,8 @@ impl Host {
     /// The engine's cells across its dot (5.2 ripples) in shape `b`: as many cells a ripple as
     /// Feature size holds cells of Detail (3.1 to 40).
     pub fn dot_cells(&self, b: &Shape) -> i32 {
-        let cells = self.ripple(b) / self.get(S::DETAIL).max(0.05);
+        // The governor's brake, when even 24 frames a second can't be held: coarser cells.
+        let cells = self.ripple(b) / self.get(S::DETAIL).max(0.05) / self.brake_ratio();
         Self::dot_cells_of(cells.clamp(CELLS_A_RIPPLE.0, CELLS_A_RIPPLE.1))
     }
 
@@ -861,6 +890,19 @@ impl Host {
         &self.pushes
     }
 
+    /// How the liquid sounds now, for the app's mixer ([`crate::play::Cmd::liquid`]): its
+    /// surface's energy and flow, and the curl and shear of what the liquid last gave back
+    /// ([`Host::out`]).
+    pub fn sound_liquid(&self) -> [crate::play::Cmd; 2] {
+        let st = &self.pushes;
+        crate::play::Cmd::liquid(
+            st.energy,
+            (st.flow_x, st.flow_y),
+            self.out.curl,
+            self.out.shear,
+        )
+    }
+
     /// Whether the liquid runs in a loaded engine file.
     pub fn in_file(&self) -> bool {
         self.core.in_file()
@@ -1048,6 +1090,13 @@ impl Host {
         self.pushes
             .step(dt, &feel, body, finger, &mut motion, &self.grid, i);
         i.look.motion = motion;
+    }
+
+    /// What the liquid did, read back from a chip the app runs itself (`Chip::run`): it
+    /// becomes [`Host::out`], and the surface liquid follows it ([`Host::measured`]).
+    pub fn take_out(&mut self, out: FluidOutput) {
+        self.measured(&out);
+        self.out = out;
     }
 
     /// What the liquid measured in a step the app took itself ([`Host::push`]): the surface
@@ -1322,20 +1371,29 @@ impl Host {
             (o.reach.max(1.0), o.reach.max(1.0))
         };
         let on = if self.steps > 0 { 1.0 } else { 0.0 };
+        let grid = [
+            reach.0,
+            reach.1,
+            o.cells_x.max(1) as f32,
+            o.cells_y.max(1) as f32,
+        ];
+        let glints = [
+            o.glint_cols.max(1) as f32,
+            o.glint_rows.max(1) as f32,
+            o.glint_cell,
+            on,
+        ];
+        // On the graphics chip, the look reads the chip's own grid and maps (one glint cell a
+        // cell), once it has drawn them.
+        #[cfg(feature = "gpu")]
+        let (grid, glints) = match self.chip_grid() {
+            Some(g) => (g, [1.0, 1.0, glints[2], 1.0]),
+            None => (grid, glints),
+        };
         [
             [cx * s, cy * s, b.rc * s, 0.0],
-            [
-                reach.0,
-                reach.1,
-                o.cells_x.max(1) as f32,
-                o.cells_y.max(1) as f32,
-            ],
-            [
-                o.glint_cols.max(1) as f32,
-                o.glint_rows.max(1) as f32,
-                o.glint_cell,
-                on,
-            ],
+            grid,
+            glints,
             [body[0], body[1], body[2], self.dye()],
             [sa, ia, 1.0, 10.0 * s],
             [EMISSION, EMISSION, EMISSION, 1.0],

@@ -328,8 +328,8 @@ impl Launcher {
         // The liquid inside pushes the tab back as it sloshes.
         let pill_height = self.deck_look.cell_height() - PILL_GAP;
         let (along, flat) = self.liquid.goo_shown.push;
-        self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height, liquid.viscosity, liquid.compress);
-        self.liquid.tab_spring.step(dt, &body, liquid.viscosity, liquid.compress);
+        self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height);
+        self.liquid.tab_spring.step(dt, &body);
         let tab = pill.and_then(|(left, right, top)| {
             // A tab clear of the frame's corner stays clear of it, so its curve into the
             // frame never flips to a flush side and back as it lands.
@@ -426,7 +426,7 @@ impl Launcher {
         let index =
             self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id)).unwrap_or(0);
         let liquid = Store::get(cx).config.goo_physics();
-        let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+        let physics = liquid.body.physics;
         let now = self.liquid.sound_epoch.elapsed().as_millis() as i64;
         self.sound.switch(index, count, 1.0, None, physics, now);
     }

@@ -1202,7 +1202,7 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
     items
 }
 
-/// Oryx's own rows: the gel body (each a whole number in its units).
+/// Oryx's own rows: the tab's (each a whole number in its units); its gel body is the engine's Gel body group.
 fn tab_rows(ui: &mut Ui) -> Vec<El> {
     let physics = ui.config().goo_physics();
     let mut items = Vec::new();

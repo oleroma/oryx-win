@@ -1,30 +1,22 @@
-//! The goo's sound, as swipely's: each tab switch clicks as swipely's items do (the shared
-//! engine's click maker, `engine::click`, a port of swipely's `ClickSound`), played on the
-//! engine's synth (`engine::sound::SynthMixer`, swipely's `SynthMixer`), which follows how the
-//! liquid churns. This module is platform-neutral: the app sends [`Cmd`]s, and its audio thread
-//! renders [`Synth`] blocks into the sound card.
+//! The goo's sound, as swipely's: each tab switch clicks as swipely's items do, through the
+//! engine's player (`engine::play::Player`, swipely's `ClickSound`), played on the engine's synth
+//! (`engine::sound::SynthMixer`), which follows how the liquid churns. The app and its audio
+//! thread speak the engine's mixer commands ([`Cmd`]), as every app's sound does. This module is
+//! platform-neutral: the app sends [`Cmd`]s, and its audio thread renders [`Synth`] blocks into
+//! the sound card.
 
-use engine::click::{Click, ClickAt, ClickMoment, ClickSetup, ClickTuning, SoundFx, kind};
+use engine::click::{ClickAt, ClickMoment, ClickSetup, ClickTuning, Goo, GooAt, SoundFx, kind};
 use engine::physics::GooPhysics;
-use engine::sound::{Effect, Patch, SoundBank, SynthMixer, param, signal};
+use engine::play::{Do, NO_LOOK, Player, Setup};
+use engine::sound::{Effect, SoundBank, SynthMixer, param, signal};
 use std::sync::mpsc::{Receiver, Sender};
+
+pub use engine::play::Cmd;
 
 /// Samples a block: 4 ms at the engine's 48 kHz, as swipely's `LiveSynth`.
 pub const BLOCK: usize = 192;
 /// The synth's rate, Hz.
 pub const RATE: u32 = engine::sound::SR as u32;
-
-/// What the app tells the audio thread.
-pub enum Cmd {
-    /// Notes to strike, after letting the held ones go when `release` is set.
-    Notes(Vec<Patch>, bool),
-    /// The mixer's settings: voices, room, stereo, volume, viscosity, settle ms.
-    Settings(i32, f32, f32, f32, f32, f32),
-    /// How the liquid moves: energy, flow, side (`SynthMixer::liquid`), eddies and shear (`churn`).
-    Liquid(f32, f32, f32, f32, f32),
-    /// A menu moment (0 a pick, 1 an open, 2 a run): effects that read it as a number rise with it.
-    Pulse(i32),
-}
 
 /// Olex's swipely sound settings (Settings › Sound, from his phone on 2026-11-30): the Soft
 /// instrument at note 42, sharpness 17 %, no body knock, the Music box tune by place, two pulses
@@ -77,26 +69,28 @@ pub fn olex_bank() -> SoundBank {
     }
 }
 
-/// How the liquid churns for the sound, 0..1, from its mean |curl| or strain rate (swipely
-/// `FluidSim.churn`).
-pub fn churn(x: f32) -> f32 {
-    const DRIFT: f32 = 0.8;
-    const REF: f32 = 6.0;
-    if x > DRIFT { 1.0 - (-(x - DRIFT) / REF).exp() } else { 0.0 }
-}
-
-/// The app's side: turns tab switches into notes and sends them, with the liquid's motion.
+/// The app's side: turns tab switches into the mixer's commands and sends them, with the
+/// liquid's motion.
 pub struct Sound {
-    pub setup: ClickSetup,
-    click: Click,
+    player: Player,
     tx: Sender<Cmd>,
-    sent: Option<(i32, f32, f32, f32, f32, f32)>,
-    out: Vec<Patch>,
+    dos: Vec<Do>,
+    /// When the sound started, for each note's strike time (ns).
+    epoch: std::time::Instant,
 }
 
 impl Sound {
     pub fn new(tx: Sender<Cmd>) -> Self {
-        Sound { setup: olex_setup(), click: Click::new(), tx, sent: None, out: Vec::new() }
+        let mut player = Player::new();
+        player.set(Setup { click: olex_setup(), bank: olex_bank(), capture: false });
+        let sound = Sound { player, tx, dos: Vec::new(), epoch: std::time::Instant::now() };
+        sound.send_settings();
+        sound
+    }
+
+    /// The click's settings now.
+    pub fn setup(&self) -> &ClickSetup {
+        &self.player.setup().click
     }
 
     /// The tab switched to the pill at `index` of `count` (left to right); `kick` is how hard the
@@ -111,33 +105,36 @@ impl Sound {
         physics: Option<GooPhysics>,
         now_ms: i64,
     ) {
-        self.setup.wobble = physics;
-        self.settings();
-        let at = ClickAt { index: index as i32, count: count as i32, key: None, ys: None };
-        let m = ClickMoment { kick, speed: 0.0, x, now_ms };
-        let mut out = std::mem::take(&mut self.out);
-        out.clear();
-        let release = self.click.play(&self.setup, kind::TICK, Some(&at), m, &mut out);
-        let _ = self.tx.send(Cmd::Pulse(0));
-        if !out.is_empty() {
-            let _ = self.tx.send(Cmd::Notes(out.clone(), release));
+        let wobble = physics.as_ref().map(Goo::from);
+        if self.player.setup().click.wobble != wobble {
+            let mut s = self.player.setup().clone();
+            s.click.wobble = wobble;
+            self.player.set(s);
+            self.send_settings();
         }
-        self.out = out;
+        let at =
+            ClickAt { index: index as i32, count: count as i32, key: None, ys: None, note: None, goo: GooAt::Global };
+        let m = ClickMoment { kick, speed: 0.0, x, now_ms };
+        let mut dos = std::mem::take(&mut self.dos);
+        self.player.play(kind::TICK, NO_LOOK, Some(&at), m, &mut dos);
+        let at_ns = self.epoch.elapsed().as_nanos() as i64;
+        for d in dos.drain(..) {
+            let _ = self.tx.send(Cmd::of(d, at_ns));
+        }
+        self.dos = dos;
     }
 
     /// How the liquid moves now: its surface's energy and flow (radii a second, across and down),
-    /// and its mean |curl| and strain rate.
+    /// and its mean |curl| and strain rate (`engine::host::Host::sound_liquid` gives the same).
     pub fn liquid(&mut self, energy: f32, flow: (f32, f32), curl: f32, shear: f32) {
-        let f = (flow.0.hypot(flow.1) / 6.0).min(1.0);
-        let side = (flow.0 / 6.0).clamp(-1.0, 1.0);
-        let _ = self.tx.send(Cmd::Liquid(energy, f, side, churn(curl), churn(shear)));
+        for c in Cmd::liquid(energy, flow, curl, shear) {
+            let _ = self.tx.send(c);
+        }
     }
 
-    fn settings(&mut self) {
-        let s = self.setup.mixer();
-        if self.sent != Some(s) {
-            self.sent = Some(s);
-            let _ = self.tx.send(Cmd::Settings(s.0, s.1, s.2, s.3, s.4, s.5));
+    fn send_settings(&self) {
+        for c in self.player.settings() {
+            let _ = self.tx.send(c);
         }
     }
 }
@@ -150,63 +147,27 @@ pub struct Synth {
 
 impl Synth {
     pub fn new(rx: Receiver<Cmd>) -> Self {
-        let mut mixer = SynthMixer::new(BLOCK);
-        mixer.set_bank(olex_bank());
-        let (v, room, stereo, volume, visc, settle) = olex_setup().mixer();
-        mixer.max_voices = v;
-        mixer.room = room;
-        mixer.stereo = stereo;
-        mixer.volume = volume;
-        mixer.viscosity = visc;
-        mixer.settle_ms = settle;
-        Synth { mixer, rx }
+        Synth { mixer: SynthMixer::new(BLOCK), rx }
     }
 
-    /// Waits for notes to play (the stream is shut while nothing sounds), taking the other
+    /// Waits for a note to play (the stream is shut while nothing sounds), taking the other
     /// commands meanwhile; false when the app is gone.
     pub fn wait(&mut self) -> bool {
         while let Ok(c) = self.rx.recv() {
-            let notes = matches!(c, Cmd::Notes(..));
-            self.take(c);
-            if notes {
+            let note = matches!(c, Cmd::Start(..));
+            c.apply(&mut self.mixer);
+            if note {
                 return true;
             }
         }
         false
     }
 
-    fn take(&mut self, c: Cmd) {
-        let m = &mut self.mixer;
-        match c {
-            Cmd::Notes(notes, release) => {
-                if release {
-                    m.release_held();
-                }
-                for mut p in notes {
-                    m.start(&mut p);
-                }
-            }
-            Cmd::Settings(v, room, stereo, volume, visc, settle) => {
-                m.max_voices = v;
-                m.room = room;
-                m.stereo = stereo;
-                m.volume = volume;
-                m.viscosity = visc;
-                m.settle_ms = settle;
-            }
-            Cmd::Liquid(energy, flow, side, eddies, shear) => {
-                m.liquid(energy, flow, side);
-                m.churn(eddies, shear);
-            }
-            Cmd::Pulse(k) => m.pulse(k, 0.0, 1.0),
-        }
-    }
-
     /// Takes what the app sent since the last block and mixes the next one into
     /// `mixer.out` (stereo, interleaved); true while anything sounds.
     pub fn block(&mut self) -> bool {
         while let Ok(c) = self.rx.try_recv() {
-            self.take(c);
+            c.apply(&mut self.mixer);
         }
         self.mixer.render(1.0)
     }
@@ -242,12 +203,10 @@ mod tests {
         let mut hz = vec![];
         for i in 0..3 {
             sound.switch(i, 6, 1.0, None, None, i as i64 * 100);
-            for c in rx.try_iter() {
-                if let Cmd::Notes(n, _) = c {
-                    assert_eq!(n.len(), 2);
-                    hz.push(n[0].hz);
-                }
-            }
+            let notes: Vec<_> =
+                rx.try_iter().filter_map(|c| if let Cmd::Start(p, _) = c { Some(p.hz) } else { None }).collect();
+            assert_eq!(notes.len(), 2);
+            hz.push(notes[0]);
         }
         // Music box: C4 E4 G4 up from note 42.
         assert!(hz[0] < hz[1] && hz[1] < hz[2], "{hz:?}");
