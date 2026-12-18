@@ -406,6 +406,15 @@ impl Config {
                 *v = (n as f32).clamp(d.min, d.max);
             }
         }
+        // Gravity, saved before Wave speed replaced it (engine 0.48.0, one fluid model): the
+        // waves it gave at the Layer depth, until Wave speed is saved anew.
+        let get = |name: &str| saved.and_then(|s| s.get(name)).and_then(Value::as_f64);
+        if let (Some(g), None) = (get("gravity"), get("wave")) {
+            use engine::host::settings::{S, SETTINGS};
+            let d = &SETTINGS[S::WAVE as usize];
+            let wave = engine::material::Layer::wave_of(g as f32, vals[S::DEPTH as usize]);
+            vals[S::WAVE as usize] = wave.clamp(d.min, d.max);
+        }
         vals
     }
 
@@ -902,6 +911,18 @@ mod tests {
         assert_eq!(config.engine_vals()[S::GEL_SOFTNESS as usize], 10.0, "the saved one wins");
         config.reset_goo();
         assert_eq!(config.engine_vals(), crate::liquid::engine_settings());
+    }
+
+    #[test]
+    fn a_saved_gravity_is_the_wave_speed_it_gave_until_wave_speed_is_saved() {
+        // Olex 2026-12-18 (Oryx 303): the liquid went soft; his saved Gravity was dropped when
+        // Wave speed replaced it.
+        use engine::host::settings::S;
+        let mut config = Config::parse(r#"{"engine": {"gravity": 0.0224, "depth": 1.5}}"#).unwrap();
+        let wave = config.engine_vals()[S::WAVE as usize];
+        assert!((wave - (9810.0f32 * 0.0224 * 1.5).sqrt()).abs() < 0.01, "{wave}");
+        config.set_engine("wave", 30.0);
+        assert_eq!(config.engine_vals()[S::WAVE as usize], 30.0, "the saved one wins");
     }
 
     #[test]
