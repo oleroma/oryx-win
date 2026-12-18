@@ -86,6 +86,8 @@ pub struct Physics {
     pub ripple: f32,
     /// The gel body the tab moves with from pill to pill.
     pub body: crate::spring::Body,
+    /// Windows' power mode, as the engine's Performance group reads it (Power: Follow system).
+    pub power: engine::governor::Mode,
 }
 
 impl Default for Physics {
@@ -129,6 +131,7 @@ impl Default for Physics {
             ink_saturation: 0.93,
             ripple: 14.0,
             body: crate::spring::Body::default(),
+            power: engine::governor::Mode::Normal,
         }
     }
 }
@@ -277,14 +280,15 @@ pub(super) fn flow_text(n: f32) -> String {
 impl Physics {
     /// The liquid's defaults as the engine's Oryx profile has them (set in Goo lab and shipped
     /// in the engine, or in a newer engine file): each of [`KNOBS`] the profile holds, the rest
-    /// as [`Physics::default`] (Oryx's own: the gel body, frame rates, saver mode).
+    /// as [`Physics::default`] (Oryx's own: frame rates, saver mode).
     pub fn profiled() -> Physics {
         Physics::from_engine(&crate::liquid::engine_settings())
     }
 
     /// The liquid as the engine's settings `vals` make it (Settings → Animation, Goo lab's
     /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size and
-    /// its grid as Feature size over Detail; the rest (Oryx's own: the gel body, frame rates)
+    /// its grid as Feature size over the Performance level's detail (Windows' normal power mode
+    /// here; the launcher picks the level for the mode it is in); the rest (Oryx's own: frame rates)
     /// as [`Physics::default`].
     pub fn from_engine(vals: &[f32]) -> Physics {
         let mut p = Physics::default();
@@ -294,15 +298,17 @@ impl Physics {
             }
         }
         p.ripple = crate::liquid::setting(vals, S::FEATURE);
-        p.detail = crate::liquid::grid_cells(vals) as f32;
+        p.detail = crate::liquid::grid_cells(vals, p.power) as f32;
+        p.body = crate::spring::Body::from_engine(vals);
         p
     }
 }
 
-/// Whether `knob` is one of Oryx's own settings, none of the engine's: the gel body the tab is
-/// made of. Settings → Animation shows these after the engine's groups.
+/// Whether `knob` is one of Oryx's own settings, none of the engine's: the tab's (its shallows'
+/// margin). Settings → Animation shows these after the engine's groups; the gel body the tab is
+/// made of is the engine's Gel body group.
 pub fn oryx_own(knob: &Knob) -> bool {
-    knob.group == "Body"
+    knob.group == "Tab"
 }
 
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
@@ -325,23 +331,10 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 43] = [
-    Knob {
-        key: "gooOvershoot",
-        group: "Body",
-        title: "Overshoot",
-        description: "How far a switch throws the tab past its pill before it comes back (0 none).",
-        min: 0.0,
-        max: 100.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.overshoot * 100.0,
-        set: |p, v| p.body.overshoot = v / 100.0,
-    },
+pub const KNOBS: [Knob; 36] = [
     Knob {
         key: "gooTabShallowMargin",
-        group: "Body",
+        group: "Tab",
         title: "Shallow margin",
         description: "How far round the chosen tab's icon (a circle round its backplate) and its label the water is kept \
                       shallow, as Text › Margin does round the input's text.",
@@ -352,84 +345,6 @@ pub const KNOBS: [Knob; 43] = [
         exact: false,
         get: |p| p.tab_margin,
         set: |p, v| p.tab_margin = v,
-    },
-    Knob {
-        key: "gooSquash",
-        group: "Body",
-        title: "Softness",
-        description: "How much the tab stretches on its way and flattens as it lands (0 rigid).",
-        min: 0.0,
-        max: 100.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.squash * 100.0,
-        set: |p, v| p.body.squash = v / 100.0,
-    },
-    Knob {
-        key: "gooStiffness",
-        group: "Body",
-        title: "Stiffness",
-        description: "How stiff the gel is: stiffer rings faster.",
-        min: 25.0,
-        max: 800.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.stiffness * 100.0,
-        set: |p, v| p.body.stiffness = v / 100.0,
-    },
-    Knob {
-        key: "gooDamping",
-        group: "Body",
-        title: "Wobble damping",
-        description: "How soon the wobble settles after a switch.",
-        min: 25.0,
-        max: 400.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.damping * 100.0,
-        set: |p, v| p.body.damping = v / 100.0,
-    },
-    Knob {
-        key: "gooTension",
-        group: "Body",
-        title: "Surface tension",
-        description: "How hard the tab's surface pulls it round again: its squash rings faster (water is 100).",
-        min: 0.0,
-        max: 100.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.tension * 100.0,
-        set: |p, v| p.body.tension = v / 100.0,
-    },
-    Knob {
-        key: "gooSkinTight",
-        group: "Body",
-        title: "Skin tightness",
-        description: "How taut the skin round the tab is: tighter, its squash rings faster and the liquid bulges it less.",
-        min: 0.0,
-        max: 100.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.skin * 100.0,
-        set: |p, v| p.body.skin = v / 100.0,
-    },
-    Knob {
-        key: "gooLiquidPush",
-        group: "Body",
-        title: "Liquid pushes the tab",
-        description: "How much the liquid sloshing inside swings and squeezes the tab back (0 none).",
-        min: 0.0,
-        max: 100.0,
-        unit: "%",
-        show: None,
-        exact: false,
-        get: |p| p.body.liquid * 100.0,
-        set: |p, v| p.body.liquid = v / 100.0,
     },
     Knob {
         key: "gooDensity",
@@ -445,7 +360,6 @@ pub const KNOBS: [Knob; 43] = [
         get: |p| p.density * 100.0,
         set: |p, v| {
             p.density = v / 100.0;
-            p.body.density = p.density;
         },
     },
     Knob {

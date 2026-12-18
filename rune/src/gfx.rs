@@ -591,8 +591,8 @@ impl GooPaint {
         self.tab_top = top;
         // The liquid inside pushes the tab back as it sloshes.
         let (along, flat) = self.shown.push;
-        self.spring.liquid(along, flat, dt, &body, look.pill_height, liquid.viscosity, liquid.compress);
-        self.spring.step(dt, &body, liquid.viscosity, liquid.compress);
+        self.spring.liquid(along, flat, dt, &body, look.pill_height);
+        self.spring.step(dt, &body);
         let inset = look.inset;
         let (radius, fillet, round) = (look.radius, look.fillet, look.round);
         let tab = pill.and_then(|(left, right, top)| {
@@ -906,9 +906,9 @@ impl<St: 'static> Compositor<St> for GooPaint {
             self.sent_field = None;
             self.sent_maps = None;
         }
-        // The liquid on the graphics chip: the steps the goo's thread made, run here, and its
-        // maps read back for it.
-        if self.chip.as_ref().is_none_or(|c| c.device != *device) {
+        // The liquid on the graphics chip: the steps the goo's thread made, run here, and what
+        // they did handed back to it.
+        if self.chip.as_ref().is_none_or(|c| c.device() != device) {
             self.chip = Some(crate::chip::Chip::new(device));
         }
         if let Some(chip) = self.chip.as_mut() {
@@ -916,8 +916,7 @@ impl<St: 'static> Compositor<St> for GooPaint {
             goo.set_chip(true);
             chip.set_vals(&look.engine);
             let fed = goo.take_fed();
-            chip.run(queue, &fed);
-            chip.read(queue, &goo);
+            chip.run(queue, &fed, &goo);
         }
         let drawn = polygon.is_some_and(|p| self.upload(device, queue, &look, &p, origin, scale, size));
         let Some(card) = self.card.as_mut() else { return f.draw_ui() };

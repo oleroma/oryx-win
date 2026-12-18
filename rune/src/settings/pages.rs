@@ -836,6 +836,22 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         ],
         config.mobile_below(),
     );
+    let wait = ui.number_choice(
+        "Wait after typing before a page loads",
+        "How long typing has to pause before the page in the popup loads what's typed, so it doesn't reload on \
+         every key. Tab to a website item and its page still shows at once.",
+        "pageDelay",
+        &[
+            ("0", "No wait"),
+            ("150", "0.15 seconds"),
+            ("300", "0.3 seconds"),
+            ("500", "0.5 seconds"),
+            ("800", "0.8 seconds"),
+            ("1200", "1.2 seconds"),
+            ("2000", "2 seconds"),
+        ],
+        config.page_delay(),
+    );
     let open_button = ui.switch(
         "Open button",
         "A round button outside the input row's end, while a page or an answer shows: it opens the page in the \
@@ -843,7 +859,7 @@ fn popup_items(ui: &mut Ui, config: &Config) -> Vec<El> {
         Config::open_button,
         "openButton",
     );
-    vec![popup, mobile, open_button]
+    vec![popup, wait, mobile, open_button]
 }
 
 /// Moving the launcher: what moving does to the popup, the push zone, and dragging it sideways.
@@ -989,9 +1005,6 @@ fn glow_group(ui: &Ui) -> El {
 }
 
 // Animation
-
-/// The surface patterns, by Surface › Surface pattern's value (as Goo lab's list).
-const SURFACES: [&str; 8] = ["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"];
 
 /// How many category buttons the Animation page puts in a row.
 const TABS_A_ROW: usize = 5;
@@ -1152,9 +1165,9 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 }
 
 /// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
-/// a switch for an on/off one, the surface pattern's list.
+/// a switch for an on/off one, a choice's list (the surface pattern, Power).
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
-    use engine::host::settings::{self, S, SETTINGS};
+    use engine::host::settings::{self, SETTINGS};
     let vals = ui.config().engine_vals();
     let mut items = Vec::new();
     for (i, d) in SETTINGS.iter().enumerate() {
@@ -1162,11 +1175,12 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
             continue;
         }
         let (name, v) = (d.name, vals[i]);
-        if i == S::SURFACE as usize {
-            let now = SURFACES[(v.round().max(0.0) as usize).min(SURFACES.len() - 1)];
-            let choices: Vec<(&str, &str)> = SURFACES.iter().map(|s| (*s, *s)).collect();
+        // A choice (the surface pattern, Performance › Power): the engine's list.
+        if let Some(list) = settings::options(name) {
+            let now = list[(v.round().max(0.0) as usize).min(list.len() - 1)];
+            let choices: Vec<(&str, &str)> = list.iter().map(|s| (*s, *s)).collect();
             items.push(ui.choice(d.label, d.about, name, &choices, now, move |p, picked| {
-                if let Some(k) = SURFACES.iter().position(|s| *s == picked) {
+                if let Some(k) = list.iter().position(|s| *s == picked) {
                     p.save(|c| c.set_engine(name, k as f32));
                 }
             }));
@@ -1186,7 +1200,7 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
     items
 }
 
-/// Oryx's own rows: the gel body (each a whole number in its units).
+/// Oryx's own rows: the tab's (each a whole number in its units); its gel body is the engine's Gel body group.
 fn tab_rows(ui: &mut Ui) -> Vec<El> {
     let physics = ui.config().goo_physics();
     let mut items = Vec::new();

@@ -115,13 +115,16 @@ fn removed_bucket(old: &[f32], new: &[f32]) -> Option<usize> {
     })
 }
 
+/// What the engine's Performance level spends with settings `vals` and Windows' power mode
+/// `power` (Power: Follow system): its frame rate, liquid steps, detail and sparkles.
+pub fn budget(vals: &[f32], power: engine::governor::Mode) -> engine::host::perf::Budget {
+    engine::host::perf::budget(vals, engine::host::perf::Level::of(vals, power))
+}
+
 /// The engine's cells across its dot (5.2 ripples) as Goo lab's (`engine::host::Host::dot_cells`):
-/// as many cells a ripple as Feature size holds cells of Detail (px a cell), 3.1 to 40.
-pub fn grid_cells(vals: &[f32]) -> i32 {
-    let a_ripple = (setting(vals, S::FEATURE) / setting(vals, S::DETAIL).max(0.05)).clamp(3.1, 40.0);
-    (a_ripple * 2.0 * engine::fluid::FluidCore::MIN_R)
-        .round()
-        .clamp(engine::fluid::FluidCore::MIN_N as f32, engine::fluid::FluidCore::MAX_N_SHAPE as f32) as i32
+/// as many cells a ripple as Feature size holds cells of the level's detail (px a cell), 3.1 to 40.
+pub fn grid_cells(vals: &[f32], power: engine::governor::Mode) -> i32 {
+    budget(vals, power).dot_cells(setting(vals, S::FEATURE))
 }
 
 /// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
@@ -174,8 +177,10 @@ impl Costing {
         for &cells in engine::governor::CELLS.iter() {
             let mut g = EngineGoo::default();
             let mut vals = self.vals.clone();
+            // The level the goo runs at (Balanced: Windows' power mode as it is on a plugged-in PC).
             vals[S::DETAIL as usize] =
                 setting(&vals, S::FEATURE) * 2.0 * engine::fluid::FluidCore::MIN_R / cells as f32;
+            vals[S::POWER as usize] = 2.0;
             g.set_engine(&vals);
             g.fit(&self.shape, self.at, self.half);
             g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
@@ -308,6 +313,11 @@ impl EngineGoo {
 
     /// Oryx's own settings: the gel body the tab is made of, and how often it's drawn.
     pub fn set_physics(&mut self, physics: Physics) {
+        // The engine's Performance level follows Windows' power mode (Power: Follow system);
+        // the host starts at the normal one, as Physics does.
+        if physics.power != self.physics.power {
+            self.host.set_power(physics.power, 60);
+        }
         self.physics = physics;
     }
 
@@ -371,34 +381,16 @@ impl EngineGoo {
         self.host.layer()
     }
 
-    /// The graphics chip's maps, read back after its last step, as the processor's liquid would
-    /// have drawn them: the field is made from them, and how the liquid moves (for the tab's
-    /// push back, the sound and how often it's drawn) measured from its flow.
-    pub fn read_back(&mut self, maps: ChipMaps) {
-        let (cols, rows) = (maps.cols as usize, maps.rows as usize);
-        let n = cols * rows;
-        if cols < 3 || rows < 3 || maps.liquid.len() < n || maps.ink.len() < n || maps.height.len() < n {
+    /// What the graphics chip's liquid did in its last step, read back
+    /// (`engine::host::Chip::run`): the host takes it as its own (`Host::take_out`: how the liquid
+    /// moves, for the tab's push back, the sound and how often it's drawn) and the field is made
+    /// from its maps.
+    pub fn read_back(&mut self, out: FluidOutput) {
+        if out.cells_x < 1 || out.cells_y < 1 {
             return;
         }
-        let o = &mut self.out;
-        o.cells_x = cols as i32 - 2;
-        o.cells_y = rows as i32 - 2;
-        o.reach_x = maps.reach.0;
-        o.reach_y = maps.reach.1;
-        o.reach = maps.reach.0.max(maps.reach.1);
-        let put = |to: &mut Vec<i32>, from: &[u32]| {
-            to.clear();
-            to.extend(from[..n].iter().map(|&c| c as i32));
-        };
-        put(&mut o.liquid, &maps.liquid);
-        put(&mut o.ink, &maps.ink);
-        put(&mut o.height, &maps.height);
-        o.liquid_drawn = true;
-        o.ink_drawn = true;
-        o.height_drawn = true;
-        o.glints_drawn = false;
-        let i = self.host.input();
-        measure(o, (i.pour_x, i.pour_y));
+        self.host.take_out(out);
+        self.out = self.host.out().clone();
         self.steps += 1;
         self.make_field();
     }
@@ -579,76 +571,6 @@ impl EngineGoo {
             chip: self.chip,
         }
     }
-}
-
-/// The graphics chip's maps, read back (each texel as the processor's argb), and how far its
-/// grid reaches each way (radii): see [`EngineGoo::read_back`].
-#[derive(Clone, Debug, Default)]
-pub struct ChipMaps {
-    pub cols: u32,
-    pub rows: u32,
-    pub liquid: Vec<u32>,
-    pub ink: Vec<u32>,
-    pub height: Vec<u32>,
-    pub reach: (f32, f32),
-}
-
-/// How the liquid in `o`'s maps moves, as the processor's liquid reports it (`FluidCore`'s
-/// measures): its fastest speed, its mean |curl| and strain rate, its flow on the whole, the
-/// flow at the pour (`pour`, radii from the middle) and the push out and in round it. Only the
-/// cells the liquid stands in (the height map's depth) count.
-fn measure(o: &mut FluidOutput, pour: (f32, f32)) {
-    let (nx, ny) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
-    let w = nx + 2;
-    let h = 2.0 * o.reach_x / nx as f32;
-    let ev = 6.0 / 127.0;
-    let flow = |k: usize| {
-        let c = o.liquid[k] as u32;
-        ((((c >> 16) & 0xFF) as f32 - 128.0) * ev, (((c >> 8) & 0xFF) as f32 - 128.0) * ev)
-    };
-    let open = |k: usize| (o.height[k] as u32 & 0xFF) as f32 / 255.0 >= 0.1;
-    let (mut top, mut curl, mut shear, mut kin) = (0f32, 0f32, 0f32, 0f32);
-    let (mut sum, mut core, mut push) = ((0f32, 0f32), (0f32, 0f32, 0i32), (0f32, 0i32));
-    let mut count = 0i32;
-    for j in 1..=ny {
-        for i in 1..=nx {
-            let c = j * w + i;
-            if !open(c) {
-                continue;
-            }
-            let (u, v) = flow(c);
-            let (l, r, t, b) = (flow(c - 1), flow(c + 1), flow(c - w), flow(c + w));
-            let (dvx, duy) = (r.1 - l.1, b.0 - t.0);
-            let (dux, dvy) = (r.0 - l.0, b.1 - t.1);
-            curl += (dvx - duy).abs();
-            shear += (dux - dvy).hypot(duy + dvx);
-            kin += u * u + v * v;
-            top = top.max(u.hypot(v));
-            sum = (sum.0 + u, sum.1 + v);
-            count += 1;
-            let x = (i as f32 - 0.5) * h - o.reach_x - pour.0;
-            let y = (j as f32 - 0.5) * h - o.reach_y - pour.1;
-            let l2 = x * x + y * y;
-            if l2 < 0.25 {
-                core = (core.0 + u, core.1 + v, core.2 + 1);
-            }
-            if (0.36..=1.44).contains(&l2) {
-                let il = 1.0 / l2.sqrt();
-                let (ex, ey) = (x * il, y * il);
-                push = (push.0 + (u * ex + v * ey) * (ex * ex - ey * ey), push.1 + 1);
-            }
-        }
-    }
-    let per = |s: f32, n: i32| if n > 0 { s / n as f32 } else { 0.0 };
-    o.top = top;
-    o.curl = per(curl / (2.0 * h), count);
-    o.shear = per(shear / (2.0 * h), count);
-    o.kinetic = per(kin, count);
-    o.flow_x = per(sum.0, count);
-    o.flow_y = per(sum.1, count);
-    o.core_x = per(core.0, core.2);
-    o.core_y = per(core.1, core.2);
-    o.push[5] = per(2.0 * push.0, push.1);
 }
 
 /// An argb colour premultiplied by its alpha, as Android's bitmaps hold it (Skia's rounding),
@@ -841,6 +763,7 @@ fn polygon_area(points: &[(f32, f32)]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::governor::Mode;
 
     /// The frame: a rounded rectangle `w` by `h` DIPs.
     fn frame(w: f32, h: f32) -> Vec<(f32, f32)> {
@@ -1027,6 +950,10 @@ mod tests {
             out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
             // The text's zone, which the look draws its dip from (the text's settings work there).
             out += &format!("{:?}", g.host.maps[4].rgba);
+            // The tab's gel body (the Gel body group), as the frame's spring takes it.
+            out += &format!("{:?}", crate::goo::Physics::from_engine(vals).body);
+            // What the Performance level spends (the launcher's governor aims at its frame rate).
+            out += &format!("{:?}", g.host.budget());
             out
         };
         // A surface pattern on, so its own settings do something.
@@ -1048,6 +975,16 @@ mod tests {
             let first = S::B1_HUE as usize;
             if i >= first && i < first + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS {
                 from[S::INK_BUCKET as usize] = ((i - first) / engine::host::settings::BUCKET_SETTINGS + 1) as f32;
+            }
+            // A Performance level's setting, at that level.
+            if d.group == "Performance" && i != S::POWER as usize {
+                from[S::POWER as usize] = if d.name.starts_with("saver") {
+                    1.0
+                } else if d.name.starts_with("smooth") {
+                    3.0
+                } else {
+                    2.0
+                };
             }
             let mut vals = from.clone();
             let far = if from[i] - d.min > d.max - from[i] { d.min } else { d.max };
@@ -1246,16 +1183,22 @@ mod tests {
             let hue = hue_of(rgb).expect("a coloured pour");
             assert!((hue - hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's hue: {hue}");
         }
-        // Its maps read back make the field the frame draws.
+        // What it did, read back, makes the field the frame draws.
         let (cols, rows) = (12u32, 6u32);
         let n = (cols * rows) as usize;
-        g.read_back(ChipMaps {
-            cols,
-            rows,
-            liquid: vec![0xFF80_8000; n],
+        g.read_back(FluidOutput {
+            cells_x: cols as i32 - 2,
+            cells_y: rows as i32 - 2,
+            reach_x: 6.0,
+            reach_y: 3.0,
+            reach: 6.0,
+            liquid: vec![0xFF80_8000u32 as i32; n],
             ink: vec![0x7500_CC33; n],
-            height: vec![0xFF80_80C0; n],
-            reach: (6.0, 3.0),
+            height: vec![0xFF80_80C0u32 as i32; n],
+            liquid_drawn: true,
+            ink_drawn: true,
+            height_drawn: true,
+            ..FluidOutput::default()
         });
         let f = g.field();
         assert!(f.maps.as_ref().is_some_and(|m| m.chip), "the field's maps say they're the chip's");
@@ -1265,24 +1208,41 @@ mod tests {
     #[test]
     fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
         assert_eq!(Gel::profiled(), Gel::default());
-        // All but the grid, which is now Feature size over Detail (as Goo lab's).
+        // All but the grid, which is now Feature size over the level's detail (as Goo lab's).
         let vals = engine_settings();
-        assert_eq!(Physics::profiled(), Physics { detail: grid_cells(&vals) as f32, ..Physics::default() });
+        assert_eq!(
+            Physics::profiled(),
+            Physics { detail: grid_cells(&vals, Mode::Normal) as f32, ..Physics::default() }
+        );
     }
 
     #[test]
-    fn the_grid_is_feature_size_over_detail_as_in_goo_lab() {
+    fn the_grid_is_feature_size_over_the_levels_detail_as_in_goo_lab() {
         let mut vals = engine_settings();
         vals[S::FEATURE as usize] = 14.0;
         vals[S::DETAIL as usize] = 1.82;
-        // 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
-        assert_eq!(grid_cells(&vals), 40);
+        // Balanced's detail (Windows' normal power mode): 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
+        assert_eq!(grid_cells(&vals, Mode::Normal), 40);
         vals[S::DETAIL as usize] = 0.91;
-        assert_eq!(grid_cells(&vals), 80, "half the px a cell, twice the cells");
+        assert_eq!(grid_cells(&vals, Mode::Normal), 80, "half the px a cell, twice the cells");
         vals[S::DETAIL as usize] = 8.0;
-        assert_eq!(grid_cells(&vals), 16, "held at 3.1 cells a ripple");
+        assert_eq!(grid_cells(&vals, Mode::Normal), 16, "held at 3.1 cells a ripple");
         let p = Physics::from_engine(&vals);
         assert_eq!((p.ripple, p.detail), (14.0, 16.0));
+        // Energy saver: the Battery saver level's own detail; Power can pick a level whatever the mode.
+        vals[S::SAVER_DETAIL as usize] = 3.64;
+        assert_eq!(grid_cells(&vals, Mode::Battery), 20);
+        vals[S::POWER as usize] = 1.0;
+        assert_eq!(grid_cells(&vals, Mode::Normal), 20);
+    }
+
+    #[test]
+    fn the_hosts_level_follows_windows_power_mode() {
+        let mut g = EngineGoo::default();
+        g.set_physics(Physics { power: Mode::Battery, ..Physics::default() });
+        assert_eq!(g.host.level(), engine::host::perf::Level::Saver);
+        g.set_physics(Physics::default());
+        assert_eq!(g.host.level(), engine::host::perf::Level::Balanced);
     }
 
     #[test]
@@ -1296,7 +1256,7 @@ mod tests {
         assert_eq!(vals[S::NU as usize], SETTINGS[S::NU as usize].max, "held to its range");
         let p = config.goo_physics();
         assert_eq!(p.ripple, 20.0);
-        assert_eq!(p.detail, grid_cells(&vals) as f32);
+        assert_eq!(p.detail, grid_cells(&vals, Mode::Normal) as f32);
         let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
         g.set_engine(&vals);
         assert_eq!(g.vals(), vals.as_slice());

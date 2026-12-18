@@ -20,7 +20,8 @@ so does a click elsewhere unless Settings > Look says otherwise.
   through the items that take text. The deck is edited in Settings > Deck.
 - **Answer popup.** Right below the input: a website item's results as a page (phone pages
   in a narrow popup), an article from the offline sources, or the local model's answer.
-  The popup keeps no sign-ins.
+  The popup keeps no sign-ins. A page waits for typing to pause (Settings > General, 0.3 s
+  unless set) before it loads the new text.
 - **Answer window.** A conversation with the local model, with follow-up questions, Deep
   answers that read many sources in the background, and a searchable history saved as
   Markdown.
@@ -35,7 +36,8 @@ so does a click elsewhere unless Settings > Look says otherwise.
   its modifier held opens Settings.
 - **The goo.** The chosen tab's frame holds swipely's liquid, run by the shared engine
   (`engine/`) and drawn on the integrated GPU when there is one, with its click sounds. The
-  frame rate follows Windows' power mode.
+  engine's Performance level (Settings → Animation → Performance) sets its frame rate, liquid
+  steps, detail and sparkles; with Power at Follow system it follows Windows' power mode.
 
 ## Settings
 
@@ -50,7 +52,7 @@ saved at once. Pages:
 | AI | Server, models folder and downloads, Popup and Answer window models and GPU placement, memory, search by meaning, answers as you type, the instruction |
 | Sources | Offline sources: your books, the Kiwix library, whether answers use them |
 | Look | Theme, deck labels, the answer popup, how the launcher moves and closes, corners, gaps, glow |
-| Animation | The liquid as Goo lab sets it: a tab for each of the engine's categories (Grid: Feature size, Detail px a cell; Liquid; Sparkles; Base liquid; Pouring; Glow; Body; Skin; Light; Moving; Surface; Text), the tab's gel body, the engine debug line |
+| Animation | The liquid as Goo lab sets it: a tab for each of the engine's categories (Grid: Feature size; Liquid; Sparkles; Base liquid; Pouring; Glow; Body; Skin; Light; Gel body, the tab's as Swipely's dot's; Moving; Surface; Text; Performance: Power, Follow system or a level, and each level's frame rate, liquid steps, detail px a cell and sparkles), the Tab's shallow margin, the engine debug line |
 | Files | Open the settings or logs folder, export settings |
 | Deck | The deck editor: each item's type, name, icon, what it opens and what happens to the text |
 

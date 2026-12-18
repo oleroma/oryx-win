@@ -151,7 +151,6 @@ fn the_liquid_follows_from_its_physics_as_swipelys() {
     assert!((p.curve() - 1.5).abs() < 1e-4);
     assert!((p.drift() - 4.0).abs() < 1e-4);
     assert!((p.turbulence() - 3.0).abs() < 1e-4);
-    assert_eq!(p.body.density, p.density);
     // Honey calms at once and barely swirls; cold, it doesn't wander.
     let honey = Physics { viscosity: 100.0, temperature: 0.0, ..p };
     assert!(honey.settle() < 1.0 && honey.turbulence() < 0.2 && honey.drift() == 0.0);

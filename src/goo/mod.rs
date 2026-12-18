@@ -373,7 +373,7 @@ enum Ask {
     /// Run on the graphics chip (see `EngineGoo::chip`), or on the processor.
     Chip(bool),
     /// The graphics chip's maps, read back after a step.
-    ReadBack(crate::liquid::ChipMaps),
+    ReadBack(engine::fluid::FluidOutput),
 }
 
 struct Inbox {
