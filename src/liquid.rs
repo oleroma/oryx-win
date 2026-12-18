@@ -5,7 +5,7 @@
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::fluid::{Bucket, FluidInput, FluidOutput};
 use engine::host::settings::{S, SETTINGS};
-use engine::host::{hue_of, Host, Shape as HostShape};
+use engine::host::{Host, Shape as HostShape, hue_of};
 use std::sync::Arc;
 
 /// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`), for the processor's
@@ -402,7 +402,12 @@ impl EngineGoo {
         let r = self.radius();
         let (cx, cy) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
         let stride = cx + 2;
-        if self.shape.len() < 3 || self.steps == 0 || o.height.len() < stride * (cy + 2) {
+        // On the graphics chip the maps stay there (engine 0.48.0, GPU maps): its report holds
+        // none, only the grid's geometry and readings, and Rune draws the chip's own maps; the
+        // field is still made anew every step (Oryx 303: on a grid past the report's empty
+        // buffers it never was again, so a resize left a strip and a tab switch the old shallows).
+        let maps_here = !self.chip;
+        if self.shape.len() < 3 || self.steps == 0 || (maps_here && o.height.len() < stride * (cy + 2)) {
             return;
         }
         // One engine cell, radii and DIPs.
@@ -426,6 +431,12 @@ impl EngineGoo {
             for x in 0..width {
                 let (i, j) = grid((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
                 let k = j * stride + i;
+                if !maps_here {
+                    // How stirred it is, the chip's readings (the rim light's flicker).
+                    let stir = 0.75 * o.shear / SHEAR + 0.25 * o.top / FAST;
+                    cells.push(Cell { colour: BODY_DYE, amount: BODY_ALPHA, depth: 1.0, tilt: (0.0, 0.0), stir });
+                    continue;
+                }
                 let (colour, amount) = if o.ink_drawn {
                     let c = o.ink[k] as u32;
                     let a = ((c >> 24) & 0xFF) as f32 / 255.0;
@@ -1162,26 +1173,46 @@ mod tests {
             let hue = hue_of(rgb).expect("a coloured pour");
             assert!((hue - hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's hue: {hue}");
         }
-        // What it did, read back, makes the field the frame draws.
-        let (cols, rows) = (12u32, 6u32);
-        let n = (cols * rows) as usize;
-        g.read_back(FluidOutput {
-            cells_x: cols as i32 - 2,
-            cells_y: rows as i32 - 2,
+        // What it did, read back, makes the field the frame draws. The chip keeps its maps
+        // (engine 0.48.0): the report has none, and the field is still made, every step.
+        let report = |cols: i32, rows: i32| FluidOutput {
+            cells_x: cols,
+            cells_y: rows,
             reach_x: 6.0,
             reach_y: 3.0,
             reach: 6.0,
-            liquid: vec![0xFF80_8000u32 as i32; n],
-            ink: vec![0x7500_CC33; n],
-            height: vec![0xFF80_80C0u32 as i32; n],
-            liquid_drawn: true,
-            ink_drawn: true,
-            height_drawn: true,
             ..FluidOutput::default()
-        });
+        };
+        g.read_back(report(10, 4));
         let f = g.field();
+        assert_eq!(f.step, g.steps, "the field made after the step");
         assert!(f.maps.as_ref().is_some_and(|m| m.chip), "the field's maps say they're the chip's");
-        assert!(f.cells.iter().all(|c| (c.amount - 0x75 as f32 / 255.0).abs() < 1e-3));
+        assert!(!f.cells.is_empty(), "a field made without the processor's maps");
+        assert!(f.cells.iter().all(|c| c.amount == BODY_ALPHA && c.depth == 1.0));
+    }
+
+    #[test]
+    fn on_the_graphics_chip_a_grid_bigger_than_the_reports_buffers_still_makes_the_field() {
+        // Oryx 303 (Olex 2026-12-18): the chip's report keeps its maps on the chip, its buffers
+        // only as big as an 82-cell grid; a field never made past that kept the old grid (a strip
+        // left bare once the input grew) and the old tab's shallows.
+        let mut g = goo();
+        g.chip = true;
+        g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
+        g.advance(1.0 / 60.0);
+        for (k, cols) in [(1, 334), (2, 380)] {
+            g.read_back(FluidOutput {
+                cells_x: cols,
+                cells_y: 50,
+                reach_x: 16.7,
+                reach_y: 2.5,
+                reach: 16.7,
+                ..FluidOutput::default()
+            });
+            let f = g.field();
+            assert_eq!(f.step, k, "the field made anew after step {k}");
+            assert_eq!(f.cells.len(), f.width * f.height);
+        }
     }
 
     #[test]
