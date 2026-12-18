@@ -365,7 +365,19 @@ impl Host {
         ic.margin = v(S::SHALLOW_MARGIN);
         ic.soft = v(S::SHALLOW_SOFT);
         ic.merge = v(S::SHALLOW_MERGE);
+        let on = !ic.list.is_empty();
         ic.lay(i, px_per_dp);
+        // The shallows come in over Rise time once the liquid starts ([`Host::shallow_now`]).
+        self.rise_shallows(on, i.fresh, i.dt);
+        if i.floor.is_some() {
+            i.shallow = self.shallow_now();
+        }
+    }
+
+    /// How much shallower the icons' dip takes the water now, of the look's depth: the dip's
+    /// own (`Dip::shoal`, at Depth) as far as the shallows have come in (Rise time).
+    pub fn dip_shoal(&self) -> f32 {
+        self.icons.dip.shoal * self.risen
     }
 
     /// The icons' dip as last laid ([`Host::lay_icons`]), for the look to draw at every pixel.

@@ -285,6 +285,9 @@ pub struct Host {
     power: (crate::governor::Mode, i32, Option<perf::Budget>),
     /// The icons lying on the liquid and the dip they make ([`Host::set_icons`]).
     icons: icons::Icons,
+    /// How far the shallows have come in since the liquid started, 0..1 (Shallows › Rise time:
+    /// [`Host::shallow_now`]).
+    risen: f32,
 }
 
 impl Default for Host {
@@ -326,6 +329,7 @@ impl Default for Host {
             pace: pace::new_governor(),
             power: (crate::governor::Mode::Normal, 60, None),
             icons: icons::Icons::default(),
+            risen: 0.0,
         };
         h.maps[4].fill(1, 1, None, 0, false);
         h.make_maps();
@@ -603,6 +607,44 @@ impl Host {
     /// as is, one spot a device px (the same per-pixel distance the look's dip is drawn from,
     /// so the flow's edge and the drawn edge lie together); each liquid cell takes the share of
     /// it it covers.
+    /// Shallows › Rise time: the shallows come in over it once the liquid starts (`fresh`: a new
+    /// swipe, the launcher opening), so the liquid first sloshes over everything and is then
+    /// squeezed off the text or icons as the floor rises (Olex 2026-12-18: "on initial swipe
+    /// liquid sloshes all around our dot and then our depth around icon or text gets applied
+    /// gradually squeezing out the liquid"). Only while there are shallows (`on`); once in, they
+    /// stay in, so they move with the text or from icon to icon at once (Olex 2026-12-16).
+    fn rise_shallows(&mut self, on: bool, fresh: bool, dt: f32) {
+        if fresh {
+            self.risen = 0.0;
+        }
+        if !on {
+            return;
+        }
+        let rise = self.vals[S::SHALLOW_RISE as usize];
+        self.risen = if rise > 0.0 {
+            let left = (1.0 - self.risen) * (-dt.max(0.0) / rise).exp();
+            if left < 1e-3 {
+                1.0
+            } else {
+                1.0 - left
+            }
+        } else {
+            1.0
+        };
+    }
+
+    /// How deep the water over the shallows is now, of its full depth: from 1 (none yet) to
+    /// Shallows › Depth as they come in ([`Host::rise_shallows`]), for the flow and the drawn
+    /// dip alike.
+    pub fn shallow_now(&self) -> f32 {
+        let depth = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
+        if self.risen >= 1.0 {
+            depth
+        } else {
+            1.0 - (1.0 - depth) * self.risen
+        }
+    }
+
     fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
         self.zone();
         if !self.text {
@@ -1052,7 +1094,11 @@ impl Host {
         // (`shoal`). No other knobs: no extra drag, and it is there at once (Olex 2026-12-17:
         // "where depth is 0, water cant pass there"; "if depth is 1 ... disabled completely").
         i.floor = floor;
-        i.shallow = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
+        let fresh = i.fresh;
+        self.rise_shallows(self.text, fresh, dt);
+        let shallow = self.shallow_now();
+        let i = &mut self.input;
+        i.shallow = shallow;
         i.shallow_drag = 0.0;
         i.shallow_rise = 0.0;
         i.sparkles = sparkles;
@@ -1230,7 +1276,7 @@ impl Host {
         } else {
             (0.0, 0.0)
         };
-        let shallow = v(S::SHALLOW);
+        let shallow = self.shallow_now();
         let skin = v(S::SKIN_TIGHT).clamp(0.0, 1.0);
         // Swipely's surface pattern: none when its strength is 0; rings where the stream presses.
         let kind = if v(S::SURFACE_STRENGTH) > 0.0 {
