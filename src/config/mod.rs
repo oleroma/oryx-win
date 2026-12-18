@@ -13,6 +13,20 @@ pub use choices::*;
 /// it means it takes the common one.
 pub const GAP_MAX: u64 = 40;
 
+/// The tab's gel body as Oryx kept it before the engine's Gel body group (#25 Single entry point):
+/// each old key and the engine setting it is now, read from the old key until that setting is
+/// saved anew.
+/// Each was kept in %, as the group's are, but Skin › Tightness is 0 to 1.
+const OLD_GEL: [(&str, &str, f64); 7] = [
+    ("gooOvershoot", "gel_elasticity", 1.0),
+    ("gooSquash", "gel_softness", 1.0),
+    ("gooStiffness", "gel_stiffness", 1.0),
+    ("gooDamping", "gel_damping", 1.0),
+    ("gooTension", "gel_tension", 1.0),
+    ("gooSkinTight", "skin_tight", 0.01),
+    ("gooLiquidPush", "gel_liquid_rim", 1.0),
+];
+
 /// The smallest corner radius the launcher's panels take, in DIPs: still easy to grab.
 pub const PANEL_RADIUS_MIN: u64 = 8;
 
@@ -382,11 +396,14 @@ impl Config {
     /// the profile, so a new engine moves them.
     pub fn engine_vals(&self) -> Vec<f32> {
         let mut vals = crate::liquid::engine_settings();
-        if let Some(saved) = self.root.get("engine").and_then(Value::as_object) {
-            for (v, d) in vals.iter_mut().zip(engine::host::settings::SETTINGS) {
-                if let Some(n) = saved.get(d.name).and_then(Value::as_f64) {
-                    *v = (n as f32).clamp(d.min, d.max);
-                }
+        let saved = self.root.get("engine").and_then(Value::as_object);
+        for (v, d) in vals.iter_mut().zip(engine::host::settings::SETTINGS) {
+            let old = OLD_GEL
+                .iter()
+                .find(|(_, name, _)| *name == d.name)
+                .and_then(|(key, _, unit)| Some(self.root.get(*key)?.as_f64()? * unit));
+            if let Some(n) = saved.and_then(|s| s.get(d.name)).and_then(Value::as_f64).or(old) {
+                *v = (n as f32).clamp(d.min, d.max);
             }
         }
         vals
@@ -422,6 +439,9 @@ impl Config {
         self.root.remove("engine");
         for knob in &crate::goo::KNOBS {
             self.root.remove(knob.key);
+        }
+        for (key, _, _) in OLD_GEL {
+            self.root.remove(key);
         }
     }
 
@@ -872,6 +892,21 @@ mod tests {
         assert_eq!(Config::parse("{}").unwrap().page_delay(), PAGE_DELAY_MS);
         assert_eq!(Config::parse(r#"{"pageDelay": 1000}"#).unwrap().page_delay(), 1000);
         assert_eq!(Config::parse(r#"{"pageDelay": 99999}"#).unwrap().page_delay(), MAX_WAIT_MS);
+    }
+
+    #[test]
+    fn the_tabs_old_gel_body_settings_are_the_engines_gel_body_group_until_saved_anew() {
+        use engine::host::settings::S;
+        let mut config = Config::parse(r#"{"gooSquash": 70, "gooSkinTight": 20, "gooStiffness": 900}"#).unwrap();
+        let vals = config.engine_vals();
+        assert_eq!(vals[S::GEL_SOFTNESS as usize], 70.0);
+        assert!((vals[S::SKIN_TIGHT as usize] - 0.2).abs() < 1e-6, "Tightness is 0 to 1");
+        assert_eq!(vals[S::GEL_STIFFNESS as usize], 400.0, "held to the group's range");
+        assert_eq!(config.goo_physics().body.squash, 0.7);
+        config.set_engine("gel_softness", 10.0);
+        assert_eq!(config.engine_vals()[S::GEL_SOFTNESS as usize], 10.0, "the saved one wins");
+        config.reset_goo();
+        assert_eq!(config.engine_vals(), crate::liquid::engine_settings());
     }
 
     #[test]

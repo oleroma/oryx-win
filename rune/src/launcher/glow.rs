@@ -61,28 +61,34 @@ impl State {
         tint
     }
 
-    /// The Animation settings as the frame-time governor lets them run now: its frame rate,
-    /// and the grid as the engine's settings make it (Grid › Feature size and Detail, as Goo
-    /// lab's: the liquid runs on the graphics chip, whose cost limit holds it).
+    /// The Animation settings as the frame-time governor lets them run now: the engine's
+    /// Performance level (Power, or with Follow system Windows' power mode) sets the frame rate it
+    /// aims at, the liquid's steps, the grid (Feature size over the level's detail; the liquid runs
+    /// on the graphics chip, whose cost limit holds it) and the sparkles; the governor drops below
+    /// it only when the PC can't keep up.
     pub(super) fn governed(&mut self, power: oryx_win::frame_gov::Power, hz: i32) -> oryx_win::goo::Physics {
         let mut physics = self.store.config.goo_physics();
+        let vals = self.store.config.engine_vals();
+        let budget = oryx_win::liquid::budget(&vals, power.mode());
+        physics.power = power.mode();
+        physics.detail = budget.dot_cells(physics.ripple) as f32;
+        physics.rate = budget.steps as f32;
         let cells = physics.detail.round() as i32;
-        let key = (cells, 0, power, hz, 0);
+        let key = (cells, budget.steps, power, hz, budget.fps);
         if self.goo_cells.is_none_or(|(k, _)| k != key) {
             crate::log::line(&format!(
-                "goo grid: {cells} cells across 5.2 ripples (Feature size {:.1} px, Detail {:.2} px a cell, {power:?}, {hz} Hz)",
-                physics.ripple,
-                physics.ripple * 2.0 * 2.6 / cells.max(1) as f32,
+                "goo grid: {cells} cells across 5.2 ripples (Feature size {:.1} px, {:?} detail {:.2} px a cell, {power:?}, {hz} Hz)",
+                physics.ripple, budget.level, budget.detail,
             ));
             self.goo_cells = Some((key, cells));
         }
         let base = engine::governor::Base {
             liquid_cells: cells,
-            liquid_hz: physics.rate.round() as i32,
-            sparkles: 1.0,
+            liquid_hz: budget.steps,
+            sparkles: budget.sparkles,
             rim_lobes: oryx_win::spring::RIM_LOBES,
         };
-        self.gov.set(power, None, hz, base);
+        self.gov.set(power, Some(budget.fps), hz, base);
         let plan = self.gov.plan();
         physics.fps = plan.fps as f32;
         physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();

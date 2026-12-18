@@ -117,7 +117,7 @@ mod tests {
                     let l = lay_now(at, &mut view, &mut tab_was);
                     spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
                 }
-                spring.step(1.0 / 120.0, &body, -35.0, 1.0);
+                spring.step(1.0 / 120.0, &body);
             }
             if gap < 60 && press + 1 < presses {
                 continue;
@@ -125,7 +125,7 @@ mod tests {
             for _ in 0..240 {
                 let l = lay_now(at, &mut view, &mut tab_was);
                 spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
-                spring.step(1.0 / 120.0, &body, -35.0, 1.0);
+                spring.step(1.0 / 120.0, &body);
             }
             let drawn = spring.drawn(&body, 36.0, 20.0, (-1e4, 1e4)).unwrap();
             assert!(

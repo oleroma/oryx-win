@@ -1074,7 +1074,11 @@ float4 look(float2 p, float4 o, float da, float4 ca, float pa, float ow, float i
                     if (glw.z != glw.w) inkShare = ow * inkShareAt(g, ca.rgb, ca.a);
                 }
                 // The flat colour is the liquid's own dye alone: what the dye holds past it is ink.
-                ca = mix(ca, float4(dy.rgb, dy.a * pa), ow);
+                // Over the app's shallows only as much water stands as their depth leaves ([shoal]),
+                // and the ink shows as much as the water it is in: none where they leave none, so ink
+                // held in cells there never shows as the grid's squares (Olex 2026-12-17, Goo lab).
+                float wet = clamp(1.0 - shoal * shoalAt(p), 0.0, 1.0);
+                ca = mix(ca, float4(dy.rgb, dy.a * pa), ow * wet);
             }
             if (liqK.y > 0.0) {
                 // Flakes line up with the flow: they catch the light along one way, in silky streaks.

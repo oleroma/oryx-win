@@ -138,9 +138,15 @@ impl FluidCore {
             || [back.liquid, back.ink, back.height]
                 .iter()
                 .any(|m| m.len() < 4 * n)
-            || [&o.liquid, &o.ink, &o.height].iter().any(|m| m.len() < n)
         {
             return;
+        }
+        // A shape's grid (an app's own outline, Oryx's pill) can hold more cells than a dot's
+        // maps: they grow to it (once), or nothing came back for any shape but the dot.
+        for m in [&mut o.liquid, &mut o.ink, &mut o.height] {
+            if m.len() < n {
+                m.resize(n, 0);
+            }
         }
         let f = i.look;
         let dt = coerce(i.dt, 0.001, Self::MAX_DT);

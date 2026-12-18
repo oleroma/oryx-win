@@ -117,7 +117,7 @@ impl State {
             let count = self.deck.items.len();
             let index = chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id));
             let liquid = self.store.config.goo_physics();
-            let physics = liquid.body.physics(liquid.viscosity, liquid.compress);
+            let physics = liquid.body.physics;
             let now = self.sound_epoch.elapsed().as_millis() as i64;
             self.sound.switch(index.unwrap_or(0), count, 1.0, None, physics, now);
             let every = self.store.config.page_popup();

@@ -13,6 +13,7 @@
 use super::{Effects, Fluid, Step};
 use crate::fluid::{Bucket, ChipBack, FluidCore, FluidInput, FluidOutput};
 use crate::material::{Layer, MM_PER_DIP};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -83,6 +84,8 @@ pub struct Liquid {
     coming: Option<(Coming, FluidInput)>,
     /// Px a dp of the app's input ([`Liquid::set_px_per_dp`]).
     px_per_dp: f32,
+    /// The maps' bind groups, kept from frame to frame.
+    binds: Binds,
 }
 
 /// The fastest the liquid flows (cells a second), read back from the card a frame late: each
@@ -192,10 +195,12 @@ impl Fastest {
 
 /// The ink's, surface's and maps' passes.
 struct Passes {
+    surface_layout: wgpu::BindGroupLayout,
     step_layout: wgpu::BindGroupLayout,
     ink_layout: wgpu::BindGroupLayout,
     maps_layout: wgpu::BindGroupLayout,
     fastest_layout: wgpu::BindGroupLayout,
+    surface: wgpu::ComputePipeline,
     step: wgpu::ComputePipeline,
     ink: wgpu::ComputePipeline,
     maps: wgpu::ComputePipeline,
@@ -371,14 +376,8 @@ impl Passes {
             binding: SOURCE_FIELDS,
             ..every
         };
-        let step_layout = layout(
-            "liquid step",
-            &[
-                source,
-                write_array_entry(5, DYE_FORMAT),
-                write_entry(6, HEIGHT_FORMAT),
-            ],
-        );
+        let surface_layout = layout("liquid surface", &[write_entry(6, HEIGHT_FORMAT)]);
+        let step_layout = layout("liquid step", &[source, write_array_entry(5, DYE_FORMAT)]);
         let ink_layout = layout("liquid ink", &[source, write_array_entry(5, DYE_FORMAT)]);
         let maps_layout = layout(
             "liquid maps",
@@ -423,6 +422,8 @@ impl Passes {
             })
         };
         Passes {
+            surface: pipeline(&surface_layout, "cs_surface"),
+            surface_layout,
             step: pipeline(&step_layout, "cs_step"),
             ink: pipeline(&ink_layout, "cs_ink"),
             ink_layout,
@@ -534,6 +535,7 @@ impl Liquid {
             pouring: 0,
             coming: None,
             px_per_dp: 1.0,
+            binds: Binds::default(),
         }
     }
 
@@ -724,6 +726,7 @@ impl Liquid {
         if self.grids.as_ref().is_none_or(|g| g.size != size) {
             let g = Grids::new(device, size);
             self.grids = Some(g);
+            self.binds = Binds::default();
             self.made += 1;
             fresh = true;
         }
@@ -761,7 +764,14 @@ impl Liquid {
         );
         self.pouring = pouring;
         let now = 1 - g.now;
-        let (steps, at) = record(device, &self.passes, g, [read, fed], substeps);
+        let (steps, at) = record(
+            device,
+            &self.passes,
+            &mut self.binds,
+            g,
+            [read, fed],
+            substeps,
+        );
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let groups = [size[0].div_ceil(GROUP), size[1].div_ceil(GROUP)];
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -848,76 +858,158 @@ impl Liquid {
 
 /// Each pass of a step of the maps, and the bind group it runs with: on grids `g`, the fluid's
 /// flow and walls `fluid`, the ink carried in `substeps`. And which of each field's textures the
-/// step leaves its fields in.
+/// step leaves its fields in. The bind groups come from `binds`, made the first time.
 fn record<'a>(
     device: &wgpu::Device,
     passes: &'a Passes,
+    binds: &mut Binds,
     g: &Grids,
     fluid: [&wgpu::Texture; 2],
     substeps: usize,
 ) -> (Vec<(&'a wgpu::ComputePipeline, wgpu::BindGroup)>, usize) {
     let [read, fed] = fluid;
-    let view = |t: &wgpu::Texture| t.create_view(&Default::default());
     let (was, now) = (g.now, 1 - g.now);
-    let bind = |layout, views: &[(u32, wgpu::TextureView)]| {
-        bind_group(device, layout, &passes.uniforms, views)
-    };
-    // Every field carried a substep along one way into the spare (which also steps the surface,
-    // the same each substep), then along the other back, spread, faded and poured: from the last
-    // step's fields into this one's, then to and fro between them. Each pass carries every field
-    // (a pass a field made Goo lab lag), and the substeps take turns between two ways round.
+    let mut bind =
+        |kind, views: &[(u32, &wgpu::Texture, Seen)]| binds.get(device, passes, kind, views);
+    use Seen::{First, Layers, Whole};
+    // Every field carried a substep along one way into the spare, then along the other back,
+    // spread, faded and poured: from the last step's fields into this one's, then to and fro
+    // between them. Each pass carries every field (a pass a field made Goo lab lag), and the
+    // substeps take turns between two ways round.
     let ways: Vec<_> = [(was, now), (now, was)]
         .into_iter()
         .map(|(from, into)| {
             let step = bind(
-                &passes.step_layout,
+                Kind::Step,
                 &[
-                    (1, view(read)),
-                    (2, view(fed)),
-                    (3, layer(&g.dye[from], 0)),
-                    (4, view(&g.height[was])),
-                    (SOURCE_FIELDS, layers(&g.dye[from])),
-                    (5, layers(&g.dye[2])),
-                    (6, view(&g.height[now])),
+                    (1, read, Whole),
+                    (2, fed, Whole),
+                    (3, &g.dye[from], First),
+                    (4, &g.height[was], Whole),
+                    (SOURCE_FIELDS, &g.dye[from], Layers),
+                    (5, &g.dye[2], Layers),
                 ],
             );
             let ink = bind(
-                &passes.ink_layout,
+                Kind::Ink,
                 &[
-                    (1, view(read)),
-                    (2, view(fed)),
-                    (3, layer(&g.dye[from], 0)),
-                    (4, view(&g.height[was])),
-                    (SOURCE_FIELDS, layers(&g.dye[2])),
-                    (5, layers(&g.dye[into])),
+                    (1, read, Whole),
+                    (2, fed, Whole),
+                    (3, &g.dye[from], First),
+                    (4, &g.height[was], Whole),
+                    (SOURCE_FIELDS, &g.dye[2], Layers),
+                    (5, &g.dye[into], Layers),
                 ],
             );
             (step, ink)
         })
         .collect();
-    let mut steps = Vec::new();
+    // The surface, once, from the last step's into this one's.
+    let surface = bind(
+        Kind::Surface,
+        &[
+            (1, read, Whole),
+            (2, fed, Whole),
+            (3, &g.dye[was], First),
+            (4, &g.height[was], Whole),
+            (6, &g.height[now], Whole),
+        ],
+    );
+    let mut steps = vec![(&passes.surface, surface)];
     for n in 0..substeps {
         let (step, ink) = &ways[n % 2];
         steps.push((&passes.step, step.clone()));
         steps.push((&passes.ink, ink.clone()));
     }
-    let from = if substeps % 2 == 1 { now } else { was };
     // The maps, from every field where the carry left them, and the fluid and surface.
-    let at = from;
-    let mut views = vec![
-        (1, view(read)),
-        (2, view(fed)),
-        (3, layer(&g.dye[at], 0)),
-        (4, view(&g.height[now])),
-        (EVERY_FIELD, layers(&g.dye[at])),
-    ];
-    views.extend([
-        (7, view(&g.maps[0])),
-        (8, view(&g.maps[1])),
-        (9, view(&g.maps[2])),
-    ]);
-    steps.push((&passes.maps, bind(&passes.maps_layout, &views)));
+    let at = if substeps % 2 == 1 { now } else { was };
+    let maps = bind(
+        Kind::Maps,
+        &[
+            (1, read, Whole),
+            (2, fed, Whole),
+            (3, &g.dye[at], First),
+            (4, &g.height[now], Whole),
+            (EVERY_FIELD, &g.dye[at], Layers),
+            (7, &g.maps[0], Whole),
+            (8, &g.maps[1], Whole),
+            (9, &g.maps[2], Whole),
+        ],
+    );
+    steps.push((&passes.maps, maps));
     (steps, at)
+}
+
+/// How a bind group sees a texture: whole, its first layer alone, or all its layers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Seen {
+    Whole,
+    First,
+    Layers,
+}
+
+impl Seen {
+    fn view(self, t: &wgpu::Texture) -> wgpu::TextureView {
+        match self {
+            Seen::Whole => t.create_view(&Default::default()),
+            Seen::First => layer(t, 0),
+            Seen::Layers => layers(t),
+        }
+    }
+}
+
+/// Which of the maps' passes a bind group is for (its layout).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Surface,
+    Step,
+    Ink,
+    Maps,
+}
+
+/// What a bind group binds: its pass, and each texture at its binding as it sees it.
+type Bound = (Kind, Vec<(u32, wgpu::Texture, Seen)>);
+
+/// The maps' bind groups, each made the first time it is asked for (made anew each frame, the
+/// bind groups and their views cost the processor more than the rest of the step). The fields
+/// trade places between frames, so a handful of them come round again and again.
+#[derive(Default)]
+struct Binds {
+    made: HashMap<Bound, wgpu::BindGroup>,
+}
+
+/// The most bind groups kept: past it (textures made anew), they are made afresh.
+const MOST_BINDS: usize = 64;
+
+impl Binds {
+    fn get(
+        &mut self,
+        device: &wgpu::Device,
+        passes: &Passes,
+        kind: Kind,
+        views: &[(u32, &wgpu::Texture, Seen)],
+    ) -> wgpu::BindGroup {
+        let key: Bound = (
+            kind,
+            views.iter().map(|&(b, t, s)| (b, t.clone(), s)).collect(),
+        );
+        if let Some(group) = self.made.get(&key) {
+            return group.clone();
+        }
+        if self.made.len() >= MOST_BINDS {
+            self.made.clear();
+        }
+        let layout = match kind {
+            Kind::Surface => &passes.surface_layout,
+            Kind::Step => &passes.step_layout,
+            Kind::Ink => &passes.ink_layout,
+            Kind::Maps => &passes.maps_layout,
+        };
+        let views: Vec<_> = views.iter().map(|&(b, t, s)| (b, s.view(t))).collect();
+        let group = bind_group(device, layout, &passes.uniforms, &views);
+        self.made.insert(key, group.clone());
+        group
+    }
 }
 
 /// A bind group of `layout`: uniforms `buffer` at 0, and `views` each at its binding.

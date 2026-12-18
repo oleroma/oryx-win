@@ -18,6 +18,7 @@ pub mod look;
 pub mod material;
 pub mod pack;
 pub mod physics;
+pub mod play;
 pub mod pushes;
 pub mod sdf;
 pub mod slosh;

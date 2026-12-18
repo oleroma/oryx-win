@@ -151,8 +151,8 @@ impl Runner {
     }
 
     /// The graphics chip's maps after a step, read back.
-    pub fn read_back(&self, maps: crate::liquid::ChipMaps) {
-        self.ask(Ask::ReadBack(maps));
+    pub fn read_back(&self, out: engine::fluid::FluidOutput) {
+        self.ask(Ask::ReadBack(out));
         self.shared.wake.notify_one();
     }
 
@@ -200,7 +200,7 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
                 Ask::Chip(on) => {
                     goo.chip = on;
                 }
-                Ask::ReadBack(maps) => goo.read_back(maps),
+                Ask::ReadBack(out) => goo.read_back(out),
             }
         }
         if fitted && let Ok(mut c) = shared.costs.lock() {

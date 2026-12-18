@@ -7,8 +7,21 @@
 //!
 //! Units: CSS px (DIPs), `dpr` device px each. A point is given from the shape's middle.
 
+#[cfg(feature = "gpu")]
+mod chip;
+#[cfg(feature = "gpu")]
+pub mod gas;
+pub mod gel;
+mod icons;
+mod pace;
+pub mod perf;
 pub mod profile;
 pub mod settings;
+
+pub use crate::governor::{Mode, Step};
+#[cfg(feature = "gpu")]
+pub use chip::Chip;
+pub use icons::{Dip, Icon, Mask, DIP_MOST, ICONS_MOST};
 
 use crate::fluid::FluidCore;
 use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
@@ -259,6 +272,19 @@ pub struct Host {
     shift: (f32, f32),
     /// How much the app keeps the liquid stirred now (0..1, as Kept stirred), till the next step.
     stir: f32,
+    /// The graphics chip the liquid runs on, once the app hands one ([`Host::attach_chip`]).
+    #[cfg(feature = "gpu")]
+    chip: Option<Chip>,
+    /// Whether [`Host::run_chip`] reads what the chip's liquid did back into `out`.
+    #[cfg(feature = "gpu")]
+    reads_back: bool,
+    /// The frame-rate governor ([`Host::set_power`], [`Host::frame_time`]).
+    pace: crate::governor::Governor,
+    /// The system's power mode and the screen's rate, as the app last handed them in
+    /// ([`Host::set_power`]), and the budget the governor was last set to.
+    power: (crate::governor::Mode, i32, Option<perf::Budget>),
+    /// The icons lying on the liquid and the dip they make ([`Host::set_icons`]).
+    icons: icons::Icons,
 }
 
 impl Default for Host {
@@ -293,6 +319,13 @@ impl Default for Host {
             outline_domain: None,
             stir: 0.0,
             shift: (0.0, 0.0),
+            #[cfg(feature = "gpu")]
+            chip: None,
+            #[cfg(feature = "gpu")]
+            reads_back: false,
+            pace: pace::new_governor(),
+            power: (crate::governor::Mode::Normal, 60, None),
+            icons: icons::Icons::default(),
         };
         h.maps[4].fill(1, 1, None, 0, false);
         h.make_maps();
@@ -596,16 +629,17 @@ impl Host {
     }
 
     /// The engine's cells across its dot (5.2 ripples) for so many cells a ripple.
-    fn dot_cells_of(cells_a_ripple: f32) -> i32 {
+    pub(super) fn dot_cells_of(cells_a_ripple: f32) -> i32 {
         (cells_a_ripple * 2.0 * FluidCore::MIN_R)
             .round()
             .clamp(FluidCore::MIN_N as f32, FluidCore::MAX_N_SHAPE as f32) as i32
     }
 
     /// The engine's cells across its dot (5.2 ripples) in shape `b`: as many cells a ripple as
-    /// Feature size holds cells of Detail (3.1 to 40).
+    /// Feature size holds cells of the performance level's detail (3.1 to 40).
     pub fn dot_cells(&self, b: &Shape) -> i32 {
-        let cells = self.ripple(b) / self.get(S::DETAIL).max(0.05);
+        // The governor's brake, when even 24 frames a second can't be held: coarser cells.
+        let cells = self.ripple(b) / self.budget().detail / self.brake_ratio();
         Self::dot_cells_of(cells.clamp(CELLS_A_RIPPLE.0, CELLS_A_RIPPLE.1))
     }
 
@@ -861,6 +895,19 @@ impl Host {
         &self.pushes
     }
 
+    /// How the liquid sounds now, for the app's mixer ([`crate::play::Cmd::liquid`]): its
+    /// surface's energy and flow, and the curl and shear of what the liquid last gave back
+    /// ([`Host::out`]).
+    pub fn sound_liquid(&self) -> [crate::play::Cmd; 2] {
+        let st = &self.pushes;
+        crate::play::Cmd::liquid(
+            st.energy,
+            (st.flow_x, st.flow_y),
+            self.out.curl,
+            self.out.shear,
+        )
+    }
+
     /// Whether the liquid runs in a loaded engine file.
     pub fn in_file(&self) -> bool {
         self.core.in_file()
@@ -930,9 +977,11 @@ impl Host {
     pub fn due(&mut self, dt: f32) -> usize {
         const SLACK: f32 = 1e-4;
         if self.gpu {
-            // Frames faster than the shortest step are stepped together.
+            // Frames faster than the shortest step (or than the level's liquid steps a second)
+            // are stepped together.
             let left = self.left + dt.max(0.0);
-            if left < CHIP_STEP.0 {
+            let shortest = CHIP_STEP.0.max(1.0 / self.budget().steps as f32 - SLACK);
+            if left < shortest {
                 self.left = left;
                 return 0;
             }
@@ -985,6 +1034,7 @@ impl Host {
         // Millimetres a grid unit: a ripple is `r` px on the screen.
         let mm = r.max(1e-3) * crate::material::MM_PER_DIP;
         self.liquids_in();
+        let sparkles = self.budget().sparkles;
         let i = &mut self.input;
         if let Some((_, (jx, jy))) = finger {
             i.finger_vx += jx;
@@ -1005,7 +1055,7 @@ impl Host {
         i.shallow = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
         i.shallow_drag = 0.0;
         i.shallow_rise = 0.0;
-        i.sparkles = 1.0;
+        i.sparkles = sparkles;
         // Sparkles' count over swipely's 260 a dot, for a shape as big as so many dots.
         let dots = b.area() / (std::f32::consts::PI * r * r);
         let mut i = std::mem::take(&mut self.input);
@@ -1048,6 +1098,13 @@ impl Host {
         self.pushes
             .step(dt, &feel, body, finger, &mut motion, &self.grid, i);
         i.look.motion = motion;
+    }
+
+    /// What the liquid did, read back from a chip the app runs itself (`Chip::run`): it
+    /// becomes [`Host::out`], and the surface liquid follows it ([`Host::measured`]).
+    pub fn take_out(&mut self, out: FluidOutput) {
+        self.measured(&out);
+        self.out = out;
     }
 
     /// What the liquid measured in a step the app took itself ([`Host::push`]): the surface
@@ -1322,20 +1379,29 @@ impl Host {
             (o.reach.max(1.0), o.reach.max(1.0))
         };
         let on = if self.steps > 0 { 1.0 } else { 0.0 };
+        let grid = [
+            reach.0,
+            reach.1,
+            o.cells_x.max(1) as f32,
+            o.cells_y.max(1) as f32,
+        ];
+        let glints = [
+            o.glint_cols.max(1) as f32,
+            o.glint_rows.max(1) as f32,
+            o.glint_cell,
+            on,
+        ];
+        // On the graphics chip, the look reads the chip's own grid and maps (one glint cell a
+        // cell), once it has drawn them.
+        #[cfg(feature = "gpu")]
+        let (grid, glints) = match self.chip_grid() {
+            Some(g) => (g, [1.0, 1.0, glints[2], 1.0]),
+            None => (grid, glints),
+        };
         [
             [cx * s, cy * s, b.rc * s, 0.0],
-            [
-                reach.0,
-                reach.1,
-                o.cells_x.max(1) as f32,
-                o.cells_y.max(1) as f32,
-            ],
-            [
-                o.glint_cols.max(1) as f32,
-                o.glint_rows.max(1) as f32,
-                o.glint_cell,
-                on,
-            ],
+            grid,
+            glints,
             [body[0], body[1], body[2], self.dye()],
             [sa, ia, 1.0, 10.0 * s],
             [EMISSION, EMISSION, EMISSION, 1.0],
