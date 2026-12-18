@@ -8,10 +8,11 @@
 //! card cell by cell ([`Fluid::feed`]), with the shallows under the text: the floor rises there
 //! ([`Effects::shallow`]), the water over it thinner, passing only as much as its depth, and what's over it is
 //! thin and rubs on the floor. The flow, its depth, the ink and the surface move on the card.
-//! Not here yet: sparkles (the glints map is empty), and readings for sound.
+//! Its sparkles and the readings an app's sound and push follow are worked out on the card
+//! too ([`super::sparkles`]): only those few numbers come back.
 
 use super::{Effects, Fluid, Step};
-use crate::fluid::{Bucket, ChipBack, FluidCore, FluidInput, FluidOutput};
+use crate::fluid::{Bucket, FluidCore, FluidInput, FluidOutput};
 use crate::material::{Layer, MM_PER_DIP};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -80,12 +81,18 @@ pub struct Liquid {
     carries: u64,
     /// How many liquids poured last step (the fields in use: a new one starts from none).
     pouring: usize,
-    /// The last [`Liquid::step_out`]'s flow and maps on their way back, with its input.
-    coming: Option<(Coming, FluidInput)>,
     /// Px a dp of the app's input ([`Liquid::set_px_per_dp`]).
     px_per_dp: f32,
     /// The maps' bind groups, kept from frame to frame.
     binds: Binds,
+    /// Its sparkles and readings, and their glints map's cells across and down and a cell's
+    /// size (radii).
+    sparkles: super::sparkles::Sparkles,
+    glint_grid: [f32; 3],
+    /// Each step's last commands are left for the app to add its own to ([`Liquid::held`]) and
+    /// submit ([`Liquid::submit_held`]), and whether that step asks for its fastest flow.
+    hold: bool,
+    held: Option<(wgpu::CommandEncoder, bool)>,
 }
 
 /// The fastest the liquid flows (cells a second), read back from the card a frame late: each
@@ -207,8 +214,6 @@ struct Passes {
     fastest: wgpu::ComputePipeline,
     /// The maps' uniforms (every pass's).
     uniforms: wgpu::Buffer,
-    /// The glints map: nothing yet.
-    glints: wgpu::Texture,
 }
 
 /// The water's liquids' fields and the surface (each twice: the last step's and this one's; each
@@ -224,7 +229,7 @@ struct Grids {
     now: usize,
 }
 
-fn texture(
+pub(super) fn texture(
     device: &wgpu::Device,
     size: [u32; 2],
     format: wgpu::TextureFormat,
@@ -304,7 +309,7 @@ fn layers(t: &wgpu::Texture) -> wgpu::TextureView {
     })
 }
 
-fn read_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn read_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -317,7 +322,7 @@ fn read_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
+pub(super) fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -330,7 +335,7 @@ fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn write_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn write_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -438,12 +443,6 @@ impl Passes {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            glints: texture(
-                device,
-                [1, 1],
-                MAP_FORMAT,
-                wgpu::TextureUsages::TEXTURE_BINDING,
-            ),
         }
     }
 }
@@ -504,7 +503,8 @@ fn ways_back(wall: &impl Fn(usize) -> f32, cols: usize, rows: usize) -> Vec<[f32
 
 fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
     Effects {
-        share: 1.0,
+        share: layer.swirl_energy,
+        swirl_size: layer.swirl_size.max(0.0) / mm,
         wave: layer.wave() / mm,
         viscosity: layer.nu.max(0.0) / (mm * mm),
         flow_index: layer.flow_index,
@@ -513,7 +513,15 @@ fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
         turbulence: layer.eddy_mix() / mm,
         backscatter: layer.backscatter,
         backscatter_size: (layer.depth / mm / h.max(1e-6)).max(3.0),
+        // Rise, Grip and Spin as a gas takes them (`host::gas::effects_of`): the glass tilting,
+        // the vessel's walls holding the flow along them and turning.
+        lift: layer.rise / mm,
+        lift_way: (layer.rise_way.iter().all(|w| w.is_finite()) && layer.rise_way != [0.0, 0.0])
+            .then_some(layer.rise_way),
+        grip: layer.grip.max(0.0),
+        spin: layer.spin.to_radians(),
         walls_give_back: true,
+        lift_tilts: true,
         ..Effects::default()
     }
 }
@@ -533,9 +541,12 @@ impl Liquid {
             zone: Vec::new(),
             carries: 0,
             pouring: 0,
-            coming: None,
             px_per_dp: 1.0,
             binds: Binds::default(),
+            sparkles: super::sparkles::Sparkles::new(device),
+            glint_grid: [1.0, 1.0, 1.0],
+            hold: false,
+            held: None,
         }
     }
 
@@ -545,9 +556,9 @@ impl Liquid {
         self.px_per_dp = d.max(0.1);
     }
 
-    /// How many sparkles [`Liquid::step_out`] carries.
+    /// How many sparkles ride the liquid (on the graphics chip, drawn in the glints map).
     pub fn sparkle_count(&self) -> usize {
-        self.feeder.sparkle_count()
+        self.sparkles.count()
     }
 
     /// How many times its fluid's passes were compiled ([`Fluid::compiled`]).
@@ -564,6 +575,8 @@ impl Liquid {
         i: &FluidInput,
         layer: &Layer,
     ) -> Result<(), String> {
+        // The last step's held commands go before this step's.
+        self.submit_held(queue);
         // One design unit (a ripple) is `i.r` px on the screen.
         let mm = (i.r / self.px_per_dp).max(1e-3) * MM_PER_DIP;
         let feed = self.feeder.feed(i);
@@ -605,7 +618,7 @@ impl Liquid {
             rect: [-(rx + h), -(ry + h), cols as f32 * h, rows as f32 * h],
             ring: None,
             cells: size[0],
-            swirl: 0.0,
+            swirl: layer.swirl.max(0.0),
             fade: TOP_UP,
             drag: layer.drag(),
             body: None,
@@ -614,6 +627,9 @@ impl Liquid {
         // MOST_CELLS_A_STEP cells: the pushes go in with the first.
         let crossed = self.fastest.read() * dt / MOST_CELLS_A_STEP;
         let parts = (crossed.ceil() as usize).clamp(1, MOST_PARTS);
+        // One part's commands go with the maps' in one submission ([`Liquid::submit_held`]);
+        // several parts each write the fluid's uniforms, so each goes on its own.
+        self.fluid.hold(parts == 1);
         for k in 0..parts {
             if k > 0 {
                 let still = (0..cols * rows)
@@ -656,12 +672,12 @@ impl Liquid {
         Ok(())
     }
 
-    /// One step of `i` as [`Liquid::step`], and what a step gave read back into `o` as the
-    /// processor's liquid gives it ([`FluidCore::read_chip`]): an app that draws the liquid
-    /// itself (swipely's goo shader) takes the chip's liquid as it took the processor's. What
-    /// comes back is the step before's (this one's, the first time): it was done by the time
-    /// this one is asked for, so nothing waits for the graphics chip but the first. Call it off
-    /// the app's own thread.
+    /// One step of `i` as [`Liquid::step`], and what the liquid did read back into `o` as the
+    /// processor's liquid gives it: its readings (how fast it flows, how it turns and shears,
+    /// where it pushes the rim, how fast its dye still changes) and its sparkles' flashes and
+    /// wall taps, worked out on the card ([`super::sparkles`]) and come back a step late: nothing
+    /// waits for the graphics chip. Its maps stay on the card ([`Liquid::maps`]): an app draws
+    /// from them there.
     pub fn step_out(
         &mut self,
         device: &wgpu::Device,
@@ -670,41 +686,9 @@ impl Liquid {
         layer: &Layer,
         o: &mut FluidOutput,
     ) -> Result<(), String> {
-        let before = self.coming.take();
         self.step(device, queue, i, layer)?;
-        if let (Some(read), Some(g)) = (self.fluid.read(KEY), self.grids.as_ref()) {
-            let now = Coming::ask(device, queue, [read, &g.maps[0], &g.maps[1], &g.maps[2]]);
-            self.coming = Some((now, i.clone()));
-        }
-        let (c, input) = match before {
-            Some(b) => b,
-            None => match self.coming.take() {
-                Some((c, input)) => {
-                    // The first: this step's own, waited for. (It is asked for again below,
-                    // so the next step reads it, not nothing.)
-                    let out = (c.clone_ask(device, queue), input.clone());
-                    self.coming = Some((c, input));
-                    out
-                }
-                None => return Ok(()),
-            },
-        };
-        let (size, [flow, liquid, ink, height]) = c.take(device)?;
-        let flow: Vec<f32> = flow
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|h| half(u16::from_le_bytes(*h)))
-            .collect();
-        let back = ChipBack {
-            cols: size[0] as usize,
-            rows: size[1] as usize,
-            flow: &flow,
-            liquid: &liquid,
-            ink: &ink,
-            height: &height,
-        };
-        self.feeder.read_chip(&input, &back, o);
+        self.feeder.report_chip(o);
+        self.sparkles.read_into(o, i.want_push, i.look.ink > 0.0);
         Ok(())
     }
 
@@ -735,6 +719,13 @@ impl Liquid {
         // down a field; a new one starts from none.
         let pouring = 1 + i.bucket_count.min(FluidInput::BUCKETS);
         let gone = i.removed.filter(|&k| k >= 1 && k < self.pouring && !fresh);
+        if gone.is_some() {
+            // A bucket taken out after this step's flow, as it always went.
+            let fluid: Vec<_> = self.fluid.take_held().collect();
+            if !fluid.is_empty() {
+                queue.submit(fluid);
+            }
+        }
         let (Some(read), Some(fed), Some(g)) = (
             self.fluid.read(KEY),
             self.fluid.fed(KEY),
@@ -791,6 +782,20 @@ impl Liquid {
         if at != now {
             g.dye.swap(now, at);
         }
+        // Its sparkles and readings, from the flow, walls and ink this step left.
+        let plan = self.feeder.chip_sparkles(i);
+        self.glint_grid = [plan.cols.max(1) as f32, plan.rows.max(1) as f32, plan.cell];
+        self.sparkles.record(
+            device,
+            queue,
+            &mut encoder,
+            [&view(read), &view(fed), &view(&g.maps[1])],
+            size,
+            h,
+            [self.grid[0], self.grid[1]],
+            dt,
+            &plan,
+        );
         // The fastest it flows, read back for the next frame's parts (one reading at a time).
         let asking = self.fastest.state.load(Ordering::Acquire) == 0;
         if asking {
@@ -802,18 +807,54 @@ impl Liquid {
                 size,
             );
         }
-        queue.submit([encoder.finish()]);
+        g.now = now;
+        self.held = Some((encoder, asking));
+        if !self.hold {
+            self.submit_held(queue);
+        }
+    }
+
+    /// Leaves each step's last commands for the app to add its own to, drawing from this
+    /// step's maps in the same submission: [`Liquid::held`], then [`Liquid::submit_held`]
+    /// (the next step submits them first if the app didn't).
+    pub fn hold(&mut self, on: bool) {
+        self.hold = on;
+    }
+
+    /// The last step's commands, not yet submitted, and its maps as [`Liquid::maps`] has them
+    /// (with what counts them made anew, [`Liquid::made`]): the app records into them.
+    pub fn held(&mut self) -> Option<(&mut wgpu::CommandEncoder, [&wgpu::Texture; 4], u64)> {
+        let made = self.made + self.sparkles.made();
+        let (encoder, _) = self.held.as_mut()?;
+        let g = self.grids.as_ref()?;
+        Some((
+            encoder,
+            [&g.maps[0], &g.maps[1], &g.maps[2], self.sparkles.glints()],
+            made,
+        ))
+    }
+
+    /// Submits the last step's commands, if held, and asks for what it reads back.
+    pub fn submit_held(&mut self, queue: &wgpu::Queue) {
+        let Some((encoder, asking)) = self.held.take() else {
+            let fluid: Vec<_> = self.fluid.take_held().collect();
+            if !fluid.is_empty() {
+                queue.submit(fluid);
+            }
+            return;
+        };
+        queue.submit(self.fluid.take_held().chain([encoder.finish()]));
         if asking {
             self.fastest.ask();
         }
-        g.now = now;
+        self.sparkles.ask();
     }
 
     /// The maps the look reads, as `engine::host` lays them out: flow, ink (premultiplied),
     /// height and glints. `None` until the first step.
     pub fn maps(&self) -> Option<[&wgpu::Texture; 4]> {
         let g = self.grids.as_ref()?;
-        Some([&g.maps[0], &g.maps[1], &g.maps[2], &self.passes.glints])
+        Some([&g.maps[0], &g.maps[1], &g.maps[2], self.sparkles.glints()])
     }
 
     /// The mass each cell holds past its rest, ρ − 1: the liquid's depth over its rest depth,
@@ -832,13 +873,19 @@ impl Liquid {
 
     /// Counts the maps made anew (a new grid size): bind them again when it changes.
     pub fn made(&self) -> u64 {
-        self.made
+        self.made + self.sparkles.made()
     }
 
     /// The grid as the look's `grid` takes it: its reach each way (radii) and its open cells
     /// across and down.
     pub fn grid(&self) -> [f32; 4] {
         self.grid
+    }
+
+    /// The glints map as the look's `glints` block takes it: its cells across and down, a
+    /// cell's size (radii).
+    pub fn glint_grid(&self) -> [f32; 3] {
+        self.glint_grid
     }
 
     /// One of its cells, radii (the step's `FluidInput::r` each): what the grid in use is, the
@@ -1188,101 +1235,4 @@ fn text_zone(zone: &mut Vec<f32>, cover: Option<&[f32]>, solid: &[bool]) {
     zone.clear();
     let Some(c) = cover else { return };
     zone.extend(c.iter().zip(solid).map(|(&c, &s)| if s { 0.0 } else { c }));
-}
-
-/// Textures (each the same size) on their way back to the processor: a buffer each, their
-/// copies asked for and the buffers' mapping with them.
-struct Coming {
-    bufs: Vec<(wgpu::Buffer, usize, usize, usize)>,
-    textures: Vec<wgpu::Texture>,
-    size: [u32; 2],
-    asked: wgpu::SubmissionIndex,
-}
-
-impl Coming {
-    /// Textures `t` copied out after what is asked of the graphics chip so far.
-    fn ask(device: &wgpu::Device, queue: &wgpu::Queue, t: [&wgpu::Texture; 4]) -> Coming {
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let bufs: Vec<_> = t
-            .iter()
-            .map(|tex| {
-                let px = tex.format().block_copy_size(None).unwrap_or(4);
-                let row = tex.width() * px;
-                let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-                let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("liquid read back"),
-                    size: u64::from(padded * tex.height()),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                encoder.copy_texture_to_buffer(
-                    tex.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &buf,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(padded),
-                            rows_per_image: None,
-                        },
-                    },
-                    tex.size(),
-                );
-                (buf, row as usize, padded as usize, tex.height() as usize)
-            })
-            .collect();
-        let asked = queue.submit([encoder.finish()]);
-        for (buf, ..) in &bufs {
-            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        }
-        Coming {
-            bufs,
-            textures: t.iter().map(|&x| x.clone()).collect(),
-            size: [t[0].width(), t[0].height()],
-            asked,
-        }
-    }
-
-    /// The same textures asked for again (their copies now).
-    fn clone_ask(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Coming {
-        let t = &self.textures;
-        Coming::ask(device, queue, [&t[0], &t[1], &t[2], &t[3]])
-    }
-
-    /// Their texels, row by row with no padding, waited for if not back yet; and their size.
-    fn take(self, device: &wgpu::Device) -> Result<([u32; 2], [Vec<u8>; 4]), String> {
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(self.asked),
-                timeout: None,
-            })
-            .map_err(|e| format!("read back: {e}"))?;
-        let mut out = Vec::with_capacity(4);
-        for (buf, row, padded, rows) in &self.bufs {
-            let mapped = buf
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|e| format!("read back: {e}"))?;
-            let mut v = Vec::with_capacity(row * rows);
-            for r in 0..*rows {
-                v.extend_from_slice(&mapped[r * padded..r * padded + row]);
-            }
-            out.push(v);
-        }
-        let maps = out.try_into().map_err(|_| "read back".to_string())?;
-        Ok((self.size, maps))
-    }
-}
-
-/// A half float's value.
-fn half(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((h >> 10) & 0x1F);
-    let man = f32::from(h & 0x3FF);
-    sign * match exp {
-        0 => man * 2f32.powi(-24),
-        31 if man == 0.0 => f32::INFINITY,
-        31 => f32::NAN,
-        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
-    }
 }

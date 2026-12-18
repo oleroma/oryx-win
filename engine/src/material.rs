@@ -173,14 +173,21 @@ pub struct Layer {
     pub nu: f32,
     /// Flow index n: 1 plain, below thins when stirred hard, above thickens.
     pub flow_index: f32,
-    /// How deep the layer is at rest, mm: the glass under it drags it (3 ν / d²) and its weight
-    /// sets how fast its waves run (√(g d)).
+    /// How deep the layer is at rest, mm: the glass under it drags it (3 ν / d²), and its own
+    /// eddies are as big ([`Layer::eddy_mix`]).
     pub depth: f32,
-    /// Gravity, as a share of Earth's: how hard the layer's weight pulls it flat. Its waves run
-    /// at √(g × gravity × d): at 1 a real layer's (a 5 mm layer's 221 mm a second, hardly heaping
-    /// at all); at 0.01 a tenth as fast, heaping a hundred times as high. 0: sealed (it never
-    /// piles up), for a fluid shut between two plates.
-    pub gravity: f32,
+    /// How fast its waves run, mm a second (Liquid › Wave speed): a real layer's √(g d), a 5 mm
+    /// layer's 221 mm a second, hardly heaping at all; a tenth of that heaps a hundred times as
+    /// high. 0: sealed (it never piles up), for a fluid shut between two plates.
+    pub wave: f32,
+    /// How hard it is pulled along the screen, mm a second² (Rise), and which way (Rise across,
+    /// down: x right, y down; both 0 up the grid): a glass tilting, its liquid sliding.
+    pub rise: f32,
+    pub rise_way: [f32; 2],
+    /// How fast flow along its vessel's walls slows to theirs, a second (Solid › Grip), and how
+    /// fast the vessel turns round its middle, degrees a second (Solid › Spin).
+    pub grip: f32,
+    pub spin: f32,
     /// How hard the layer's own 3D eddies break its flow up, a share of a real layer's: 1 the
     /// textbook (Elder's depth-averaged eddy viscosity), 0 none (a flow that is only 2D), more a
     /// cheat. They thicken the flow the faster and deeper it runs ([`Layer::eddy_mix`]).
@@ -188,6 +195,13 @@ pub struct Layer {
     /// How much of what those eddies take comes back to the flow as small swirls where it
     /// shears (stochastic backscatter), 0 to 1: a model's constant, not a measured one.
     pub backscatter: f32,
+    /// How fast it slows by itself besides its floor's drag, a second (Liquid › Drag; 0 none).
+    pub air_drag: f32,
+    /// How hard its own whirls are kept spinning (vorticity confinement, a cheat; 0 none), how
+    /// wide they are (mm; 0 a grid cell) and how much of what drag takes it may put back (0 to 1).
+    pub swirl: f32,
+    pub swirl_size: f32,
+    pub swirl_energy: f32,
 }
 
 impl Layer {
@@ -208,14 +222,21 @@ impl Layer {
     }
 
     /// How fast the glass under it slows it, a second: a layer `depth` deep sliding over a wall
-    /// (its flow parabolic, the top free) loses 3 ν / d² of its speed a second.
+    /// (its flow parabolic, the top free) loses 3 ν / d² of its speed a second; and its Drag.
     pub fn drag(&self) -> f32 {
         3.0 * self.nu.max(0.0) / (self.depth.max(0.05) * self.depth.max(0.05))
+            + self.air_drag.max(0.0)
     }
 
     /// How fast its waves run, mm a second; 0 sealed.
     pub fn wave(&self) -> f32 {
-        (GRAVITY_MM * self.gravity.max(0.0) * self.depth.max(0.05)).sqrt()
+        self.wave.max(0.0)
+    }
+
+    /// The waves of a layer `depth` mm deep pulled flat by `gravity` (a share of Earth's), mm a
+    /// second: √(g × gravity × depth).
+    pub fn wave_of(gravity: f32, depth: f32) -> f32 {
+        (GRAVITY_MM * gravity.max(0.0) * depth.max(0.05)).sqrt()
     }
 }
 
@@ -271,22 +292,30 @@ mod tests {
             nu: 1.0,
             flow_index: 1.0,
             depth: 5.0,
-            gravity: 1.0,
+            wave: Layer::wave_of(1.0, 5.0),
+            rise: 0.0,
+            rise_way: [0.0, 0.0],
+            grip: 0.0,
+            spin: 0.0,
             turbulence: 1.0,
             backscatter: 0.0,
+            air_drag: 0.0,
+            swirl: 0.0,
+            swirl_size: 0.0,
+            swirl_energy: 1.0,
         };
         // √(9810 × 5) mm a second, and 3 ν / d².
         assert!((water.wave() - 221.47).abs() < 0.01, "{}", water.wave());
         assert!((water.drag() - 0.12).abs() < 1e-6);
         // A hundredth of the gravity: waves a tenth as fast. None: sealed.
         let soft = Layer {
-            gravity: 0.01,
+            wave: Layer::wave_of(0.01, 5.0),
             ..water
         };
         assert!((soft.wave() - 22.147).abs() < 0.001, "{}", soft.wave());
         assert_eq!(
             Layer {
-                gravity: 0.0,
+                wave: Layer::wave_of(0.0, 5.0),
                 ..water
             }
             .wave(),

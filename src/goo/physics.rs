@@ -46,10 +46,6 @@ pub struct Physics {
     pub shallow_blend: f32,
     /// How far each letter's shallow reaches past its body, DIPs (below 0 inside it).
     pub shallow_size: f32,
-    /// How far the chosen tab's icon and label keep the water shallow round them, DIPs: the
-    /// tab's own margin (the text's Margin, wide for the input's text, would fill the small
-    /// tab; Olex 2026-12-15 chose "Tab gets its own margin").
-    pub tab_margin: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -112,7 +108,6 @@ impl Default for Physics {
             shallow_rise: 0.15,
             shallow_blend: 4.0,
             shallow_size: 0.0,
-            tab_margin: 3.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -304,13 +299,6 @@ impl Physics {
     }
 }
 
-/// Whether `knob` is one of Oryx's own settings, none of the engine's: the tab's (its shallows'
-/// margin). Settings → Animation shows these after the engine's groups; the gel body the tab is
-/// made of is the engine's Gel body group.
-pub fn oryx_own(knob: &Knob) -> bool {
-    knob.group == "Tab"
-}
-
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
 /// range in the units shown, and how it sets the liquid's [`Physics`] (the setting is stored
 /// as a whole number in those units).
@@ -331,21 +319,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 36] = [
-    Knob {
-        key: "gooTabShallowMargin",
-        group: "Tab",
-        title: "Shallow margin",
-        description: "How far round the chosen tab's icon (a circle round its backplate) and its label the water is kept \
-                      shallow, as Text › Margin does round the input's text.",
-        min: 0.0,
-        max: 20.0,
-        unit: " px",
-        show: None,
-        exact: false,
-        get: |p| p.tab_margin,
-        set: |p, v| p.tab_margin = v,
-    },
+pub const KNOBS: [Knob; 35] = [
     Knob {
         key: "gooDensity",
         group: "Liquid",

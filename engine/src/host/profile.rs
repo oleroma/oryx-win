@@ -78,6 +78,11 @@ fn fmt(v: f32) -> String {
     format!("{v}")
 }
 
+/// The default ripple (Feature size, 14 px), mm.
+const RIPPLE_MM: f32 = 14.0 * crate::material::MM_PER_DIP;
+/// Oryx's made ink spread ("100 %"): Pouring › Spread's default, mm² a second.
+const INK_SPREAD_MADE: f32 = 0.44;
+
 /// How a setting made of several reads: from a profile value by name.
 pub type Made = fn(&dyn Fn(&str) -> f32) -> f32;
 
@@ -173,29 +178,31 @@ pub(super) mod thick {
     }
 }
 
-/// The apps' Compressibility (0 sealed to 1 the softest) and Gravity. The apps' liquid heaps
-/// under waves of √(10 × (1.5 − Compressibility)) ripples a second; the default Gravity is where
-/// the liquid here heaps as Compressibility 1 does, and three times it is Compressibility 0's
-/// waves. (Compressibility 0 is also sealed in the apps, which no Gravity is.)
+/// The apps' Compressibility (0 sealed to 1 the softest) and Wave speed. The apps' liquid heaps
+/// under waves of √(10 × (1.5 − Compressibility)) ripples a second; the default Wave speed is
+/// where the liquid here heaps as Compressibility 1 does, and √3 times it is Compressibility 0's
+/// waves. (Compressibility 0 is also sealed in the apps, which no Wave speed short of the
+/// slider's end is.)
 pub(super) mod heaps {
     use crate::host::settings::{S, SETTINGS};
 
-    /// Compressibility (0 to 1) for a Gravity.
-    pub fn compress(gravity: f32) -> f32 {
-        (1.5 - 0.5 * gravity / SETTINGS[S::GRAVITY as usize].default).clamp(0.0, 1.0)
+    /// Compressibility (0 to 1) for a Wave speed.
+    pub fn compress(wave: f32) -> f32 {
+        let w = wave / SETTINGS[S::WAVE as usize].default;
+        (1.5 - 0.5 * w * w).clamp(0.0, 1.0)
     }
 
-    /// Gravity for a Compressibility (0 to 1).
-    pub fn gravity(compress: f32) -> f32 {
-        let d = &SETTINGS[S::GRAVITY as usize];
-        (d.default * 2.0 * (1.5 - compress.clamp(0.0, 1.0))).clamp(d.min, d.max)
+    /// Wave speed for a Compressibility (0 to 1).
+    pub fn wave(compress: f32) -> f32 {
+        let d = &SETTINGS[S::WAVE as usize];
+        (d.default * (2.0 * (1.5 - compress.clamp(0.0, 1.0))).sqrt()).clamp(d.min, d.max)
     }
 }
 
 /// Oryx's settings (its config.json keys, Settings → Animation), each a whole number in its
 /// units. Those not here are Oryx's own: the gel body, frame rates, saver mode, and its grid
 /// (Liquid detail is the governor's most, Ripple in px), until Oryx takes the engine's grid.
-/// Its Viscosity step and Compressibility read from Viscosity and Gravity; its Density,
+/// Its Viscosity step and Compressibility read from Viscosity and Wave speed; its Density,
 /// Temperature, Slip, Eddies and Steps a second are no setting here any more and stay as Oryx
 /// has them.
 pub const ORYX: &[AppKey] = &[
@@ -209,9 +216,9 @@ pub const ORYX: &[AppKey] = &[
     k("gooFlowIndex", "flow", 100.0),
     curved(
         "gooCompress",
-        "gravity",
-        |v| 100.0 * heaps::compress(v("gravity")),
-        |pct| heaps::gravity(pct / 100.0),
+        "wave",
+        |v| 100.0 * heaps::compress(v("wave")),
+        |pct| heaps::wave(pct / 100.0),
     ),
     fixed("gooTemperature", |_| 100.0),
     fixed("gooSlip", |_| 100.0),
@@ -227,7 +234,14 @@ pub const ORYX: &[AppKey] = &[
     k("gooSparkleSize", "sparkle_size", 100.0),
     k("gooTwinkle", "twinkle", 100.0),
     k("gooInkPour", "ink_pour", 100.0),
-    k("gooInkSpread", "ink_spread", 100.0),
+    // Oryx's ink diffusion was a share of the made speed (100 %): Spread 0.44 mm² a second,
+    // reach growing as its root.
+    curved(
+        "gooInkSpread",
+        "ink_spread",
+        |v| 100.0 * (v("ink_spread").max(0.0) / INK_SPREAD_MADE).sqrt(),
+        |pct| INK_SPREAD_MADE * (pct / 100.0).powi(2),
+    ),
     fixed("gooRate", |_| 120.0),
 ];
 
@@ -235,7 +249,7 @@ pub const ORYX: &[AppKey] = &[
 /// number in its units; "lamp" is on (1) or off (0). Those not here are swipely's own: the gel
 /// body, the dot's size and colour, the sparkles' count (a share of 260 a dot), the surface
 /// pattern's name, the sparkles' own glow and metalness (they follow the skin's unless set), and each
-/// item's own look. Its Viscosity step and Compressibility read from Viscosity and Gravity; its
+/// item's own look. Its Viscosity step and Compressibility read from Viscosity and Wave speed; its
 /// Density, Temperature, Eddies and Slosh are no setting here any more and stay as swipely has
 /// them.
 pub const SWIPELY: &[AppKey] = &[
@@ -252,9 +266,9 @@ pub const SWIPELY: &[AppKey] = &[
     fixed("goo_slosh_pct", |_| 0.0),
     curved(
         "goo_compress_pct",
-        "gravity",
-        |v| 100.0 * heaps::compress(v("gravity")),
-        |pct| heaps::gravity(pct / 100.0),
+        "wave",
+        |v| 100.0 * heaps::compress(v("wave")),
+        |pct| heaps::wave(pct / 100.0),
     ),
     k("goo_gel_pct", "fullness", 100.0),
     k("goo_cloudiness_pct", "cloud", 100.0),
@@ -273,8 +287,15 @@ pub const SWIPELY: &[AppKey] = &[
     k("goo_sparkle_size_pct", "sparkle_size", 100.0),
     k("goo_sparkle_twinkle_pct", "twinkle", 100.0),
     k("goo_ink_pour_pct", "ink_pour", 100.0),
-    // Swipely's ink diffusion is the engine's: 30 % at Spread 1.
-    k("goo_ink_diffusion_pct", "ink_spread", 30.0),
+    k("goo_slosh_direction_pct", "finger_grip", 100.0),
+    // Swipely's ink diffusion is the engine's: 30 % a ripple at Spread (0.3 × the default
+    // ripple)² mm² a second.
+    curved(
+        "goo_ink_diffusion_pct",
+        "ink_spread",
+        |v| 100.0 * v("ink_spread").max(0.0).sqrt() / RIPPLE_MM,
+        |pct| (pct / 100.0 * RIPPLE_MM).powi(2),
+    ),
     fixed("lamp", |v| if v("lamp") > 0.0 { 1.0 } else { 0.0 }),
     k("lamp_brightness_pct", "lamp", 1.0),
     k("lamp_direction_deg", "lamp_direction", 1.0),

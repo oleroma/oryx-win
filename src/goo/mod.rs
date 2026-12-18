@@ -30,7 +30,7 @@ mod tests;
 
 use self::grid::*;
 use self::physics::*;
-pub use self::physics::{KNOBS, Knob, Physics, oryx_own, quality_for};
+pub use self::physics::{KNOBS, Knob, Physics, quality_for};
 
 /// How quickly a push's slip passes, in seconds.
 const SLIP: f32 = 0.15;

@@ -124,6 +124,11 @@ impl Chip {
         self.chip.liquid().maps()
     }
 
+    /// The glints map's cells across and down and a cell's size (radii): the sparkles' grid.
+    pub fn glint_grid(&self) -> [f32; 3] {
+        self.chip.liquid().glint_grid()
+    }
+
     /// How far its grid reaches each way (radii), and its cells across and down.
     pub fn grid(&self) -> [f32; 4] {
         self.chip.liquid().grid()
@@ -137,7 +142,7 @@ mod tests {
 
     /// Olex 2026-12-15: the tab's shallows "completely misaligned"; the icon "should have
     /// separate shallow zone that goes all around its circle backplate", the label its own, with
-    /// the tab's own margin. Oryx's own chain, as the frame runs it: its frame with a tab, the
+    /// Shallows › Margin. Oryx's own chain, as the frame runs it: its frame with a tab, the
     /// cover and parts drawn from what lies on it, the steps the goo's thread works out, run on
     /// the chip, and the land read where the look reads it (the frame's middle and one radius,
     /// the chip's grid): at Text depth 0 a circle of land round the icon, a box round the label,
@@ -145,8 +150,8 @@ mod tests {
     #[test]
     fn the_tabs_icon_and_label_lie_on_their_own_shallows() {
         let mut vals = oryx_win::liquid::engine_settings();
-        // The input's text margin is wide; the tab's parts keep their own.
-        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 14.0), (S::SHALLOW_SOFT, 0.0)] {
+        // One margin, the text's and the tab's parts' alike.
+        for (s, v) in [(S::SHALLOW, 0.0), (S::SHALLOW_MARGIN, 3.0), (S::SHALLOW_SOFT, 0.0)] {
             vals[s as usize] = v;
         }
         // An input 600 × 70 points with a tab 140 wide, 34 tall over its left part.
@@ -173,7 +178,7 @@ mod tests {
         };
         let scale = 1.0;
         let (tw, th, cover) = crate::words::cover(&lying, size, scale);
-        goo.set_text(tw, th, &cover, scale, &crate::words::parts(&lying, scale, 3.0));
+        goo.set_text(tw, th, &cover, scale, &crate::words::parts(&lying, scale));
         // In the text's zone (the look's dip, whole there) at (x, y) points in the frame's box.
         let zone = goo.host.maps[4].clone();
         let dry = |x: f32, y: f32| {

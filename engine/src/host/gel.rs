@@ -45,7 +45,7 @@ pub fn gel_settings(vals: &[f32], over: &Settings) -> Settings {
         tension_pct: pct(S::GEL_TENSION),
         viscosity_step: Some(thick::step(get(S::NU), density) as i32),
         rim_pct: pct(S::GEL_RIM),
-        compress_pct: Some((100.0 * heaps::compress(get(S::GRAVITY))).round() as i32),
+        compress_pct: Some((100.0 * heaps::compress(get(S::WAVE))).round() as i32),
         liquid_rim_pct: pct(S::GEL_LIQUID_RIM),
         skin_pct: Some((100.0 * get(S::SKIN_TIGHT)).round() as i32),
     };

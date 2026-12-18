@@ -24,7 +24,7 @@ static LOOK_NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock:
 const GOLDEN: f32 = 0.381_966;
 
 /// The liquid's state: the engine's host part (`engine::host::Host`, exactly as Goo lab runs it:
-/// its steps, text shallows, pours, buckets and look), in the frame's own outline; and the
+/// its steps, text shallows, pours and look), in the frame's own outline; and the
 /// field the frame draws, made from its maps.
 pub struct EngineGoo {
     /// The liquid, its settings (`host.vals`, Settings → Animation) and what moves it.
@@ -47,7 +47,7 @@ pub struct EngineGoo {
     /// only makes its input, kept for [`EngineGoo::take_fed`], and the chip's maps, read back
     /// ([`EngineGoo::read_back`]), make the field.
     pub chip: bool,
-    /// The next pour's hue, for a bucket with Random colours when the tab has none (as Goo lab's).
+    /// The next pour's hue when the tab has none (a new one each pour, as Goo lab's stand-in).
     hue: f32,
     /// The text's shallows' zone as the look draws it to the pixel, and the host's zone it was
     /// made from (`Host::zones_made`): new only when the host made a new one.
@@ -99,22 +99,6 @@ pub fn base_liquid(vals: &[f32]) -> Bucket {
     }
 }
 
-/// The bucket that settings `old` lost to become `new`: one fewer bucket, and the rest as
-/// `engine::host::Host::remove_bucket` leaves them when that one is taken away.
-fn removed_bucket(old: &[f32], new: &[f32]) -> Option<usize> {
-    let buckets = |vals: &[f32]| setting(vals, S::BUCKETS).round() as usize;
-    let n = buckets(old);
-    if n < 2 || buckets(new) != n - 1 {
-        return None;
-    }
-    let all = S::B1_HUE as usize..S::B1_HUE as usize + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS;
-    (1..=n).find(|&k| {
-        let mut host = Host::default();
-        host.vals = old.to_vec();
-        host.remove_bucket(k) && host.vals[all.clone()] == new[all.clone()]
-    })
-}
-
 /// What the engine's Performance level spends with settings `vals` and Windows' power mode
 /// `power` (Power: Follow system): its frame rate, liquid steps, detail and sparkles.
 pub fn budget(vals: &[f32], power: engine::governor::Mode) -> engine::host::perf::Budget {
@@ -139,23 +123,6 @@ pub fn layer(vals: &[f32]) -> engine::material::Layer {
     let mut host = Host::default();
     host.vals = vals.to_vec();
     host.layer()
-}
-
-/// The hue of sRGB colour `c`, 0..1 round the wheel; None for a grey.
-fn hue_of(c: [f32; 3]) -> Option<f32> {
-    let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
-    let d = hi - lo;
-    if d < 1e-3 {
-        return None;
-    }
-    let h = if hi == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
-    } else if hi == c[1] {
-        (c[2] - c[0]) / d + 2.0
-    } else {
-        (c[0] - c[1]) / d + 4.0
-    };
-    Some(h / 6.0)
 }
 
 /// A shape and settings to time the liquid's steps on ([`EngineGoo::costing`]).
@@ -278,18 +245,17 @@ impl EngineGoo {
     }
 
     /// The tab switched `forward` or back to the pill at `at` (DIPs in the box): as Goo lab's tab
-    /// switch, the liquid thrown and Pouring › From bucket's liquid poured in there; with that
-    /// bucket's Random colours on, in the tab's icon's hue `colour` (Goo lab's stand-in for it:
-    /// a new hue each pour).
+    /// switch, the liquid thrown and the liquid poured in there in the tab's icon's colour
+    /// `colour` (with none, a new hue each pour, as vivid as the liquid). Oryx has its one liquid:
+    /// buckets are Goo lab's alone (Olex 2026-12-18: "leave buckets for goolab only").
     pub fn switch(&mut self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
         let b = self.shape_box();
         let at = (at.0 - b.cx, at.1 - b.cy);
-        let k = setting(&self.host.vals, S::INK_BUCKET).round().max(1.0) as usize;
-        let hue = self.host.random_colours(k).then(|| {
+        let rgb = colour.unwrap_or_else(|| {
             self.hue = (self.hue + GOLDEN) % 1.0;
-            colour.and_then(hue_of).unwrap_or(self.hue)
+            engine::host::hsv(self.hue, setting(&self.host.vals, S::LIQUID_SATURATION))
         });
-        self.host.pour_from(&b, at, k, hue);
+        self.host.pour(&b, at, engine::host::argb(rgb, 1.0));
         self.host.switched(forward);
     }
 
@@ -301,11 +267,6 @@ impl EngineGoo {
     /// The engine's settings (Settings → Animation, Goo lab's).
     pub fn set_engine(&mut self, vals: &[f32]) {
         if vals.len() == SETTINGS.len() && vals != self.host.vals.as_slice() {
-            // A bucket taken away (Settings → Animation → Liquids, as in Goo lab): its liquid in
-            // the water turns back into base liquid, as Goo lab's Remove does.
-            if let Some(k) = removed_bucket(&self.host.vals, vals) {
-                self.host.remove_bucket(k);
-            }
             self.host.vals = vals.to_vec();
             self.gel = Gel::from_engine(vals);
         }
@@ -403,7 +364,8 @@ impl EngineGoo {
     /// The look's uniforms as Goo lab's (`Host::uniforms`), four floats each in `names`' order.
     pub fn uniforms(&self, names: &[&str]) -> Vec<f32> {
         let b = self.shape_box();
-        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: None };
+        // No finger on the liquid: Rings under the stream ring where the tab's pour falls.
+        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: self.host.stream(&b) };
         let mut out = Vec::new();
         self.host.uniforms(names, &b, &at, &mut out);
         out.truncate(names.len() * 4);
@@ -418,7 +380,12 @@ impl EngineGoo {
         let r = self.radius();
         let (cx, cy) = (o.cells_x.max(1) as usize, o.cells_y.max(1) as usize);
         let stride = cx + 2;
-        if self.shape.len() < 3 || self.steps == 0 || o.height.len() < stride * (cy + 2) {
+        // On the graphics chip the maps stay there (engine 0.48.0, GPU maps): its report holds
+        // none, only the grid's geometry and readings, and Rune draws the chip's own maps; the
+        // field is still made anew every step (Oryx 303: on a grid past the report's empty
+        // buffers it never was again, so a resize left a strip and a tab switch the old shallows).
+        let maps_here = !self.chip;
+        if self.shape.len() < 3 || self.steps == 0 || (maps_here && o.height.len() < stride * (cy + 2)) {
             return;
         }
         // One engine cell, radii and DIPs.
@@ -442,6 +409,12 @@ impl EngineGoo {
             for x in 0..width {
                 let (i, j) = grid((x as f32 + 0.5) * cell, (y as f32 + 0.5) * cell);
                 let k = j * stride + i;
+                if !maps_here {
+                    // How stirred it is, the chip's readings (the rim light's flicker).
+                    let stir = 0.75 * o.shear / SHEAR + 0.25 * o.top / FAST;
+                    cells.push(Cell { colour: BODY_DYE, amount: BODY_ALPHA, depth: 1.0, tilt: (0.0, 0.0), stir });
+                    continue;
+                }
                 let (colour, amount) = if o.ink_drawn {
                     let c = o.ink[k] as u32;
                     let a = ((c >> 24) & 0xFF) as f32 / 255.0;
@@ -793,8 +766,6 @@ mod tests {
 
     fn runs_as_goo_lab_does(chip: bool) {
         let mut vals = engine_settings();
-        vals[S::BUCKETS as usize] = 2.0;
-        vals[S::INK_BUCKET as usize] = 2.0;
         vals[S::SHALLOW as usize] = 0.0;
         let (w, h) = (560.0, 40.0);
         let mut oryx = EngineGoo { chip, ..EngineGoo::default() };
@@ -833,9 +804,9 @@ mod tests {
                 lab.typed((200.0 - w / 2.0, 0.0), true);
             }
             if n == 5 {
-                // Bucket 2's colours as made aren't random: both pour its own colour.
+                // Both pour the liquid in the tab's colour.
                 oryx.switch(true, (400.0, 20.0), Some([0.1, 0.5, 0.9]));
-                lab.pour_from(&shape, (400.0 - w / 2.0, 0.0), 2, None);
+                lab.pour(&shape, (400.0 - w / 2.0, 0.0), engine::host::argb([0.1, 0.5, 0.9], 1.0));
                 lab.switched(true);
             }
             if n == 9 {
@@ -898,28 +869,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&shoal, &new), "a new zone for new text");
     }
 
-    /// A bucket taken away in Settings turns its liquid in the water back into base liquid, as
-    /// Goo lab's Remove does: the running liquid is told which one went.
-    #[test]
-    fn a_bucket_taken_away_in_settings_is_taken_away_from_the_running_liquid() {
-        let mut vals = engine_settings();
-        let mut made = Host::default();
-        made.vals = vals.clone();
-        made.add_bucket();
-        made.add_bucket();
-        vals = made.vals.clone();
-        let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
-        g.set_engine(&vals);
-        g.fit(&frame(300.0, 40.0), (0.0, 0.0), 20.0);
-        // As the Liquids category's Remove: bucket 2 of 3.
-        made.remove_bucket(2);
-        g.set_engine(&made.vals);
-        g.advance(0.05);
-        let fed = g.take_fed();
-        assert_eq!(fed.first().and_then(|i| i.removed), Some(2), "the chip's first step after takes bucket 2 away");
-        assert_eq!(removed_bucket(&made.vals, &made.vals), None, "no bucket went when none did");
-    }
-
     /// Every engine setting Settings → Animation shows reaches Oryx's running liquid: changed,
     /// the steps the chip runs, the look or the layer change (Olex 2026-12-15: "make sure margins
     /// and all other settings are working").
@@ -962,20 +911,10 @@ mod tests {
         base[S::SURFACE_STRENGTH as usize] = 0.5;
         let mut dead = Vec::new();
         for (i, d) in SETTINGS.iter().enumerate() {
-            // Rings under the stream rings under Goo lab's pointer pour; Oryx has no pointer on
-            // its liquid.
-            if engine::host::settings::lab_only(d.name)
-                || !engine::host::settings::shown(i, &base)
-                || i == S::SURFACE_FINGER as usize
-            {
+            if engine::host::settings::lab_only(d.name) || !engine::host::settings::shown(i, &base) {
                 continue;
             }
-            // A bucket's setting, poured from that bucket.
             let mut from = base.clone();
-            let first = S::B1_HUE as usize;
-            if i >= first && i < first + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS {
-                from[S::INK_BUCKET as usize] = ((i - first) / engine::host::settings::BUCKET_SETTINGS + 1) as f32;
-            }
             // A Performance level's setting, at that level.
             if d.group == "Performance" && i != S::POWER as usize {
                 from[S::POWER as usize] = if d.name.starts_with("saver") {
@@ -1059,17 +998,29 @@ mod tests {
     }
 
     #[test]
-    fn idle_it_keeps_moving() {
-        let mut g = goo();
-        for _ in 0..600 {
-            g.advance(1.0 / 60.0);
-        }
-        let mut least = f32::MAX;
-        for _ in 0..600 {
-            g.advance(1.0 / 60.0);
-            least = least.min(g.field().quick);
-        }
-        assert!(least > 1.0, "{least}");
+    fn idle_it_rests_unless_drift_keeps_it_moving() {
+        // Engine 0.48 (Olex 2026-12-18: "get rid of breaking parameters or uncontrollable
+        // behaviors"): the idle wander was a hidden drift, always on, that kept a thin liquid
+        // moving faster and faster. It is Moving › Drift now, a cheat, 0 by default: left alone
+        // the liquid comes to rest, and Drift keeps it moving.
+        let idle = |drift: f32| {
+            let mut g = goo();
+            let mut vals = g.host.vals.clone();
+            vals[S::DRIFT as usize] = drift;
+            g.set_engine(&vals);
+            for _ in 0..600 {
+                g.advance(1.0 / 60.0);
+            }
+            let mut least = f32::MAX;
+            for _ in 0..600 {
+                g.advance(1.0 / 60.0);
+                least = least.min(g.field().quick);
+            }
+            least
+        };
+        let (rest, drifting) = (idle(0.0), idle(4.0));
+        assert!(rest < 0.1, "left alone it kept moving: {rest}");
+        assert!(drifting > 1.0, "Drift moved nothing: {drifting}");
     }
 
     #[test]
@@ -1163,9 +1114,8 @@ mod tests {
     fn on_the_graphics_chip_a_switch_pours_the_base_liquid_in_the_tabs_colour() {
         // 2026-12-15: Oryx on engine 0.38 showed no ink: the chip's liquids are the base liquid
         // and buckets, and Oryx gave neither, so its pours were clear water. Its steps now carry
-        // the base liquid and buckets as Goo lab's do, a switch pouring from Pouring › From
-        // bucket as Goo lab's tab switch does, in the tab's hue when that bucket's colours are
-        // random.
+        // its liquid, and a switch pours it in the tab's colour (buckets are Goo lab's alone:
+        // Olex 2026-12-18).
         let mut g = goo();
         g.chip = true;
         g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
@@ -1174,35 +1124,52 @@ mod tests {
         let i = fed.last().expect("a step for the chip");
         let base = base_liquid(&engine_settings());
         assert!(i.base.dye > 0.3 && i.base == base, "{:?}", i.base);
-        let k = setting(g.vals(), S::INK_BUCKET).round().max(1.0) as usize;
-        assert_eq!(i.pour_from, k);
+        assert_eq!(i.pour_from, 0, "its one liquid");
         assert_eq!((i.ink_color as u32) >> 24, 0xFF, "the pour is solid");
-        if g.host.random_colours(k) {
-            let c = i.ink_color as u32;
-            let rgb = [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF].map(|v| v as f32 / 255.0);
-            let hue = hue_of(rgb).expect("a coloured pour");
-            assert!((hue - hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's hue: {hue}");
-        }
-        // What it did, read back, makes the field the frame draws.
-        let (cols, rows) = (12u32, 6u32);
-        let n = (cols * rows) as usize;
-        g.read_back(FluidOutput {
-            cells_x: cols as i32 - 2,
-            cells_y: rows as i32 - 2,
+        let c = i.ink_color as u32;
+        let rgb = [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF].map(|v| v as f32 / 255.0);
+        let hue = engine::host::hue_of(rgb).expect("a coloured pour");
+        assert!((hue - engine::host::hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's colour: {hue}");
+        // What it did, read back, makes the field the frame draws. The chip keeps its maps
+        // (engine 0.48.0): the report has none, and the field is still made, every step.
+        let report = |cols: i32, rows: i32| FluidOutput {
+            cells_x: cols,
+            cells_y: rows,
             reach_x: 6.0,
             reach_y: 3.0,
             reach: 6.0,
-            liquid: vec![0xFF80_8000u32 as i32; n],
-            ink: vec![0x7500_CC33; n],
-            height: vec![0xFF80_80C0u32 as i32; n],
-            liquid_drawn: true,
-            ink_drawn: true,
-            height_drawn: true,
             ..FluidOutput::default()
-        });
+        };
+        g.read_back(report(10, 4));
         let f = g.field();
+        assert_eq!(f.step, g.steps, "the field made after the step");
         assert!(f.maps.as_ref().is_some_and(|m| m.chip), "the field's maps say they're the chip's");
-        assert!(f.cells.iter().all(|c| (c.amount - 0x75 as f32 / 255.0).abs() < 1e-3));
+        assert!(!f.cells.is_empty(), "a field made without the processor's maps");
+        assert!(f.cells.iter().all(|c| c.amount == BODY_ALPHA && c.depth == 1.0));
+    }
+
+    #[test]
+    fn on_the_graphics_chip_a_grid_bigger_than_the_reports_buffers_still_makes_the_field() {
+        // Oryx 303 (Olex 2026-12-18): the chip's report keeps its maps on the chip, its buffers
+        // only as big as an 82-cell grid; a field never made past that kept the old grid (a strip
+        // left bare once the input grew) and the old tab's shallows.
+        let mut g = goo();
+        g.chip = true;
+        g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
+        g.advance(1.0 / 60.0);
+        for (k, cols) in [(1, 334), (2, 380)] {
+            g.read_back(FluidOutput {
+                cells_x: cols,
+                cells_y: 50,
+                reach_x: 16.7,
+                reach_y: 2.5,
+                reach: 16.7,
+                ..FluidOutput::default()
+            });
+            let f = g.field();
+            assert_eq!(f.step, k, "the field made anew after step {k}");
+            assert_eq!(f.cells.len(), f.width * f.height);
+        }
     }
 
     #[test]

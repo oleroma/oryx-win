@@ -49,7 +49,8 @@ struct FluidSim {
     k9: vec4<f32>,
     // how far the floor the app feeds (`sim_feed`'s w, 0 to 1) rises, as a share of the rest
     // depth (0: none fed), how hard it rubs besides (a second, over water a rest depth thin),
-    // and whether the walls give back the mass they hold the way the app fed (1)
+    // whether the walls give back the mass they hold the way the app fed (1), and whether the
+    // lift is a tilt of one liquid's level (1; 0: it pulls each cell by the gas it holds)
     k10: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> u_sim: FluidSim;
