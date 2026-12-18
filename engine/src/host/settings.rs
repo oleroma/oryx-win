@@ -44,8 +44,8 @@ settings! {
         "1 plain (as water or oil); more thickens when stirred hard (as wet starch), less thins (as paint).";
     DEPTH = "Liquid" "depth" "Layer depth" 1.5, 0.2, 30.0, 0.1,
         "How deep the liquid is at rest, mm: the glass under it slows a thin layer (by 3 × viscosity / depth², and a liquid that thickens when stirred the harder the faster it slides), and its own eddies are as big as it is deep (Turbulence). A gas has no layer under it.";
-    WAVE = "Liquid" "wave" "Wave speed" 6.64, 0.1, 5000.0, 0.0,
-        "How fast its pressure waves run, mm a second: where the flow gathers it piles up and pushes back, the higher the slower they run. A liquid layer's run at √(g × depth): a real 1.5 mm layer's 121, a soft one's 6.6 (heaping high where pushed, sloshing slowly); a gas's at its speed of sound. At the slider's end, sealed: it never piles up.";
+    WAVE = "Liquid" "wave" "Wave speed" 6.64, 0.1, 100000.0, 0.0,
+        "How fast its pressure waves run, mm a second: where the flow gathers it piles up and pushes back, the higher the slower they run. A liquid layer's run at √(g × depth): a real 1.5 mm layer's 121, a soft one's 6.6 (heaping high where pushed, sloshing slowly); a gas's at its speed of sound. At the slider's end (100 000), sealed: it never piles up.";
     TURBULENCE = "Liquid" "turbulence" "Turbulence" 1.0, 0.0, 5.0, 0.01,
         "How hard the layer's own 3D eddies (as big as it is deep) break its flow up, so big swirls fray instead of living on: 1 is real physics (the textbook model, Elder's), 0 a purely 2D flow, more is a cheat.";
     BACKSCATTER = "Liquid" "backscatter" "Backscatter" 0.3, 0.0, 2.0, 0.01,
