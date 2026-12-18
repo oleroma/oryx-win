@@ -252,6 +252,8 @@ settings! {
         "How far round the shape (the letters or icon, merged) the shallows reach whole, px (screen-independent: dp on a phone); Depth slope takes them back to full depth past it.";
     SHALLOW_SOFT = "Shallows" "shallow_soft" "Depth slope" 0.3, 0.0, 1.0, 0.01,
         "How gently the floor slopes from the shallows' depth back to the liquid's full depth past the margin, for the flow and the drawn dip alike: 0 a hard step, 1 sloping over as far again as the shape's radius (an icon's, or half the letters' height).";
+    SHALLOW_RISE = "Shallows" "shallow_rise" "Rise time" 0.0, 0.0, 3.0, 0.01,
+        "How long the shallows take to come in when the liquid starts (a new swipe, or the launcher opening), s: the liquid first sloshes over everything, then the floor under the text or icons rises over this time and squeezes the water out (about two thirds of the way in this time, the rest soon after). Each newly active icon (Swipely's item) starts at full depth and sinks over it again; text, once in, follows the typing at once. 0: there at once.";
     POWER = "Performance" "power" "Power" 0.0, 0.0, 3.0, 1.0,
         "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always.";
     SAVER_FPS = "Performance" "saver_fps" "Battery saver: frame rate" 30.0, 24.0, 240.0, 1.0,

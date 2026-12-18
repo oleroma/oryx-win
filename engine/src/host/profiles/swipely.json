@@ -104,6 +104,7 @@
     "shallow_merge": 4,
     "shallow_margin": 2,
     "shallow_soft": 1,
+    "shallow_rise": 0,
     "power": 0,
     "saver_fps": 30,
     "saver_steps": 30,
