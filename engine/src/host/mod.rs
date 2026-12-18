@@ -254,6 +254,11 @@ pub struct Host {
     /// for (Margin, Depth slope, Merge, device px a px), none once anything changed.
     cover: (u32, u32, Vec<u8>),
     zone_for: Option<[u32; 4]>,
+    /// What the zone was last made of: each layer's distance from its shape (device px, below 0
+    /// inside), with its margin and soft edge (the text's, then each part's), and how far grown
+    /// in it was last drawn (thousandths: Rise time).
+    zone_layers: Vec<(Vec<f32>, f32, f32)>,
+    zone_grown: i32,
     /// Zones made so far: the text map's alpha is new when this changes ([`Host::zone`]).
     pub zones_made: u64,
     /// The liquid runs on the graphics chip (`engine::gpu::liquid`): a step only works out its
@@ -313,6 +318,8 @@ impl Default for Host {
             parts: Vec::new(),
             cover: (0, 0, Vec::new()),
             zone_for: None,
+            zone_layers: Vec::new(),
+            zone_grown: -1,
             zones_made: 0,
             gpu: false,
             fed: Vec::new(),
@@ -359,6 +366,7 @@ impl Host {
         let (dpr, back, text, gpu) = (self.dpr, self.back, self.text, self.gpu);
         let mask = std::mem::take(&mut self.maps[4]);
         let outline = self.outline.take();
+        let layers = std::mem::take(&mut self.zone_layers);
         let (cover, zone_for, parts, zones_made) = (
             std::mem::take(&mut self.cover),
             self.zone_for,
@@ -374,6 +382,7 @@ impl Host {
             outline,
             cover,
             zone_for,
+            zone_layers: layers,
             parts,
             zones_made,
             ..Host::default()
@@ -507,7 +516,11 @@ impl Host {
             v(S::SHALLOW_MERGE).to_bits(),
             self.dpr.to_bits(),
         ];
+        let grown = (self.grown() * 1000.0).round() as i32;
         if self.zone_for == Some(key) {
+            if grown != self.zone_grown {
+                self.paint_zone(grown);
+            }
             return;
         }
         let dpr = self.dpr.max(0.1);
@@ -563,10 +576,7 @@ impl Host {
         let letters = 0.5 * bottom.saturating_sub(top) as f32;
         let ease = soft * crate::sdf::SOFT_R * letters;
         let d = crate::sdf::closed(&text, w, h, grow, shrink, margin + ease + 2.0);
-        let mut zone: Vec<f32> = d
-            .iter()
-            .map(|&d| crate::sdf::eased(d - margin, ease, 1.0))
-            .collect();
+        let mut layers = vec![(d, margin, ease)];
         // Each part its own zone, with its own margin and soft edge, from its own distance; the
         // zones melt into one where they meet (the most of them), so there is no edge but the
         // zones' own (Olex 2026-12-17: lines between the tab and the input, "they must be one
@@ -586,8 +596,26 @@ impl Host {
                 }
             }
             let d = crate::sdf::closed(&own, w, h, grow, shrink, m + e + 2.0);
-            for (z, &d) in zone.iter_mut().zip(&d) {
-                *z = z.max(crate::sdf::eased(d - m, e, 1.0));
+            layers.push((d, m, e));
+        }
+        self.zone_layers = layers;
+        self.zone_for = Some(key);
+        self.paint_zone(grown);
+    }
+
+    /// The text map ([`Host::zone`]) drawn from the zone's layers, grown `grown` thousandths of
+    /// the way in (Shallows › Rise time; Olex 2026-12-18: "shallow area actually grows and not
+    /// spawns all together", from the shape shrunk to nothing out to its Margin, along the same
+    /// distance): each layer's soft edge where its reach lies now, the layers melted into one
+    /// (the most of them).
+    fn paint_zone(&mut self, grown: i32) {
+        let (w, h) = (self.cover.0 as usize, self.cover.1 as usize);
+        let g = grown as f32 / 1000.0;
+        let mut zone = vec![0f32; w * h];
+        for (d, margin, ease) in &self.zone_layers {
+            let reach = icons::grown_reach(d, *margin, *ease, g);
+            for (z, &d) in zone.iter_mut().zip(d) {
+                *z = z.max(crate::sdf::eased(d - reach, *ease, 1.0));
             }
         }
         let m = &mut self.maps[4];
@@ -598,21 +626,18 @@ impl Host {
         for (&c, &z) in self.cover.2.iter().zip(&zone) {
             m.rgba.extend([c, c, c, (z * 255.0).round() as u8]);
         }
-        self.zone_for = Some(key);
+        self.zone_grown = grown;
         self.zones_made += 1;
         self.floor = None;
     }
 
-    /// The floor the text lays under the liquid, in ripples from the shape's middle: its zone
-    /// as is, one spot a device px (the same per-pixel distance the look's dip is drawn from,
-    /// so the flow's edge and the drawn edge lie together); each liquid cell takes the share of
-    /// it it covers.
     /// Shallows › Rise time: the shallows come in over it once the liquid starts (`fresh`: a new
     /// swipe, the launcher opening), so the liquid first sloshes over everything and is then
     /// squeezed off the text or icons as the floor rises (Olex 2026-12-18: "on initial swipe
     /// liquid sloshes all around our dot and then our depth around icon or text gets applied
     /// gradually squeezing out the liquid"). Only while there are shallows (`on`); once in, they
-    /// stay in, so they move with the text or from icon to icon at once (Olex 2026-12-16).
+    /// stay in, so they move with the text at once. Icons start again with each new icon
+    /// ([`Host::lay_icons`]: `fresh` set then).
     fn rise_shallows(&mut self, on: bool, fresh: bool, dt: f32) {
         if fresh {
             self.risen = 0.0;
@@ -638,13 +663,28 @@ impl Host {
     /// dip alike.
     pub fn shallow_now(&self) -> f32 {
         let depth = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
-        if self.risen >= 1.0 {
+        let g = self.grown();
+        if g >= 1.0 {
             depth
         } else {
-            1.0 - (1.0 - depth) * self.risen
+            1.0 - (1.0 - depth) * g
         }
     }
 
+    /// How far the shallows have come in, 0..1 ([`Host::rise_shallows`]): all the way with no
+    /// Rise time.
+    fn grown(&self) -> f32 {
+        if self.vals[S::SHALLOW_RISE as usize] > 0.0 {
+            self.risen.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The floor the text lays under the liquid, in ripples from the shape's middle: its zone
+    /// as is, one spot a device px (the same per-pixel distance the look's dip is drawn from,
+    /// so the flow's edge and the drawn edge lie together); each liquid cell takes the share of
+    /// it it covers.
     fn floor(&mut self, r: f32) -> Option<Arc<Floor>> {
         self.zone();
         if !self.text {

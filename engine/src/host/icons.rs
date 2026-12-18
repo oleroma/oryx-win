@@ -23,8 +23,9 @@ type FloorKey = (i32, [i32; 3]);
 /// it passes there only as much as that depth lets it, none at Depth 0 (as Oryx's text).
 #[derive(Default)]
 pub(super) struct Icons {
-    /// The icons lying on the liquid ([`Host::set_icons`]).
+    /// The icons lying on the liquid ([`Host::set_icons`]), and those of the last step.
     list: Vec<Icon>,
+    seen: Vec<Icon>,
     /// Their outlines by id ([`Host::set_icon_mask`]).
     masks: HashMap<i32, Mask>,
     /// Shallows › Depth, Margin, Depth slope and Merge, as last laid.
@@ -32,6 +33,9 @@ pub(super) struct Icons {
     margin: f32,
     soft: f32,
     merge: f32,
+    /// How far the shallows have grown in (0..1, Rise time: [`Host::shallow_now`]): from the
+    /// icon shrunk to nothing out to its whole zone and Margin.
+    grown: f32,
     /// Each icon's zone as last worked out ([`Zone::of`]), by what makes it: worked out once,
     /// not each step (Olex 2026-12-16: "must be done once right, so that its not heavy").
     zones: HashMap<ZoneKey, Arc<Zone>>,
@@ -127,7 +131,8 @@ impl Icons {
         let made: Vec<i32> = if none {
             Vec::new()
         } else {
-            [q(depth), q(grow), q(shrink), q(soft), q(margin)]
+            let grown = (self.grown.clamp(0.0, 1.0) * 1000.0).round() as i32;
+            [q(depth), q(grow), q(shrink), q(soft), q(margin), grown]
                 .into_iter()
                 .chain(icons.iter().flat_map(|c| [q(c.x), q(c.y), q(c.r), c.mask]))
                 .collect()
@@ -193,20 +198,16 @@ impl Icons {
             .iter()
             .map(|c| soft * crate::sdf::SOFT_R * c.r)
             .fold(0.0, f32::max);
-        let mut cover = vec![0f32; cols * rows];
-        for (j, row) in cover.chunks_mut(cols).enumerate() {
-            let y = y0 + (j as f32 + 0.5) * step;
-            for (i, spot) in row.iter_mut().enumerate() {
-                let x = x0 + (i as f32 + 0.5) * step;
-                // The zones melted where they meet: a smooth minimum of their distances, as
-                // round as Merge.
-                let d = placed
-                    .iter()
-                    .map(|(zx, zy, z)| z.distance(x - zx, y - zy))
-                    .fold(f32::MAX, |a, b| smooth_min(a, b, grow));
-                *spot = crate::sdf::eased(d - margin, ease, step);
-            }
-        }
+        let dist = melted(&placed, (x0, y0, step), (cols, rows), grow);
+        // Grown in over Rise time (Olex 2026-12-18: "shallow area actually grows and not spawns
+        // all together ... It starts from shrinked icon and then grown to its full size with
+        // margin"): its edge moves out along the same distance, from inside its deepest spot
+        // (nothing yet) to Margin past the zone.
+        let reach = grown_reach(&dist, margin, ease, self.grown);
+        let cover = dist
+            .iter()
+            .map(|&d| crate::sdf::eased(d - reach, ease, step))
+            .collect();
         self.dip = Dip {
             made,
             version,
@@ -219,6 +220,42 @@ impl Icons {
             shoal: crate::sdf::shoal(depth),
         };
     }
+}
+
+/// The `placed` zones (each at its middle, px) melted where they meet, a smooth minimum of their
+/// distances as round as `grow` (Merge): each spot's distance from their edge, `cols` × `rows`
+/// spots `step` px apart from (`x0`, `y0`).
+fn melted(
+    placed: &[(f32, f32, Arc<Zone>)],
+    (x0, y0, step): (f32, f32, f32),
+    (cols, rows): (usize, usize),
+    grow: f32,
+) -> Vec<f32> {
+    let mut dist = vec![0f32; cols * rows];
+    for (j, row) in dist.chunks_mut(cols).enumerate() {
+        let y = y0 + (j as f32 + 0.5) * step;
+        for (i, spot) in row.iter_mut().enumerate() {
+            let x = x0 + (i as f32 + 0.5) * step;
+            *spot = placed
+                .iter()
+                .map(|(zx, zy, z)| z.distance(x - zx, y - zy))
+                .fold(f32::MAX, |a, b| smooth_min(a, b, grow));
+        }
+    }
+    dist
+}
+
+/// How far past a zone's edge (px, below 0 inside) its shallows reach once `grown` (0..1) of
+/// the way in: from just inside its deepest spot, soft edge and all (nothing shows), out to
+/// `margin` (all of it). `dist`: each spot's distance from the zone's edge.
+pub(crate) fn grown_reach(dist: &[f32], margin: f32, ease: f32, grown: f32) -> f32 {
+    let g = grown.clamp(0.0, 1.0);
+    if g >= 1.0 {
+        return margin;
+    }
+    let inner = dist.iter().fold(0f32, |a, &d| a.max(-d));
+    let start = -inner - ease.max(0.0) - 1.0;
+    start + (margin - start) * g
 }
 
 /// How many spots across an icon its zone is worked out at.
@@ -366,9 +403,24 @@ impl Host {
         ic.soft = v(S::SHALLOW_SOFT);
         ic.merge = v(S::SHALLOW_MERGE);
         let on = !ic.list.is_empty();
+        // An icon that wasn't on the liquid last step (Swipely: the item just activated) starts
+        // at full depth and sinks to Depth over Rise time (Olex 2026-12-18: "it should raise on
+        // each item activation in swipely. So each next icon starts from full depth and then
+        // reaches its shallow depth with rise time"). The same icon moving a little is no new
+        // one.
+        let new = ic.list.iter().any(|c| {
+            !ic.seen
+                .iter()
+                .any(|s| s.mask == c.mask && (c.x - s.x).hypot(c.y - s.y) < s.r.max(c.r))
+        });
+        ic.seen.clone_from(&ic.list);
+        // The shallows come in over Rise time once the liquid starts ([`Host::shallow_now`]),
+        // and again under each new icon: growing out and deepening together.
+        self.rise_shallows(on, i.fresh || new, i.dt);
+        let grown = self.grown();
+        let ic = &mut self.icons;
+        ic.grown = grown;
         ic.lay(i, px_per_dp);
-        // The shallows come in over Rise time once the liquid starts ([`Host::shallow_now`]).
-        self.rise_shallows(on, i.fresh, i.dt);
         if i.floor.is_some() {
             i.shallow = self.shallow_now();
         }
@@ -377,7 +429,7 @@ impl Host {
     /// How much shallower the icons' dip takes the water now, of the look's depth: the dip's
     /// own (`Dip::shoal`, at Depth) as far as the shallows have come in (Rise time).
     pub fn dip_shoal(&self) -> f32 {
-        self.icons.dip.shoal * self.risen
+        self.icons.dip.shoal * self.grown()
     }
 
     /// The icons' dip as last laid ([`Host::lay_icons`]), for the look to draw at every pixel.
