@@ -14,6 +14,7 @@ pub mod gas;
 pub mod gel;
 mod icons;
 mod pace;
+pub mod perf;
 pub mod profile;
 pub mod settings;
 
@@ -279,6 +280,9 @@ pub struct Host {
     reads_back: bool,
     /// The frame-rate governor ([`Host::set_power`], [`Host::frame_time`]).
     pace: crate::governor::Governor,
+    /// The system's power mode and the screen's rate, as the app last handed them in
+    /// ([`Host::set_power`]), and the budget the governor was last set to.
+    power: (crate::governor::Mode, i32, Option<perf::Budget>),
     /// The icons lying on the liquid and the dip they make ([`Host::set_icons`]).
     icons: icons::Icons,
 }
@@ -320,6 +324,7 @@ impl Default for Host {
             #[cfg(feature = "gpu")]
             reads_back: false,
             pace: pace::new_governor(),
+            power: (crate::governor::Mode::Normal, 60, None),
             icons: icons::Icons::default(),
         };
         h.maps[4].fill(1, 1, None, 0, false);
@@ -624,17 +629,17 @@ impl Host {
     }
 
     /// The engine's cells across its dot (5.2 ripples) for so many cells a ripple.
-    fn dot_cells_of(cells_a_ripple: f32) -> i32 {
+    pub(super) fn dot_cells_of(cells_a_ripple: f32) -> i32 {
         (cells_a_ripple * 2.0 * FluidCore::MIN_R)
             .round()
             .clamp(FluidCore::MIN_N as f32, FluidCore::MAX_N_SHAPE as f32) as i32
     }
 
     /// The engine's cells across its dot (5.2 ripples) in shape `b`: as many cells a ripple as
-    /// Feature size holds cells of Detail (3.1 to 40).
+    /// Feature size holds cells of the performance level's detail (3.1 to 40).
     pub fn dot_cells(&self, b: &Shape) -> i32 {
         // The governor's brake, when even 24 frames a second can't be held: coarser cells.
-        let cells = self.ripple(b) / self.get(S::DETAIL).max(0.05) / self.brake_ratio();
+        let cells = self.ripple(b) / self.budget().detail / self.brake_ratio();
         Self::dot_cells_of(cells.clamp(CELLS_A_RIPPLE.0, CELLS_A_RIPPLE.1))
     }
 
@@ -972,9 +977,11 @@ impl Host {
     pub fn due(&mut self, dt: f32) -> usize {
         const SLACK: f32 = 1e-4;
         if self.gpu {
-            // Frames faster than the shortest step are stepped together.
+            // Frames faster than the shortest step (or than the level's liquid steps a second)
+            // are stepped together.
             let left = self.left + dt.max(0.0);
-            if left < CHIP_STEP.0 {
+            let shortest = CHIP_STEP.0.max(1.0 / self.budget().steps as f32 - SLACK);
+            if left < shortest {
                 self.left = left;
                 return 0;
             }
@@ -1027,6 +1034,7 @@ impl Host {
         // Millimetres a grid unit: a ripple is `r` px on the screen.
         let mm = r.max(1e-3) * crate::material::MM_PER_DIP;
         self.liquids_in();
+        let sparkles = self.budget().sparkles;
         let i = &mut self.input;
         if let Some((_, (jx, jy))) = finger {
             i.finger_vx += jx;
@@ -1047,7 +1055,7 @@ impl Host {
         i.shallow = self.vals[S::SHALLOW as usize].clamp(0.0, 1.0);
         i.shallow_drag = 0.0;
         i.shallow_rise = 0.0;
-        i.sparkles = 1.0;
+        i.sparkles = sparkles;
         // Sparkles' count over swipely's 260 a dot, for a shape as big as so many dots.
         let dots = b.area() / (std::f32::consts::PI * r * r);
         let mut i = std::mem::take(&mut self.input);

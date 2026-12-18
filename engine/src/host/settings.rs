@@ -38,8 +38,6 @@ macro_rules! settings {
 settings! {
     FEATURE = "Grid" "feature" "Feature size" 14.0, 4.0, 60.0, 0.1,
         "How big what touches the liquid is, px (1 px is 0.159 mm): how far a finger and a pour reach, and the scale of the sparkles and the shine. It never changes the grid or the liquid itself.";
-    DETAIL = "Grid" "detail" "Detail" 1.82, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1, and coarser when the shape would need too many cells (the stats show the detail in use).";
     NU = "Liquid" "nu" "Viscosity" 0.012, 0.005, 5000.0, 0.0,
         "How thick the liquid is, mm² a second: water 1, olive oil 90, honey a few thousand; below 1 thinner than water. A thick liquid's eddies die sooner (one a millimetre wide lasts a tenth of a second in water, seconds only in a liquid a hundred times thinner) and the glass under it holds it harder.";
     FLOW = "Liquid" "flow" "Flow index" 2.0, 0.5, 2.0, 0.01,
@@ -254,6 +252,32 @@ settings! {
         "How far round the shape (the letters or icon, merged) the shallows reach whole, px (screen-independent: dp on a phone); Depth slope takes them back to full depth past it.";
     SHALLOW_SOFT = "Shallows" "shallow_soft" "Depth slope" 0.3, 0.0, 1.0, 0.01,
         "How gently the floor slopes from the shallows' depth back to the liquid's full depth past the margin, for the flow and the drawn dip alike: 0 a hard step, 1 sloping over as far again as the shape's radius (an icon's, or half the letters' height).";
+    POWER = "Performance" "power" "Power" 0.0, 0.0, 3.0, 1.0,
+        "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always.";
+    SAVER_FPS = "Performance" "saver_fps" "Battery saver: frame rate" 30.0, 24.0, 240.0, 1.0,
+        "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
+    SAVER_STEPS = "Performance" "saver_steps" "Battery saver: liquid steps" 30.0, 10.0, 240.0, 1.0,
+        "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
+    SAVER_DETAIL = "Performance" "saver_detail" "Battery saver: detail" 2.6, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    SAVER_SPARKLES = "Performance" "saver_sparkles" "Battery saver: sparkles" 0.5, 0.1, 1.0, 0.01,
+        "The share of the sparkles the liquid carries at this level.";
+    BALANCED_FPS = "Performance" "balanced_fps" "Balanced: frame rate" 240.0, 24.0, 240.0, 1.0,
+        "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
+    BALANCED_STEPS = "Performance" "balanced_steps" "Balanced: liquid steps" 240.0, 10.0, 240.0, 1.0,
+        "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
+    DETAIL = "Performance" "detail" "Balanced: detail" 1.82, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    BALANCED_SPARKLES = "Performance" "balanced_sparkles" "Balanced: sparkles" 1.0, 0.1, 1.0, 0.01,
+        "The share of the sparkles the liquid carries at this level.";
+    SMOOTH_FPS = "Performance" "smooth_fps" "Smooth: frame rate" 240.0, 24.0, 240.0, 1.0,
+        "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
+    SMOOTH_STEPS = "Performance" "smooth_steps" "Smooth: liquid steps" 240.0, 10.0, 240.0, 1.0,
+        "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
+    SMOOTH_DETAIL = "Performance" "smooth_detail" "Smooth: detail" 1.3, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    SMOOTH_SPARKLES = "Performance" "smooth_sparkles" "Smooth: sparkles" 1.0, 0.1, 1.0, 0.01,
+        "The share of the sparkles the liquid carries at this level.";
 }
 
 /// Each bucket's settings, in order from its Hue (Bucket 1's at [`S::B1_HUE`], the next's after).
@@ -278,6 +302,17 @@ pub const LAB_ONLY: [&str; 5] = ["shape", "zoom", "pool", "stream", "text_size"]
 /// Whether setting `name` is one of Goo lab's own controls ([`LAB_ONLY`]).
 pub fn lab_only(name: &str) -> bool {
     LAB_ONLY.contains(&name)
+}
+
+/// The names of a setting's values, when it is a choice (its value is the place in the list): the
+/// one list every app's settings page shows, so a new choice reaches the apps with the engine.
+pub fn options(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "shape" => Some(&["Circle", "Square", "Pill", "Oryx"]),
+        "surface" => Some(&["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"]),
+        "power" => Some(super::perf::POWER_OPTIONS),
+        _ => None,
+    }
 }
 
 /// Settings whose slider runs evenly over the value's logarithm (they span decades).
@@ -315,7 +350,10 @@ pub fn json_with(defaults: &[f32]) -> String {
                 esc(s.about),
                 log_scale(s.name),
                 lab_only(s.name),
-                if s.name == "shape" { ",\"options\":[\"Circle\",\"Square\",\"Pill\",\"Oryx\"]" } else { "" }
+                options(s.name).map_or(String::new(), |o| format!(
+                    ",\"options\":[{}]",
+                    o.iter().map(|x| format!("\"{}\"", esc(x))).collect::<Vec<_>>().join(",")
+                ))
             )
         })
         .collect();

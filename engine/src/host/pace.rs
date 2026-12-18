@@ -27,18 +27,43 @@ fn base() -> Base {
     }
 }
 
+/// The governor's start for a level's budget `b` (its frame rate and liquid steps; the grid from
+/// the finest rung, braked from there).
+fn base_of(b: &super::perf::Budget) -> Base {
+    Base {
+        liquid_cells: TOP,
+        liquid_hz: b.steps,
+        sparkles: b.sparkles,
+        rim_lobes: crate::frame::quality::rim_lobes_of(b.level.quality_mode()),
+    }
+}
+
 impl Host {
     /// The system's power mode (battery saver: `Mode::Battery`, normal, performance, or a frame
     /// cap of the app's own) and the screen's refresh rate, Hz: what the frame rate aims at
     /// (30, 60 up to the screen's, 120; never below 24). What the governor learnt is kept.
+    /// The level the engine runs at follows it ([`Host::level`]: Power, or with Follow system
+    /// this mode), and the level's frame rate is the top of the governor's ladder.
     pub fn set_power(&mut self, mode: Mode, screen_hz: i32) {
-        self.pace.set(mode, screen_hz, base());
+        self.power = (mode, screen_hz, None);
+        self.follow_level();
     }
 
     /// A frame ended: its work took `work_ms` (the app's own and the engine's) and it came
     /// `interval_ms` after the one before. Whether the frame rate stepped down, up or stayed.
     pub fn frame_time(&mut self, work_ms: f32, interval_ms: f32) -> Step {
+        self.follow_level();
         self.pace.frame(work_ms, interval_ms)
+    }
+
+    /// Sets the governor to the level's budget when it changed (Power or the level's settings).
+    fn follow_level(&mut self) {
+        let b = self.budget();
+        if self.power.2 != Some(b) {
+            self.power.2 = Some(b);
+            self.pace
+                .set(Mode::Custom(b.fps), self.power.1, base_of(&b));
+        }
     }
 
     /// The frame rate to draw at now, frames a second.

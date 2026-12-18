@@ -78,7 +78,11 @@ impl Chip {
         mut out: Option<&mut crate::fluid::FluidOutput>,
     ) -> usize {
         for (k, i) in fed.iter().enumerate() {
-            let back = if k + 1 == fed.len() { out.as_deref_mut() } else { None };
+            let back = if k + 1 == fed.len() {
+                out.as_deref_mut()
+            } else {
+                None
+            };
             self.step(queue, i, layer, back, 1.0);
         }
         fed.len()

@@ -1006,9 +1006,6 @@ fn glow_group(ui: &Ui) -> El {
 
 // Animation
 
-/// The surface patterns, by Surface › Surface pattern's value (as Goo lab's list).
-const SURFACES: [&str; 8] = ["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"];
-
 /// How many category buttons the Animation page puts in a row.
 const TABS_A_ROW: usize = 5;
 
@@ -1168,7 +1165,7 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 }
 
 /// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
-/// a switch for an on/off one, the surface pattern's list.
+/// a switch for an on/off one, a choice's list (the surface pattern, Power).
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
     use engine::host::settings::{self, S, SETTINGS};
     let vals = ui.config().engine_vals();
@@ -1178,11 +1175,12 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
             continue;
         }
         let (name, v) = (d.name, vals[i]);
-        if i == S::SURFACE as usize {
-            let now = SURFACES[(v.round().max(0.0) as usize).min(SURFACES.len() - 1)];
-            let choices: Vec<(&str, &str)> = SURFACES.iter().map(|s| (*s, *s)).collect();
+        // A choice (the surface pattern, Performance › Power): the engine's list.
+        if let Some(list) = settings::options(name) {
+            let now = list[(v.round().max(0.0) as usize).min(list.len() - 1)];
+            let choices: Vec<(&str, &str)> = list.iter().map(|s| (*s, *s)).collect();
             items.push(ui.choice(d.label, d.about, name, &choices, now, move |p, picked| {
-                if let Some(k) = SURFACES.iter().position(|s| *s == picked) {
+                if let Some(k) = list.iter().position(|s| *s == picked) {
                     p.save(|c| c.set_engine(name, k as f32));
                 }
             }));

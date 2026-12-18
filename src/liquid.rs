@@ -115,13 +115,16 @@ fn removed_bucket(old: &[f32], new: &[f32]) -> Option<usize> {
     })
 }
 
+/// What the engine's Performance level spends with settings `vals` and Windows' power mode
+/// `power` (Power: Follow system): its frame rate, liquid steps, detail and sparkles.
+pub fn budget(vals: &[f32], power: engine::governor::Mode) -> engine::host::perf::Budget {
+    engine::host::perf::budget(vals, engine::host::perf::Level::of(vals, power))
+}
+
 /// The engine's cells across its dot (5.2 ripples) as Goo lab's (`engine::host::Host::dot_cells`):
-/// as many cells a ripple as Feature size holds cells of Detail (px a cell), 3.1 to 40.
-pub fn grid_cells(vals: &[f32]) -> i32 {
-    let a_ripple = (setting(vals, S::FEATURE) / setting(vals, S::DETAIL).max(0.05)).clamp(3.1, 40.0);
-    (a_ripple * 2.0 * engine::fluid::FluidCore::MIN_R)
-        .round()
-        .clamp(engine::fluid::FluidCore::MIN_N as f32, engine::fluid::FluidCore::MAX_N_SHAPE as f32) as i32
+/// as many cells a ripple as Feature size holds cells of the level's detail (px a cell), 3.1 to 40.
+pub fn grid_cells(vals: &[f32], power: engine::governor::Mode) -> i32 {
+    budget(vals, power).dot_cells(setting(vals, S::FEATURE))
 }
 
 /// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
@@ -174,8 +177,10 @@ impl Costing {
         for &cells in engine::governor::CELLS.iter() {
             let mut g = EngineGoo::default();
             let mut vals = self.vals.clone();
+            // The level the goo runs at (Balanced: Windows' power mode as it is on a plugged-in PC).
             vals[S::DETAIL as usize] =
                 setting(&vals, S::FEATURE) * 2.0 * engine::fluid::FluidCore::MIN_R / cells as f32;
+            vals[S::POWER as usize] = 2.0;
             g.set_engine(&vals);
             g.fit(&self.shape, self.at, self.half);
             g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
@@ -308,6 +313,11 @@ impl EngineGoo {
 
     /// Oryx's own settings: the gel body the tab is made of, and how often it's drawn.
     pub fn set_physics(&mut self, physics: Physics) {
+        // The engine's Performance level follows Windows' power mode (Power: Follow system);
+        // the host starts at the normal one, as Physics does.
+        if physics.power != self.physics.power {
+            self.host.set_power(physics.power, 60);
+        }
         self.physics = physics;
     }
 
@@ -753,6 +763,7 @@ fn polygon_area(points: &[(f32, f32)]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::governor::Mode;
 
     /// The frame: a rounded rectangle `w` by `h` DIPs.
     fn frame(w: f32, h: f32) -> Vec<(f32, f32)> {
@@ -941,6 +952,8 @@ mod tests {
             out += &format!("{:?}", g.host.maps[4].rgba);
             // The tab's gel body (the Gel body group), as the frame's spring takes it.
             out += &format!("{:?}", crate::goo::Physics::from_engine(vals).body);
+            // What the Performance level spends (the launcher's governor aims at its frame rate).
+            out += &format!("{:?}", g.host.budget());
             out
         };
         // A surface pattern on, so its own settings do something.
@@ -962,6 +975,16 @@ mod tests {
             let first = S::B1_HUE as usize;
             if i >= first && i < first + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS {
                 from[S::INK_BUCKET as usize] = ((i - first) / engine::host::settings::BUCKET_SETTINGS + 1) as f32;
+            }
+            // A Performance level's setting, at that level.
+            if d.group == "Performance" && i != S::POWER as usize {
+                from[S::POWER as usize] = if d.name.starts_with("saver") {
+                    1.0
+                } else if d.name.starts_with("smooth") {
+                    3.0
+                } else {
+                    2.0
+                };
             }
             let mut vals = from.clone();
             let far = if from[i] - d.min > d.max - from[i] { d.min } else { d.max };
@@ -1185,24 +1208,41 @@ mod tests {
     #[test]
     fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
         assert_eq!(Gel::profiled(), Gel::default());
-        // All but the grid, which is now Feature size over Detail (as Goo lab's).
+        // All but the grid, which is now Feature size over the level's detail (as Goo lab's).
         let vals = engine_settings();
-        assert_eq!(Physics::profiled(), Physics { detail: grid_cells(&vals) as f32, ..Physics::default() });
+        assert_eq!(
+            Physics::profiled(),
+            Physics { detail: grid_cells(&vals, Mode::Normal) as f32, ..Physics::default() }
+        );
     }
 
     #[test]
-    fn the_grid_is_feature_size_over_detail_as_in_goo_lab() {
+    fn the_grid_is_feature_size_over_the_levels_detail_as_in_goo_lab() {
         let mut vals = engine_settings();
         vals[S::FEATURE as usize] = 14.0;
         vals[S::DETAIL as usize] = 1.82;
-        // 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
-        assert_eq!(grid_cells(&vals), 40);
+        // Balanced's detail (Windows' normal power mode): 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
+        assert_eq!(grid_cells(&vals, Mode::Normal), 40);
         vals[S::DETAIL as usize] = 0.91;
-        assert_eq!(grid_cells(&vals), 80, "half the px a cell, twice the cells");
+        assert_eq!(grid_cells(&vals, Mode::Normal), 80, "half the px a cell, twice the cells");
         vals[S::DETAIL as usize] = 8.0;
-        assert_eq!(grid_cells(&vals), 16, "held at 3.1 cells a ripple");
+        assert_eq!(grid_cells(&vals, Mode::Normal), 16, "held at 3.1 cells a ripple");
         let p = Physics::from_engine(&vals);
         assert_eq!((p.ripple, p.detail), (14.0, 16.0));
+        // Energy saver: the Battery saver level's own detail; Power can pick a level whatever the mode.
+        vals[S::SAVER_DETAIL as usize] = 3.64;
+        assert_eq!(grid_cells(&vals, Mode::Battery), 20);
+        vals[S::POWER as usize] = 1.0;
+        assert_eq!(grid_cells(&vals, Mode::Normal), 20);
+    }
+
+    #[test]
+    fn the_hosts_level_follows_windows_power_mode() {
+        let mut g = EngineGoo::default();
+        g.set_physics(Physics { power: Mode::Battery, ..Physics::default() });
+        assert_eq!(g.host.level(), engine::host::perf::Level::Saver);
+        g.set_physics(Physics::default());
+        assert_eq!(g.host.level(), engine::host::perf::Level::Balanced);
     }
 
     #[test]
@@ -1216,7 +1256,7 @@ mod tests {
         assert_eq!(vals[S::NU as usize], SETTINGS[S::NU as usize].max, "held to its range");
         let p = config.goo_physics();
         assert_eq!(p.ripple, 20.0);
-        assert_eq!(p.detail, grid_cells(&vals) as f32);
+        assert_eq!(p.detail, grid_cells(&vals, Mode::Normal) as f32);
         let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
         g.set_engine(&vals);
         assert_eq!(g.vals(), vals.as_slice());

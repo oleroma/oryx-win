@@ -71,11 +71,14 @@ impl Chip {
         if n > 0 && out.cells_x > 0 {
             goo.read_back(out);
         }
-        self.count(fed, t0.elapsed().as_secs_f64());
+        // The detail asked for: the Performance level's, for the power mode the launcher is in.
+        let asked = oryx_win::liquid::budget(&self.layer.0, goo.physics().power).detail;
+        self.count(fed, t0.elapsed().as_secs_f64(), asked);
         n > 0
     }
-    /// Counts a frame that ran `fed` in `busy` seconds, and twice a second makes the readout.
-    fn count(&self, fed: &[FluidInput], busy: f64) {
+    /// Counts a frame that ran `fed` in `busy` seconds, and twice a second makes the readout
+    /// (`asked`: the detail asked for, px a cell).
+    fn count(&self, fed: &[FluidInput], busy: f64, asked: f32) {
         let Ok(mut c) = COUNTS.lock() else { return };
         let now = Instant::now();
         let since = *c.since.get_or_insert(now);
@@ -90,7 +93,7 @@ impl Chip {
         let get = |s: S| vals.get(s as usize).copied().unwrap_or(0.0);
         let [_, _, nx, ny] = self.chip.liquid().grid();
         let ripple = fed.last().map_or(0.0, |i| i.r);
-        let (cell, asked) = (self.chip.liquid().cell() * ripple, get(S::DETAIL));
+        let cell = self.chip.liquid().cell() * ripple;
         let coarser = if cell > asked * 1.01 && nx > 0.0 {
             format!(" (asked {asked:.2}: at most {} cells)", engine::host::CHIP_MOST_CELLS)
         } else {
