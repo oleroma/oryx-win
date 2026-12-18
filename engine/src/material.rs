@@ -188,6 +188,13 @@ pub struct Layer {
     /// How much of what those eddies take comes back to the flow as small swirls where it
     /// shears (stochastic backscatter), 0 to 1: a model's constant, not a measured one.
     pub backscatter: f32,
+    /// How fast it slows by itself besides its floor's drag, a second (Liquid › Drag; 0 none).
+    pub air_drag: f32,
+    /// How hard its own whirls are kept spinning (vorticity confinement, a cheat; 0 none), how
+    /// wide they are (mm; 0 a grid cell) and how much of what drag takes it may put back (0 to 1).
+    pub swirl: f32,
+    pub swirl_size: f32,
+    pub swirl_energy: f32,
 }
 
 impl Layer {
@@ -208,9 +215,10 @@ impl Layer {
     }
 
     /// How fast the glass under it slows it, a second: a layer `depth` deep sliding over a wall
-    /// (its flow parabolic, the top free) loses 3 ν / d² of its speed a second.
+    /// (its flow parabolic, the top free) loses 3 ν / d² of its speed a second; and its Drag.
     pub fn drag(&self) -> f32 {
         3.0 * self.nu.max(0.0) / (self.depth.max(0.05) * self.depth.max(0.05))
+            + self.air_drag.max(0.0)
     }
 
     /// How fast its waves run, mm a second; 0 sealed.
@@ -274,6 +282,10 @@ mod tests {
             gravity: 1.0,
             turbulence: 1.0,
             backscatter: 0.0,
+            air_drag: 0.0,
+            swirl: 0.0,
+            swirl_size: 0.0,
+            swirl_energy: 1.0,
         };
         // √(9810 × 5) mm a second, and 3 ν / d².
         assert!((water.wave() - 221.47).abs() < 0.01, "{}", water.wave());

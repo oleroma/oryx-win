@@ -1129,6 +1129,13 @@ fn sim_settle(t: texture_2d<f32>, solid: texture_2d<f32>, c: vec2<i32>) -> vec4<
     return moved * dt / at.size;
 }
 
+// How fast the gas blurs where the flow runs at `v`, design units² a second: its spread, and its
+// small eddies' mixing (the eddy viscosity, `k8.z` × the speed, over the turbulent Schmidt
+// number, 0.7: eddies mix what they carry a little faster than they mix the flow).
+fn sim_dye_spread(v: vec2<f32>) -> f32 {
+    return u_sim.k3.x + u_sim.k8.z * length(v) / 0.7;
+}
+
 // The gas carried along the flow (sharp), blurring by `spread`, fading, and what the sources add.
 // a: gas, b: velocity.
 fn sim_dye(pos: vec4<f32>) -> vec4<f32> {
@@ -1148,7 +1155,7 @@ fn sim_dye(pos: vec4<f32>) -> vec4<f32> {
     let around = sim_at(t_a, came + x, 0.0).x + sim_at(t_a, came - x, 0.0).x
         + sim_at(t_a, came + y, 0.0).x + sim_at(t_a, came - y, 0.0).x
         - 4.0 * sim_at(t_a, came, 0.0).x;
-    g += min(u_sim.k3.x * dt / (at.size * at.size), 0.24) * around;
+    g += min(sim_dye_spread(v.xy) * dt / (at.size * at.size), 0.24) * around;
     g = g * exp(-u_sim.k.y * dt) + dt * max(gas_source(at.p).x, 0.0);
     return vec4<f32>(max(g, 0.0) * (1.0 - v.z), 0.0, 0.0, 1.0);
 }
@@ -1196,7 +1203,7 @@ fn sim_tint(pos: vec4<f32>) -> vec4<f32> {
     let around = sim_at(t_a, came + x, 0.0) + sim_at(t_a, came - x, 0.0)
         + sim_at(t_a, came + y, 0.0) + sim_at(t_a, came - y, 0.0)
         - 4.0 * sim_at(t_a, came, 0.0);
-    k += min((u_sim.k3.x + u_sim.k6.w) * dt / (at.size * at.size), 0.24) * around;
+    k += min((sim_dye_spread(v.xy) + u_sim.k6.w) * dt / (at.size * at.size), 0.24) * around;
     let poured = dt * max(gas_source(at.p).x, 0.0);
     let col = gas_colour(at.p);
     let share = clamp(col.a, 0.0, 1.0);

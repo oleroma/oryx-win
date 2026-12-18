@@ -422,8 +422,9 @@ pub struct Effects {
     /// How thick the flow is, design units² a second: neighbouring flow drags itself alike, so
     /// fine swirls smooth out first (0 none).
     pub viscosity: f32,
-    /// How wide the eddies kept spinning are, cells (1 the finest the grid holds): swirl turns
-    /// the flow round whirls this wide, so the gas curls in bigger rolls.
+    /// How wide the eddies kept spinning are, design units (at least a cell, the finest the grid
+    /// holds; 0 that): swirl turns the flow round whirls this wide, so the gas curls in bigger
+    /// rolls. A size, not cells: a finer grid draws the same whirls sharper.
     pub swirl_size: f32,
     /// Whether the gas carries the colour its source pours (`gas_colour`), and how fast colours
     /// mix besides the gas's own spread, design units² a second. `None`: no colour (and no cost).
@@ -482,7 +483,7 @@ impl Default for Effects {
             spread: 0.0,
             spin: 0.0,
             viscosity: 0.0,
-            swirl_size: 1.0,
+            swirl_size: 0.0,
             colour: None,
             cling: 0.0,
             depth: 0.0,
@@ -537,6 +538,9 @@ struct Friction {
 /// planned for, a second: about a finger's stir. (How thick each cell is comes from its own
 /// shear, whatever it is; this only sets how many sweeps settle it.)
 const SHEAR_PLANNED: f32 = 100.0;
+/// The fastest flow a friction solve is planned for, cells a step: what the eddies' viscosity
+/// ([`Effects::turbulence`] × speed) reaches at most is planned at this.
+const CARRY_MOST_CELLS: f32 = 16.0;
 /// What a friction solve leaves of the error it starts with, at most.
 const FRICTION_LEFT: f32 = 0.01;
 /// A friction solve's multigrid cycles (each leaves about a tenth), and the sweeps on its
@@ -553,7 +557,7 @@ const FRICTION_BOTTOM_SWEEPS: usize = 4;
 /// thick one's reaches many cells and is settled on coarser grids, each with cells twice as big
 /// (a quarter the a), down to where a sweep settles it.
 fn friction(e: &Effects, drag: f32, cell: f32, dt: f32, coarser: usize) -> Option<Friction> {
-    if e.viscosity <= 0.0 {
+    if e.viscosity <= 0.0 && e.turbulence <= 0.0 {
         return None;
     }
     let n = e.flow_index.clamp(0.2, 3.0);
@@ -563,7 +567,9 @@ fn friction(e: &Effects, drag: f32, cell: f32, dt: f32, coarser: usize) -> Optio
     } else {
         1.0
     };
-    let a = e.viscosity * thickens * dt / (cell * cell).max(1e-12);
+    // The eddies' viscosity (length × speed) at the fastest a step carries the flow.
+    let eddies = e.turbulence.max(0.0) * CARRY_MOST_CELLS * cell / dt.max(1e-6);
+    let a = (e.viscosity.max(0.0) * thickens + eddies) * dt / (cell * cell).max(1e-12);
     // (A layer on a floor: the forces take its drag, `sim_force`.)
     let solved = if e.depth > 0.0 { 0.0 } else { drag.max(0.0) };
     let hold = 1.0 + solved * dt;
@@ -650,6 +656,11 @@ impl Step {
         }
     }
 
+    /// How many cells of a grid `size` wide the eddies [`Effects::swirl_size`] keeps spinning are.
+    fn swirl_cells(&self, e: &Effects, size: [u32; 2]) -> f32 {
+        (e.swirl_size / self.cell(size).max(1e-6)).clamp(1.0, SWIRL_SIZE_MAX)
+    }
+
     /// The grid's own uniforms for a grid `size` stepped `dt` seconds; `friction`: drag is
     /// solved with the viscosity ([`friction`]).
     fn sim_block(
@@ -702,7 +713,7 @@ impl Step {
             m.centre[0],
             m.centre[1],
             0.0,
-            e.swirl_size.clamp(1.0, SWIRL_SIZE_MAX),
+            self.swirl_cells(e, size),
             e.lift_way.map_or(0.0, |w| w[0]),
             e.lift_way.map_or(0.0, |w| w[1]),
             if e.lift_way.is_some() { 1.0 } else { 0.0 },
@@ -1919,6 +1930,52 @@ mod tests {
         );
         // Vinyl's High (288 across) fits as asked.
         assert_eq!(Step { cells: 288, ..s }.size(), [288, 634]);
+    }
+
+    #[test]
+    fn a_gas_with_eddies_and_no_viscosity_still_has_them_solved() {
+        // Olex 2026-12-18, Wall build 84: strands curdled at the finest Detail; a gas's small
+        // eddies (Eddy size) mix its flow with no viscosity of its own.
+        let e = Effects {
+            turbulence: 5.0,
+            ..Effects::default()
+        };
+        assert!(friction(&Effects::default(), 0.0, 2.0, 1.0 / 60.0, 4).is_none());
+        let f = friction(&e, 0.0, 2.0, 1.0 / 60.0, 4).expect("eddies solved");
+        assert!(
+            f.levels > 0,
+            "a fast flow's eddies reach far: solved on coarser grids"
+        );
+    }
+
+    #[test]
+    fn a_swirl_is_as_wide_whatever_the_grid_and_detail_only_sharpens_it() {
+        // Olex 2026-12-18, Wall build 80: "granular". Swirl size counted cells, so a finer
+        // grid (his phone's screen scale, a finer Detail) rolled the gas into finer whirls.
+        let s = Step {
+            uniforms: Vec::new(),
+            rect: [0.0, 0.0, 1272.0, 2772.0],
+            ring: None,
+            cells: 200,
+            swirl: 0.0,
+            fade: 0.0,
+            drag: 0.0,
+            body: None,
+        };
+        let e = Effects {
+            swirl_size: 63.6,
+            ..Effects::default()
+        };
+        let width = |s: &Step| {
+            let size = s.size();
+            s.swirl_cells(&e, size) * s.cell(size)
+        };
+        let coarse = width(&s);
+        // At least a cell: 0 is the finest the grid holds.
+        assert_eq!(s.swirl_cells(&Effects::default(), s.size()), 1.0);
+        let fine = Step { cells: 400, ..s };
+        assert!((coarse - 63.6).abs() < 0.01 && (width(&fine) - 63.6).abs() < 0.01);
+        assert!((fine.swirl_cells(&e, fine.size()) - 20.0).abs() < 0.01);
     }
 
     #[test]

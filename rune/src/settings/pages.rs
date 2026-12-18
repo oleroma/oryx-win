@@ -1016,9 +1016,13 @@ const TAB_GROUP: &str = "Tab";
 const LIQUIDS_GROUP: &str = "Liquids";
 
 /// Whether engine setting `d` has a row here, as in Goo lab: not Goo lab's own controls, nor how
-/// many buckets there are and which one pours (the Liquids category's own controls).
+/// many buckets there are and which one pours (the Liquids category's own controls), nor what a
+/// liquid has no use for (the gas's own: `settings::liquid_uses`).
 fn shown_here(d: &engine::host::settings::Setting) -> bool {
-    !engine::host::settings::lab_only(d.name) && d.name != "buckets" && d.name != "ink_bucket"
+    !engine::host::settings::lab_only(d.name)
+        && engine::host::settings::liquid_uses(d.name)
+        && d.name != "buckets"
+        && d.name != "ink_bucket"
 }
 
 /// The base liquid's and the buckets' groups: Goo lab's left panel, here the Liquids category.

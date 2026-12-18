@@ -504,7 +504,8 @@ fn ways_back(wall: &impl Fn(usize) -> f32, cols: usize, rows: usize) -> Vec<[f32
 
 fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
     Effects {
-        share: 1.0,
+        share: layer.swirl_energy,
+        swirl_size: layer.swirl_size.max(0.0) / mm,
         wave: layer.wave() / mm,
         viscosity: layer.nu.max(0.0) / (mm * mm),
         flow_index: layer.flow_index,
@@ -605,7 +606,7 @@ impl Liquid {
             rect: [-(rx + h), -(ry + h), cols as f32 * h, rows as f32 * h],
             ring: None,
             cells: size[0],
-            swirl: 0.0,
+            swirl: layer.swirl.max(0.0),
             fade: TOP_UP,
             drag: layer.drag(),
             body: None,

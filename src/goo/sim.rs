@@ -1027,7 +1027,9 @@ impl Goo {
             }
         });
         // Spreads, solved implicitly (steady at any step), keeping how much there is.
-        let blur = DIFFUSION * self.physics.ink_spread * half * half * dt;
+        // Spread is in mm²/s, as the engine's: the reach it gives grows as its root.
+        let spread = (self.physics.ink_spread / super::physics::INK_SPREAD_AS_MADE).sqrt();
+        let blur = DIFFUSION * spread * half * half * dt;
         // Red then black, as the pressure is, on every core; from the dye as carried (swipely's
         // sweeps start there too): started from where it was before, the few sweeps would
         // leave the two colours apart, a chequered edge on everything that moves.

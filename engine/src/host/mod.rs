@@ -1055,6 +1055,10 @@ impl Host {
             gravity: held(S::GRAVITY),
             turbulence: held(S::TURBULENCE),
             backscatter: held(S::BACKSCATTER),
+            air_drag: held(S::DRAG),
+            swirl: held(S::SWIRL),
+            swirl_size: held(S::SWIRL_SIZE),
+            swirl_energy: held(S::SWIRL_ENERGY),
         }
     }
 
@@ -1278,7 +1282,9 @@ impl Host {
             flake_reflect: v(S::FLAKE_REFLECT),
             flake_glow: v(S::FLAKE_GLOW),
             ink_pour: (0.5 * v(S::INK_POUR)).clamp(0.0, 1.0),
-            ink_diffusion: (0.3 * v(S::INK_SPREAD)).clamp(0.0, 1.0),
+            // Spread (mm² a second) in grid units (ripples) of `mm`: blur = ink_diffusion² ×
+            // DIFFUSION (1).
+            ink_diffusion: (v(S::INK_SPREAD).max(0.0).sqrt() / mm.max(1e-3)).clamp(0.0, 1.0),
             // The liquid heaps where pushed, as softly as the processor's lets it; how fast its
             // waves run, how the glass holds it and how thick it is are the layer's, as on the
             // graphics chip (which reads them from `layer` itself).

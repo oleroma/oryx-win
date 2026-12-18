@@ -78,6 +78,9 @@ fn fmt(v: f32) -> String {
     format!("{v}")
 }
 
+/// The default ripple (Feature size, 14 px), mm.
+const RIPPLE_MM: f32 = 14.0 * crate::material::MM_PER_DIP;
+
 /// How a setting made of several reads: from a profile value by name.
 pub type Made = fn(&dyn Fn(&str) -> f32) -> f32;
 
@@ -273,8 +276,14 @@ pub const SWIPELY: &[AppKey] = &[
     k("goo_sparkle_size_pct", "sparkle_size", 100.0),
     k("goo_sparkle_twinkle_pct", "twinkle", 100.0),
     k("goo_ink_pour_pct", "ink_pour", 100.0),
-    // Swipely's ink diffusion is the engine's: 30 % at Spread 1.
-    k("goo_ink_diffusion_pct", "ink_spread", 30.0),
+    // Swipely's ink diffusion is the engine's: 30 % a ripple at Spread (0.3 × the default
+    // ripple)² mm² a second.
+    curved(
+        "goo_ink_diffusion_pct",
+        "ink_spread",
+        |v| 100.0 * v("ink_spread").max(0.0).sqrt() / RIPPLE_MM,
+        |pct| (pct / 100.0 * RIPPLE_MM).powi(2),
+    ),
     fixed("lamp", |v| if v("lamp") > 0.0 { 1.0 } else { 0.0 }),
     k("lamp_brightness_pct", "lamp", 1.0),
     k("lamp_direction_deg", "lamp_direction", 1.0),

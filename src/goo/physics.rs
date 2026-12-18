@@ -76,7 +76,8 @@ pub struct Physics {
     /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
     pub twinkle: f32,
     pub glint: f32,
-    /// The ink: how fast it pours in and spreads (1 as made), and how saturated it is.
+    /// The ink: how fast it pours in (1 as made), how fast it spreads in mm²/s (the engine's
+    /// Pouring › Spread; 0.44 as made), and how saturated it is.
     pub ink_pour: f32,
     pub ink_spread: f32,
     pub ink_saturation: f32,
@@ -127,7 +128,7 @@ impl Default for Physics {
             twinkle: 1.0,
             glint: 0.0,
             ink_pour: 1.0,
-            ink_spread: 1.0,
+            ink_spread: INK_SPREAD_AS_MADE,
             ink_saturation: 0.93,
             ripple: 14.0,
             body: crate::spring::Body::default(),
@@ -170,6 +171,10 @@ pub(super) fn soft_limit(v: (f32, f32), most: f32) -> (f32, f32) {
 pub(super) fn knee(v: f32, at: f32, past: f32) -> f32 {
     if v <= at { v } else { at + (v - at) * past }
 }
+
+/// Ink spread as made, in mm²/s: the engine's Pouring › Spread default, as fast as the old
+/// "100 %" at the 14 px ripples Oryx's liquid was tuned at.
+pub const INK_SPREAD_AS_MADE: f32 = 0.44;
 
 impl Physics {
     /// Its viscosity, centipoise.
@@ -715,9 +720,10 @@ pub const KNOBS: [Knob; 36] = [
         description: "How fast ink spreads through still water; at 0 only the flow carries it, and still liquid \
                       keeps its marbling.",
         min: 0.0,
-        max: 300.0,
-        unit: "%",
-        show: None,
+        max: 500.0,
+        unit: "",
+        // Stored in hundredths, the engine's Spread is mm²/s.
+        show: Some(|v| format!("{:.2} mm²/s", v / 100.0)),
         exact: false,
         get: |p| p.ink_spread * 100.0,
         set: |p, v| p.ink_spread = v / 100.0,

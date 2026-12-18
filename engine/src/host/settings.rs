@@ -50,6 +50,28 @@ settings! {
         "How hard the layer's own 3D eddies (as big as it is deep) break its flow up, so big swirls fray instead of living on: 1 is real physics (the textbook model, Elder's), 0 a purely 2D flow, more is a cheat.";
     BACKSCATTER = "Liquid" "backscatter" "Backscatter" 0.3, 0.0, 2.0, 0.01,
         "How much of what Turbulence takes comes back as small swirls where the flow tears, so it stays lively: a model (stochastic backscatter), real turbulence gives some back, how much is a guess; 0 none, 1 all it took, more a cheat.";
+    DRAG = "Liquid" "drag" "Drag" 0.0, 0.0, 10.0, 0.01,
+        "How fast the flow slows by itself besides what its floor takes, a second (0 none): as air or a gas slows.";
+    SWIRL = "Liquid" "swirl" "Swirl" 0.0, 0.0, 8.0, 0.01,
+        "How hard the flow's own whirls are kept spinning (vorticity confinement: a cheat that puts back the curl the grid smears out), so it rolls into lasting curls; 0 none.";
+    SWIRL_SIZE = "Liquid" "swirl_size" "Swirl size" 0.0, 0.0, 20.0, 0.05,
+        "How wide the whirls Swirl keeps spinning are, mm (0: a grid cell, the finest it holds): a size, so a finer Detail draws the same whirls sharper.";
+    SWIRL_ENERGY = "Liquid" "swirl_energy" "Swirl energy" 1.0, 0.0, 1.0, 0.01,
+        "How much of the energy the flow's drag and viscosity take Swirl may put back, 0 to 1.";
+    WAVE = "Liquid" "wave" "Wave speed" 0.0, 0.0, 5000.0, 1.0,
+        "How fast its pressure waves run, mm a second, for a fluid with no layer under it (a gas: its speed of sound); a layer's run at √(g × Gravity × Layer depth) instead. Where the flow gathers it piles up and pushes back, the higher the slower they run; 0 never piles up.";
+    RISE = "Rise" "rise" "Rise" 0.0, -250.0, 250.0, 1.0,
+        "How fast what it carries rises, mm a second² for each unit of it (below 0 it sinks): smoke rising in air, along the screen (Rise across and down) or, round a ring, outward.";
+    RISE_X = "Rise" "rise_x" "Rise across" 0.0, -1.0, 1.0, 0.01,
+        "Which way it rises, across the screen (with Rise down; both 0: up the grid).";
+    RISE_Y = "Rise" "rise_y" "Rise down" 0.0, -1.0, 1.0, 0.01,
+        "Which way it rises, down the screen (with Rise across).";
+    GRIP = "Solid" "grip" "Grip" 0.0, 0.0, 20.0, 0.01,
+        "How fast flow along a solid's edge slows, a second (0 it slides freely): a solid moving through it, such as a record.";
+    CLING = "Solid" "cling" "Cling" 0.0, 0.0, 60.0, 0.1,
+        "How fast what it carries settles toward the solid, mm a second at its edge (as fog settles), gathering in a layer round it.";
+    SPIN = "Solid" "spin" "Spin" 0.0, -360.0, 360.0, 1.0,
+        "How fast the solid spins, degrees a second (above 0 clockwise), dragging the fluid round by Grip.";
     SPARKLES = "Sparkles" "sparkles" "Brightness" 1.4, 0.0, 3.0, 0.01,
         "How bright the sparkles are.";
     SPARKLE_COUNT = "Sparkles" "sparkle_count" "How many" 2500.0, 0.0, 8000.0, 50.0,
@@ -154,10 +176,12 @@ settings! {
         "Which bucket a tap pours from.";
     INK_POUR = "Pouring" "ink_pour" "Pour" 1.0, 0.0, 2.0, 0.01,
         "How fast a pour comes in where you tap.";
-    INK_SPREAD = "Pouring" "ink_spread" "Spread" 1.0, 0.0, 3.0, 0.01,
-        "How fast the liquids blur into each other where they meet.";
+    INK_SPREAD = "Pouring" "ink_spread" "Spread" 0.44, 0.0, 5.0, 0.01,
+        "How fast what's poured blurs into what's round it, mm² a second.";
     INK_FADE = "Pouring" "ink_fade" "Fade" 0.0, 0.0, 60.0, 0.1,
         "How long what's poured takes to turn back into base liquid, seconds (0 never: it only spreads).";
+    COLOUR_MIX = "Pouring" "colour_mix" "Colour mixing" 0.0, 0.0, 10.0, 0.01,
+        "How fast the colours a gas carries mix besides its Spread, mm² a second.";
     GLOW_DEPTH = "Glow" "glow_depth" "From depth" 1.0, 0.0, 1.0, 0.01,
         "How much the glow follows the liquid's depth: 1 brighter where it heaps up and dimmer where it thins, as a real fluorescent layer; 0 even, whatever the depth.";
     GLOW_STIR = "Glow" "glow_stir" "From stirring" 3.0, 0.0, 6.0, 0.01,
@@ -319,6 +343,27 @@ pub fn options(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The settings a liquid layer has no use for: its waves come from Layer depth and Gravity, its
+/// gravity points into the glass (nothing rises along the screen), no solid moves through it, and
+/// its colours are its buckets'. A gas uses them ([`super::gas`]).
+pub const NOT_LIQUID: [S; 8] = [
+    S::WAVE,
+    S::RISE,
+    S::RISE_X,
+    S::RISE_Y,
+    S::GRIP,
+    S::CLING,
+    S::SPIN,
+    S::COLOUR_MIX,
+];
+
+/// Whether the liquid layer uses setting `name` (all but [`NOT_LIQUID`]).
+pub fn liquid_uses(name: &str) -> bool {
+    !NOT_LIQUID
+        .iter()
+        .any(|s| SETTINGS[*s as usize].name == name)
+}
+
 /// Settings whose slider runs evenly over the value's logarithm (they span decades).
 const LOG: [&str; 2] = ["nu", "gravity"];
 
@@ -368,6 +413,9 @@ pub fn json_with(defaults: &[f32]) -> String {
 /// only shows in the lamp's light is hidden while the lamp is off, and a surface pattern's
 /// strength, size and rings while there's no pattern.
 pub fn shown(i: usize, vals: &[f32]) -> bool {
+    if !SETTINGS.get(i).is_some_and(|d| liquid_uses(d.name)) {
+        return false;
+    }
     let lamp = vals[S::LAMP as usize] > 0.0;
     let pattern = vals[S::SURFACE as usize].round() > 0.0;
     // A bucket past how many there are does nothing.
