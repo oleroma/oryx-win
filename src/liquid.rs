@@ -5,7 +5,7 @@
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::fluid::{Bucket, FluidInput, FluidOutput};
 use engine::host::settings::{S, SETTINGS};
-use engine::host::{Host, Shape as HostShape, hue_of};
+use engine::host::{Host, Shape as HostShape};
 use std::sync::Arc;
 
 /// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`), for the processor's
@@ -24,7 +24,7 @@ static LOOK_NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock:
 const GOLDEN: f32 = 0.381_966;
 
 /// The liquid's state: the engine's host part (`engine::host::Host`, exactly as Goo lab runs it:
-/// its steps, text shallows, pours, buckets and look), in the frame's own outline; and the
+/// its steps, text shallows, pours and look), in the frame's own outline; and the
 /// field the frame draws, made from its maps.
 pub struct EngineGoo {
     /// The liquid, its settings (`host.vals`, Settings → Animation) and what moves it.
@@ -47,7 +47,7 @@ pub struct EngineGoo {
     /// only makes its input, kept for [`EngineGoo::take_fed`], and the chip's maps, read back
     /// ([`EngineGoo::read_back`]), make the field.
     pub chip: bool,
-    /// The next pour's hue, for a bucket with Random colours when the tab has none (as Goo lab's).
+    /// The next pour's hue when the tab has none (a new one each pour, as Goo lab's stand-in).
     hue: f32,
     /// The text's shallows' zone as the look draws it to the pixel, and the host's zone it was
     /// made from (`Host::zones_made`): new only when the host made a new one.
@@ -97,22 +97,6 @@ pub fn base_liquid(vals: &[f32]) -> Bucket {
         dye: setting(vals, S::LIQUID_DYE) / 100.0,
         glow: setting(vals, S::GLOW_LIQUID),
     }
-}
-
-/// The bucket that settings `old` lost to become `new`: one fewer bucket, and the rest as
-/// `engine::host::Host::remove_bucket` leaves them when that one is taken away.
-fn removed_bucket(old: &[f32], new: &[f32]) -> Option<usize> {
-    let buckets = |vals: &[f32]| setting(vals, S::BUCKETS).round() as usize;
-    let n = buckets(old);
-    if n < 2 || buckets(new) != n - 1 {
-        return None;
-    }
-    let all = S::B1_HUE as usize..S::B1_HUE as usize + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS;
-    (1..=n).find(|&k| {
-        let mut host = Host::default();
-        host.vals = old.to_vec();
-        host.remove_bucket(k) && host.vals[all.clone()] == new[all.clone()]
-    })
 }
 
 /// What the engine's Performance level spends with settings `vals` and Windows' power mode
@@ -261,18 +245,17 @@ impl EngineGoo {
     }
 
     /// The tab switched `forward` or back to the pill at `at` (DIPs in the box): as Goo lab's tab
-    /// switch, the liquid thrown and Pouring › From bucket's liquid poured in there; with that
-    /// bucket's Random colours on, in the tab's icon's hue `colour` (Goo lab's stand-in for it:
-    /// a new hue each pour).
+    /// switch, the liquid thrown and the liquid poured in there in the tab's icon's colour
+    /// `colour` (with none, a new hue each pour, as vivid as the liquid). Oryx has its one liquid:
+    /// buckets are Goo lab's alone (Olex 2026-12-18: "leave buckets for goolab only").
     pub fn switch(&mut self, forward: bool, at: (f32, f32), colour: Option<[f32; 3]>) {
         let b = self.shape_box();
         let at = (at.0 - b.cx, at.1 - b.cy);
-        let k = setting(&self.host.vals, S::INK_BUCKET).round().max(1.0) as usize;
-        let hue = self.host.random_colours(k).then(|| {
+        let rgb = colour.unwrap_or_else(|| {
             self.hue = (self.hue + GOLDEN) % 1.0;
-            colour.and_then(hue_of).unwrap_or(self.hue)
+            engine::host::hsv(self.hue, setting(&self.host.vals, S::LIQUID_SATURATION))
         });
-        self.host.pour_from(&b, at, k, hue);
+        self.host.pour(&b, at, engine::host::argb(rgb, 1.0));
         self.host.switched(forward);
     }
 
@@ -284,11 +267,6 @@ impl EngineGoo {
     /// The engine's settings (Settings → Animation, Goo lab's).
     pub fn set_engine(&mut self, vals: &[f32]) {
         if vals.len() == SETTINGS.len() && vals != self.host.vals.as_slice() {
-            // A bucket taken away (Settings → Animation → Liquids, as in Goo lab): its liquid in
-            // the water turns back into base liquid, as Goo lab's Remove does.
-            if let Some(k) = removed_bucket(&self.host.vals, vals) {
-                self.host.remove_bucket(k);
-            }
             self.host.vals = vals.to_vec();
             self.gel = Gel::from_engine(vals);
         }
@@ -788,8 +766,6 @@ mod tests {
 
     fn runs_as_goo_lab_does(chip: bool) {
         let mut vals = engine_settings();
-        vals[S::BUCKETS as usize] = 2.0;
-        vals[S::INK_BUCKET as usize] = 2.0;
         vals[S::SHALLOW as usize] = 0.0;
         let (w, h) = (560.0, 40.0);
         let mut oryx = EngineGoo { chip, ..EngineGoo::default() };
@@ -828,9 +804,9 @@ mod tests {
                 lab.typed((200.0 - w / 2.0, 0.0), true);
             }
             if n == 5 {
-                // Bucket 2's colours as made aren't random: both pour its own colour.
+                // Both pour the liquid in the tab's colour.
                 oryx.switch(true, (400.0, 20.0), Some([0.1, 0.5, 0.9]));
-                lab.pour_from(&shape, (400.0 - w / 2.0, 0.0), 2, None);
+                lab.pour(&shape, (400.0 - w / 2.0, 0.0), engine::host::argb([0.1, 0.5, 0.9], 1.0));
                 lab.switched(true);
             }
             if n == 9 {
@@ -893,28 +869,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&shoal, &new), "a new zone for new text");
     }
 
-    /// A bucket taken away in Settings turns its liquid in the water back into base liquid, as
-    /// Goo lab's Remove does: the running liquid is told which one went.
-    #[test]
-    fn a_bucket_taken_away_in_settings_is_taken_away_from_the_running_liquid() {
-        let mut vals = engine_settings();
-        let mut made = Host::default();
-        made.vals = vals.clone();
-        made.add_bucket();
-        made.add_bucket();
-        vals = made.vals.clone();
-        let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
-        g.set_engine(&vals);
-        g.fit(&frame(300.0, 40.0), (0.0, 0.0), 20.0);
-        // As the Liquids category's Remove: bucket 2 of 3.
-        made.remove_bucket(2);
-        g.set_engine(&made.vals);
-        g.advance(0.05);
-        let fed = g.take_fed();
-        assert_eq!(fed.first().and_then(|i| i.removed), Some(2), "the chip's first step after takes bucket 2 away");
-        assert_eq!(removed_bucket(&made.vals, &made.vals), None, "no bucket went when none did");
-    }
-
     /// Every engine setting Settings → Animation shows reaches Oryx's running liquid: changed,
     /// the steps the chip runs, the look or the layer change (Olex 2026-12-15: "make sure margins
     /// and all other settings are working").
@@ -960,12 +914,7 @@ mod tests {
             if engine::host::settings::lab_only(d.name) || !engine::host::settings::shown(i, &base) {
                 continue;
             }
-            // A bucket's setting, poured from that bucket.
             let mut from = base.clone();
-            let first = S::B1_HUE as usize;
-            if i >= first && i < first + Host::BUCKETS * engine::host::settings::BUCKET_SETTINGS {
-                from[S::INK_BUCKET as usize] = ((i - first) / engine::host::settings::BUCKET_SETTINGS + 1) as f32;
-            }
             // A Performance level's setting, at that level.
             if d.group == "Performance" && i != S::POWER as usize {
                 from[S::POWER as usize] = if d.name.starts_with("saver") {
@@ -1165,9 +1114,8 @@ mod tests {
     fn on_the_graphics_chip_a_switch_pours_the_base_liquid_in_the_tabs_colour() {
         // 2026-12-15: Oryx on engine 0.38 showed no ink: the chip's liquids are the base liquid
         // and buckets, and Oryx gave neither, so its pours were clear water. Its steps now carry
-        // the base liquid and buckets as Goo lab's do, a switch pouring from Pouring › From
-        // bucket as Goo lab's tab switch does, in the tab's hue when that bucket's colours are
-        // random.
+        // its liquid, and a switch pours it in the tab's colour (buckets are Goo lab's alone:
+        // Olex 2026-12-18).
         let mut g = goo();
         g.chip = true;
         g.switch(true, (80.0, 20.0), Some([0.0, 0.8, 0.2]));
@@ -1176,15 +1124,12 @@ mod tests {
         let i = fed.last().expect("a step for the chip");
         let base = base_liquid(&engine_settings());
         assert!(i.base.dye > 0.3 && i.base == base, "{:?}", i.base);
-        let k = setting(g.vals(), S::INK_BUCKET).round().max(1.0) as usize;
-        assert_eq!(i.pour_from, k);
+        assert_eq!(i.pour_from, 0, "its one liquid");
         assert_eq!((i.ink_color as u32) >> 24, 0xFF, "the pour is solid");
-        if g.host.random_colours(k) {
-            let c = i.ink_color as u32;
-            let rgb = [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF].map(|v| v as f32 / 255.0);
-            let hue = hue_of(rgb).expect("a coloured pour");
-            assert!((hue - hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's hue: {hue}");
-        }
+        let c = i.ink_color as u32;
+        let rgb = [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF].map(|v| v as f32 / 255.0);
+        let hue = engine::host::hue_of(rgb).expect("a coloured pour");
+        assert!((hue - engine::host::hue_of([0.0, 0.8, 0.2]).unwrap()).abs() < 0.02, "in the tab's colour: {hue}");
         // What it did, read back, makes the field the frame draws. The chip keeps its maps
         // (engine 0.48.0): the report has none, and the field is still made, every step.
         let report = |cols: i32, rows: i32| FluidOutput {

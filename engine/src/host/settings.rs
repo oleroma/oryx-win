@@ -327,9 +327,19 @@ impl S {
 /// Goo lab's own controls, not the goo's: no app profile holds them.
 pub const LAB_ONLY: [&str; 5] = ["shape", "zoom", "pool", "stream", "text_size"];
 
-/// Whether setting `name` is one of Goo lab's own controls ([`LAB_ONLY`]).
+/// Whether setting `name` is one of Goo lab's own controls ([`LAB_ONLY`]), or one of the
+/// buckets': how many there are (Pouring › Buckets), which one pours (From bucket) and each
+/// one's own (Bucket 1 to 8). The buckets are Goo lab's, to test liquids mixing (Olex
+/// 2026-12-18: "its just a feature to test liquid mixing in goolab"): an app has its one
+/// liquid (Base liquid), and what it pours is that liquid in the item's own colour.
 pub fn lab_only(name: &str) -> bool {
-    LAB_ONLY.contains(&name)
+    LAB_ONLY.contains(&name) || name == "buckets" || name == "ink_bucket" || bucket_own(name)
+}
+
+/// Whether setting `name` is one of a bucket's own ("b1_hue" to "b8_random").
+fn bucket_own(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() > 3 && b[0] == b'b' && (b'1'..=b'8').contains(&b[1]) && b[2] == b'_'
 }
 
 /// The names of a setting's values, when it is a choice (its value is the place in the list): the

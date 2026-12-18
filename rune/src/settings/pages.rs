@@ -1009,25 +1009,23 @@ fn glow_group(ui: &Ui) -> El {
 /// How many category buttons the Animation page puts in a row.
 const TABS_A_ROW: usize = 5;
 
-/// The category holding Goo lab's left panel: the base liquid and the buckets poured from.
+/// The category holding the liquid's own colour and glow (the engine's Base liquid group: Goo
+/// lab's left panel, without its buckets, which are Goo lab's alone: Olex 2026-12-18).
 const LIQUIDS_GROUP: &str = "Liquids";
 
-/// Whether engine setting `d` has a row here, as in Goo lab: not Goo lab's own controls, nor how
-/// many buckets there are and which one pours (the Liquids category's own controls), nor what a
-/// liquid has no use for (the gas's own: `settings::liquid_uses`).
+/// Whether engine setting `d` has a row here, as in Goo lab: not Goo lab's own controls (its
+/// buckets among them: `settings::lab_only`), nor what a liquid has no use for (the gas's own:
+/// `settings::liquid_uses`).
 fn shown_here(d: &engine::host::settings::Setting) -> bool {
-    !engine::host::settings::lab_only(d.name)
-        && engine::host::settings::liquid_uses(d.name)
-        && d.name != "buckets"
-        && d.name != "ink_bucket"
+    !engine::host::settings::lab_only(d.name) && engine::host::settings::liquid_uses(d.name)
 }
 
-/// The base liquid's and the buckets' groups: Goo lab's left panel, here the Liquids category.
+/// The liquid's own group, here the Liquids category.
 fn liquid_group(g: &str) -> bool {
-    g == "Base liquid" || g.starts_with("Bucket ")
+    g == "Base liquid"
 }
 
-/// The Animation page's categories: Goo lab's liquids panel, then its tabs (the engine's groups
+/// The Animation page's categories: the liquid's own, then Goo lab's tabs (the engine's groups
 /// in its order). Oryx has none of its own.
 pub(super) fn liquid_groups() -> Vec<&'static str> {
     let mut groups: Vec<&'static str> = vec![LIQUIDS_GROUP];
@@ -1039,72 +1037,10 @@ pub(super) fn liquid_groups() -> Vec<&'static str> {
     groups
 }
 
-/// How many buckets there are (Pouring › Buckets).
-fn bucket_count(vals: &[f32]) -> usize {
-    use engine::host::settings::{MOST_BUCKETS, S};
-    (vals[S::BUCKETS as usize].round() as usize).clamp(1, MOST_BUCKETS)
-}
-
-/// Changes the buckets as the engine does (`engine::host::Host::add_bucket`, `remove_bucket`)
-/// and saves every setting that changed; the running liquid sees a bucket taken away
-/// (`EngineGoo::set_engine`) and turns its liquid back into base liquid.
-fn change_buckets(p: &mut Page, f: impl FnOnce(&mut engine::host::Host) -> bool) {
-    let old = p.config().engine_vals();
-    let mut host = engine::host::Host::default();
-    host.vals = old.clone();
-    if !f(&mut host) {
-        return;
-    }
-    p.save(|c| {
-        for (i, d) in engine::host::settings::SETTINGS.iter().enumerate() {
-            if host.vals[i] != old[i] {
-                c.set_engine(d.name, host.vals[i]);
-            }
-        }
-    });
-}
-
-/// Goo lab's liquids panel: which bucket pours, the base liquid and every bucket with its
-/// settings, a bucket taken away or added.
+/// The liquid's own rows: its colour, dye and glow.
 fn liquids_rows(ui: &mut Ui) -> Vec<El> {
-    use engine::host::settings::{MOST_BUCKETS, S};
-    let vals = ui.config().engine_vals();
-    let n = bucket_count(&vals);
-    let mut out = Vec::new();
-    let from = (vals[S::INK_BUCKET as usize].round() as usize).clamp(1, n);
-    let names: Vec<String> = (1..=n).map(|k| format!("Bucket {k}")).collect();
-    let choices: Vec<(&str, &str)> = names.iter().map(|b| (b.as_str(), b.as_str())).collect();
-    let pour = ui.choice(
-        "Pour from",
-        "The bucket a tab switch pours from, as Goo lab's \"Pour from\" over its liquid.",
-        "ink_bucket",
-        &choices,
-        &names[from - 1],
-        move |p, picked| {
-            if let Some(k) = picked.strip_prefix("Bucket ").and_then(|k| k.parse::<f32>().ok()) {
-                p.save(|c| c.set_engine("ink_bucket", k));
-            }
-        },
-    );
-    out.push(ui.group(
-        "",
-        "The base liquid the shape holds, and the buckets you pour from: each mixes into the water by its share.",
-        vec![pour],
-    ));
-    let base = engine_rows(ui, "Base liquid");
-    out.push(ui.group("Base liquid", "", base));
-    for k in 1..=n {
-        let title = format!("Bucket {k}");
-        let mut rows = engine_rows(ui, &title);
-        if n > 1 {
-            rows.push(row().py(8.0).child(ui.button("Remove", move |p, _| change_buckets(p, |h| h.remove_bucket(k)))));
-        }
-        out.push(ui.group(&title, "", rows));
-    }
-    if n < MOST_BUCKETS {
-        out.push(row().py(8.0).child(ui.button("Add bucket", |p, _| change_buckets(p, |h| h.add_bucket().is_some()))));
-    }
-    out
+    let rows = engine_rows(ui, "Base liquid");
+    vec![ui.group("Liquid", "The liquid the tab holds: its colour, how much dye it carries and how it glows.", rows)]
 }
 
 /// The liquid in the chosen tab's frame, laid out as Goo lab's settings: a tab for each of the

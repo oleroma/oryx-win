@@ -989,19 +989,6 @@ impl Host {
         i.removed = self.removed.take();
     }
 
-    /// What an item of colour `colour` (argb) pours: Pouring › From bucket's liquid, in the
-    /// item's hue when that bucket's Random colours is on (as Oryx's tab pours in its icon's
-    /// hue), as much of it as the item colour's alpha says. The bucket (1 on) and the pour's
-    /// colour (argb).
-    pub fn item_pour(&self, colour: i32) -> (usize, i32) {
-        let k = (self.get(S::INK_BUCKET).round().max(1.0) as usize).min(self.buckets());
-        let c = colour as u32;
-        let rgb = [16, 8, 0].map(|s| ((c >> s) & 0xFF) as f32 / 255.0);
-        let hue = self.random_colours(k).then(|| hue_of(rgb)).flatten();
-        let alpha = (c >> 24) as f32 / 255.0;
-        (k, argb(self.bucket(k, hue).colour, alpha))
-    }
-
     /// What the engine was given last step.
     pub fn input(&self) -> &FluidInput {
         &self.input
