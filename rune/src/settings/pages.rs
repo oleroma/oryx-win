@@ -1167,7 +1167,7 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 /// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
 /// a switch for an on/off one, a choice's list (the surface pattern, Power).
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
-    use engine::host::settings::{self, S, SETTINGS};
+    use engine::host::settings::{self, SETTINGS};
     let vals = ui.config().engine_vals();
     let mut items = Vec::new();
     for (i, d) in SETTINGS.iter().enumerate() {
