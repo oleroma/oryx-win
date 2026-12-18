@@ -227,7 +227,7 @@ settings! {
     MOVE_SWIRLS = "Moving" "move_swirls" "Swirls when moved" 0.0, 0.0, 3.0, 0.01,
         "Random swirls all through the liquid while it moves (Oryx's first liquid's way).";
     SHAKE = "Moving" "shake" "Snap kick" 1.0, 0.0, 3.0, 0.01,
-        "How hard letting go throws the liquid, as a tab switch does in Oryx.";
+        "How hard each snap throws the liquid: a tab switch in Oryx, the dot snapping to an item in Swipely (1 as made, 0 none).";
     STIRRED = "Moving" "stirred" "Kept stirred" 0.0, 0.0, 1.0, 0.01,
         "Something keeps the liquid stirred, as Oryx does while an answer is written: it drifts more.";
     STREAM = "Moving" "stream" "Stream strength" 1.0, 0.0, 3.0, 0.01,

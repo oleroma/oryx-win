@@ -5,7 +5,7 @@
 use crate::goo::{BODY_DYE, Cell, Field, Physics};
 use engine::fluid::{Bucket, FluidInput, FluidOutput};
 use engine::host::settings::{S, SETTINGS};
-use engine::host::{Host, Shape as HostShape};
+use engine::host::{hue_of, Host, Shape as HostShape};
 use std::sync::Arc;
 
 /// How solid the water's own dye is (as the old liquid's `BODY_ALPHA`), for the processor's
@@ -139,23 +139,6 @@ pub fn layer(vals: &[f32]) -> engine::material::Layer {
     let mut host = Host::default();
     host.vals = vals.to_vec();
     host.layer()
-}
-
-/// The hue of sRGB colour `c`, 0..1 round the wheel; None for a grey.
-fn hue_of(c: [f32; 3]) -> Option<f32> {
-    let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
-    let d = hi - lo;
-    if d < 1e-3 {
-        return None;
-    }
-    let h = if hi == c[0] {
-        ((c[1] - c[2]) / d).rem_euclid(6.0)
-    } else if hi == c[1] {
-        (c[2] - c[0]) / d + 2.0
-    } else {
-        (c[0] - c[1]) / d + 4.0
-    };
-    Some(h / 6.0)
 }
 
 /// A shape and settings to time the liquid's steps on ([`EngineGoo::costing`]).
@@ -403,7 +386,8 @@ impl EngineGoo {
     /// The look's uniforms as Goo lab's (`Host::uniforms`), four floats each in `names`' order.
     pub fn uniforms(&self, names: &[&str]) -> Vec<f32> {
         let b = self.shape_box();
-        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: None };
+        // No finger on the liquid: Rings under the stream ring where the tab's pour falls.
+        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: self.host.stream(&b) };
         let mut out = Vec::new();
         self.host.uniforms(names, &b, &at, &mut out);
         out.truncate(names.len() * 4);
@@ -962,12 +946,7 @@ mod tests {
         base[S::SURFACE_STRENGTH as usize] = 0.5;
         let mut dead = Vec::new();
         for (i, d) in SETTINGS.iter().enumerate() {
-            // Rings under the stream rings under Goo lab's pointer pour; Oryx has no pointer on
-            // its liquid.
-            if engine::host::settings::lab_only(d.name)
-                || !engine::host::settings::shown(i, &base)
-                || i == S::SURFACE_FINGER as usize
-            {
+            if engine::host::settings::lab_only(d.name) || !engine::host::settings::shown(i, &base) {
                 continue;
             }
             // A bucket's setting, poured from that bucket.

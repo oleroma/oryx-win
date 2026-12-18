@@ -143,6 +143,23 @@ pub fn argb(colour: [f32; 3], alpha: f32) -> i32 {
     ((c(alpha) << 24) | (c(colour[0]) << 16) | (c(colour[1]) << 8) | c(colour[2])) as i32
 }
 
+/// The hue (0..1 round the wheel) of sRGB colour `c`, if it has one (a grey has none).
+pub fn hue_of(c: [f32; 3]) -> Option<f32> {
+    let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let d = hi - lo;
+    if d < 1e-3 {
+        return None;
+    }
+    let h = if hi == c[0] {
+        ((c[1] - c[2]) / d).rem_euclid(6.0)
+    } else if hi == c[1] {
+        (c[2] - c[0]) / d + 2.0
+    } else {
+        (c[0] - c[1]) / d + 4.0
+    };
+    Some(h / 6.0)
+}
+
 /// A bright colour of hue `h` (0..1) and saturation `s` (0..1), as HSV with value 1.
 pub fn hsv(h: f32, s: f32) -> [f32; 3] {
     let f = |n: f32| {
@@ -461,6 +478,14 @@ impl Host {
         self.input.pour_y = at.1 / r;
         self.input.ink_color = argb;
         self.input.pour_from = 0;
+    }
+
+    /// Where the pour's stream falls now (from the shape's middle, CSS px), if anything pours:
+    /// the pointer for the look ([`Shown::pointer`]) in an app with no finger on its liquid, so
+    /// Surface › Rings under the stream rings there (Oryx's tab, as under Goo lab's pour).
+    pub fn stream(&self, shape: &Shape) -> Option<(f32, f32)> {
+        let r = self.ripple(shape);
+        (self.input.ink_color != 0).then_some((self.input.pour_x * r, self.input.pour_y * r))
     }
 
     /// The colour the next pour takes (argb).
@@ -950,16 +975,31 @@ impl Host {
     /// The liquids into the next step's input: the base liquid, the buckets, and the bucket taken
     /// away since the last step.
     fn liquids_in(&mut self) {
-        let i = FluidInput {
-            base: self.base_bucket(),
-            buckets: std::array::from_fn(|k| self.bucket(k + 1, None)),
-            bucket_count: self.buckets(),
-            removed: self.removed.take(),
-            ..FluidInput::default()
-        };
-        let to = &mut self.input;
-        (to.base, to.buckets, to.bucket_count, to.removed) =
-            (i.base, i.buckets, i.bucket_count, i.removed);
+        let mut i = std::mem::take(&mut self.input);
+        self.liquids(&mut i);
+        self.input = i;
+    }
+
+    /// The liquids into input `i` for an app that steps the liquid itself (Swipely's bridge): the
+    /// base liquid, the buckets, and the bucket taken away since the last time.
+    pub fn liquids(&mut self, i: &mut FluidInput) {
+        i.base = self.base_bucket();
+        i.buckets = std::array::from_fn(|k| self.bucket(k + 1, None));
+        i.bucket_count = self.buckets();
+        i.removed = self.removed.take();
+    }
+
+    /// What an item of colour `colour` (argb) pours: Pouring › From bucket's liquid, in the
+    /// item's hue when that bucket's Random colours is on (as Oryx's tab pours in its icon's
+    /// hue), as much of it as the item colour's alpha says. The bucket (1 on) and the pour's
+    /// colour (argb).
+    pub fn item_pour(&self, colour: i32) -> (usize, i32) {
+        let k = (self.get(S::INK_BUCKET).round().max(1.0) as usize).min(self.buckets());
+        let c = colour as u32;
+        let rgb = [16, 8, 0].map(|s| ((c >> s) & 0xFF) as f32 / 255.0);
+        let hue = self.random_colours(k).then(|| hue_of(rgb)).flatten();
+        let alpha = (c >> 24) as f32 / 255.0;
+        (k, argb(self.bucket(k, hue).colour, alpha))
     }
 
     /// What the engine was given last step.
@@ -1180,6 +1220,22 @@ impl Host {
             move_swirls: self.get(S::MOVE_SWIRLS),
             typing: self.get(S::TYPING),
             stirred: self.get(S::STIRRED).max(std::mem::take(&mut self.stir)),
+        };
+        // Moving › Snap kick: how hard each snap throws the liquid, for a body that snaps by
+        // itself (Swipely's dot: its snaps' kicks) as for a tab switch ([`Host::kick`]) (Olex
+        // 2026-12-18: "we don't hide any settings or keep some hidden parameters").
+        let shake = self.get(S::SHAKE).max(0.0);
+        let kicks: Vec<(f32, f32)>;
+        let body = match body {
+            Some(b) => {
+                kicks = b
+                    .ticks
+                    .iter()
+                    .map(|&(x, y)| (x * shake, y * shake))
+                    .collect();
+                Some(Body { ticks: &kicks, ..b })
+            }
+            None => None,
         };
         self.pushes
             .step(dt, &feel, body, finger, &mut motion, &self.grid, i);
