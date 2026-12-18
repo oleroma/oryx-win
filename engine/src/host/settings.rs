@@ -309,7 +309,9 @@ pub fn lab_only(name: &str) -> bool {
 pub fn options(name: &str) -> Option<&'static [&'static str]> {
     match name {
         "shape" => Some(&["Circle", "Square", "Pill", "Oryx"]),
-        "surface" => Some(&["None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles"]),
+        "surface" => Some(&[
+            "None", "Ripples", "Frosted", "Hammered", "Cells", "Caustics", "Flow", "Bubbles",
+        ]),
         "power" => Some(super::perf::POWER_OPTIONS),
         _ => None,
     }
