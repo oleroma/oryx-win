@@ -6,6 +6,31 @@ use super::*;
 
 /// What the graphics chip's liquid gave back after a step, on the grid [`FluidCore::feed`] fitted
 /// (`cols` × `rows` cells, the walls' ring included, row by row).
+/// What the graphics chip's sparkles and readings take from a step's input, as the processor's
+/// liquid has them after [`FluidCore::feed`] ([`FluidCore::chip_sparkles`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SparklePlan {
+    /// How many flakes, 0 with sparkles off.
+    pub want: usize,
+    /// The glints map's cells across and down, and a cell's size (radii).
+    pub cols: usize,
+    pub rows: usize,
+    pub cell: f32,
+    /// Twinkle, a flake's room from the wall (radii), the half vector.
+    pub twinkle: f32,
+    pub room: f32,
+    pub half: [f32; 3],
+    /// The sound's pan's half width (radii), a shape's (true) or the dot's.
+    pub pan: f32,
+    pub shape: bool,
+    /// The shallows' cover a flake can't pass (above 1: none).
+    pub edge: f32,
+    /// Where ink pours (radii), whether the rim's push is measured, the shape's turn.
+    pub pour: [f32; 2],
+    pub want_push: bool,
+    pub angle: f32,
+}
+
 pub struct ChipBack<'a> {
     pub cols: usize,
     pub rows: usize,
@@ -118,6 +143,63 @@ impl FluidCore {
 }
 
 impl FluidCore {
+    /// The sparkles the graphics chip carries for step `i` (after [`FluidCore::feed`] for it):
+    /// as many as the processor's liquid would (`sparkles.rs`' particles), on its glints grid.
+    pub fn chip_sparkles(&self, i: &FluidInput) -> SparklePlan {
+        let f = i.look;
+        let share = i.sparkles;
+        let want = if f.brightness <= 0.0 {
+            0
+        } else if self.domain.is_some() {
+            coerce_i(
+                (260.0 * f.density * share * self.area / Self::PI_F) as i32,
+                20,
+                Self::DOMAIN_MAXP as i32,
+            ) as usize
+        } else {
+            coerce_i((260.0 * f.density * share) as i32, 20, Self::MAXP as i32) as usize
+        };
+        let lv = coerce(self.shallows.level, shallows::THINNEST, 1.0);
+        let edge = if self.shallows.on && lv < shallows::FLAKE_DEPTH {
+            (1.0 - shallows::FLAKE_DEPTH) / (1.0 - lv)
+        } else {
+            2.0
+        };
+        SparklePlan {
+            want,
+            cols: self.gcols,
+            rows: self.grows,
+            cell: self.gcell,
+            twinkle: f.twinkle,
+            room: 0.03 * f.size,
+            half: [f.half_x, f.half_y, f.half_z],
+            pan: self.domain.as_ref().map_or(1.0, |d| d.half_x),
+            shape: self.domain.is_some(),
+            edge,
+            pour: [self.pour_x, self.pour_y],
+            want_push: i.want_push,
+            angle: i.angle,
+        }
+    }
+
+    /// What step `i` gives besides the chip's own readings ([`FluidCore::report`] less what the
+    /// flow says: its grid, its reach), into `o`; the maps stay on the chip.
+    pub fn report_chip(&self, o: &mut FluidOutput) {
+        o.glints_drawn = false;
+        o.height_drawn = false;
+        o.liquid_drawn = false;
+        o.ink_drawn = false;
+        o.cells = self.g.n as i32;
+        o.reach = self.g.r;
+        o.reach_x = self.g.rx;
+        o.reach_y = self.g.ry;
+        o.cells_x = self.g.nx as i32;
+        o.cells_y = self.g.ny as i32;
+        o.glint_cols = self.gcols as i32;
+        o.glint_rows = self.grows as i32;
+        o.glint_cell = self.gcell;
+    }
+
     /// What the graphics chip's liquid gave back for step `i` ([`ChipBack`], after
     /// [`FluidCore::feed`] for the same step) into `o`, as the processor's liquid gives it: its
     /// maps (ARGB, the dye's straight, not premultiplied), the sparkles carried by its flow, and

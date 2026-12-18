@@ -703,10 +703,12 @@ impl GooPaint {
         let place = oryx_win::gel_shader::Place { bounds: (l, t, r, b), scale, half: shown.half * cell.1 };
         let mut numbers = oryx_win::gel_shader::uniforms(&maps, &maps.gel, place, (pw, ph));
         // On the graphics chip the look reads the chip's own maps: its grid as it is now.
-        let chip = self.chip.as_ref().filter(|_| maps.chip).and_then(|c| c.maps().map(|m| (m, c.grid())));
-        if let Some((m, grid)) = chip {
+        // Its 4th map is the sparkles' glints (engine 0.48.0: real ones, no longer a 1x1
+        // placeholder), at the glint grid's cells and cell size.
+        let chip = self.chip.as_ref().filter(|_| maps.chip).and_then(|c| c.maps().map(|m| (m, c.grid(), c.glint_grid())));
+        if let Some((_, grid, [cols, rows, cell])) = chip {
             numbers[16] = grid;
-            numbers[17] = [m[3].width() as f32, m[3].height() as f32, 2.0 * grid[0] / m[3].width().max(1) as f32, 0.0];
+            numbers[17] = [cols, rows, cell, 0.0];
         }
         let shoal = maps.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t), scale));
         // The rim's light: its layers, how far it reaches, and its flicker.
@@ -775,7 +777,7 @@ impl GooPaint {
             (across as u32, down as u32),
             bytemuck::cast_slice(&relief_px),
         );
-        card.bind(fresh, chip.map(|(m, _)| m));
+        card.bind(fresh, chip.map(|(m, _, _)| m));
         look_block(&self.names, &numbers, &shown.look, &mut self.look_u);
         let block = FrameBlock {
             numbers: &numbers,

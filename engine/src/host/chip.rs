@@ -61,6 +61,11 @@ impl Chip {
         &self.liquid
     }
 
+    /// The liquid, to change: hold its steps' commands for the app's own ([`Liquid::hold`]).
+    pub fn liquid_mut(&mut self) -> &mut Liquid {
+        &mut self.liquid
+    }
+
     /// The first error a step gave, if one did.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -133,6 +138,11 @@ impl Host {
         self.chip.as_ref()
     }
 
+    /// The chip the liquid runs on, if any, to change.
+    pub fn chip_mut(&mut self) -> Option<&mut Chip> {
+        self.chip.as_mut()
+    }
+
     /// Runs on the chip every step taken since the last call, oldest first: how many. A step's
     /// error is kept ([`Chip::error`]) and the rest still run. With [`Host::read_back`] on, what
     /// the last of them gave comes back into [`Host::out`] (a step late: nothing waits for the
@@ -186,10 +196,10 @@ impl Host {
         true
     }
 
-    /// The look's grid block from the chip's own grid, once it has maps: its reach and cells,
-    /// and one glint cell a cell.
-    pub(super) fn chip_grid(&self) -> Option<[f32; 4]> {
+    /// The look's grid and glints blocks from the chip's own grid, once it has maps: its reach
+    /// and cells, and its glints map's cells and a cell's size.
+    pub(super) fn chip_grid(&self) -> Option<([f32; 4], [f32; 3])> {
         let l = self.chip.as_ref()?.liquid();
-        l.maps().map(|_| l.grid())
+        l.maps().map(|_| (l.grid(), l.glint_grid()))
     }
 }

@@ -124,6 +124,11 @@ impl Chip {
         self.chip.liquid().maps()
     }
 
+    /// The glints map's cells across and down and a cell's size (radii): the sparkles' grid.
+    pub fn glint_grid(&self) -> [f32; 3] {
+        self.chip.liquid().glint_grid()
+    }
+
     /// How far its grid reaches each way (radii), and its cells across and down.
     pub fn grid(&self) -> [f32; 4] {
         self.chip.liquid().grid()

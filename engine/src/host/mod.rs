@@ -1548,11 +1548,11 @@ impl Host {
             o.glint_cell,
             on,
         ];
-        // On the graphics chip, the look reads the chip's own grid and maps (one glint cell a
-        // cell), once it has drawn them.
+        // On the graphics chip, the look reads the chip's own grid and maps, its sparkles'
+        // glints map as the chip's step reported it, once it has drawn them.
         #[cfg(feature = "gpu")]
         let (grid, glints) = match self.chip_grid() {
-            Some(g) => (g, [1.0, 1.0, glints[2], 1.0]),
+            Some((g, [c, r, cell])) => (g, [c, r, cell, 1.0]),
             None => (grid, glints),
         };
         [

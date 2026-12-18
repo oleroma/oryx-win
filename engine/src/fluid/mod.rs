@@ -20,7 +20,7 @@ mod sparkles;
 mod step;
 mod surface;
 
-pub use feed::{ChipBack, Feed};
+pub use feed::{ChipBack, Feed, SparklePlan};
 
 use crate::blocks::field::{Depth, Ink, Liquid, Sparkles};
 pub use crate::blocks::grid::Domain;

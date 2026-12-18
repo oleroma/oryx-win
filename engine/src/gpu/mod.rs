@@ -29,6 +29,8 @@ use std::collections::HashMap;
 
 /// The grid's uniforms, bindings and full-grid triangle; the app's WGSL comes after it.
 pub mod liquid;
+/// The liquid's sparkles and readings on the card.
+pub mod sparkles;
 
 const HEAD: &str = include_str!("head.wgsl");
 /// The passes.
@@ -872,6 +874,9 @@ pub struct Fluid {
     /// rest.
     mixtures: HashMap<String, wgpu::TextureView>,
     no_mixture: wgpu::TextureView,
+    /// Its steps' commands are kept for the caller to submit with its own ([`Fluid::hold`]).
+    hold: bool,
+    held: Vec<wgpu::CommandBuffer>,
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -977,7 +982,21 @@ impl Fluid {
             sampler,
             mixtures: HashMap::new(),
             no_mixture,
+            hold: false,
+            held: Vec::new(),
         }
+    }
+
+    /// Keeps each step's commands ([`Fluid::take_held`]) instead of submitting them, so a caller
+    /// submits them with its own after them: one submission a step. Only for a step whose
+    /// uniforms nothing else writes before that submission (one step of a fluid at a time).
+    pub fn hold(&mut self, on: bool) {
+        self.hold = on;
+    }
+
+    /// The steps' commands kept since the last call, oldest first.
+    pub fn take_held(&mut self) -> std::vec::Drain<'_, wgpu::CommandBuffer> {
+        self.held.drain(..)
     }
 
     /// Hands fluid `key` what it is made of, a texel a cell of its box grid (any float format),
@@ -1238,7 +1257,11 @@ impl Fluid {
         sim.step_once(&mut run, e.cling > 0.0 && s.body.is_some(), friction);
         sim.passes = run.passes;
         run.pass_with(sim, Pass::Out, [D[sim.d], V[sim.v], MASS[sim.m]], READ);
-        queue.submit([run.finish()]);
+        if self.hold {
+            self.held.push(run.finish());
+        } else {
+            queue.submit([run.finish()]);
+        }
         Ok(())
     }
 
