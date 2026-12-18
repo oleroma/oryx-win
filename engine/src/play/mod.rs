@@ -9,7 +9,108 @@
 pub mod json;
 
 use crate::click::{fill, kind, Click, ClickAt, ClickMoment, ClickSetup};
-use crate::sound::{fill_patch, offline, Patch, SoundBank, Trigger, Voice, SR};
+use crate::feedback::signal;
+use crate::sound::{fill_patch, offline, Output, Patch, SoundBank, SynthMixer, Trigger, Voice, SR};
+
+/// What the app tells its mixer ([`SynthMixer`]), from its own thread: every app's sound speaks to
+/// the mixer in these (the audio thread takes them before each block, so it never waits).
+pub enum Cmd {
+    /// A note, and when it was struck (ns, the app's clock), from which the stream measures how
+    /// late it reaches the speaker.
+    Start(Patch, i64),
+    /// The frame's signals ([`crate::feedback::signal`]) and how old they are (s).
+    Follow([f32; signal::N], f32),
+    /// The mixer's settings ([`ClickSetup::mixer`]).
+    Settings {
+        max_voices: i32,
+        room: f32,
+        stereo: f32,
+        volume: f32,
+        viscosity: f32,
+        settle_ms: f32,
+    },
+    Event(i32, f32, f32, f32),
+    /// A menu moment (0 a pick, 1 an open, 2 a run), its delay (ms) and size.
+    Pulse(i32, f32, f32),
+    /// How the liquid moves: its energy, flow and side (`SynthMixer::liquid`).
+    Liquid(f32, f32, f32),
+    /// How it churns: eddies and shear, 0..1 (`SynthMixer::churn`).
+    Churn(f32, f32),
+    ReleaseHeld,
+    Reset,
+    Output(Output),
+    Bank(Box<SoundBank>),
+}
+
+impl Cmd {
+    /// What a [`Do`] of the player is to the mixer, struck at `at` ns.
+    pub fn of(d: Do, at: i64) -> Cmd {
+        match d {
+            Do::Pulse(k) => Cmd::Pulse(k, 0.0, 1.0),
+            Do::ReleaseHeld => Cmd::ReleaseHeld,
+            Do::Start(p) => Cmd::Start(p, at),
+        }
+    }
+
+    /// Does it to `m`; the strike time of a note.
+    pub fn apply(self, m: &mut SynthMixer) -> Option<i64> {
+        match self {
+            Cmd::Start(mut p, at) => {
+                m.start(&mut p);
+                return Some(at);
+            }
+            Cmd::Follow(s, age_s) => m.follow(&s, age_s),
+            Cmd::Settings {
+                max_voices,
+                room,
+                stereo,
+                volume,
+                viscosity,
+                settle_ms,
+            } => {
+                m.max_voices = max_voices;
+                m.room = room;
+                m.stereo = stereo;
+                m.volume = volume;
+                m.viscosity = viscosity;
+                m.settle_ms = settle_ms;
+            }
+            Cmd::Event(kind, delay_ms, size, way) => m.event(kind, delay_ms, size, way),
+            Cmd::Pulse(k, delay_ms, size) => m.pulse(k, delay_ms, size),
+            Cmd::Liquid(energy, flow, side) => m.liquid(energy, flow, side),
+            Cmd::Churn(eddies, shear) => m.churn(eddies, shear),
+            Cmd::ReleaseHeld => m.release_held(),
+            Cmd::Reset => m.reset(),
+            Cmd::Output(o) => m.output = o,
+            Cmd::Bank(b) => m.set_bank(*b),
+        }
+        None
+    }
+
+    /// The mixer's commands for the liquid as it moves: its surface's `energy` and `flow` (radii
+    /// a second, across and down), and its mean |curl| and strain rate (`shear`), as Oryx's tab
+    /// sounds ([`crate::host::Host::sound_liquid`] gives them from the host).
+    pub fn liquid(energy: f32, flow: (f32, f32), curl: f32, shear: f32) -> [Cmd; 2] {
+        let f = (flow.0.hypot(flow.1) / 6.0).min(1.0);
+        let side = (flow.0 / 6.0).clamp(-1.0, 1.0);
+        [
+            Cmd::Liquid(energy, f, side),
+            Cmd::Churn(churn(curl), churn(shear)),
+        ]
+    }
+}
+
+/// How the liquid churns for the sound, 0..1, from its mean |curl| or strain rate (swipely
+/// `FluidSim.churn`).
+pub fn churn(x: f32) -> f32 {
+    const DRIFT: f32 = 0.8;
+    const REF: f32 = 6.0;
+    if x > DRIFT {
+        1.0 - (-(x - DRIFT) / REF).exp()
+    } else {
+        0.0
+    }
+}
 
 /// The global sound settings: the click's, the goo's sounds (as they play), and whether the app
 /// keeps what it plays ("Record sound").
@@ -72,6 +173,23 @@ impl Player {
             dice: 0x9E37_79B9_7F4A_7C15,
             ..Self::default()
         }
+    }
+
+    /// The mixer's settings and goo sounds as the player's settings have them: for the mixer
+    /// each time they change.
+    pub fn settings(&self) -> [Cmd; 2] {
+        let (max_voices, room, stereo, volume, viscosity, settle_ms) = self.setup.click.mixer();
+        [
+            Cmd::Settings {
+                max_voices,
+                room,
+                stereo,
+                volume,
+                viscosity,
+                settle_ms,
+            },
+            Cmd::Bank(Box::new(self.setup.bank.clone())),
+        ]
     }
 
     pub fn setup(&self) -> &Setup {

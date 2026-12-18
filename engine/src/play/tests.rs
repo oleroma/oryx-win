@@ -191,3 +191,45 @@ fn an_auditioned_state_sound_holds_a_moment() {
     assert_eq!((n.hold, n.attack_ms, n.source), (0.8, 30.0, Patch::NONE));
     assert!(p.audition("{}", -1, 0.0, 1.0, false).is_none());
 }
+
+#[test]
+fn a_click_reaches_any_apps_mixer_through_the_same_commands_and_falls_quiet() {
+    // #25 Single entry point: Oryx's tab and Swipely's items speak to the mixer the same way.
+    let mut p = player(r#"{"on":true}"#);
+    let mut m = SynthMixer::new(192);
+    for c in p.settings() {
+        c.apply(&mut m);
+    }
+    let mut out = vec![];
+    let at = ClickAt {
+        index: 2,
+        count: 6,
+        ..ClickAt::default()
+    };
+    p.play(kind::TICK, NO_LOOK, Some(&at), moment(0), &mut out);
+    let struck: Vec<_> = out.drain(..).map(|d| Cmd::of(d, 7)).collect();
+    assert!(
+        struck.iter().any(|c| matches!(c, Cmd::Start(_, 7))),
+        "a note"
+    );
+    for c in struck {
+        c.apply(&mut m);
+    }
+    let (mut peak, mut busy, mut blocks) = (0f32, true, 0);
+    while busy && blocks < 4_000 {
+        busy = m.render(1.0);
+        peak = m.out.iter().fold(peak, |a, x| a.max(x.abs()));
+        blocks += 1;
+    }
+    assert!(peak > 0.01 && peak <= 1.0, "{peak}");
+    assert!(!busy, "still sounding after {blocks} blocks");
+}
+
+#[test]
+fn a_still_liquid_holds_no_note_on_and_a_churning_one_does() {
+    let still = Cmd::liquid(0.0, (0.0, 0.0), 0.0, 0.0);
+    assert!(matches!(still[1], Cmd::Churn(e, s) if e == 0.0 && s == 0.0));
+    let churning = Cmd::liquid(1.0, (12.0, 0.0), 8.0, 8.0);
+    assert!(matches!(churning[0], Cmd::Liquid(_, f, side) if f == 1.0 && side == 1.0));
+    assert!(matches!(churning[1], Cmd::Churn(e, _) if e > 0.5));
+}
