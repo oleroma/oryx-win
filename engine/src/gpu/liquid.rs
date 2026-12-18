@@ -514,6 +514,13 @@ fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
         turbulence: layer.eddy_mix() / mm,
         backscatter: layer.backscatter,
         backscatter_size: (layer.depth / mm / h.max(1e-6)).max(3.0),
+        // Rise, Grip and Spin as a gas takes them (`host::gas::effects_of`): the glass tilting,
+        // the vessel's walls holding the flow along them and turning.
+        lift: layer.rise / mm,
+        lift_way: (layer.rise_way.iter().all(|w| w.is_finite()) && layer.rise_way != [0.0, 0.0])
+            .then_some(layer.rise_way),
+        grip: layer.grip.max(0.0),
+        spin: layer.spin.to_radians(),
         walls_give_back: true,
         ..Effects::default()
     }

@@ -69,8 +69,8 @@ pub fn cover(lying: &Lying, size_of: (f32, f32), scale: f32) -> (u32, u32, Vec<u
 }
 
 /// The parts of what lies on the liquid with zones of their own, in the cover's device px
-/// (`scale` a point), each kept `margin` points round.
-pub fn parts(lying: &Lying, scale: f32, margin: f32) -> Vec<engine::host::Part> {
+/// (`scale` a point), each kept Shallows › Margin round, as the text is.
+pub fn parts(lying: &Lying, scale: f32) -> Vec<engine::host::Part> {
     lying
         .parts
         .iter()
@@ -80,7 +80,6 @@ pub fn parts(lying: &Lying, scale: f32, margin: f32) -> Vec<engine::host::Part> 
             x1: (x + w) * scale,
             y1: (y + h) * scale,
             circle,
-            margin,
         })
         .collect()
 }

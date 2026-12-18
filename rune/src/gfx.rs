@@ -630,7 +630,7 @@ impl GooPaint {
         let key = (lying, (r - l, b - t), scale);
         if self.text_drawn.as_ref() != Some(&key) {
             let (tw, th, cover) = crate::words::cover(&key.0, key.1, scale);
-            let parts = crate::words::parts(&key.0, scale, look.physics.tab_margin);
+            let parts = crate::words::parts(&key.0, scale);
             goo.text(tw, th, cover, scale, parts);
             self.text_drawn = Some(key);
         }

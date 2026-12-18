@@ -422,16 +422,11 @@ impl Config {
         }
     }
 
-    /// How the goo's liquid behaves and looks: as the engine's settings make it, with Oryx's own
-    /// (`goo::oryx_own`, the gel body: each a whole number in its units) as saved.
+    /// How the goo's liquid behaves and looks: as the engine's settings make it (every one of
+    /// them the engine's: Olex 2026-12-18, "nothing that controls simulation should be app
+    /// specific").
     pub fn goo_physics(&self) -> crate::goo::Physics {
-        let mut physics = crate::goo::Physics::from_engine(&self.engine_vals());
-        for knob in crate::goo::KNOBS.iter().filter(|k| crate::goo::oryx_own(k)) {
-            if let Some(n) = self.signed_of(knob.key) {
-                (knob.set)(&mut physics, (n as f32).clamp(knob.min, knob.max));
-            }
-        }
-        physics
+        crate::goo::Physics::from_engine(&self.engine_vals())
     }
 
     /// Puts the liquid back to its defaults: the engine's settings and Oryx's own.

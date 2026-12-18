@@ -71,8 +71,8 @@ pub const PROCESSOR_MOST_CELLS: i32 = 40_000;
 /// How many times a second the processor's liquid is stepped (its flow moves on 60 times a
 /// second inside, whatever this is).
 const PROCESSOR_RATE: f32 = 120.0;
-/// The liquid's look rules, the same on the processor and the graphics chip and no setting: how
-/// firmly a finger grips, how much a shake churns, its Calm and its swirl keeper. Oryx's liquid
+/// The liquid's look rules, the same on the processor and the graphics chip and no setting (but
+/// the finger's grip, Moving › Finger grip): how much a shake churns, its Calm and its swirl keeper. Oryx's liquid
 /// as it was set (Density 1.37, Viscosity step -35, Flow index 2, Temperature 100, Slip 1,
 /// Eddies 2). What the six settings say is the layer's own ([`Host::layer`]).
 const RULES: LiquidPhysics = LiquidPhysics {
@@ -602,12 +602,12 @@ impl Host {
         let ease = soft * crate::sdf::SOFT_R * letters;
         let d = crate::sdf::closed(&text, w, h, grow, shrink, margin + ease + 2.0);
         let mut layers = vec![(d, margin, ease)];
-        // Each part its own zone, with its own margin and soft edge, from its own distance; the
+        // Each part its own zone, with the margin and its own soft edge, from its own distance; the
         // zones melt into one where they meet (the most of them), so there is no edge but the
         // zones' own (Olex 2026-12-17: lines between the tab and the input, "they must be one
         // shape": a part's margin was taken inside a box round it, its edges straight steps).
         for (i, p) in self.parts.iter().enumerate() {
-            let m = p.margin * dpr;
+            let m = margin;
             let r = if p.circle {
                 0.5 * (p.x1 - p.x0).max(p.y1 - p.y0)
             } else {
@@ -1035,13 +1035,18 @@ impl Host {
         self.core.in_file()
     }
 
-    /// The liquid's look rules ([`RULES`]): the same wherever it runs.
+    /// The liquid's look rules ([`RULES`]): the same wherever it runs, but how firmly a finger
+    /// grips it, Moving › Finger grip (Olex 2026-12-18: "nothing that controls simulation should
+    /// be app specific": it was a rule here and Swipely's own slider besides).
     fn liquid(&self) -> LiquidPhysics {
-        RULES
+        LiquidPhysics {
+            grip: (self.get(S::FINGER_GRIP).clamp(0.0, 2.0) * 100.0).round() as i32,
+            ..RULES
+        }
     }
 
     /// The liquid as a real layer, in real units: what the liquid steps by, on the graphics chip
-    /// and on the processor (Viscosity, Flow index, Layer depth and Gravity, each held in its
+    /// and on the processor (every Liquid, Rise and Solid setting it uses, each held in its
     /// range).
     pub fn layer(&self) -> crate::material::Layer {
         let held = |s: S| {
@@ -1052,7 +1057,11 @@ impl Host {
             nu: held(S::NU),
             flow_index: held(S::FLOW),
             depth: held(S::DEPTH),
-            gravity: held(S::GRAVITY),
+            wave: crate::host::settings::wave_of(held(S::WAVE)),
+            rise: held(S::RISE),
+            rise_way: [held(S::RISE_X), held(S::RISE_Y)],
+            grip: held(S::GRIP),
+            spin: held(S::SPIN),
             turbulence: held(S::TURBULENCE),
             backscatter: held(S::BACKSCATTER),
             air_drag: held(S::DRAG),
@@ -1562,7 +1571,8 @@ impl Host {
 /// A part of the text with a zone of its own ([`Host::set_text_parts`]): the box `x0..x1`,
 /// `y0..y1` (the text's device px) holding it, the circle round that box in place of what lies
 /// in it (`circle`: an icon's round backplate) or the letters in it as they are (a label), out to
-/// `margin` CSS px.
+/// Shallows › Margin, as the text (one setting for both: Olex 2026-12-18, "nothing that
+/// controls simulation should be app specific").
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
     pub x0: f32,
@@ -1570,5 +1580,4 @@ pub struct Part {
     pub x1: f32,
     pub y1: f32,
     pub circle: bool,
-    pub margin: f32,
 }

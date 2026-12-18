@@ -46,10 +46,6 @@ pub struct Physics {
     pub shallow_blend: f32,
     /// How far each letter's shallow reaches past its body, DIPs (below 0 inside it).
     pub shallow_size: f32,
-    /// How far the chosen tab's icon and label keep the water shallow round them, DIPs: the
-    /// tab's own margin (the text's Margin, wide for the input's text, would fill the small
-    /// tab; Olex 2026-12-15 chose "Tab gets its own margin").
-    pub tab_margin: f32,
     /// The sparkles: how bright, exactly how many, and how big.
     pub sparkles: f32,
     pub sparkle_count: f32,
@@ -76,8 +72,7 @@ pub struct Physics {
     /// as it turns through the angle that mirrors the light to the eye (1 as made, 0 none).
     pub twinkle: f32,
     pub glint: f32,
-    /// The ink: how fast it pours in (1 as made), how fast it spreads in mm²/s (the engine's
-    /// Pouring › Spread; 0.44 as made), and how saturated it is.
+    /// The ink: how fast it pours in and spreads (1 as made), and how saturated it is.
     pub ink_pour: f32,
     pub ink_spread: f32,
     pub ink_saturation: f32,
@@ -113,7 +108,6 @@ impl Default for Physics {
             shallow_rise: 0.15,
             shallow_blend: 4.0,
             shallow_size: 0.0,
-            tab_margin: 3.0,
             sparkles: 1.4,
             sparkle_count: 2500.0,
             sparkle_size: 1.21,
@@ -128,7 +122,7 @@ impl Default for Physics {
             twinkle: 1.0,
             glint: 0.0,
             ink_pour: 1.0,
-            ink_spread: INK_SPREAD_AS_MADE,
+            ink_spread: 1.0,
             ink_saturation: 0.93,
             ripple: 14.0,
             body: crate::spring::Body::default(),
@@ -171,10 +165,6 @@ pub(super) fn soft_limit(v: (f32, f32), most: f32) -> (f32, f32) {
 pub(super) fn knee(v: f32, at: f32, past: f32) -> f32 {
     if v <= at { v } else { at + (v - at) * past }
 }
-
-/// Ink spread as made, in mm²/s: the engine's Pouring › Spread default, as fast as the old
-/// "100 %" at the 14 px ripples Oryx's liquid was tuned at.
-pub const INK_SPREAD_AS_MADE: f32 = 0.44;
 
 impl Physics {
     /// Its viscosity, centipoise.
@@ -309,13 +299,6 @@ impl Physics {
     }
 }
 
-/// Whether `knob` is one of Oryx's own settings, none of the engine's: the tab's (its shallows'
-/// margin). Settings → Animation shows these after the engine's groups; the gel body the tab is
-/// made of is the engine's Gel body group.
-pub fn oryx_own(knob: &Knob) -> bool {
-    knob.group == "Tab"
-}
-
 /// One setting of the liquid's: its key in the settings file, its name and what it does, its
 /// range in the units shown, and how it sets the liquid's [`Physics`] (the setting is stored
 /// as a whole number in those units).
@@ -336,21 +319,7 @@ pub struct Knob {
 }
 
 /// The liquid's settings, in the groups Settings → Animation shows them in.
-pub const KNOBS: [Knob; 36] = [
-    Knob {
-        key: "gooTabShallowMargin",
-        group: "Tab",
-        title: "Shallow margin",
-        description: "How far round the chosen tab's icon (a circle round its backplate) and its label the water is kept \
-                      shallow, as Text › Margin does round the input's text.",
-        min: 0.0,
-        max: 20.0,
-        unit: " px",
-        show: None,
-        exact: false,
-        get: |p| p.tab_margin,
-        set: |p, v| p.tab_margin = v,
-    },
+pub const KNOBS: [Knob; 35] = [
     Knob {
         key: "gooDensity",
         group: "Liquid",
@@ -720,10 +689,9 @@ pub const KNOBS: [Knob; 36] = [
         description: "How fast ink spreads through still water; at 0 only the flow carries it, and still liquid \
                       keeps its marbling.",
         min: 0.0,
-        max: 500.0,
-        unit: "",
-        // Stored in hundredths, the engine's Spread is mm²/s.
-        show: Some(|v| format!("{:.2} mm²/s", v / 100.0)),
+        max: 300.0,
+        unit: "%",
+        show: None,
         exact: false,
         get: |p| p.ink_spread * 100.0,
         set: |p, v| p.ink_spread = v / 100.0,

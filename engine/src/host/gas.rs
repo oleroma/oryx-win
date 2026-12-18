@@ -13,6 +13,38 @@ use std::collections::HashMap;
 /// A free shear flow's mixing length over its width (Prandtl's, a round jet's).
 pub const MIXING_LENGTH: f32 = 0.075;
 
+/// The settings a gas runs on ([`effects_of`], [`fade_of`], [`Gases::step`]), in the order an
+/// app shows them: every one that controls a fluid but what needs a layer under it (Layer depth,
+/// Shallows) or a liquid's buckets and finger. An app with a gas shows these, with the engine's
+/// names, units and ranges (Olex 2026-12-18: "nothing that controls simulation should be app
+/// specific").
+pub const USES: [S; 19] = [
+    S::FEATURE,
+    S::NU,
+    S::FLOW,
+    S::WAVE,
+    S::TURBULENCE,
+    S::BACKSCATTER,
+    S::DRAG,
+    S::SWIRL,
+    S::SWIRL_SIZE,
+    S::SWIRL_ENERGY,
+    S::RISE,
+    S::RISE_X,
+    S::RISE_Y,
+    S::GRIP,
+    S::CLING,
+    S::SPIN,
+    S::INK_SPREAD,
+    S::INK_FADE,
+    S::COLOUR_MIX,
+];
+
+/// Whether a gas runs on setting `name` ([`USES`]).
+pub fn uses(name: &str) -> bool {
+    USES.iter().any(|s| SETTINGS[*s as usize].name == name)
+}
+
 /// The settings at their defaults, in [`SETTINGS`]' order.
 pub fn gas_defaults() -> Vec<f32> {
     SETTINGS.iter().map(|s| s.default).collect()
@@ -148,7 +180,9 @@ pub fn effects_of(v: &[f32], mm: f32, colour: bool) -> Effects {
     let way = [g(S::RISE_X), g(S::RISE_Y)];
     Effects {
         share: g(S::SWIRL_ENERGY),
-        wave: length(g(S::WAVE).max(0.0)),
+        wave: length(crate::host::settings::wave_of(g(S::WAVE))),
+        flow_index: g(S::FLOW),
+        shear_time: crate::material::Layer::SHEAR_TIME,
         grip: g(S::GRIP),
         lift: length(g(S::RISE)),
         spread: area(g(S::INK_SPREAD).max(0.0)),
@@ -166,7 +200,8 @@ pub fn effects_of(v: &[f32], mm: f32, colour: bool) -> Effects {
                 * crate::material::MM_PER_DIP,
         ),
         backscatter: g(S::BACKSCATTER).max(0.0),
-        // What a layer has besides (its depth and gravity, shallows) stays off: a gas has none.
+        // What a layer has besides (a floor under it, its depth; shallows) stays off: a gas has
+        // none.
         ..Default::default()
     }
 }
@@ -184,6 +219,26 @@ pub fn fade_of(v: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_setting_a_gas_shows_does_something() {
+        // Olex 2026-12-18: no do-nothing sliders. Each of USES moves the gas's effects, its fade
+        // or (Swirl, Drag) its step.
+        let base = gas_defaults();
+        for s in USES {
+            let d = &SETTINGS[s as usize];
+            let mut v = base.clone();
+            v[s as usize] = if d.default == d.max {
+                d.min
+            } else {
+                (d.default + d.max) / 2.0
+            };
+            let moved = effects_of(&v, 0.2, true) != effects_of(&base, 0.2, true)
+                || fade_of(&v) != fade_of(&base)
+                || matches!(s, S::SWIRL | S::DRAG);
+            assert!(moved, "{}", d.name);
+        }
+    }
 
     #[test]
     fn a_gas_takes_the_liquids_real_units_whatever_the_screen() {

@@ -1009,9 +1009,6 @@ fn glow_group(ui: &Ui) -> El {
 /// How many category buttons the Animation page puts in a row.
 const TABS_A_ROW: usize = 5;
 
-/// Oryx's own group after the engine's: the gel the chosen tab is made of.
-const TAB_GROUP: &str = "Tab";
-
 /// The category holding Goo lab's left panel: the base liquid and the buckets poured from.
 const LIQUIDS_GROUP: &str = "Liquids";
 
@@ -1031,7 +1028,7 @@ fn liquid_group(g: &str) -> bool {
 }
 
 /// The Animation page's categories: Goo lab's liquids panel, then its tabs (the engine's groups
-/// in its order), then Oryx's own.
+/// in its order). Oryx has none of its own.
 pub(super) fn liquid_groups() -> Vec<&'static str> {
     let mut groups: Vec<&'static str> = vec![LIQUIDS_GROUP];
     for d in engine::host::settings::SETTINGS {
@@ -1039,7 +1036,6 @@ pub(super) fn liquid_groups() -> Vec<&'static str> {
             groups.push(d.group);
         }
     }
-    groups.push(TAB_GROUP);
     groups
 }
 
@@ -1139,13 +1135,9 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
         out.push(reset);
         out
     } else {
-        let mut items = if group == TAB_GROUP { tab_rows(ui) } else { engine_rows(ui, group) };
+        let mut items = engine_rows(ui, group);
         items.push(reset);
-        let about = if group == TAB_GROUP {
-            "The gel the chosen tab is made of: how it's thrown from pill to pill, stretches and lands."
-        } else {
-            "The engine's settings, as Goo lab shows them: one list for both."
-        };
+        let about = "The engine's settings, as Goo lab shows them: one list for both.";
         vec![ui.group(group, about, items)]
     };
     let mut out = vec![tabs];
@@ -1200,24 +1192,6 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
             p.save(|c| c.set_engine(name, v))
         });
         items.push(ui.item(d.label, d.about, control));
-    }
-    items
-}
-
-/// Oryx's own rows: the tab's (each a whole number in its units); its gel body is the engine's Gel body group.
-fn tab_rows(ui: &mut Ui) -> Vec<El> {
-    let physics = ui.config().goo_physics();
-    let mut items = Vec::new();
-    for knob in oryx_win::goo::KNOBS.iter().filter(|k| oryx_win::goo::oryx_own(k)) {
-        let (key, unit) = (knob.key, knob.unit);
-        let format = move |v: f32| format!("{v:.0}{unit}");
-        let control = ui.slider(key, (knob.get)(&physics), knob.min, knob.max, &format, 200.0, move |p, v, _| {
-            let value = v as i64;
-            if p.config().signed_of(key) != Some(value) {
-                p.save(|c| c.set_signed(key, value));
-            }
-        });
-        items.push(ui.item(knob.title, knob.description, control));
     }
     items
 }
