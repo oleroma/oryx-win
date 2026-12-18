@@ -1049,17 +1049,29 @@ mod tests {
     }
 
     #[test]
-    fn idle_it_keeps_moving() {
-        let mut g = goo();
-        for _ in 0..600 {
-            g.advance(1.0 / 60.0);
-        }
-        let mut least = f32::MAX;
-        for _ in 0..600 {
-            g.advance(1.0 / 60.0);
-            least = least.min(g.field().quick);
-        }
-        assert!(least > 1.0, "{least}");
+    fn idle_it_rests_unless_drift_keeps_it_moving() {
+        // Engine 0.48 (Olex 2026-12-18: "get rid of breaking parameters or uncontrollable
+        // behaviors"): the idle wander was a hidden drift, always on, that kept a thin liquid
+        // moving faster and faster. It is Moving › Drift now, a cheat, 0 by default: left alone
+        // the liquid comes to rest, and Drift keeps it moving.
+        let idle = |drift: f32| {
+            let mut g = goo();
+            let mut vals = g.host.vals.clone();
+            vals[S::DRIFT as usize] = drift;
+            g.set_engine(&vals);
+            for _ in 0..600 {
+                g.advance(1.0 / 60.0);
+            }
+            let mut least = f32::MAX;
+            for _ in 0..600 {
+                g.advance(1.0 / 60.0);
+                least = least.min(g.field().quick);
+            }
+            least
+        };
+        let (rest, drifting) = (idle(0.0), idle(4.0));
+        assert!(rest < 0.1, "left alone it kept moving: {rest}");
+        assert!(drifting > 1.0, "Drift moved nothing: {drifting}");
     }
 
     #[test]

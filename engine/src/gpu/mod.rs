@@ -470,6 +470,11 @@ pub struct Effects {
     /// to the fluid that stays, and a cell that opens starts at rest. Off, a wall holds the mean
     /// of its open neighbours, so a cell a wall leaves starts as the fluid round it.
     pub walls_give_back: bool,
+    /// Whether the lift is a tilt: one liquid, as heavy everywhere (a glass tilting), whose
+    /// level slopes under the pull until the pressure holds it, the pull going in with the
+    /// pressure's push across each cell's sides (sealed: it moves nothing). Off, the lift pulls
+    /// each cell by the gas it holds (gas rising where there is more of it).
+    pub lift_tilts: bool,
 }
 
 impl Default for Effects {
@@ -495,6 +500,7 @@ impl Default for Effects {
             backscatter_size: 3.0,
             shallow: 0.0,
             walls_give_back: false,
+            lift_tilts: false,
         }
     }
 }
@@ -735,7 +741,7 @@ impl Step {
             e.shallow.clamp(0.0, 1.0),
             0.0,
             if e.walls_give_back { 1.0 } else { 0.0 },
-            0.0,
+            if e.lift_tilts { 1.0 } else { 0.0 },
         ]
     }
 }

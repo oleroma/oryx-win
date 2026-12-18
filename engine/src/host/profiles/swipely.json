@@ -106,6 +106,7 @@
     "move_swirls": 0,
     "shake": 1,
     "finger_grip": 0.8,
+    "drift": 0,
     "stirred": 0,
     "surface": 0,
     "surface_strength": 0.5,

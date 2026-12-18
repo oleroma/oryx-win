@@ -44,8 +44,8 @@ settings! {
         "1 plain (as water or oil); more thickens when stirred hard (as wet starch), less thins (as paint).";
     DEPTH = "Liquid" "depth" "Layer depth" 1.5, 0.2, 30.0, 0.1,
         "How deep the liquid is at rest, mm: the glass under it slows a thin layer (by 3 × viscosity / depth², and a liquid that thickens when stirred the harder the faster it slides), and its own eddies are as big as it is deep (Turbulence). A gas has no layer under it.";
-    WAVE = "Liquid" "wave" "Wave speed" 6.64, 0.1, 100000.0, 0.0,
-        "How fast its pressure waves run, mm a second: where the flow gathers it piles up and pushes back, the higher the slower they run. A liquid layer's run at √(g × depth): a real 1.5 mm layer's 121, a soft one's 6.6 (heaping high where pushed, sloshing slowly); a gas's at its speed of sound. At the slider's end (100 000), sealed: it never piles up.";
+    WAVE = "Liquid" "wave" "Wave speed" 6.64, 0.1, 5000.0, 0.0,
+        "How fast its pressure waves run, mm a second: where the flow gathers it piles up and pushes back, the higher the slower they run. A liquid layer's run at √(g × depth): a real 1.5 mm layer's 121, a soft one's 6.6 (heaping high where pushed, sloshing slowly); a gas's at its speed of sound. At the slider's end (5000), sealed: it never piles up; past a few thousand a layer this thin looks sealed anyway.";
     TURBULENCE = "Liquid" "turbulence" "Turbulence" 1.0, 0.0, 5.0, 0.01,
         "How hard the layer's own 3D eddies (as big as it is deep) break its flow up, so big swirls fray instead of living on: 1 is real physics (the textbook model, Elder's), 0 a purely 2D flow, more is a cheat.";
     BACKSCATTER = "Liquid" "backscatter" "Backscatter" 0.3, 0.0, 2.0, 0.01,
@@ -252,8 +252,10 @@ settings! {
         "How hard each snap throws the liquid: a tab switch in Oryx, the dot snapping to an item in Swipely (1 as made, 0 none).";
     FINGER_GRIP = "Moving" "finger_grip" "Finger grip" 0.8, 0.0, 2.0, 0.01,
         "How firmly a finger (or pointer) on the liquid drags it along as it moves: 1 its whole speed, against the liquid's weight; 0 a finger only parts it.";
+    DRIFT = "Moving" "drift" "Drift" 0.0, 0.0, 4.0, 0.01,
+        "A cheat: a slow wander that keeps the liquid moving while nothing touches it. 0 is a real liquid, which settles when left alone; Kept stirred adds to it.";
     STIRRED = "Moving" "stirred" "Kept stirred" 0.0, 0.0, 1.0, 0.01,
-        "Something keeps the liquid stirred, as Oryx does while an answer is written: it drifts more.";
+        "Something keeps the liquid stirred, as Oryx does while an answer is written: it drifts more (Drift).";
     STREAM = "Moving" "stream" "Stream strength" 1.0, 0.0, 3.0, 0.01,
         "How hard the right-button stream pushes out of the middle.";
     SURFACE = "Surface" "surface" "Surface pattern" 0.0, 0.0, 7.0, 1.0,

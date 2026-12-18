@@ -1227,6 +1227,10 @@ impl Host {
     ) {
         let lp = self.liquid();
         let mut motion = self.core.motion(&lp, 0.4, SQUASH);
+        // Moving › Drift: the wander at rest is a setting, a cheat, 0 by default (Olex 2026-12-18:
+        // a thin liquid wobbled on by itself and never stopped: the old rules' Temperature drove
+        // a hidden drift at its most, 4, into every liquid).
+        motion.drift = self.get(S::DRIFT).clamp(0.0, 4.0);
         let feel = Feel {
             r,
             carry: self.get(S::CARRY),

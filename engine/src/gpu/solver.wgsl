@@ -361,7 +361,8 @@ fn sim_force(pos: vec4<f32>) -> vec4<f32> {
     let src = gas_source(at.p);
     // Gas rises along the grid's y, or the way the app says (gravity's).
     let way = select(at.ey, u_sim.k6.xy, u_sim.k6.z > 0.5);
-    let lift = u_sim.k2.w * aux.w * way;
+    // A liquid's pull tilts its level (`sim_tilted`) instead: it goes in with the pressure's push.
+    let lift = select(u_sim.k2.w * aux.w * way, vec2<f32>(0.0), sim_lift_tilts());
     v += dt * (src.yz + lift);
     // Flow along a wall is held to the wall's own motion (a still wall slows it, a spinning one
     // drags it round).
@@ -1635,7 +1636,37 @@ fn sim_pushed(c: vec2<i32>) -> vec4<f32> {
     let k = u_sim.grid.z / (sim_place(vec2<f32>(c) + 0.5).size * sim_place(vec2<f32>(c) + 0.5).size);
     return k * sim_faces(t_a, c) * (q - vec4<f32>(sim_p(t_c, t_b, c + SIM_X, q, 2),
         sim_p(t_c, t_b, c - SIM_X, q, 2), sim_p(t_c, t_b, c + SIM_Y, q, 2),
-        sim_p(t_c, t_b, c - SIM_Y, q, 2)));
+        sim_p(t_c, t_b, c - SIM_Y, q, 2)) + sim_tilted(c));
+}
+// Whether the fluid's lift is a tilt (one liquid, as heavy everywhere: a glass tilting) rather
+// than a pull on each cell by what it holds (gas rising where there is more of it).
+fn sim_lift_tilts() -> bool {
+    return u_sim.k10.w > 0.5;
+}
+// A liquid's pull (Rise), in the pressure's push across each of cell `c`'s sides (x +X, y −X,
+// z +Y, w −Y, as `sim_pushed`): a pull along the screen is the level tilting, the pressure's
+// own slope `dt` × the pull, so the two meet across the same sides and a layer the pull has
+// piled up to its slope stands still. Sealed, a pull as even as this one moves nothing at all.
+// (Added to the flow cell by cell, the pull and the pressure's slope never quite cancelled
+// along a curved wall, and a thin liquid, pulled, kept streaming round it, faster the thinner:
+// Olex 2026-12-18, "get rid of breaking parameters or uncontrollable behaviors".) A wall's
+// side passes nothing.
+fn sim_tilted(c: vec2<i32>) -> vec4<f32> {
+    if (!sim_lift_tilts() || !sim_squeezable()) {
+        return vec4<f32>(0.0);
+    }
+    let at = sim_place(vec2<f32>(c) + 0.5);
+    let way = select(at.ey, u_sim.k6.xy, u_sim.k6.z > 0.5);
+    let pull = u_sim.grid.z * u_sim.k2.w * way * at.size;
+    let sides = array<vec2<i32>, 4>(SIM_X, -SIM_X, SIM_Y, -SIM_Y);
+    let along = array<vec2<f32>, 4>(at.ex, -at.ex, at.ey, -at.ey);
+    var out = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        if (sim_fluid(t_b, c + sides[k])) {
+            out[k] = dot(pull, along[k]);
+        }
+    }
+    return out;
 }
 // The share of what cell `c`'s pressure pushes out that it can give: all of it, or all the cell
 // holds when the push asks for more (a cell empties, it never goes below empty). Sealed, the
@@ -1710,8 +1741,19 @@ fn sim_project(pos: vec4<f32>) -> vec4<f32> {
     let crossed = vec2<f32>(moved.x - moved.y, moved.z - moved.w) * at.size / u_sim.grid.z;
     let pushed = select(vec2<f32>(0.0), crossed / carried, carried > vec2<f32>(0.0));
     var v = here.xy + pushed.x * at.ex + pushed.y * at.ey;
+    // A cell run dry holds no water, so no flow: its flow fades out as its water does, below
+    // SIM_DRY of the rest depth. (Without it a pull the layer can't hold, Rise at a soft Wave
+    // speed, drained the top of the shape, and the cells left there, holding nothing to slow,
+    // fell at full speed forever: the flow map, and the look drawn from it, streamed on and
+    // never settled. Olex 2026-12-18: "get rid of breaking parameters or uncontrollable
+    // behaviors".)
+    if (sim_squeezable()) {
+        v *= clamp((1.0 + sim_ld(t_a, c).x) / SIM_DRY, 0.0, 1.0);
+    }
     if (here.z > 0.0) {
         v = mix(v, sim_solid_v(pos.xy), here.z);
     }
     return vec4<f32>(v, here.z, here.w);
 }
+// Below this share of its rest depth a cell counts as running dry (`sim_project`).
+const SIM_DRY: f32 = 0.05;

@@ -521,6 +521,7 @@ fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
         grip: layer.grip.max(0.0),
         spin: layer.spin.to_radians(),
         walls_give_back: true,
+        lift_tilts: true,
         ..Effects::default()
     }
 }
