@@ -8,7 +8,7 @@ name: Main cache
 on:
   push:
     branches: [main]
-    # Pushes that change only files no build uses (lib.sh pipeline_file) leave the caches as they are.
+    # Pushes that change only files no build uses (PIPELINE_PATTERNS in .agents/py/core.py) leave the caches as they are.
     paths-ignore: [".agents/**", ".github/workflows/**", "**.md", "docs/**", ".gitignore", ".gitattributes", ".claude/**", ".gitstat/**", "LICENSE*"]
 
 permissions:
@@ -33,11 +33,16 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: ". -> build/target"
+          workspaces: |
+            . -> build/target
+            rune -> ../build/rune-target
 
       # What the quick-test, build and full-check hooks compile, without running or checking it.
       # CARGO_TARGET_DIR is set per command, as the hooks do: a job-level CARGO_* variable would
       # change rust-cache's key and miss fallback.yml's cache.
-      - run: CARGO_TARGET_DIR=build/target cargo test --release --locked --no-run
-      - run: CARGO_TARGET_DIR=build/target cargo build --release --locked
-      - run: CARGO_TARGET_DIR=build/target cargo clippy --release --locked --all-targets
+      # The library, then Oryx (Rune), the app that's built; the GPUI app isn't built any more.
+      - run: CARGO_TARGET_DIR=build/target cargo test --release --locked --lib --no-run
+      - run: cd rune && CARGO_TARGET_DIR=../build/rune-target cargo build --release --locked
+      - run: CARGO_TARGET_DIR=build/target cargo clippy --release --locked --lib --tests
+      - run: cd rune && CARGO_TARGET_DIR=../build/rune-target cargo clippy --release --locked --all-targets
+      - run: cd rune && CARGO_TARGET_DIR=../build/rune-target cargo test --release --locked --no-run

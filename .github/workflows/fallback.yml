@@ -7,8 +7,8 @@ name: Fallback build
 # then marks the commit ci-build. With checks=true (agent-check ci, before the merge) it only
 # runs the full checks and marks the commit checked, as agent-check pc does. It never runs on a push.
 # Every job has a timeout-minutes. Keep its actions on the Node 24 runtime.
-# oryx-win.exe builds only on Windows, so everything runs there (clippy on Linux would skip
-# the cfg(windows) code).
+# Oryx (Rune), oryx-rune.exe, builds only on Windows, so everything runs there (clippy on Linux
+# would skip the cfg(windows) code).
 on:
   workflow_dispatch:
     inputs:
@@ -28,7 +28,7 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    # A branch's first run compiles GPUI from scratch (about 25 minutes); later runs reuse the cache.
+    # A run without a cache compiles GPUI (for the library's tests) and Rune from scratch.
     timeout-minutes: 45
     defaults:
       run:
@@ -40,7 +40,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: ". -> build/target"
+          workspaces: |
+            . -> build/target
+            rune -> ../build/rune-target
           # Save the compiled dependencies even when a run fails or times out, so the next run
           # on the branch starts warm. Branch runs can't use another branch's cache.
           cache-on-failure: true
