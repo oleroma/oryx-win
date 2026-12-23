@@ -11,8 +11,10 @@
 //! Its sparkles and the readings an app's sound and push follow are worked out on the card
 //! too ([`super::sparkles`]): only those few numbers come back.
 
+use super::regrid::{Carried, Move, Place, Regrid};
+use super::rest::{Asked, Rest};
 use super::{Effects, Fluid, Step};
-use crate::fluid::{Bucket, FluidCore, FluidInput, FluidOutput};
+use crate::fluid::{Bucket, Feed, FluidCore, FluidInput, FluidOutput};
 use crate::material::{Layer, MM_PER_DIP};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -32,21 +34,31 @@ const MAPS_BYTES: u64 = 19 * 16;
 /// The most liquids that pour (maps.wgsl's fields 0 on): the base liquid in a colour of its own,
 /// and each bucket there may be.
 const POURED: usize = 1 + FluidInput::BUCKETS;
-/// The fields the water's liquids are carried in (maps.wgsl), a layer each of one texture
-/// array: each poured liquid's share of the water times the water, and last the water.
-const FIELDS: usize = POURED + 1;
-const WATER: usize = POURED;
-/// The most cells the flow sweeps through a side of a cell in one substep of the ink's carry
-/// (maps.wgsl's `through`): a quarter, so a cell gives at most half its water in a substep and its
-/// liquids' shares stay within those they came from (at two cells a cell could give all its
-/// water, and its shares over the crumb left ran away: Olex's "grainy glitch", 2026-12-14). The
-/// room left for the flow to have sped up since it was read (a frame late), and the most
-/// substeps a frame.
-const SWEPT_STEP: f32 = 0.25;
-const CARRY_SPARE: f32 = 1.5;
+/// The most of a cell the flow takes out of it in one substep of the ink's carry (maps.wgsl's
+/// `taken`), so its liquids' shares stay within those they came from (at two cells a cell could
+/// give all its water, and its shares over the crumb left ran away: Olex's "grainy glitch",
+/// 2026-12-14). Well under a whole cell: the flow may have sped up since it was read (a frame
+/// late), and the water levels out and the inks spread out of the cell besides. (A quarter, of the
+/// flow's full speed and half as much again, until 2026-12-23: 2.4 times the substeps for the same
+/// picture within a hundredth.) And the most substeps a frame.
+const TAKEN_STEP: f32 = 0.35;
 const MOST_SUBSTEPS: usize = 64;
+/// How much the ink's water levels out, of the difference across a side, for each cell the flow
+/// goes; the least of it a step (a still liquid's), and the most a substep (past it, with what the
+/// flow takes, a cell would give more than it holds).
+const LEVEL_A_CELL: f32 = 0.6;
+const LEVEL_LEAST: f32 = 0.1;
+const LEVEL_MOST: f32 = 0.25;
+/// How many times over its fade's time what was poured is gone, its share under what a map's
+/// eighth bit holds.
+const FADED: f32 = 7.0;
+/// The most the inks spread across a side in one substep, cells² (about a quarter: past it a cell
+/// would pass on more than it holds of a liquid).
+const SPREAD_STEP: f32 = 0.24;
 
 const DYE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const WATER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const SIDES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 const HEIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 /// How long the water remembers the shear it went through, seconds: about a swirl's own spin
 /// across the spots where its shear and a neighbour's cancel, so the stretch the ink shows stays
@@ -59,6 +71,8 @@ const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// carrying the mass across cells and pushing it back by pressure hold: spots emptied and others
 /// heaped a hundred times deep. Crossing 6 or fewer, they stay within the layer.)
 const MOST_CELLS_A_STEP: f32 = 4.0;
+/// How many times faster than it was last read the flow is reckoned to run at most.
+const FASTER: f32 = 1.5;
 /// The most parts a frame is stepped in (the cost: each is a whole step).
 const MOST_PARTS: usize = 8;
 /// The liquid, its card's parts and what it was last stepped with.
@@ -67,6 +81,9 @@ pub struct Liquid {
     feeder: FluidCore,
     passes: Passes,
     grids: Option<Grids>,
+    /// What carries the liquid from one grid onto the next, and where the last step's lay.
+    regrid: Regrid,
+    placed: Option<Place>,
     /// Seconds of steps so far.
     t: f64,
     /// The grid's reach each way (radii) and its open cells across and down: the look's `grid`.
@@ -79,6 +96,9 @@ pub struct Liquid {
     zone: Vec<f32>,
     /// Frames the ink has been carried (which way it goes first takes turns).
     carries: u64,
+    /// Seconds since anything poured into the water, while anything poured is in it: with none
+    /// there is no ink to carry.
+    inked: Option<f32>,
     /// How many liquids poured last step (the fields in use: a new one starts from none).
     pouring: usize,
     /// Px a dp of the app's input ([`Liquid::set_px_per_dp`]).
@@ -89,14 +109,18 @@ pub struct Liquid {
     /// size (radii).
     sparkles: super::sparkles::Sparkles,
     glint_grid: [f32; 3],
+    /// Whether it lies still, with nothing new asked of it: then it takes no steps.
+    rest: Rest,
+    rests: bool,
     /// Each step's last commands are left for the app to add its own to ([`Liquid::held`]) and
     /// submit ([`Liquid::submit_held`]), and whether that step asks for its fastest flow.
     hold: bool,
     held: Option<(wgpu::CommandEncoder, bool)>,
 }
 
-/// The fastest the liquid flows (cells a second), read back from the card a frame late: each
-/// frame's reading is asked for once the last one has come back.
+/// The fastest the liquid flows and the most of a cell it takes out of it one way (both cells a
+/// second), read back from the card a frame late: each frame's reading is asked for once the last
+/// one has come back.
 struct Fastest {
     /// The card's reading, and the copy the processor maps.
     on_card: wgpu::Buffer,
@@ -104,15 +128,26 @@ struct Fastest {
     /// 0: none asked, 1: on its way, 2: back (mapped).
     state: Arc<AtomicU8>,
     /// The last reading.
-    cells_a_second: f32,
+    last: Speeds,
 }
+
+/// What [`Fastest`] reads (maps.wgsl's cs_fastest), cells a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Speeds {
+    /// The fastest flow.
+    flow: f32,
+    /// The most of a cell the flow takes out of it through its two sides one way.
+    taken: f32,
+}
+
+const SPEEDS_BYTES: u64 = 8;
 
 impl Fastest {
     fn new(device: &wgpu::Device) -> Fastest {
         let buffer = |usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("liquid fastest"),
-                size: 4,
+                size: SPEEDS_BYTES,
                 usage,
                 mapped_at_creation: false,
             })
@@ -125,22 +160,34 @@ impl Fastest {
             ),
             back: buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             state: Arc::new(AtomicU8::new(0)),
-            cells_a_second: 0.0,
+            last: Speeds::default(),
         }
     }
 
     /// The last reading, taking in one that has come back.
-    fn read(&mut self) -> f32 {
+    fn read(&mut self) -> Speeds {
         if self.state.load(Ordering::Acquire) == 2 {
-            let v = match self.back.slice(..).get_mapped_range() {
-                Ok(bytes) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                Err(_) => 0.0,
+            self.last = match self.back.slice(..).get_mapped_range() {
+                Ok(bytes) => {
+                    let at = |k: usize| {
+                        let v = f32::from_le_bytes(std::array::from_fn(|b| bytes[4 * k + b]));
+                        if v.is_finite() {
+                            v
+                        } else {
+                            0.0
+                        }
+                    };
+                    Speeds {
+                        flow: at(0),
+                        taken: at(1),
+                    }
+                }
+                Err(_) => Speeds::default(),
             };
             self.back.unmap();
-            self.cells_a_second = if v.is_finite() { v } else { 0.0 };
             self.state.store(0, Ordering::Release);
         }
-        self.cells_a_second
+        self.last
     }
 
     /// The reading taken on the card into `encoder`, from the flow and walls `views` (the
@@ -186,7 +233,7 @@ impl Fastest {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         }
-        encoder.copy_buffer_to_buffer(&self.on_card, 0, &self.back, 0, 4);
+        encoder.copy_buffer_to_buffer(&self.on_card, 0, &self.back, 0, SPEEDS_BYTES);
     }
 
     /// Asks for this frame's reading once it is on its way to the card (after `queue.submit`).
@@ -203,8 +250,7 @@ impl Fastest {
 /// The ink's, surface's and maps' passes.
 struct Passes {
     surface_layout: wgpu::BindGroupLayout,
-    step_layout: wgpu::BindGroupLayout,
-    ink_layout: wgpu::BindGroupLayout,
+    carry_layout: wgpu::BindGroupLayout,
     maps_layout: wgpu::BindGroupLayout,
     fastest_layout: wgpu::BindGroupLayout,
     surface: wgpu::ComputePipeline,
@@ -216,12 +262,16 @@ struct Passes {
     uniforms: wgpu::Buffer,
 }
 
-/// The water's liquids' fields and the surface (each twice: the last step's and this one's; each
-/// field's third, carried forward before it's corrected) and the maps, one
-/// cell a texel.
+/// The water's liquids' fields, a layer each (maps.wgsl), the water, and the surface (each twice:
+/// the last step's and this one's; the fields' and the water's third, carried one way before they
+/// are carried the other), what passes each cell's sides (`t_sides`), and the maps, one cell a
+/// texel.
+#[derive(Clone)]
 struct Grids {
     size: [u32; 2],
     dye: [wgpu::Texture; 3],
+    water: [wgpu::Texture; 3],
+    sides: wgpu::Texture,
     height: [wgpu::Texture; 2],
     /// Flow, ink, height.
     maps: [wgpu::Texture; 3],
@@ -255,24 +305,31 @@ pub(super) fn texture(
 /// carries from (t_src).
 const EVERY_FIELD: u32 = 20;
 const SOURCE_FIELDS: u32 = 21;
+/// The water it carries, and where to; the sides it carries through, and where cs_surface works
+/// them out.
+const SOURCE_WATER: u32 = 22;
+const INTO_WATER: u32 = 23;
+const SIDES: u32 = 24;
+const INTO_SIDES: u32 = 25;
 
-/// Every field, as cs_maps reads them (maps.wgsl's t_f).
-fn every_entry() -> wgpu::BindGroupLayoutEntry {
+/// Every layer of a texture array, as a pass reads it at `binding`.
+fn layers_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2Array,
             multisampled: false,
         },
-        ..read_entry(EVERY_FIELD)
+        ..read_entry(binding)
     }
 }
 
-/// A texture array `size` cells of `layers` layers, for the fields.
+/// A texture array `size` cells of `layers` layers, for the fields and the sides.
 fn layered(
     device: &wgpu::Device,
     size: [u32; 2],
     layers: u32,
+    format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -285,19 +342,9 @@ fn layered(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: DYE_FORMAT,
+        format,
         usage,
         view_formats: &[],
-    })
-}
-
-/// Layer `k` of texture array `t`, as one texture.
-fn layer(t: &wgpu::Texture, k: usize) -> wgpu::TextureView {
-    t.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2),
-        base_array_layer: k as u32,
-        array_layer_count: Some(1),
-        ..Default::default()
     })
 }
 
@@ -335,6 +382,15 @@ pub(super) fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+pub(super) fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 pub(super) fn write_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -368,7 +424,7 @@ impl Passes {
         });
         let reads = [uniform_entry(), read_entry(1), read_entry(2)]
             .into_iter()
-            .chain([3, 4].map(read_entry));
+            .chain([read_entry(4)]);
         let layout = |label, writes: &[wgpu::BindGroupLayoutEntry]| {
             let entries: Vec<_> = reads.clone().chain(writes.iter().cloned()).collect();
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -376,18 +432,29 @@ impl Passes {
                 entries: &entries,
             })
         };
-        let every = every_entry();
-        let source = wgpu::BindGroupLayoutEntry {
-            binding: SOURCE_FIELDS,
-            ..every
-        };
-        let surface_layout = layout("liquid surface", &[write_entry(6, HEIGHT_FORMAT)]);
-        let step_layout = layout("liquid step", &[source, write_array_entry(5, DYE_FORMAT)]);
-        let ink_layout = layout("liquid ink", &[source, write_array_entry(5, DYE_FORMAT)]);
+        let surface_layout = layout(
+            "liquid surface",
+            &[
+                write_entry(6, HEIGHT_FORMAT),
+                write_array_entry(INTO_SIDES, SIDES_FORMAT),
+            ],
+        );
+        // The carry's two passes bind alike.
+        let carry_layout = layout(
+            "liquid carry",
+            &[
+                layers_entry(SOURCE_FIELDS),
+                read_entry(SOURCE_WATER),
+                layers_entry(SIDES),
+                write_array_entry(5, DYE_FORMAT),
+                write_entry(INTO_WATER, WATER_FORMAT),
+            ],
+        );
         let maps_layout = layout(
             "liquid maps",
             &[
-                every,
+                layers_entry(EVERY_FIELD),
+                read_entry(SOURCE_WATER),
                 write_entry(7, MAP_FORMAT),
                 write_entry(8, MAP_FORMAT),
                 write_entry(9, MAP_FORMAT),
@@ -429,20 +496,14 @@ impl Passes {
         Passes {
             surface: pipeline(&surface_layout, "cs_surface"),
             surface_layout,
-            step: pipeline(&step_layout, "cs_step"),
-            ink: pipeline(&ink_layout, "cs_ink"),
-            ink_layout,
+            step: pipeline(&carry_layout, "cs_step"),
+            ink: pipeline(&carry_layout, "cs_ink"),
+            carry_layout,
             maps: pipeline(&maps_layout, "cs_maps"),
             fastest: pipeline(&fastest_layout, "cs_fastest"),
             fastest_layout,
-            step_layout,
             maps_layout,
-            uniforms: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("liquid maps"),
-                size: MAPS_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            uniforms: uniform_buffer(device, "liquid maps", MAPS_BYTES),
         }
     }
 }
@@ -451,16 +512,12 @@ impl Grids {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Grids {
         let grid = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
         let map = grid | wgpu::TextureUsages::COPY_SRC;
+        let kept = grid | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         Grids {
             size,
-            dye: [0, 1, 2].map(|_| {
-                layered(
-                    device,
-                    size,
-                    FIELDS as u32,
-                    grid | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                )
-            }),
+            dye: [0, 1, 2].map(|_| layered(device, size, POURED as u32, DYE_FORMAT, kept)),
+            water: [0, 1, 2].map(|_| texture(device, size, WATER_FORMAT, kept)),
+            sides: layered(device, size, 2, SIDES_FORMAT, grid),
             height: [0, 1].map(|_| texture(device, size, HEIGHT_FORMAT, grid)),
             maps: [0, 1, 2].map(|_| texture(device, size, MAP_FORMAT, map)),
             now: 0,
@@ -501,6 +558,59 @@ fn ways_back(wall: &impl Fn(usize) -> f32, cols: usize, rows: usize) -> Vec<[f32
     way
 }
 
+/// What the fluid is fed, four floats a cell: whether it's a wall, what pushes it (`pushed`; a
+/// wall's way back, `back`), and how much of it the text's zone covers: the floor there
+/// (`sim_floor`), which narrows the water and holds it back smoothly across the zone's edge, a
+/// wall to the flow only where Depth is 0 and the zone is whole (no cells made walls: their edge
+/// stepped with the grid).
+fn fed_cells(feed: &Feed<'_>, zone: &[f32], back: &[[f32; 2]], pushed: bool) -> Vec<f32> {
+    (0..feed.cols * feed.rows)
+        .flat_map(|k| {
+            let cover = zone.get(k).copied().unwrap_or(0.0);
+            let [u, v] = if feed.solid[k] {
+                back[k]
+            } else if pushed {
+                [feed.push_u[k], feed.push_v[k]]
+            } else {
+                [0.0; 2]
+            };
+            [f32::from(feed.solid[k]), u, v, cover]
+        })
+        .collect()
+}
+
+/// Whether step `i` pours anything into the water.
+fn pours(i: &FluidInput) -> bool {
+    alpha(i.ink_color) > 0.0 && i.look.ink_pour > 0.0
+}
+
+/// How fast at most a step's pushes set the liquid flowing, radii a second.
+fn fastest_push(feed: &Feed<'_>) -> f32 {
+    let cells = feed.push_u.iter().zip(feed.push_v).zip(feed.solid);
+    cells
+        .filter(|(_, &solid)| !solid)
+        .map(|((u, v), _)| u.hypot(*v))
+        .fold(0.0, f32::max)
+}
+
+/// A step of `layer` on the grid `place`, as the fluid takes it.
+fn stepped_by(layer: &Layer, place: &Place) -> Step {
+    let ([cols, rows], [rx, ry], h) = (place.size, place.reach, place.h);
+    Step {
+        uniforms: [TOP_UP, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+        rect: [-(rx + h), -(ry + h), cols as f32 * h, rows as f32 * h],
+        ring: None,
+        cells: cols,
+        swirl: layer.swirl.max(0.0),
+        fade: TOP_UP,
+        drag: layer.drag(),
+        body: None,
+    }
+}
+
 fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
     Effects {
         share: layer.swirl_energy,
@@ -522,8 +632,57 @@ fn effects(layer: &Layer, mm: f32, h: f32) -> Effects {
         spin: layer.spin.to_radians(),
         walls_give_back: true,
         lift_tilts: true,
+        unread_swirl: true,
         ..Effects::default()
     }
+}
+
+/// The grid the liquid goes onto: its cells, its middle on the one before (design units), and how
+/// many fields hold a poured liquid.
+struct Onto {
+    size: [u32; 2],
+    shift: [f32; 2],
+    poured: usize,
+}
+
+/// The fluid, dyes and surface carried onto grid `onto`, which lies on the one they are on as `m`
+/// says, and sent to the card before anything of this step is (the walls they lay between are
+/// still the ones fed last).
+fn carry_over(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    regrid: &Regrid,
+    (fluid, grids): (&mut Fluid, &mut Option<Grids>),
+    onto: &Onto,
+    m: &Move,
+) {
+    let Some(was) = grids.take() else { return };
+    let Some(fed) = fluid.fed(KEY).cloned() else {
+        *grids = Some(was);
+        return;
+    };
+    regrid.set(queue, m, onto.poured);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (now, mut g) = if was.size == onto.size {
+        let now = was.now;
+        (now, was.clone())
+    } else {
+        (1, Grids::new(device, onto.size))
+    };
+    let into = 1 - now;
+    regrid.fields(
+        device,
+        &mut encoder,
+        &fed,
+        [&was.dye[was.now], &was.water[was.now]],
+        [&g.dye[into], &g.water[into]],
+    );
+    let height = [&was.height[was.now], &fed, &g.height[into]];
+    regrid.carry(device, &mut encoder, Carried::Height, height);
+    g.now = into;
+    fluid.regrid(device, &mut encoder, regrid, KEY, onto.size, m);
+    queue.submit([encoder.finish()]);
+    *grids = Some(g);
 }
 
 impl Liquid {
@@ -533,6 +692,8 @@ impl Liquid {
             feeder: FluidCore::new(),
             passes: Passes::new(device),
             grids: None,
+            regrid: Regrid::new(device),
+            placed: None,
             t: 0.0,
             grid: [FluidCore::MIN_R, FluidCore::MIN_R, 1.0, 1.0],
             made: 0,
@@ -540,11 +701,14 @@ impl Liquid {
             fastest: Fastest::new(device),
             zone: Vec::new(),
             carries: 0,
+            inked: None,
             pouring: 0,
             px_per_dp: 1.0,
             binds: Binds::default(),
             sparkles: super::sparkles::Sparkles::new(device),
             glint_grid: [1.0, 1.0, 1.0],
+            rest: Rest::default(),
+            rests: false,
             hold: false,
             held: None,
         }
@@ -579,9 +743,40 @@ impl Liquid {
         self.submit_held(queue);
         // One design unit (a ripple) is `i.r` px on the screen.
         let mm = (i.r / self.px_per_dp).max(1e-3) * MM_PER_DIP;
+        // How the whole liquid flows, as last read back: what its sloshing is held to.
+        self.feeder.flows(self.sparkles.read().flow);
         let feed = self.feeder.feed(i);
         let (cols, rows, h) = (feed.cols, feed.rows, feed.h);
         let (rx, ry, dt, fresh) = (feed.rx, feed.ry, feed.dt, feed.fresh);
+        let place = Place {
+            size: [cols as u32, rows as u32],
+            h,
+            reach: [rx, ry],
+            r: i.r,
+            shape: i.domain.is_some(),
+        };
+        let was = self.placed.replace(place);
+        let moved = place.after(was, feed.shift, fresh);
+        if let Some(m) = moved {
+            let onto = Onto {
+                size: place.size,
+                shift: feed.shift,
+                poured: self.pouring,
+            };
+            carry_over(
+                device,
+                queue,
+                &self.regrid,
+                (&mut self.fluid, &mut self.grids),
+                &onto,
+                &m,
+            );
+            self.sparkles.moved(onto.shift, &m);
+            if was.is_some_and(|was| was.size != place.size) {
+                self.binds = Binds::default();
+                self.made += 1;
+            }
+        }
         // How far the floor rises under the text (of the rest depth), and the text's zone as the
         // host made it (its letters grown and shrunk, its margin, its soft edge: Host::zone).
         let shallow = if feed.cover.is_some() {
@@ -591,54 +786,40 @@ impl Liquid {
         };
         text_zone(&mut self.zone, feed.cover, feed.solid);
         let zone = &self.zone;
-        // Each cell: whether it's a wall, what pushes it, and how much of it the text's zone
-        // covers: the floor there (`sim_floor`), which narrows the water and holds it back
-        // smoothly across the zone's edge, a wall to the flow only where Depth is 0 and the zone
-        // is whole (no cells made walls: their edge stepped with the grid).
-        let cover = |k: usize| zone.get(k).copied().unwrap_or(0.0);
-        let wall = |k: usize| if feed.solid[k] { 1.0 } else { 0.0 };
         // A wall cell's two pushes are the way it gives its liquid back instead (the flow in a
         // wall is the wall's own): a part of the shape that closes hands its liquid back to
         // the liquid that stays.
-        let back = ways_back(&wall, cols, rows);
-        let push = |k: usize, own: [f32; 2]| if wall(k) > 0.5 { back[k] } else { own };
-        let mut cells = Vec::with_capacity(cols * rows * 4);
-        for k in 0..cols * rows {
-            let [u, v] = push(k, [feed.push_u[k], feed.push_v[k]]);
-            cells.extend([wall(k), u, v, cover(k)]);
-        }
-        let size = [cols as u32, rows as u32];
-        self.fluid.feed(KEY, size, cells);
-        self.grid = [rx, ry, (cols - 2) as f32, (rows - 2) as f32];
-        let step = Step {
-            uniforms: [TOP_UP, 0.0, 0.0, 0.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
-            rect: [-(rx + h), -(ry + h), cols as f32 * h, rows as f32 * h],
-            ring: None,
-            cells: size[0],
-            swirl: layer.swirl.max(0.0),
-            fade: TOP_UP,
-            drag: layer.drag(),
-            body: None,
-        };
+        let back = ways_back(&|k| f32::from(feed.solid[k]), cols, rows);
+        let cells = fed_cells(&feed, zone, &back, true);
+        let pushed = fastest_push(&feed) / h;
         // In parts, if the flow ran fast enough last frame to cross more than
         // MOST_CELLS_A_STEP cells: the pushes go in with the first.
-        let crossed = self.fastest.read() * dt / MOST_CELLS_A_STEP;
+        let flow = self.fastest.read().flow;
+        let crossed = flow * dt / MOST_CELLS_A_STEP;
         let parts = (crossed.ceil() as usize).clamp(1, MOST_PARTS);
+        let unpushed = (parts > 1).then(|| fed_cells(&feed, zone, &back, false));
+        let size = place.size;
+        self.grid = [rx, ry, (cols - 2) as f32, (rows - 2) as f32];
+        let depth = layer.depth / mm;
+        let asked = Asked {
+            cells,
+            maps: uniforms(i, size, h, 1.0, depth, shallow, Fields::default()),
+            layer: *layer,
+            plan: self.feeder.chip_sparkles(i),
+        };
+        let stirred = fresh || moved.is_some() || !i.removed.is_empty() || pours(i);
+        self.rests = self.rest.rests(&asked, self.sparkles.read(), dt, stirred);
+        if self.rests {
+            return Ok(());
+        }
+        self.fluid.feed(KEY, size, asked.cells);
+        let step = stepped_by(layer, &place);
         // One part's commands go with the maps' in one submission ([`Liquid::submit_held`]);
         // several parts each write the fluid's uniforms, so each goes on its own.
         self.fluid.hold(parts == 1);
         for k in 0..parts {
-            if k > 0 {
-                let still = (0..cols * rows)
-                    .flat_map(|k| {
-                        let [u, v] = push(k, [0.0, 0.0]);
-                        [wall(k), u, v, cover(k)]
-                    })
-                    .collect();
-                self.fluid.feed(KEY, size, still);
+            if let Some(cells) = unpushed.as_ref().filter(|_| k > 0) {
+                self.fluid.feed(KEY, size, cells.clone());
             }
             self.t += f64::from(dt) / parts as f64;
             let stepped = self.fluid.step_with(
@@ -649,6 +830,7 @@ impl Liquid {
                 &step,
                 &Effects {
                     shallow,
+                    fastest: Some((flow + pushed) * FASTER),
                     ..effects(layer, mm, h)
                 },
                 self.t,
@@ -658,17 +840,7 @@ impl Liquid {
                 return Err(e);
             }
         }
-        self.draw(
-            device,
-            queue,
-            i,
-            size,
-            h,
-            layer.depth / mm,
-            shallow,
-            dt,
-            fresh,
-        );
+        self.draw(device, queue, i, size, h, depth, shallow, dt, fresh);
         Ok(())
     }
 
@@ -718,14 +890,15 @@ impl Liquid {
         // takes its liquid out of the water (it's the base liquid again), and those after it move
         // down a field; a new one starts from none.
         let pouring = 1 + i.bucket_count.min(FluidInput::BUCKETS);
-        let gone = i.removed.filter(|&k| k >= 1 && k < self.pouring && !fresh);
-        if gone.is_some() {
+        let gone = !fresh && i.removed.iter().any(|k| (1..self.pouring).contains(k));
+        if gone {
             // A bucket taken out after this step's flow, as it always went.
             let fluid: Vec<_> = self.fluid.take_held().collect();
             if !fluid.is_empty() {
                 queue.submit(fluid);
             }
         }
+        let faded = self.ink_in(i, dt, fresh);
         let (Some(read), Some(fed), Some(g)) = (
             self.fluid.read(KEY),
             self.fluid.fed(KEY),
@@ -733,20 +906,31 @@ impl Liquid {
         ) else {
             return;
         };
-        if let Some(k) = gone {
-            remove(device, queue, g, k, self.pouring);
+        if gone {
+            // A bucket added after them takes a field past those left, which starts from none
+            // (`fresh_from`).
+            self.pouring = remove_all(device, queue, g, &i.removed, self.pouring);
         }
-        // The ink carried in substeps, each sweeping at most SWEPT_STEP cells through a side (the
-        // fastest flow read a frame late, so with room to spare).
-        let sweeps = self.fastest.read() * dt * CARRY_SPARE / SWEPT_STEP;
-        let substeps = (sweeps.ceil() as usize).clamp(1, MOST_SUBSTEPS);
+        // The ink carried in substeps, each taking at most TAKEN_STEP out of a cell, and as many
+        // as Spread takes, each spreading at most SPREAD_STEP. None while the water holds nothing
+        // poured, but to clear what a new field held.
+        let flow = self.fastest.read();
+        let sweeps = (flow.taken * dt / TAKEN_STEP).ceil() as usize;
+        let spreads = (blur_of(i, h, dt) / SPREAD_STEP).ceil() as usize;
+        let substeps = if self.inked.is_some() {
+            sweeps.clamp(1, MOST_SUBSTEPS).max(spreads)
+        } else {
+            usize::from(fresh || faded || pouring > self.pouring)
+        };
+        let level = (LEVEL_A_CELL * flow.flow * dt).max(LEVEL_LEAST) / substeps.max(1) as f32;
         self.carries += 1;
         let k = Fields {
             pouring,
             fresh,
-            fresh_from: self.pouring,
+            fresh_from: if faded { 0 } else { self.pouring },
             substeps,
             down_first: self.carries % 2 == 1,
+            level: level.min(LEVEL_MOST),
         };
         queue.write_buffer(
             &self.passes.uniforms,
@@ -764,23 +948,13 @@ impl Liquid {
             substeps,
         );
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-        let groups = [size[0].div_ceil(GROUP), size[1].div_ceil(GROUP)];
         let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("liquid"),
-                timestamp_writes: None,
-            });
-            for (pipeline, group) in &steps {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], 1);
-            }
-        }
+        run(&mut encoder, &steps, size);
         drop(steps);
         // The fields this step left are where the last substep carried them.
         if at != now {
             g.dye.swap(now, at);
+            g.water.swap(now, at);
         }
         // Its sparkles and readings, from the flow, walls and ink this step left.
         let plan = self.feeder.chip_sparkles(i);
@@ -812,6 +986,22 @@ impl Liquid {
         if !self.hold {
             self.submit_held(queue);
         }
+    }
+
+    /// Keeps count of what is poured into the water by step `i` of `dt` seconds (none is left once
+    /// the liquid is `fresh`): whether the last of it has just faded out.
+    fn ink_in(&mut self, i: &FluidInput, dt: f32, fresh: bool) -> bool {
+        if fresh {
+            self.inked = None;
+        }
+        if pours(i) {
+            self.inked = Some(0.0);
+            return false;
+        }
+        let since = self.inked.map(|s| s + dt);
+        let faded = i.ink_fade > 0.0 && since.is_some_and(|s| s > FADED * i.ink_fade);
+        self.inked = since.filter(|_| !faded);
+        faded
     }
 
     /// Leaves each step's last commands for the app to add its own to, drawing from this
@@ -857,6 +1047,12 @@ impl Liquid {
         Some([&g.maps[0], &g.maps[1], &g.maps[2], self.sparkles.glints()])
     }
 
+    /// Its depth over the rest depth and its flow (radii a second), each cell ([`Fluid::read`]).
+    /// `None` until the first step.
+    pub fn read(&self) -> Option<&wgpu::Texture> {
+        self.fluid.read(KEY)
+    }
+
     /// The mass each cell holds past its rest, ρ − 1: the liquid's depth over its rest depth,
     /// less 1 (see [`Fluid::mass`]). `None` until the first step.
     pub fn mass(&self) -> Option<&wgpu::Texture> {
@@ -864,11 +1060,18 @@ impl Liquid {
     }
 
     /// The liquids each cell holds, a layer each (Rgba32Float): the base liquid and the
-    /// buckets as their amount (rgb premultiplied, alpha the amount), the last layer the
-    /// water's amount. `None` until the first step.
+    /// buckets as their amount (rgb premultiplied, alpha the amount) of the water there
+    /// ([`Liquid::water`]). `None` until the first step.
     pub fn fields(&self) -> Option<&wgpu::Texture> {
         let g = self.grids.as_ref()?;
         Some(&g.dye[g.now])
+    }
+
+    /// How much water each cell holds as the ink's carry moves it (R32Float; 1 at rest). `None`
+    /// until the first step.
+    pub fn water(&self) -> Option<&wgpu::Texture> {
+        let g = self.grids.as_ref()?;
+        Some(&g.water[g.now])
     }
 
     /// Counts the maps made anew (a new grid size): bind them again when it changes.
@@ -894,12 +1097,35 @@ impl Liquid {
         2.0 * self.grid[0] / self.grid[2].max(1.0)
     }
 
+    /// Whether the last step was left out, the liquid at rest: still, and nothing new asked of it.
+    /// Its maps are as they were, so what is drawn from them needn't be drawn again.
+    pub fn rests(&self) -> bool {
+        self.rests
+    }
+
     /// The grid and steps, or why it didn't compile.
     pub fn status(&self) -> String {
         match &self.error {
             Some(e) => e.clone(),
             None => self.fluid.status().replacen("Gas", "Liquid", 1),
         }
+    }
+}
+
+/// Passes `steps` recorded into `encoder`, each over a grid `size` cells.
+fn run(
+    encoder: &mut wgpu::CommandEncoder,
+    steps: &[(&wgpu::ComputePipeline, wgpu::BindGroup)],
+    size: [u32; 2],
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("liquid"),
+        timestamp_writes: None,
+    });
+    for (pipeline, group) in steps {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
     }
 }
 
@@ -918,7 +1144,7 @@ fn record<'a>(
     let (was, now) = (g.now, 1 - g.now);
     let mut bind =
         |kind, views: &[(u32, &wgpu::Texture, Seen)]| binds.get(device, passes, kind, views);
-    use Seen::{First, Layers, Whole};
+    use Seen::{Layers, Whole};
     // Every field carried a substep along one way into the spare, then along the other back,
     // spread, faded and poured: from the last step's fields into this one's, then to and fro
     // between them. Each pass carries every field (a pass a field made Goo lab lag), and the
@@ -926,29 +1152,21 @@ fn record<'a>(
     let ways: Vec<_> = [(was, now), (now, was)]
         .into_iter()
         .map(|(from, into)| {
-            let step = bind(
-                Kind::Step,
-                &[
-                    (1, read, Whole),
-                    (2, fed, Whole),
-                    (3, &g.dye[from], First),
-                    (4, &g.height[was], Whole),
-                    (SOURCE_FIELDS, &g.dye[from], Layers),
-                    (5, &g.dye[2], Layers),
-                ],
-            );
-            let ink = bind(
-                Kind::Ink,
-                &[
-                    (1, read, Whole),
-                    (2, fed, Whole),
-                    (3, &g.dye[from], First),
-                    (4, &g.height[was], Whole),
-                    (SOURCE_FIELDS, &g.dye[2], Layers),
-                    (5, &g.dye[into], Layers),
-                ],
-            );
-            (step, ink)
+            [(from, 2), (2, into)].map(|(from, into)| {
+                bind(
+                    Kind::Carry,
+                    &[
+                        (1, read, Whole),
+                        (2, fed, Whole),
+                        (4, &g.height[was], Whole),
+                        (SOURCE_FIELDS, &g.dye[from], Layers),
+                        (SOURCE_WATER, &g.water[from], Whole),
+                        (SIDES, &g.sides, Layers),
+                        (5, &g.dye[into], Layers),
+                        (INTO_WATER, &g.water[into], Whole),
+                    ],
+                )
+            })
         })
         .collect();
     // The surface, once, from the last step's into this one's.
@@ -957,14 +1175,14 @@ fn record<'a>(
         &[
             (1, read, Whole),
             (2, fed, Whole),
-            (3, &g.dye[was], First),
             (4, &g.height[was], Whole),
             (6, &g.height[now], Whole),
+            (INTO_SIDES, &g.sides, Layers),
         ],
     );
     let mut steps = vec![(&passes.surface, surface)];
     for n in 0..substeps {
-        let (step, ink) = &ways[n % 2];
+        let [step, ink] = &ways[n % 2];
         steps.push((&passes.step, step.clone()));
         steps.push((&passes.ink, ink.clone()));
     }
@@ -975,9 +1193,9 @@ fn record<'a>(
         &[
             (1, read, Whole),
             (2, fed, Whole),
-            (3, &g.dye[at], First),
             (4, &g.height[now], Whole),
             (EVERY_FIELD, &g.dye[at], Layers),
+            (SOURCE_WATER, &g.water[at], Whole),
             (7, &g.maps[0], Whole),
             (8, &g.maps[1], Whole),
             (9, &g.maps[2], Whole),
@@ -987,11 +1205,10 @@ fn record<'a>(
     (steps, at)
 }
 
-/// How a bind group sees a texture: whole, its first layer alone, or all its layers.
+/// How a bind group sees a texture: whole, or all its layers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Seen {
     Whole,
-    First,
     Layers,
 }
 
@@ -999,7 +1216,6 @@ impl Seen {
     fn view(self, t: &wgpu::Texture) -> wgpu::TextureView {
         match self {
             Seen::Whole => t.create_view(&Default::default()),
-            Seen::First => layer(t, 0),
             Seen::Layers => layers(t),
         }
     }
@@ -1009,8 +1225,7 @@ impl Seen {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Surface,
-    Step,
-    Ink,
+    Carry,
     Maps,
 }
 
@@ -1048,8 +1263,7 @@ impl Binds {
         }
         let layout = match kind {
             Kind::Surface => &passes.surface_layout,
-            Kind::Step => &passes.step_layout,
-            Kind::Ink => &passes.ink_layout,
+            Kind::Carry => &passes.carry_layout,
             Kind::Maps => &passes.maps_layout,
         };
         let views: Vec<_> = views.iter().map(|&(b, t, s)| (b, s.view(t))).collect();
@@ -1083,15 +1297,34 @@ fn bind_group(
 
 /// How the maps' passes carry the fields this step: how many liquids pour (the fields 0 to
 /// that less 1 in use), whether every field starts afresh (a new grid: all base liquid), from
-/// which field on they start afresh (a new bucket's), in how many substeps, and whether down
-/// first this frame.
-#[derive(Clone, Copy)]
+/// which field on they start afresh (a new bucket's), in how many substeps, whether down
+/// first this frame, and how much the water levels out across a side in each.
+#[derive(Clone, Copy, Default)]
 struct Fields {
     pouring: usize,
     fresh: bool,
     fresh_from: usize,
     substeps: usize,
     down_first: bool,
+    level: f32,
+}
+
+/// The fields of the buckets `removed` (in that order) taken out of the fields `g` last stepped
+/// (of `pouring` liquids): how many are left. A bucket that never reached the water has none.
+fn remove_all(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    g: &mut Grids,
+    removed: &[usize],
+    mut pouring: usize,
+) -> usize {
+    for &k in removed {
+        if (1..pouring).contains(&k) {
+            remove(device, queue, g, k, pouring);
+            pouring -= 1;
+        }
+    }
+    pouring
 }
 
 /// Bucket `k`'s field taken out of the fields `g` last stepped (of `pouring` liquids), those
@@ -1115,8 +1348,8 @@ fn remove(device: &wgpu::Device, queue: &wgpu::Queue, g: &mut Grids, k: usize, p
             },
         );
     };
-    for f in (0..pouring).chain([WATER]) {
-        if f < k || f == WATER {
+    for f in 0..pouring {
+        if f < k {
             copy(&mut encoder, f, f);
         } else if f > k {
             copy(&mut encoder, f, f - 1);
@@ -1139,6 +1372,12 @@ fn liquid(i: &FluidInput, k: usize) -> &Bucket {
 fn looks(b: &Bucket) -> [f32; 4] {
     let dye = b.dye.clamp(0.0, 1.0);
     [dye, dye * b.glow.max(0.0), 0.0, 0.0]
+}
+
+/// How far the inks spread in a step of `dt` seconds on cells of `h` radii, cells².
+fn blur_of(i: &FluidInput, h: f32, dt: f32) -> f32 {
+    let d = i.look.ink_diffusion;
+    FluidCore::DIFFUSION * d * d * dt / (h * h)
 }
 
 /// The maps' uniforms (maps.wgsl's `Maps`) for step `i` on a grid `size` cells of `h` radii, of
@@ -1172,7 +1411,7 @@ fn uniforms(
     } else {
         0.0
     };
-    let blur = FluidCore::DIFFUSION * f.ink_diffusion * f.ink_diffusion * dt / (h * h);
+    let blur = blur_of(i, h, dt);
     let (rx, ry) = (
         (size[0] as f32 - 2.0) * h / 2.0,
         (size[1] as f32 - 2.0) * h / 2.0,
@@ -1212,7 +1451,7 @@ fn uniforms(
         k.pouring as f32,
         k.substeps as f32,
         on(k.down_first),
-        0.0,
+        k.level,
     ];
     floats.extend(base.colour.map(|v| v.clamp(0.0, 1.0) * dye));
     floats.push(0.0);

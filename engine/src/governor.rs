@@ -15,10 +15,14 @@
 //!   is over budget when its work takes more than [HEADROOM] of the frame period, or the frame came
 //!   late (a missed vsync, so the GPU or the system was the slow part).
 //! - Down fast: [DOWN_FRAMES] frames over budget in a row step down one rung, two when the recent
-//!   average is far over. Up slowly: the work the next rung up is expected to take (the slow average
-//!   times what that rung was seen to cost against this one, learned at each step) must stay under
-//!   [UP_SHARE] of its budget for [UP_HOLD_MS]. A step up that has to be undone soon doubles that wait (up to
+//!   average is far over. Up slowly: the work (its slow average: a frame's takes as long at any
+//!   rate) must stay under [UP_SHARE] of the next rung up's budget for [UP_HOLD_MS] of frames, however
+//!   many pauses lie between them. A step up that has to be undone soon doubles that wait (up to
 //!   [UP_HOLD_MAX_MS]), so the governor doesn't flicker between two rungs; a long calm halves it again.
+//!   (Until engine 0.50 it learned at each step what the upper rung cost against the lower: something
+//!   else that loaded the device and went again left it reckoning a frame at a higher rate up to eight
+//!   times dearer, and it never climbed back; and a pause started the wait again, so swipes shorter
+//!   than the wait never climbed at all: Swipely at 40 fps after music, 2026-12-17.)
 //!
 //! The same code runs on the PC and the phone, so their logs compare. Everything is deterministic:
 //! the same frame times give the same rungs. A governor that is [Governor::fixed] stays at rung 0, so
@@ -41,11 +45,6 @@ pub const DOWN_FRAMES: i32 = 3;
 pub const FAR_OVER: f32 = 1.6;
 /// A step up needs the next rung's expected work under this share of its budget.
 pub const UP_SHARE: f32 = 0.9;
-/// What a rung is expected to cost against the one below it, before the governor has seen both:
-/// a frame-rate rung costs the same per frame; a fidelity rung is guessed at this much more.
-pub const GUESS_RATIO: f32 = 1.5;
-/// Frames after a step before the new rung's cost is read, to learn the two rungs' ratio.
-pub const LEARN_FRAMES: i32 = 8;
 /// How long it must stay so, ms, at first.
 pub const UP_HOLD_MS: f32 = 1000.0;
 /// The longest that wait grows to, ms.
@@ -219,23 +218,6 @@ fn ladder_of(mode: Mode, screen_hz: i32, base: Base, brake: bool) -> Vec<Plan> {
     out
 }
 
-/// The first guess of each rung's work against the next one down: the same for a frame-rate rung,
-/// [GUESS_RATIO] for a fidelity rung.
-fn guesses(rungs: &[Plan]) -> Vec<f32> {
-    let mut g: Vec<f32> = rungs
-        .windows(2)
-        .map(|w| {
-            if w[0].fps != w[1].fps {
-                1.0
-            } else {
-                GUESS_RATIO
-            }
-        })
-        .collect();
-    g.push(1.0);
-    g
-}
-
 /// What a frame did to the governor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -263,10 +245,6 @@ pub struct Governor {
     hold_ms: f32,
     since_up_ms: f32,
     since_down_ms: f32,
-    /// ratio[r]: rung r's work against rung r + 1's, as seen (or guessed).
-    ratio: Vec<f32>,
-    /// A step to learn from: (the upper rung, its work, frames left before reading the lower).
-    learn: Option<(usize, f32, i32, bool)>,
     /// Frames seen, steps down and up so far (for the debug readout and logs).
     pub frames: u64,
     pub downs: u32,
@@ -281,8 +259,6 @@ impl Governor {
             screen_hz,
             base,
             braked: false,
-            ratio: guesses(&rungs),
-            learn: None,
             rungs,
             rung: 0,
             fixed: false,
@@ -316,8 +292,6 @@ impl Governor {
                 .position(|p| p.fps <= old.fps && p.liquid_cells <= old.liquid_cells)
                 .unwrap_or(0)
         };
-        self.ratio = guesses(&rungs);
-        self.learn = None;
         self.rungs = rungs;
         self.rung = at;
         self.over_run = 0;
@@ -339,9 +313,7 @@ impl Governor {
         let fps = self.rungs[self.rung].fps;
         self.braked = true;
         self.rungs = self.made();
-        self.ratio = guesses(&self.rungs);
         self.rung = self.rungs.iter().position(|p| p.fps <= fps).unwrap_or(0);
-        self.learn = None;
     }
 
     /// The plan for the next frame.
@@ -371,26 +343,18 @@ impl Governor {
         self.hold_ms
     }
 
-    /// What the rung above is expected to cost against this one (ratio of their work per frame).
-    pub fn ratio_up(&self) -> f32 {
-        if self.rung == 0 {
-            1.0
-        } else {
-            self.ratio[self.rung - 1]
-        }
-    }
-
     /// A frame ended: its work took `work_ms` and it came `interval_ms` after the one before.
     pub fn frame(&mut self, work_ms: f32, interval_ms: f32) -> Step {
         if work_ms.is_nan() || interval_ms.is_nan() || work_ms < 0.0 || interval_ms < 0.0 {
             return Step::Stay;
         }
         if interval_ms > PAUSE_MS {
-            // A pause: the averages restart from the next frame, nothing steps.
+            // A pause: the averages restart from the next frame, nothing steps. The calm before it
+            // still counts.
             self.over_run = 0;
-            self.calm_ms = 0.0;
             self.fast = 0.0;
-            self.learn = None;
+            self.slow = 0.0;
+            self.went_by(interval_ms);
             return Step::Stay;
         }
         self.average(work_ms, interval_ms);
@@ -406,7 +370,6 @@ impl Governor {
             }
             return Step::Stay;
         }
-        self.learnt();
 
         let p = self.rungs[self.rung];
         let budget = p.budget_ms();
@@ -415,7 +378,7 @@ impl Governor {
         self.over_run = if over { self.over_run + 1 } else { 0 };
 
         if self.over_run >= DOWN_FRAMES && self.rung + 1 < self.rungs.len() {
-            return self.down(budget, late);
+            return self.down(budget);
         }
         if self.rung == 0 || over {
             self.calm_ms = 0.0;
@@ -424,8 +387,7 @@ impl Governor {
         self.up(interval_ms)
     }
 
-    /// The frame's work into the fast and slow averages, and the time since the last step up
-    /// and down (the hold before stepping up again halves once settled).
+    /// The frame's work into the fast and slow averages, and its time.
     fn average(&mut self, work_ms: f32, interval_ms: f32) {
         self.frames += 1;
         if self.fast == 0.0 {
@@ -437,38 +399,22 @@ impl Governor {
             self.fast += (work_ms - self.fast) * FAST_W;
         }
         self.slow += (work_ms - self.slow) * SLOW_W;
-        self.since_up_ms += interval_ms;
-        self.since_down_ms += interval_ms;
-        if self.since_down_ms >= SETTLE_MS && self.hold_ms > UP_HOLD_MS {
-            self.hold_ms = (self.hold_ms * 0.5).max(UP_HOLD_MS);
-            self.since_down_ms = 0.0;
-        }
+        self.went_by(interval_ms);
     }
 
-    /// After a step, once LEARN_FRAMES have passed: how much the two rungs' work differs.
-    fn learnt(&mut self) {
-        let Some((upper, was, left, down)) = self.learn else {
-            return;
-        };
-        if left > 1 {
-            self.learn = Some((upper, was, left - 1, down));
-            return;
-        }
-        self.learn = None;
-        // Down: `was` is the upper rung's work, now the lower's is read. Up: the reverse.
-        let r = if down {
-            was / self.fast
-        } else {
-            self.fast / was
-        };
-        if r.is_finite() && r > 0.0 {
-            let r = r.clamp(1.0, 8.0);
-            self.ratio[upper] = 0.5 * (self.ratio[upper] + r);
+    /// `ms` went by since the last step up and down: the hold before stepping up again halves for
+    /// each [SETTLE_MS] without a step down.
+    fn went_by(&mut self, ms: f32) {
+        self.since_up_ms += ms;
+        self.since_down_ms += ms;
+        while self.since_down_ms >= SETTLE_MS && self.hold_ms > UP_HOLD_MS {
+            self.hold_ms = (self.hold_ms * 0.5).max(UP_HOLD_MS);
+            self.since_down_ms -= SETTLE_MS;
         }
     }
 
     /// Down a rung, or two when far over `budget`.
-    fn down(&mut self, budget: f32, late: bool) -> Step {
+    fn down(&mut self, budget: f32) -> Step {
         let n = if self.fast > budget * FAR_OVER { 2 } else { 1 };
         let from = self.rung;
         self.rung = (self.rung + n).min(self.rungs.len() - 1);
@@ -478,9 +424,6 @@ impl Governor {
         if self.since_up_ms < BOUNCE_MS {
             self.hold_ms = (self.hold_ms * 2.0).min(UP_HOLD_MAX_MS);
         }
-        // A frame that was only late (the GPU, the system) says nothing about the work's ratio.
-        self.learn =
-            (self.rung == from + 1 && !late).then_some((from, self.fast, LEARN_FRAMES, true));
         self.over_run = 0;
         self.calm_ms = 0.0;
         self.settle = SETTLE_FRAMES;
@@ -492,12 +435,11 @@ impl Governor {
         Step::Down
     }
 
-    /// Up a rung once the work would have fit the rung above for the hold time.
+    /// Up a rung (always a frame rate: the brake never comes off) once the work has fit the rung
+    /// above for the hold time.
     fn up(&mut self, interval_ms: f32) -> Step {
-        let up = self.rungs[self.rung - 1];
-        let ratio = self.ratio[self.rung - 1];
-        let fits = up.budget_ms() * UP_SHARE;
-        if self.slow * ratio < fits && self.fast * ratio < up.budget_ms() {
+        let budget = self.rungs[self.rung - 1].budget_ms();
+        if self.slow < budget * UP_SHARE && self.fast < budget {
             self.calm_ms += interval_ms;
         } else {
             self.calm_ms = 0.0;
@@ -505,7 +447,6 @@ impl Governor {
         if self.calm_ms < self.hold_ms {
             return Step::Stay;
         }
-        self.learn = Some((self.rung - 1, self.fast, LEARN_FRAMES, false));
         self.rung -= 1;
         self.calm_ms = 0.0;
         self.since_up_ms = 0.0;

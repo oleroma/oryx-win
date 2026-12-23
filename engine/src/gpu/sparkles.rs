@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 const SOURCE: &str = include_str!("sparkles.wgsl");
-const UNIFORM_BYTES: u64 = 7 * 16;
-/// The most flakes (a shape's: [`FluidCore`]'s `DOMAIN_MAXP`).
-pub const MOST: usize = 8000;
+const UNIFORM_BYTES: u64 = 8 * 16;
+/// The most flakes: a shape's ([`FluidCore`]'s `DOMAIN_MAXP`) at the finest level
+/// ([`MOST_SPARKLES`](crate::host::perf::MOST_SPARKLES) times as many).
+pub const MOST: usize = 24_000;
 const FLAKE_BYTES: u64 = 32;
 /// The glints map's most cells (G × G).
 const MOST_GLINTS: usize = FluidCore::G * FluidCore::G;
@@ -43,8 +44,7 @@ pub struct Readings {
 
 pub struct Sparkles {
     layout: wgpu::BindGroupLayout,
-    /// The squeeze taken out of the flow the flakes ride (sparkles.wgsl's SWEEPS sweeps, as the
-    /// processor's), in one dispatch.
+    /// The squeeze taken out of the flow the flakes ride, in one dispatch.
     project: wgpu::ComputePipeline,
     sparkle: wgpu::ComputePipeline,
     glints_pass: wgpu::ComputePipeline,
@@ -56,7 +56,7 @@ pub struct Sparkles {
     back: wgpu::Buffer,
     /// 0: none asked, 1: copied this step, 3: on its way, 2: back (mapped).
     state: Arc<AtomicU8>,
-    /// Each cell's buffers (divergence, pressure twice, the flow without squeeze, the dye last
+    /// Each cell's buffers (divergence, pressure, which cells are open, the flow without squeeze, the dye last
     /// step), for `cells` cells.
     cells: usize,
     grid_bufs: Option<[wgpu::Buffer; 5]>,
@@ -65,6 +65,8 @@ pub struct Sparkles {
     glint_size: [u32; 2],
     /// Counts the glints maps made anew.
     made: u64,
+    /// Whether the glints map was ever drawn (an empty one too).
+    drawn: bool,
     /// How many flakes there were last step.
     had: usize,
     /// The liquid's clock (seconds, wrapped at 600) and steps.
@@ -72,6 +74,9 @@ pub struct Sparkles {
     steps: u32,
     /// The grid's size last step: a new one starts the dye's unrest afresh.
     size: [u32; 2],
+    /// How the grid moved over the liquid since the last step ([`Sparkles::moved`]): its middle's
+    /// shift, and a design unit's size before over now. `None`: not at all.
+    moved: Option<([f32; 2], f32)>,
     last: Readings,
 }
 
@@ -163,10 +168,12 @@ impl Sparkles {
             glints: glint_texture(device, [1, 1]),
             glint_size: [1, 1],
             made: 0,
+            drawn: false,
             had: 0,
             time: 0.0,
             steps: 0,
             size: [0, 0],
+            moved: None,
             last: Readings::default(),
         }
     }
@@ -184,6 +191,12 @@ impl Sparkles {
     /// Counts the glints maps made anew (a new size): bind it again when it changes.
     pub fn made(&self) -> u64 {
         self.made
+    }
+
+    /// The grid moved over the liquid (`m`), its middle by `shift`: the flakes stay where they
+    /// were in it, and its dye's unrest starts afresh.
+    pub(super) fn moved(&mut self, shift: [f32; 2], m: &super::regrid::Move) {
+        self.moved = Some((shift, m.scale));
     }
 
     /// The readings, taking in the last step's when they have come back: what the liquid did
@@ -214,12 +227,14 @@ impl Sparkles {
                     .min(6) as usize
                 };
                 let r = &mut self.last;
-                r.glints = (0..count(0))
-                    .map(|e| [f(2 + 2 * e), f(3 + 2 * e)])
-                    .collect();
-                r.walls = (0..count(1))
-                    .map(|e| [f(14 + 2 * e), f(15 + 2 * e)])
-                    .collect();
+                // (With those no one has taken yet: a step reads its flow before the app reads
+                // the rest.)
+                r.glints
+                    .extend((0..count(0)).map(|e| [f(2 + 2 * e), f(3 + 2 * e)]));
+                r.walls
+                    .extend((0..count(1)).map(|e| [f(14 + 2 * e), f(15 + 2 * e)]));
+                r.glints.truncate(FluidCore::GLINT_EV);
+                r.walls.truncate(FluidCore::GLINT_EV);
                 let read = |q: usize| f(26 + q);
                 r.core = [read(0), read(1)];
                 r.kinetic = read(2);
@@ -289,7 +304,7 @@ impl Sparkles {
             self.glint_size = glint_size;
             self.made += 1;
         }
-        let fresh = size != self.size;
+        let fresh = size != self.size || self.moved.is_some();
         self.size = size;
         fresh
     }
@@ -310,7 +325,8 @@ impl Sparkles {
         self.time = (self.time + dt) % 600.0;
         self.steps = self.steps.wrapping_add(1);
         let want = plan.want.min(MOST);
-        let u: [[f32; 4]; 7] = [
+        let (shift, scale) = self.moved.take().unwrap_or(([0.0; 2], 1.0));
+        let u: [[f32; 4]; 8] = [
             [size[0] as f32, size[1] as f32, h, dt.max(1e-4)],
             [reach[0], reach[1], self.time, f32::from_bits(self.steps)],
             [
@@ -343,6 +359,7 @@ impl Sparkles {
                 plan.edge,
                 if fresh { 1.0 } else { 0.0 },
             ],
+            [shift[0], shift[1], scale, 0.0],
         ];
         self.had = want;
         let bytes: Vec<u8> = u.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
@@ -366,6 +383,7 @@ impl Sparkles {
         dt: f32,
         plan: &Plan,
     ) {
+        let had = (self.had, self.made);
         let fresh = self.fit(device, size, plan);
         let want = self.write_uniforms(queue, size, h, reach, dt, plan, fresh);
         let glint_size = self.glint_size;
@@ -416,12 +434,16 @@ impl Sparkles {
                 pass.set_pipeline(&self.sparkle);
                 pass.dispatch_workgroups((want as u32).div_ceil(64), 1, 1);
             }
-            pass.set_pipeline(&self.glints_pass);
-            pass.dispatch_workgroups(
-                glint_size[0].div_ceil(GROUP),
-                glint_size[1].div_ceil(GROUP),
-                1,
-            );
+            // With no sparkles now nor before, the map is as empty as it was.
+            if want > 0 || had.0 > 0 || had.1 != self.made || !self.drawn {
+                pass.set_pipeline(&self.glints_pass);
+                pass.dispatch_workgroups(
+                    glint_size[0].div_ceil(GROUP),
+                    glint_size[1].div_ceil(GROUP),
+                    1,
+                );
+                self.drawn = true;
+            }
             pass.set_pipeline(&self.read);
             pass.dispatch_workgroups(1, 1, 1);
         }

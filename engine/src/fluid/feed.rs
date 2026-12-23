@@ -8,7 +8,7 @@ use super::*;
 /// (`cols` × `rows` cells, the walls' ring included, row by row).
 /// What the graphics chip's sparkles and readings take from a step's input, as the processor's
 /// liquid has them after [`FluidCore::feed`] ([`FluidCore::chip_sparkles`]).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SparklePlan {
     /// How many flakes, 0 with sparkles off.
     pub want: usize,
@@ -62,7 +62,10 @@ pub struct Feed<'a> {
     /// How much of each cell the text's shallows cover now (0 open, 1 fully), row by row: the
     /// floor rises there (see [`crate::blocks::push::shallows`]). `None`: no shallows.
     pub cover: Option<&'a [f32]>,
-    /// The liquid starts afresh (new shape size, or asked).
+    /// Where the grid's middle is on the last step's (radii): a shape that changed on one side.
+    pub shift: [f32; 2],
+    /// The liquid starts afresh, as asked, or as another kind of shape does (a dot, or a shape of
+    /// its own). A new size doesn't: the liquid goes on where it was.
     pub fresh: bool,
     /// The step's length, seconds.
     pub dt: f32,
@@ -74,12 +77,30 @@ impl FluidCore {
     /// bursts (all the step's ticks at once). The liquid here doesn't move.
     pub fn feed(&mut self, i: &FluidInput) -> Feed<'_> {
         let mut o = std::mem::take(&mut self.feed_out);
-        let fresh = self.begin(i, &mut o);
+        // The processor's own flow stands still here: what the walls that moved leave in it is
+        // their push, this step's alone.
+        for f in [
+            &mut self.liquid.u,
+            &mut self.liquid.v,
+            &mut self.liquid.flow_u,
+            &mut self.liquid.flow_v,
+        ] {
+            f.fill(0.0);
+        }
+        let refit = match (&self.domain, &i.domain) {
+            (Some(had), Some(d)) => !std::sync::Arc::ptr_eq(had, d),
+            _ => false,
+        };
+        let fresh = i.fresh || self.domain.is_some() != i.domain.is_some();
+        self.begin(i, &mut o);
         self.feed_out = o;
+        if fresh {
+            self.chip_flow = (0.0, 0.0);
+        }
         let dt = coerce(i.dt, 0.001, Self::MAX_DT);
         // The dot's grid reaches as far as its tail and drop do, as on the processor.
         if self.domain.is_none() {
-            self.reach(i, dt, i.look.reads());
+            self.reach_in_steps(i, dt);
         }
         self.wall(
             i.shape, i.squash, i.angle, i.cx, i.cy, i.r, &i.parts, i.part_n,
@@ -88,14 +109,17 @@ impl FluidCore {
         let rr = jm::max(i.r, 1.0);
         self.last_vx = i.body_vx / rr;
         self.last_vy = i.body_vy / rr;
-        // The drift, the slow wander that never stops: what it adds to the flow this step.
         let n = self.g.w * self.g.wy;
-        self.liquid.flow_u[..n].fill(0.0);
-        self.liquid.flow_v[..n].fill(0.0);
+        for (flow, push) in [
+            (&mut self.liquid.flow_u, &mut self.liquid.u),
+            (&mut self.liquid.flow_v, &mut self.liquid.v),
+        ] {
+            flow[..n].copy_from_slice(&push[..n]);
+            push[..n].fill(0.0);
+        }
+        // The drift, the slow wander that never stops: what it adds to the flow this step.
         if i.drift_x != 0.0 || i.drift_y != 0.0 {
             let l = &mut self.liquid;
-            l.u[..n].fill(0.0);
-            l.v[..n].fill(0.0);
             self.drift.run(
                 &self.g,
                 l,
@@ -105,8 +129,10 @@ impl FluidCore {
                 i.drift_way,
                 dt,
             );
-            l.flow_u[..n].copy_from_slice(&l.u[..n]);
-            l.flow_v[..n].copy_from_slice(&l.v[..n]);
+            for k in 0..n {
+                l.flow_u[k] += l.u[k];
+                l.flow_v[k] += l.v[k];
+            }
             l.u[..n].fill(0.0);
             l.v[..n].fill(0.0);
         }
@@ -136,11 +162,57 @@ impl FluidCore {
             push_v: &self.liquid.flow_v[..n],
             cover: (self.shallows.on && self.shallows.now.len() >= n)
                 .then(|| &self.shallows.now[..n]),
+            shift: if refit {
+                [i.shift_x, i.shift_y]
+            } else {
+                [0.0; 2]
+            },
             fresh,
             dt,
         }
     }
+
+    /// How fast the whole liquid on the graphics chip flows (its mean, radii a second), as last
+    /// read back: what the next [`FluidCore::feed`]'s sloshing is held to.
+    pub fn flows(&mut self, flow: [f32; 2]) {
+        self.chip_flow = (flow[0], flow[1]);
+    }
+
+    /// The dot's grid reaching as far as its parts do, as [`FluidCore::step`]'s does, but a step
+    /// at a time (REACH_STEP): the liquid on the graphics chip is carried onto a new grid each
+    /// time it changes ([`crate::gpu::liquid`]), and carried every frame, a tail's opening and
+    /// closing blurred it. It is out as far as the tail at once, and back once the tail has been
+    /// in for a while.
+    fn reach_in_steps(&mut self, i: &FluidInput, dt: f32) {
+        let want = self.wanted_reach(i);
+        self.eased_reach = jm::max(want, self.eased_reach);
+        self.eased_reach += (want - self.eased_reach) * jm::min(1.0, dt * 3.0);
+        let step_for = |r: f32| {
+            let n = ((r / Self::MIN_R).ln() / REACH_STEP.ln() - 1e-3).ceil();
+            jm::min(Self::MIN_R * REACH_STEP.powf(n.max(0.0)), Self::MAX_R)
+        };
+        let out = step_for(want);
+        // Back to a step only with room to spare in it: a tail that lies about as far as one
+        // reaches doesn't take the grid to and fro.
+        let roomy = if want > Self::MIN_R {
+            step_for(want * REACH_SPARE)
+        } else {
+            out
+        };
+        let back = jm::max(roomy, step_for(self.eased_reach / REACH_SPARE));
+        let r = if out > self.g.r {
+            out
+        } else {
+            jm::min(self.g.r, back)
+        };
+        self.reaches(r, false);
+    }
 }
+
+/// How much further each step of the dot's grid reaches than the one before, and how much
+/// room to spare a step has (its share more) before the grid goes back to it.
+const REACH_STEP: f32 = 1.2;
+const REACH_SPARE: f32 = 1.05;
 
 impl FluidCore {
     /// The sparkles the graphics chip carries for step `i` (after [`FluidCore::feed`] for it):
@@ -148,13 +220,13 @@ impl FluidCore {
     pub fn chip_sparkles(&self, i: &FluidInput) -> SparklePlan {
         let f = i.look;
         let share = i.sparkles;
-        let want = if f.brightness <= 0.0 {
+        let want = if f.brightness <= 0.0 || share <= 0.0 {
             0
         } else if self.domain.is_some() {
             coerce_i(
                 (260.0 * f.density * share * self.area / Self::PI_F) as i32,
                 20,
-                Self::DOMAIN_MAXP as i32,
+                (Self::DOMAIN_MAXP as f32 * share.max(1.0)) as i32,
             ) as usize
         } else {
             coerce_i((260.0 * f.density * share) as i32, 20, Self::MAXP as i32) as usize
@@ -314,6 +386,7 @@ impl FluidCore {
         };
         self.top_now = self.top_speed();
         self.read_flow(o);
+        self.flows([o.flow_x, o.flow_y]);
         self.report(i, o);
     }
 }

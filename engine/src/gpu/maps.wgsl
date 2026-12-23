@@ -23,7 +23,10 @@ struct Maps {
     // pours into
     k4: vec4<f32>,
     // how many liquids pour (the base liquid and the buckets: the fields' 0 to that less 1), how
-    // many substeps the ink is carried in this frame, which way it goes first (0 across, 1 down)
+    // many substeps the ink is carried in this frame, which way it goes first (0 across, 1 down),
+    // how much of the difference the water levels out across a side in a substep: where the
+    // cell-centred flow has gathered more water in one cell than the next, it flows back, as the
+    // water's weight would push it (the flow itself never sees a cell's worth of it)
     k5: vec4<f32>,
     // The base liquid: its colour times its dye (sRGB).
     base_col: vec4<f32>,
@@ -43,19 +46,17 @@ struct Maps {
 //   0: the base liquid poured in a colour of its own: its share times that colour (sRGB), its
 //      share
 //   1 to 8: each bucket there is (k5.x less 1 of them), alike
-//   9 (WATER): how much water the cell holds, as the carry moves it (1 at rest): each layer
-//      above holds its liquid's share times it, so it moves as its share of the water
-// Each field's a layer of one texture array, so a bucket more costs a layer, and any number of
+// How much water the cell holds, as the carry moves it (1 at rest), has a grid of its own
+// (`t_water`): each layer holds its liquid's share times it, so it moves as its share of the
+// water. Each field's a layer of one texture array, so a bucket more costs a layer, and any number of
 // them mixes alike. (Until 2026-12-14 oily liquids were kept apart and two reagents reacted
 // too: Olex, "lets take them out and focus on mixing just liquids".)
 const POURED: i32 = 9;
-const WATER: i32 = 9;
 @group(0) @binding(0) var<uniform> u: Maps;
-// The flow (depth, flow in radii a second, spin), what was fed (x: wall), the ink and surface
-// (x: its height, y: the shear the water remembers, a second) as the last step left them (or, for the maps, as this one did).
+// The flow (depth, flow in radii a second, spin), what was fed (x: wall), the surface (x: its height, y: the
+// shear the water remembers, a second) as the last step left it (or, for the maps, as this one did).
 @group(0) @binding(1) var t_read: texture_2d<f32>;
 @group(0) @binding(2) var t_fed: texture_2d<f32>;
-@group(0) @binding(3) var t_dye: texture_2d<f32>;
 @group(0) @binding(4) var t_hgt: texture_2d<f32>;
 @group(0) @binding(5) var o_dye: texture_storage_2d_array<rgba32float, write>;
 @group(0) @binding(6) var o_hgt: texture_storage_2d<rg32float, write>;
@@ -65,8 +66,18 @@ const WATER: i32 = 9;
 // Every field a carry reads (cs_step: the last substep's; cs_ink: carried along the first way),
 // a layer each.
 @group(0) @binding(21) var t_src: texture_2d_array<f32>;
-// The fastest the liquid flows, cells a second, as its bits (cs_fastest).
-@group(0) @binding(11) var<storage, read_write> fastest: atomic<u32>;
+// And the water, each cell.
+@group(0) @binding(22) var t_water: texture_2d<f32>;
+@group(0) @binding(23) var o_water: texture_storage_2d<r32float, write>;
+// What passes each cell's side to the next cell across (layer 0) and down (1), the same for
+// every substep of a frame (cs_surface works it out once): x how far the flow sweeps through it
+// a substep, cells; y how much of what flows a floor under the side lets through (0 where
+// either cell is a wall), below 0 where the cell behind the one it flows from is a wall.
+@group(0) @binding(24) var t_sides: texture_2d_array<f32>;
+@group(0) @binding(25) var o_sides: texture_storage_2d_array<rg32float, write>;
+// As their bits: the fastest the liquid flows, and the most of a cell its flow takes out of it
+// through its two sides along one way, both cells a second (cs_fastest).
+@group(0) @binding(11) var<storage, read_write> fastest: array<atomic<u32>, 2>;
 // Every field, for cs_maps, as this step left them (a layer each).
 @group(0) @binding(20) var t_f: texture_2d_array<f32>;
 
@@ -151,14 +162,15 @@ fn shear_at(c: vec2<i32>) -> f32 {
 // shear the water remembers: carried with it, easing toward the shear where it is now over k3.y
 // seconds, as ink stretched on its way still shows it. A swirl's water flows on through the spots
 // where its own shear and a neighbour's cancel, so those spots remember the shear it came
-// through. Once a frame, before the ink's substeps (it reads only the flow and the last frame's
-// surface: worked out in every substep, it came out the same each time).
+// through. Once a frame, before the ink's substeps, with the sides they carry it through (`side`).
 @compute @workgroup_size(8, 8)
 fn cs_surface(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = vec2<i32>(id.xy);
     if (!inside(c)) {
         return;
     }
+    textureStore(o_sides, c, 0, side(c, vec2<i32>(1, 0)));
+    textureStore(o_sides, c, 1, side(c, vec2<i32>(0, 1)));
     if (!open(c)) {
         textureStore(o_hgt, c, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         return;
@@ -182,48 +194,32 @@ fn cs_step(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!inside(c)) {
         return;
     }
-    if (!open(c)) {
-        for (var i = 0; i <= pouring(); i++) {
-            let k = nth(i);
-            textureStore(o_dye, c, k, select(textureLoad(t_src, c, k, 0), afresh(k), fresh(k)));
-        }
-        return;
-    }
     // Every field carried along the first way (across, or down every other frame); cs_ink
     // carries them along the other. All of them in one pass, each cell's: a pass a field cost a
-    // dispatch each, and the carry's many substeps made Goo lab lag.
+    // dispatch each, and the carry's many substeps made Goo lab lag. (A wall's sides pass
+    // nothing: it keeps what it has.)
     let row = row_of(c, first_way());
-    for (var i = 0; i <= pouring(); i++) {
-        let k = nth(i);
-        if (fresh(k)) {
-            textureStore(o_dye, c, k, afresh(k));
-        } else {
-            textureStore(o_dye, c, k, carried(row, k));
-        }
+    textureStore(o_water, c, vec4<f32>(select(water_carried(row), 1.0, all_fresh())));
+    for (var k = 0; k < pouring(); k++) {
+        textureStore(o_dye, c, k, select(carried(row, k), vec4<f32>(0.0), fresh(k)));
     }
 }
 
-// The fields carried: the poured liquids' (0 to pouring() less 1), then the water's, last.
-fn nth(i: i32) -> i32 {
-    return select(i, WATER, i >= pouring());
+// Whether the water starts afresh, on a new grid: all water, none of any poured liquid.
+fn all_fresh() -> bool {
+    return u.k.x > 0.5;
 }
-
-// Whether field `k` starts afresh: every one on a new grid, a new bucket's when it's added.
+// Whether field `k` does: every one on a new grid, a new bucket's when it's added.
 fn fresh(k: i32) -> bool {
-    return u.k.x > 0.5 || (k != WATER && f32(k) >= u.k4.z);
-}
-
-// What field `k` starts as: all water, and none of any poured liquid.
-fn afresh(k: i32) -> vec4<f32> {
-    return select(vec4<f32>(0.0), vec4<f32>(1.0), k == WATER);
+    return all_fresh() || f32(k) >= u.k4.z;
 }
 
 // The ink's carry, cell by cell: as much as flows through each side of a cell goes out of it
 // and into the cell on the other side, so none is made or lost on the way (a flux form, in full
-// floats): the strip the flow sweeps through the side in a substep, the cells it sweeps whole and
-// a part of the last, read along a slope limited so it never overshoots (monotonized central:
+// floats): the strip the flow sweeps through the side in a substep, a part of the cell it flows
+// from, read along a slope limited so it never overshoots (monotonized central:
 // Lin and Rood's flux-form semi-Lagrangian, one way at a time, the two ways taking turns going
-// first). The water itself is carried so (the WATER field), and each liquid as its share of the
+// first). The water itself is carried so (`t_water`), and each liquid as its share of the
 // water that flows: so a liquid's share in a cell is always a blend of the shares it came from,
 // between none and all, where the flow gathers or spreads the water alike. Liquids spread into
 // each other across each side (Spread), and the water levels out across it (LEVEL), each liquid
@@ -239,30 +235,15 @@ fn first_way() -> vec2<i32> {
     return select(vec2<i32>(1, 0), vec2<i32>(0, 1), u.k5.z > 0.5);
 }
 
-// A substep's length, seconds: the frame's in k5.y parts, so the flow sweeps a few cells at most.
+// A substep's length, seconds: the frame's in k5.y parts, so the flow takes a part of a cell at most.
 fn substep() -> f32 {
     return u.grid.w / max(u.k5.y, 1.0);
 }
 
-// The water cell `c` holds (none past the liquid).
-fn water(c: vec2<i32>) -> f32 {
-    if (!open(c)) {
-        return 0.0;
-    }
-    return textureLoad(t_src, c, WATER, 0).w;
-}
-
-// Field `k`'s share of the water in cell `c` (all of it for the water's own field; none past the
-// liquid).
-fn share(c: vec2<i32>, k: i32) -> vec4<f32> {
-    if (k == WATER) {
-        return vec4<f32>(1.0);
-    }
-    let w = water(c);
-    if (w < 1e-6) {
-        return vec4<f32>(0.0);
-    }
-    return textureLoad(t_src, c, k, 0) / w;
+// How far the inks spread in a substep, cells² (the step has as many as keep it within what a
+// cell can pass on).
+fn spread() -> f32 {
+    return u.k.y / max(u.k5.y, 1.0);
 }
 
 // The monotonized central slope of `here` between `down` and `up`: none where it turns, never
@@ -274,256 +255,136 @@ fn limited(down: vec4<f32>, here: vec4<f32>, up: vec4<f32>) -> vec4<f32> {
     return select(vec4<f32>(0.0), sign(a) * m, a * b > vec4<f32>(0.0));
 }
 
-// How the water and field `k`'s share slope along `w` through cell `c` (a cell's worth; a wall
-// reads as the cell itself): the water's in x, the share's after.
-fn water_slope(c: vec2<i32>, w: vec2<i32>) -> f32 {
-    let here = water(c);
-    let up = select(here, water(c + w), open(c + w));
-    let down = select(here, water(c - w), open(c - w));
-    return limited(vec4<f32>(down), vec4<f32>(here), vec4<f32>(up)).x;
-}
-fn share_slope(c: vec2<i32>, w: vec2<i32>, k: i32) -> vec4<f32> {
-    let here = share(c, k);
-    let up = select(here, share(c + w, k), open(c + w));
-    let down = select(here, share(c - w, k), open(c - w));
-    return limited(down, here, up);
-}
-
-// How far the flow sweeps through the side between cell `c` and the next along `w`, cells (along
-// `w`; none where either is a wall).
-fn swept(c: vec2<i32>, w: vec2<i32>) -> f32 {
-    let n = c + w;
-    if (!open(c) || !open(n)) {
-        return 0.0;
-    }
-    let v = 0.5 * (textureLoad(t_read, c, 0).yz + textureLoad(t_read, n, 0).yz);
-    return clamp(dot(v, vec2<f32>(w)) * substep() / u.grid.z, -SWEPT_MOST, SWEPT_MOST);
-}
-
-// The most a substep's flow sweeps through a side, cells (frames are cut into substeps so it
-// needn't: past it the carry would lag the flow).
-const SWEPT_MOST: f32 = 6.0;
-// How fast the water levels out across a side, of the difference a substep: where the
-// cell-centred flow has gathered more water in one cell than the next, it flows back, as the
-// water's weight would push it (the flow itself never sees a cell's worth of it).
-const LEVEL: f32 = 0.1;
-
-// What of field `k` flows through the side between cell `c` and the next along `w`, along `w`,
-// a cell's worth: the water of the strip the flow sweeps through it, each liquid as its share of
-// that water; the water levelling out across it; and what spreads across it.
-fn through(c: vec2<i32>, w: vec2<i32>, k: i32) -> vec4<f32> {
+// The side between cell `c` and the next along `w`, as `t_sides` holds it. No more than the cell
+// it flows from is swept through it: the frame is cut into substeps so that it takes well under
+// that, but the flow may have sped up since they were counted, and past it the ink lags the flow.
+fn side(c: vec2<i32>, w: vec2<i32>) -> vec4<f32> {
     let n = c + w;
     if (!open(c) || !open(n)) {
         return vec4<f32>(0.0);
     }
-    let d = swept(c, w);
-    var f = vec4<f32>(0.0);
-    let a = abs(d);
-    let whole = i32(floor(a));
-    let part = a - f32(whole);
-    // From the side it flows from: the cells it sweeps whole, then a part of the next.
-    let back = select(-w, w, d < 0.0);
-    let first = select(c, n, d < 0.0);
-    let toward = select(1.0, -1.0, d < 0.0);
-    for (var j = 0; j < whole; j++) {
-        let at = first + j * back;
-        f += water(at) * share(at, k);
-    }
-    if (part > 0.0) {
-        let last = first + whole * back;
-        // The part of it next to the side: the middle of that part, read along its slopes.
-        let half = 0.5 * (1.0 - part) * toward;
-        let wet = max(water(last) + half * water_slope(last, w), 0.0);
-        f += part * wet * (share(last, k) + half * share_slope(last, w, k));
-    }
-    f *= sign(d);
-    // The water levelling out, from the deeper side, each liquid as its share there.
-    let level = LEVEL * (water(c) - water(n));
-    f += level * select(share(n, k), share(c, k), level > 0.0);
-    // The spread across the side, each liquid's share from the fuller to the emptier.
-    if (u.k.y > 0.0 && k != WATER) {
-        let wet = 0.5 * (water(c) + water(n));
-        f -= min(u.k.y, 0.24) / max(u.k5.y, 1.0) * wet * (share(n, k) - share(c, k));
-    }
+    let d = clamp(side_speed(c, w) * substep(), -1.0, 1.0);
     // A floor under the side (the text's or an icon's, `k3.z` of the rest depth where whole)
     // passes only as much as the water's depth across it, as the flow's own sides do
     // (`sim_face`): none at Depth 0, so no ink crosses into the zone.
-    return f * (1.0 - 0.5 * (cover_at(c) + cover_at(n)) * u.k3.z);
+    let floor = 1.0 - 0.5 * (cover_at(c) + cover_at(n)) * u.k3.z;
+    let behind = open(select(c - w, n + w, d < 0.0));
+    return vec4<f32>(d, select(-floor, floor, behind), 0.0, 0.0);
 }
 
-// Field `k` of cell `c` carried a substep along way `w`: what flowed in and out through its two
-// sides along it (`r`: what every field's carry reads there, `row_of`).
-fn carried(r: Row, k: i32) -> vec4<f32> {
-    let own = textureLoad(t_src, r.c, k, 0);
-    let q0 = share_in(r, -2, r.w0, k);
-    let q1 = share_in(r, -1, r.w1, k);
-    let q2 = share_in(r, 0, r.w2, k);
-    let q3 = share_in(r, 1, r.w3, k);
-    let q4 = share_in(r, 2, r.w4, k);
-    let into = side_flux(r.back, r.c - r.w, r.w, k, q0, q1, q2, q3);
-    let out = side_flux(r.on, r.c, r.w, k, q1, q2, q3, q4);
-    return own + into - out;
+// How fast the flow runs through the side between open cells `c` and the next along `w`, along
+// `w`, cells a second.
+fn side_speed(c: vec2<i32>, w: vec2<i32>) -> f32 {
+    let v = 0.5 * (textureLoad(t_read, c, 0).yz + textureLoad(t_read, c + w, 0).yz);
+    return dot(v, vec2<f32>(w)) / u.grid.z;
 }
 
 // What every field's carry along way `w` reads round cell `c`, read once for them all (each
 // field's carry read it all again, a few dozen texels a field a side, and the carry's substeps
-// were most of the liquid's time): the water in the five cells from two back to two on (`w2`
-// the cell's own, none past the liquid), and the cell's two sides along `w`, the one it shares
-// with the cell before and the one with the cell after. The arithmetic is `through`'s, to the bit.
+// were most of the liquid's time): the water in the five cells from two back to two on, and the
+// cell's two sides along `w`, the one it shares with the cell before and the one with the cell
+// after.
 struct Row {
     c: vec2<i32>,
     w: vec2<i32>,
-    w0: f32,
-    w1: f32,
-    w2: f32,
-    w3: f32,
-    w4: f32,
+    water: array<f32, 5>,
     back: Side,
     on: Side,
 };
 
-// A side between two cells along a row: whether the water passes it (both open); how far the
-// flow sweeps through it (cells, `swept`), and the part of a cell it sweeps (`part`), which is
-// the cell after the side when it flows back (`from_after`), that part's middle from the
-// cell's middle (`half`), the water in it (`wet`); whether the cells before and after the two
-// are open (`lo`, `hi`: what the slopes read); the water levelling out across it (`level`), how
-// much spreads across it a share (`spread`), and what of it a floor under the text lets through
-// (`floor`), all as `through` works them out. `far`: it sweeps a whole cell or more, so
-// `through` itself carries it (it reads past the row).
+// A side between two cells along a row: how far the flow sweeps through it (cells); what comes
+// through with it, of the water of the cell it flows from (`wet`, read at the middle of the part
+// next to the side, `half` from that cell's middle); whether the cell behind that one is open
+// (`behind`: what the slopes read); the water levelling out across it (`level`), how much spreads
+// across it a share (`spread`), and what of it a floor under the text lets through (`floor`, 0
+// for a wall's).
 struct Side {
-    on: bool,
-    far: bool,
-    from_after: bool,
-    lo: bool,
-    hi: bool,
     d: f32,
-    part: f32,
     half: f32,
     wet: f32,
+    behind: bool,
     level: f32,
     spread: f32,
     floor: f32,
 };
 
-// Cell `c` as a row reads it: open, its water, and how much of it the text's floor covers.
-struct Cell {
-    open: bool,
-    water: f32,
-    cover: f32,
-};
-
-fn cell_at(c: vec2<i32>) -> Cell {
-    var o: Cell;
-    if (!inside(c)) {
-        return o;
-    }
-    let fed = textureLoad(t_fed, c, 0);
-    o.open = fed.x < 0.5;
-    o.cover = clamp(fed.w, 0.0, 1.0);
-    o.water = select(0.0, textureLoad(t_src, c, WATER, 0).w, o.open);
-    return o;
+fn water(c: vec2<i32>) -> f32 {
+    return textureLoad(t_water, c, 0).x;
 }
 
 fn row_of(c: vec2<i32>, w: vec2<i32>) -> Row {
-    let c0 = cell_at(c - 2 * w);
-    let c1 = cell_at(c - w);
-    let c2 = cell_at(c);
-    let c3 = cell_at(c + w);
-    let c4 = cell_at(c + 2 * w);
     var r: Row;
     r.c = c;
     r.w = w;
-    r.w0 = c0.water;
-    r.w1 = c1.water;
-    r.w2 = c2.water;
-    r.w3 = c3.water;
-    r.w4 = c4.water;
-    r.back = side_of(c - w, w, c0, c1, c2, c3);
-    r.on = side_of(c, w, c1, c2, c3, c4);
+    r.water = array<f32, 5>(water(c - 2 * w), water(c - w), water(c), water(c + w), water(c + 2 * w));
+    r.back = side_of(c - w, w, r.water[0], r.water[1], r.water[2], r.water[3]);
+    r.on = side_of(c, w, r.water[1], r.water[2], r.water[3], r.water[4]);
     return r;
 }
 
-// The side between cells `a` and `b` (at `c` and the next along `w`), `lo` the cell before `a`
-// and `hi` the one after `b`.
-fn side_of(c: vec2<i32>, w: vec2<i32>, lo: Cell, a: Cell, b: Cell, hi: Cell) -> Side {
+// The side between cell `c` and the next along `w`, which hold water `a` and `b`, the cell before
+// them `lo` and the one after `hi`.
+fn side_of(c: vec2<i32>, w: vec2<i32>, lo: f32, a: f32, b: f32, hi: f32) -> Side {
     var s: Side;
-    s.on = a.open && b.open;
-    if (!s.on) {
-        return s;
-    }
-    let v = 0.5 * (textureLoad(t_read, c, 0).yz + textureLoad(t_read, c + w, 0).yz);
-    s.d = clamp(dot(v, vec2<f32>(w)) * substep() / u.grid.z, -SWEPT_MOST, SWEPT_MOST);
-    let whole = i32(floor(abs(s.d)));
-    s.part = abs(s.d) - f32(whole);
-    s.far = whole > 0;
-    s.from_after = s.d < 0.0;
-    s.lo = lo.open;
-    s.hi = hi.open;
-    let toward = select(1.0, -1.0, s.from_after);
-    s.half = 0.5 * (1.0 - s.part) * toward;
-    var down = select(a.water, lo.water, lo.open);
-    var here = a.water;
-    var up = b.water;
-    if (s.from_after) {
-        down = a.water;
-        here = b.water;
-        up = select(b.water, hi.water, hi.open);
-    }
-    let slope = limited(vec4<f32>(down), vec4<f32>(here), vec4<f32>(up)).x;
-    s.wet = max(here + s.half * slope, 0.0);
-    s.level = LEVEL * (a.water - b.water);
-    s.spread = min(u.k.y, 0.24) / max(u.k5.y, 1.0) * (0.5 * (a.water + b.water));
-    s.floor = 1.0 - 0.5 * (a.cover + b.cover) * u.k3.z;
+    let held = textureLoad(t_sides, c, w.y, 0).xy;
+    s.d = held.x;
+    s.floor = abs(held.y);
+    s.behind = held.y > 0.0;
+    s.half = 0.5 * (1.0 - abs(s.d)) * select(1.0, -1.0, s.d < 0.0);
+    let q = slope_at(s, vec4<f32>(lo), vec4<f32>(a), vec4<f32>(b), vec4<f32>(hi));
+    s.wet = max(q.x, 0.0);
+    // (Less of it through a side the flow takes over half a cell through, so the two never take
+    // more than the cell holds.)
+    s.level = min(u.k5.w, 0.5 * (1.0 - abs(s.d))) * (a - b);
+    s.spread = spread() * (0.5 * (a + b));
     return s;
 }
 
-// Field `k`'s share of the water in the cell `i` along the row from its middle, of water `w`
-// there (as `share`).
-fn share_in(r: Row, i: i32, w: f32, k: i32) -> vec4<f32> {
-    if (k == WATER) {
-        return vec4<f32>(1.0);
+// What side `s` sweeps, a cell's worth, read along its slope: of what the cell before the side's
+// two holds (`q0`), its two (`q1`, `q2`) and the one after (`q3`). A wall reads as the cell itself.
+fn slope_at(s: Side, q0: vec4<f32>, q1: vec4<f32>, q2: vec4<f32>, q3: vec4<f32>) -> vec4<f32> {
+    if (s.d < 0.0) {
+        return q2 + s.half * limited(q1, q2, select(q2, q3, s.behind));
     }
+    return q1 + s.half * limited(select(q1, q0, s.behind), q1, q2);
+}
+
+// The water of the row's cell carried a substep along it: what flowed in and out through its two
+// sides.
+fn water_carried(r: Row) -> f32 {
+    return r.water[2] + (r.back.d * r.back.wet + r.back.level) * r.back.floor
+        - (r.on.d * r.on.wet + r.on.level) * r.on.floor;
+}
+
+// Field `k` of the row's cell, carried alike.
+fn carried(r: Row, k: i32) -> vec4<f32> {
+    var q: array<vec4<f32>, 5>;
+    for (var i = 0; i < 5; i++) {
+        q[i] = share_in(r, i, k);
+    }
+    let into = side_flux(r.back, q[0], q[1], q[2], q[3]);
+    let out = side_flux(r.on, q[1], q[2], q[3], q[4]);
+    return textureLoad(t_src, r.c, k, 0) + into - out;
+}
+
+// Field `k`'s share of the water in the row's cell `i` (2 the cell's own; none where there is no
+// water).
+fn share_in(r: Row, i: i32, k: i32) -> vec4<f32> {
+    let w = r.water[i];
     if (w < 1e-6) {
         return vec4<f32>(0.0);
     }
-    return textureLoad(t_src, r.c + i * r.w, k, 0) / w;
+    return textureLoad(t_src, r.c + (i - 2) * r.w, k, 0) / w;
 }
 
-// `through` of side `s` (at cell `c`, along `w`) for field `k`, its shares in the cell before
-// the side's two (`q0`), in its two (`q1`, `q2`) and in the one after (`q3`).
-fn side_flux(
-    s: Side,
-    c: vec2<i32>,
-    w: vec2<i32>,
-    k: i32,
-    q0: vec4<f32>,
-    q1: vec4<f32>,
-    q2: vec4<f32>,
-    q3: vec4<f32>,
-) -> vec4<f32> {
-    if (s.far) {
-        return through(c, w, k);
-    }
-    if (!s.on) {
-        return vec4<f32>(0.0);
-    }
-    var f = vec4<f32>(0.0);
-    if (s.part > 0.0) {
-        var down = select(q1, q0, s.lo);
-        var here = q1;
-        var up = q2;
-        if (s.from_after) {
-            down = q1;
-            here = q2;
-            up = select(q2, q3, s.hi);
-        }
-        f += s.part * s.wet * (here + s.half * limited(down, here, up));
-    }
-    f *= sign(s.d);
+// What of a field flows through side `s`, a cell's worth, its shares in the cell before the side's
+// two (`q0`), in its two (`q1`, `q2`) and in the one after (`q3`): the water swept through, the
+// field as its share of it; the water levelling out, from the deeper side, the field as its share
+// there; and its spread, from the fuller to the emptier.
+fn side_flux(s: Side, q0: vec4<f32>, q1: vec4<f32>, q2: vec4<f32>, q3: vec4<f32>) -> vec4<f32> {
+    var f = s.d * s.wet * slope_at(s, q0, q1, q2, q3);
     f += s.level * select(q2, q1, s.level > 0.0);
-    if (u.k.y > 0.0 && k != WATER) {
-        f -= s.spread * (q2 - q1);
-    }
+    f -= s.spread * (q2 - q1);
     return f * s.floor;
 }
 
@@ -536,20 +397,16 @@ fn cs_ink(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let dt = substep();
     // Carried along the other way (cs_step carried them along the first).
-    let way = vec2<i32>(1, 1) - first_way();
-    let row = row_of(c, way);
-    let wet = carried(row, WATER).w;
-    for (var i = 0; i <= pouring(); i++) {
-        let k = nth(i);
-        if (!open(c) || fresh(k)) {
-            textureStore(o_dye, c, k, textureLoad(t_src, c, k, 0));
-            continue;
-        }
-        if (k == WATER) {
-            textureStore(o_dye, c, k, max(vec4<f32>(wet), vec4<f32>(0.0)));
-            continue;
-        }
+    let row = row_of(c, vec2<i32>(1, 1) - first_way());
+    let wet = max(water_carried(row), 0.0);
+    textureStore(o_water, c, vec4<f32>(wet));
+    for (var k = 0; k < pouring(); k++) {
+        // (A wall's sides pass nothing.)
         var dye = carried(row, k);
+        if (!open(c) || fresh(k)) {
+            textureStore(o_dye, c, k, dye);
+            continue;
+        }
         // Faded: the poured fluid turns back into base liquid (its share shrinks; the base's is
         // the rest).
         dye *= exp(-u.k3.w * dt);
@@ -581,7 +438,7 @@ fn pouring() -> i32 {
 // The fields of cell `c` as this step left them (cs_maps); none past the liquids there are.
 fn fields_at(c: vec2<i32>) -> array<vec4<f32>, 10> {
     var f: array<vec4<f32>, 10>;
-    let w = max(textureLoad(t_f, c, WATER, 0).w, 1e-6);
+    let w = max(water(c), 1e-6);
     for (var k = 0; k < pouring(); k++) {
         f[k] = textureLoad(t_f, c, k, 0) / w;
     }
@@ -605,8 +462,20 @@ fn shares_of(f: array<vec4<f32>, 10>) -> array<f32, 10> {
     return s;
 }
 
-// The fastest the liquid flows anywhere, cells a second: each open cell's speed, the most kept
-// (a positive float's bits order as the float does).
+// How much of cell `c` the flow takes out of it through its two sides along `w`, cells a second.
+fn taken(c: vec2<i32>, w: vec2<i32>) -> f32 {
+    var out = 0.0;
+    if (open(c + w)) {
+        out += max(side_speed(c, w), 0.0);
+    }
+    if (open(c - w)) {
+        out -= min(side_speed(c - w, w), 0.0);
+    }
+    return out;
+}
+
+// The fastest the liquid flows anywhere, cells a second, and the most it takes out of a cell: each
+// open cell's, the most kept (a positive float's bits order as the float does).
 @compute @workgroup_size(8, 8)
 fn cs_fastest(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = vec2<i32>(id.xy);
@@ -614,7 +483,8 @@ fn cs_fastest(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let speed = length(textureLoad(t_read, c, 0).yz) / u.grid.z;
-    atomicMax(&fastest, bitcast<u32>(speed));
+    atomicMax(&fastest[0], bitcast<u32>(speed));
+    atomicMax(&fastest[1], bitcast<u32>(max(taken(c, vec2<i32>(1, 0)), taken(c, vec2<i32>(0, 1)))));
 }
 
 // The open cell nearest `c` (itself if open), within three cells; (-1, -1) none.

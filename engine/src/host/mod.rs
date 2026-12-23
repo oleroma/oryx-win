@@ -51,8 +51,8 @@ const STILL: u32 = 0xFF80_8000;
 /// The most steps it catches up at once (a longer gap jumps).
 const MOST_STEPS: usize = 4;
 /// The graphics chip's liquid steps once a frame shown, as long as the frame took: between the
-/// shortest and longest step, seconds (a faster screen's frames are stepped together, a stalled
-/// frame steps the longest, as `engine::gpu` does).
+/// shortest step and the longest a frame counts for, seconds (a faster screen's frames are stepped
+/// together, a stalled frame counts as the longest, as `engine::gpu` does).
 const CHIP_STEP: (f32, f32) = (1.0 / 500.0, 1.0 / 20.0);
 /// The longest step the graphics chip's liquid takes: a frame longer than this (a screen below
 /// 50 frames a second) is stepped in two or three equal parts. One long step carried a fast stir
@@ -64,6 +64,8 @@ const CHIP_LONGEST_STEP: f32 = 1.0 / 50.0;
 /// (Half a million cells step in a few milliseconds on a desktop chip; the limit keeps the
 /// processor's part, a wall and a push for every cell each frame, under a millisecond or two.)
 pub const CHIP_MOST_CELLS: i32 = 250_000;
+/// The same at Ultra, the level that spares nothing.
+pub const CHIP_MOST_CELLS_ULTRA: i32 = 1_000_000;
 /// The processor's cost limit, as the chip's: a shape that at Detail would need more cells gets
 /// coarser ones. (The processor steps every cell itself: a 240 × 120 px pill at Detail 0.9 is
 /// 37,000 cells; Oryx's input, 680 × 56 px, would be 51,000 there and is drawn at about 1 px.)
@@ -257,6 +259,9 @@ pub struct Host {
     /// Steps taken, and the time since the last one (s).
     pub steps: u64,
     left: f32,
+    /// On the graphics chip at fewer liquid steps than frames: how far into the wait for the next
+    /// step, s (below 0 when the last came a little early: [`Host::due`]).
+    waited: f32,
     /// The maps: flow, dye, surface, sparkles, and the text (device px, centred on the shape; 1 by
     /// 1 and empty with no text): its cover in red, green and blue, 0..255, and its shallows'
     /// zone in alpha ([`Host::set_text`]).
@@ -284,8 +289,8 @@ pub struct Host {
     fed: Vec<FluidInput>,
     /// The graphics chip's last step's length, seconds.
     chip_step: f32,
-    /// The bucket taken away since the last step, if one was (for the next step's input).
-    removed: Option<usize>,
+    /// The buckets taken away since the last step, in order (for the next step's input).
+    removed: Vec<usize>,
     /// The shape's own outline, if it isn't the rounded box (CSS px from the shape's middle,
     /// clockwise), and the engine's shape made of it for a ripple.
     outline: Option<Vec<(f32, f32)>>,
@@ -329,6 +334,7 @@ impl Default for Host {
             domain: None,
             steps: 0,
             left: 0.0,
+            waited: 0.0,
             maps: Default::default(),
             text: false,
             floor: None,
@@ -341,7 +347,7 @@ impl Default for Host {
             gpu: false,
             fed: Vec::new(),
             chip_step: 1.0 / 60.0,
-            removed: None,
+            removed: Vec::new(),
             outline: None,
             outline_domain: None,
             stir: 0.0,
@@ -377,10 +383,14 @@ impl Host {
         }
     }
 
-    /// The liquid anew, settings and text kept.
+    /// The liquid anew: the settings, the text and the pace kept (the screen's rate, the system's
+    /// power mode and what the governor learnt), and whether the app reads the liquid back.
     pub fn reset(&mut self) {
         let vals = std::mem::take(&mut self.vals);
         let (dpr, back, text, gpu) = (self.dpr, self.back, self.text, self.gpu);
+        let (pace, power) = (self.pace.clone(), self.power);
+        #[cfg(feature = "gpu")]
+        let reads_back = self.reads_back;
         let mask = std::mem::take(&mut self.maps[4]);
         let outline = self.outline.take();
         let layers = std::mem::take(&mut self.zone_layers);
@@ -405,6 +415,10 @@ impl Host {
             ..Host::default()
         };
         self.maps[4] = mask;
+        self.pace = pace;
+        self.power = power;
+        #[cfg(feature = "gpu")]
+        self.read_back(reads_back);
     }
 
     /// A character typed (`added`) or taken away at `at` (the caret, from the shape's middle): it
@@ -480,12 +494,16 @@ impl Host {
         self.input.pour_from = 0;
     }
 
-    /// Where the pour's stream falls now (from the shape's middle, CSS px), if anything pours:
-    /// the pointer for the look ([`Shown::pointer`]) in an app with no finger on its liquid, so
-    /// Surface › Rings under the stream rings there (Oryx's tab, as under Goo lab's pour).
-    pub fn stream(&self, shape: &Shape) -> Option<(f32, f32)> {
+    /// Where the pour's stream falls now, if anything pours, in the picture (CSS px, as
+    /// [`Shown`]'s) with the shape's middle shown at `shown` there: the pointer for the look
+    /// ([`Shown::pointer`]) in an app with no finger on its liquid, so Surface › Rings under the
+    /// stream rings there (Oryx's tab, as under Goo lab's pour).
+    pub fn stream(&self, shape: &Shape, shown: (f32, f32)) -> Option<(f32, f32)> {
         let r = self.ripple(shape);
-        (self.input.ink_color != 0).then_some((self.input.pour_x * r, self.input.pour_y * r))
+        (self.input.ink_color != 0).then_some((
+            shown.0 + self.input.pour_x * r,
+            shown.1 + self.input.pour_y * r,
+        ))
     }
 
     /// The colour the next pour takes (argb).
@@ -768,10 +786,10 @@ impl Host {
     }
 
     /// The cost limit: the grid never has more cells than this, on the graphics chip
-    /// ([`CHIP_MOST_CELLS`]) or the processor ([`PROCESSOR_MOST_CELLS`]).
+    /// ([`Level::chip_most_cells`](perf::Level::chip_most_cells)) or the processor ([`PROCESSOR_MOST_CELLS`]).
     pub fn most_cells(&self) -> i32 {
         if self.gpu {
-            CHIP_MOST_CELLS
+            self.level().chip_most_cells()
         } else {
             PROCESSOR_MOST_CELLS
         }
@@ -936,7 +954,7 @@ impl Host {
         let from = self.get(S::INK_BUCKET).round() as usize;
         let from = if from > k { from - 1 } else { from.min(n - 1) };
         self.vals[S::INK_BUCKET as usize] = from.max(1) as f32;
-        self.removed = Some(k);
+        self.removed.push(k);
         true
     }
 
@@ -959,9 +977,7 @@ impl Host {
             was.remove_bucket(k) && was.vals[all.clone()] == vals[all.clone()]
         });
         self.vals.copy_from_slice(vals);
-        if removed.is_some() {
-            self.removed = removed;
-        }
+        self.removed.extend(removed);
     }
 
     /// Bucket `k` pours in at `at` (from the shape's middle) from the next step on, its hue `hue`
@@ -972,7 +988,7 @@ impl Host {
         self.input.pour_from = k.clamp(1, self.buckets());
     }
 
-    /// The liquids into the next step's input: the base liquid, the buckets, and the bucket taken
+    /// The liquids into the next step's input: the base liquid, the buckets, and the buckets taken
     /// away since the last step.
     fn liquids_in(&mut self) {
         let mut i = std::mem::take(&mut self.input);
@@ -981,12 +997,12 @@ impl Host {
     }
 
     /// The liquids into input `i` for an app that steps the liquid itself (Swipely's bridge): the
-    /// base liquid, the buckets, and the bucket taken away since the last time.
+    /// base liquid, the buckets, and the buckets taken away since the last time.
     pub fn liquids(&mut self, i: &mut FluidInput) {
         i.base = self.base_bucket();
         i.buckets = std::array::from_fn(|k| self.bucket(k + 1, None));
         i.bucket_count = self.buckets();
-        i.removed = self.removed.take();
+        i.removed = std::mem::take(&mut self.removed);
     }
 
     /// What the engine was given last step.
@@ -1095,23 +1111,22 @@ impl Host {
     /// Take them with [`Host::step`], then [`Host::make_maps`]. On the processor, 120 steps a
     /// second (at most a few: a longer gap jumps). On the graphics chip, one step a frame
     /// shown, as long as the frame took, so the liquid moves in step with the screen (a frame
-    /// longer than [`CHIP_LONGEST_STEP`]: two or three equal steps).
+    /// longer than [`CHIP_LONGEST_STEP`]: equal parts of at most that); with fewer liquid steps
+    /// a second than frames, on the frame nearest to when each falls due, all the time since the
+    /// last one.
     pub fn due(&mut self, dt: f32) -> usize {
         const SLACK: f32 = 1e-4;
         if self.gpu {
-            // Frames faster than the shortest step (or than the level's liquid steps a second)
-            // are stepped together.
-            let left = self.left + dt.max(0.0);
-            let shortest = CHIP_STEP.0.max(1.0 / self.budget().steps as f32 - SLACK);
-            if left < shortest {
-                self.left = left;
+            // A stalled frame counts as the longest; the time gathered over frames counts whole.
+            let dt = dt.clamp(0.0, CHIP_STEP.1);
+            self.left += dt;
+            if !self.step_falls_due(dt) {
                 return 0;
             }
-            self.left = 0.0;
-            let frame = left.min(CHIP_STEP.1);
+            let left = std::mem::take(&mut self.left);
             // (A frame of just the longest step is one step, however its length rounds.)
-            let n = (frame / CHIP_LONGEST_STEP - 1e-3).ceil().max(1.0);
-            self.chip_step = frame / n;
+            let n = (left / CHIP_LONGEST_STEP - 1e-3).ceil().max(1.0);
+            self.chip_step = left / n;
             return n as usize;
         }
         let step = self.step_len();
@@ -1123,6 +1138,27 @@ impl Host {
         }
         self.left = left;
         n
+    }
+
+    /// Whether the graphics chip's liquid steps this frame, `dt` s after the last. At or above the
+    /// frame rate, the level's liquid steps are every frame, however early or late it comes
+    /// (only frames shorter than the shortest step are stepped together). Below it, the frame
+    /// nearest to when the step falls due takes it, and what it was early or late counts towards
+    /// the next, so the steps keep their rate.
+    fn step_falls_due(&mut self, dt: f32) -> bool {
+        let steps = self.budget().steps;
+        if steps >= self.fps() {
+            self.waited = 0.0;
+            return self.left >= CHIP_STEP.0;
+        }
+        let every = 1.0 / steps as f32;
+        self.waited += dt;
+        if self.waited + 0.5 * dt < every {
+            return false;
+        }
+        // (Frames slower than the steps leave none to catch up on.)
+        self.waited = (self.waited - every).min(0.5 * every);
+        true
     }
 
     /// Moves on by `dt` seconds, a step at a time, in `shape`. True when it
@@ -1284,7 +1320,7 @@ impl Host {
             ink_pour: (0.5 * v(S::INK_POUR)).clamp(0.0, 1.0),
             // Spread (mm² a second) in grid units (ripples) of `mm`: blur = ink_diffusion² ×
             // DIFFUSION (1).
-            ink_diffusion: (v(S::INK_SPREAD).max(0.0).sqrt() / mm.max(1e-3)).clamp(0.0, 1.0),
+            ink_diffusion: v(S::INK_SPREAD).max(0.0).sqrt() / mm.max(1e-3),
             // The liquid heaps where pushed, as softly as the processor's lets it; how fast its
             // waves run, how the glass holds it and how thick it is are the layer's, as on the
             // graphics chip (which reads them from `layer` itself).

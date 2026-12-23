@@ -125,7 +125,7 @@ impl Default for BankMixer {
 }
 
 impl BankMixer {
-    pub const VOICES: usize = SynthMixer::VOICES;
+    pub const VOICES: usize = 24;
     pub const TONES: usize = 8;
     pub const GRAINS: usize = 32;
     pub const CEIL: f32 = SynthMixer::CEIL;
