@@ -921,6 +921,10 @@ mod tests {
                     1.0
                 } else if d.name.starts_with("smooth") {
                     3.0
+                } else if d.name.starts_with("light") {
+                    4.0
+                } else if d.name.starts_with("ultra") {
+                    5.0
                 } else {
                     2.0
                 };
