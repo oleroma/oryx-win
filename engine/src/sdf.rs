@@ -35,6 +35,8 @@ impl Piece {
 
     /// Its distance from (`x`, `y`), squared.
     fn d2(&self, x: f32, y: f32) -> f32 {
+        #[cfg(test)]
+        tests::MEASURED.with(|m| m.set(m.get() + 1));
         let (px, py) = (x - self.x0, y - self.y0);
         let t = ((px * self.dx + py * self.dy) * self.inv).clamp(0.0, 1.0);
         let (ex, ey) = (px - t * self.dx, py - t * self.dy);
@@ -367,6 +369,11 @@ pub const SOFT_R: f32 = 1.0;
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many distances to a piece of edge this thread has worked out: what measuring costs.
+        pub(super) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// A disc `r` px round at (`cx`, `cy`) in a `w` × `h` cover, antialiased.
     fn disc(w: usize, h: usize, (cx, cy): (f32, f32), r: f32) -> Vec<u8> {
         let mut c = vec![0u8; w * h];
@@ -444,33 +451,35 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_line_of_text_is_measured_well_within_a_frame() {
+    fn a_line_of_text_costs_the_same_few_distances_a_pixel_however_long() {
         // Olex 2026-12-16: "really fast and smooth, so that it doesn't interrupt our typing".
-        // A full input line: 1200 × 60 px, letters every 11 px, grown and shrunk.
-        let (w, h) = (1200, 60);
-        let mut c = vec![0u8; w * h];
-        for k in 0..100 {
-            let x0 = 10 + k * 11;
-            for y in 20..42 {
-                for x in x0..x0 + 2 {
-                    c[y * w + x] = 255;
+        // Letters every 11 px on a line 60 px high, grown and shrunk. What it costs is counted,
+        // not timed: a time says as much about the machine (a line of 1200 px took 4.23 ms on a
+        // slower CI machine, held to 4). Each pixel weighs only its neighbours' nearest pieces of
+        // edge, never every piece, so the cost a pixel stays put as the line grows. (Lines this
+        // short are measured on one core, so on the thread that counts.)
+        let a_pixel = |letters: usize| {
+            let (w, h) = (20 + letters * 11, 60);
+            assert!(w * h < PARALLEL, "measured on this thread");
+            let mut c = vec![0u8; w * h];
+            for k in 0..letters {
+                let x0 = 10 + k * 11;
+                for y in 20..42 {
+                    c[y * w + x0..y * w + x0 + 2].fill(255);
+                    c[y * w + x0 + 2] = 128;
                 }
-                c[y * w + x0 + 2] = 128;
+                c[30 * w + x0..30 * w + x0 + 8].fill(255);
             }
-            for x in x0..x0 + 8 {
-                c[30 * w + x] = 255;
-            }
-        }
-        // The best of a few runs: other tests share the cores.
-        let ms = (0..8)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                std::hint::black_box(closed(std::hint::black_box(&c), w, h, 4.0, 3.0, 16.0));
-                t.elapsed().as_secs_f64() * 1000.0
-            })
-            .fold(f64::MAX, f64::min);
-        eprintln!("a line measured, grown and shrunk: {ms:.2} ms");
-        let most = if cfg!(debug_assertions) { 60.0 } else { 4.0 };
-        assert!(ms < most, "{ms:.2} ms");
+            MEASURED.set(0);
+            closed(&c, w, h, 4.0, 3.0, 16.0);
+            MEASURED.get() as f32 / (w * h) as f32
+        };
+        let (short, long) = (a_pixel(5), a_pixel(20));
+        eprintln!("distances a pixel: {short} for 5 letters, {long} for 20");
+        assert!(long < 8.0, "{long} distances a pixel");
+        assert!(
+            long < 1.3 * short,
+            "{short} a pixel, {long} on a longer line"
+        );
     }
 }

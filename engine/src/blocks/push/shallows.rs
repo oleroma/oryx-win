@@ -264,6 +264,8 @@ impl Shallows {
             self.floor = floor.cloned();
             self.marks = marks.cloned();
             self.made = key;
+            // Every cell's, a wall's too: a wall that opens on the same grid (a shape that
+            // changes) finds its floor there.
             self.target.clear();
             self.target.resize(len, 0.0);
             if let Some(fl) = floor {
@@ -273,9 +275,7 @@ impl Shallows {
                 for j in 1..=g.ny {
                     for i in 1..=g.nx {
                         let q = j * g.w + i;
-                        if !g.solid[q] {
-                            self.target[q] = fl.mean(&sat, g.at(i), g.at_y(j), half);
-                        }
+                        self.target[q] = fl.mean(&sat, g.at(i), g.at_y(j), half);
                     }
                 }
             }
@@ -284,10 +284,8 @@ impl Shallows {
                 for j in 1..=g.ny {
                     for i in 1..=g.nx {
                         let q = j * g.w + i;
-                        if !g.solid[q] {
-                            let c = m.cover(g.at(i), g.at_y(j), g.h, soft);
-                            self.target[q] = jm::max(self.target[q], c);
-                        }
+                        let c = m.cover(g.at(i), g.at_y(j), g.h, soft);
+                        self.target[q] = jm::max(self.target[q], c);
                     }
                 }
             }
@@ -314,7 +312,7 @@ impl Shallows {
         for q in 0..len {
             let n = self.now[q] + (self.target[q] - self.now[q]) * k;
             self.now[q] = if g.solid[q] { 0.0 } else { n };
-            if self.now[q] > 1e-4 || self.target[q] > 1e-4 {
+            if !g.solid[q] && (self.now[q] > 1e-4 || self.target[q] > 1e-4) {
                 let j = q / g.w;
                 (lo, hi) = (lo.min(j), hi.max(j));
             }
@@ -659,6 +657,22 @@ mod tests {
         assert_eq!(s.target[g.ix(2, 2)], 0.0);
         // A new grid starts risen.
         assert_eq!(s.now[mid], s.target[mid]);
+    }
+
+    #[test]
+    fn a_wall_that_opens_on_the_same_grid_finds_its_floor_there() {
+        // The review of 2026-12-22: a newly chosen tab opened cells that had been walls, the
+        // grid the same size, and the water over its text stayed deep.
+        let mut g = grid(40);
+        let mid = g.ix(20, 20);
+        g.solid[mid] = true;
+        let mut s = Shallows::default();
+        let floor = square(0.5);
+        s.rise(&g, Some(&floor), 0.0, 0.0, 1.0);
+        assert_eq!(s.now[mid], 0.0, "none in a wall");
+        g.solid[mid] = false;
+        s.rise(&g, Some(&floor), 0.0, 0.0, 1.0);
+        assert!((s.now[mid] - 1.0).abs() < 1e-4);
     }
 
     #[test]

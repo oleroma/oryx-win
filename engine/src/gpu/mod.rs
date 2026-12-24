@@ -29,6 +29,9 @@ use std::collections::HashMap;
 
 /// The grid's uniforms, bindings and full-grid triangle; the app's WGSL comes after it.
 pub mod liquid;
+/// The liquid carried from one grid onto the next.
+mod regrid;
+mod rest;
 /// The liquid's sparkles and readings on the card.
 pub mod sparkles;
 
@@ -78,10 +81,13 @@ enum Pass {
     Sink,
     SinkTint,
     Bottom,
+    Taken,
+    Spread,
+    SpreadTint,
 }
 
 impl Pass {
-    const ALL: [Pass; 39] = [
+    const ALL: [Pass; 42] = [
         Pass::WhirlX,
         Pass::WhirlY,
         Pass::Force,
@@ -121,6 +127,9 @@ impl Pass {
         Pass::Sink,
         Pass::SinkTint,
         Pass::Bottom,
+        Pass::Taken,
+        Pass::Spread,
+        Pass::SpreadTint,
     ];
 
     /// Its function in the solver's WGSL; its entry point is `cs_` and this.
@@ -165,6 +174,9 @@ impl Pass {
             Pass::Sink => "sim_sink",
             Pass::SinkTint => "sim_sink_tint",
             Pass::Bottom => "sim_bottom",
+            Pass::Taken => "sim_taken",
+            Pass::Spread => "sim_spread",
+            Pass::SpreadTint => "sim_spread_tint",
         }
     }
 
@@ -184,14 +196,16 @@ impl Pass {
             | Pass::ThickLift
             | Pass::CarryX
             | Pass::CarryY
+            | Pass::WhirlY
             | Pass::Bottom => Out::Pressure,
             Pass::Dye
             | Pass::Carry2X
             | Pass::Carry2Y
             | Pass::Mass
             | Pass::WhirlX
-            | Pass::WhirlY
             | Pass::ThickBy
+            | Pass::Taken
+            | Pass::Spread
             | Pass::Sink => Out::Gas,
             Pass::Force
             | Pass::Advect
@@ -208,6 +222,7 @@ impl Pass {
             | Pass::Uncross2X
             | Pass::Uncross2Y
             | Pass::Tint
+            | Pass::SpreadTint
             | Pass::SinkTint => Out::Grid,
         }
     }
@@ -323,7 +338,9 @@ const THICK: [usize; 2] = [15, 16];
 const REACH: usize = 17;
 /// A grid that stays empty: what friction's sweeps start from ([`Sim::sweeps_from_none`]).
 const NONE: usize = 18;
-const GRIDS: usize = 19;
+/// What the small eddies took, when Swirl and Backscatter are both on (else nothing).
+const TAKEN: usize = 19;
+const GRIDS: usize = 20;
 
 /// The solver's grids: full floats, so nothing it holds overflows or drifts by rounding. The
 /// pressure (now and as the step started) and the gas take only the channels they use: the
@@ -357,11 +374,40 @@ const STEP_REF: f64 = 1.0 / 60.0;
 const LONGEST_STEP: f64 = 1.0 / 20.0;
 /// The app's uniforms go first in the buffer, up to this many bytes; the grid's own follow.
 pub const APP_UNIFORMS_MAX: usize = 512;
-/// The grid's own uniforms: thirteen `vec4<f32>`.
-const SIM_BYTES: usize = 208;
-const BUFFER_BYTES: usize = APP_UNIFORMS_MAX + SIM_BYTES;
+/// The grid's own uniforms: fourteen `vec4<f32>`, the last a stage's of the gas's blur.
+const SIM_BYTES: usize = 224;
+/// The buffer holds them once for every pass, and once again for each stage of the gas's blur
+/// ([`spread_stages`]), this far apart (what a binding's offset is a multiple of).
+const BLOCK_BYTES: usize = 256;
+const BUFFER_BYTES: usize = APP_UNIFORMS_MAX + BLOCK_BYTES * (1 + SPREAD_STAGES_MOST);
+/// The most a stage may blur by, cells² (a quarter is the edge of what stays smooth), and the most
+/// stages: enough for the widest blur a second there is a setting for on the finest grid, a
+/// twentieth of a second long.
+const SPREAD_A_STAGE: f32 = 0.24;
+const SPREAD_STAGES_MOST: usize = 48;
 /// Where the step's length over the last step's goes (`k5.z`), for [`Pass::Rescale`].
 const RESCALE: usize = APP_UNIFORMS_MAX + 30 * 4;
+/// What the uniform buffer holds for a step: the app's own (`app`), the grid's (`block`), and the
+/// grid's again for each of the `stages` of the gas's blur, with what that stage does.
+fn uniforms(app: &[u8], block: &[f32], stages: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; APP_UNIFORMS_MAX + BLOCK_BYTES * (1 + stages)];
+    let n = app.len().min(APP_UNIFORMS_MAX);
+    bytes[..n].copy_from_slice(&app[..n]);
+    let mut put = |at: usize, v: &[f32]| {
+        let v = f32_bytes(v);
+        bytes[at..at + v.len()].copy_from_slice(&v);
+    };
+    put(APP_UNIFORMS_MAX, block);
+    for j in 1..=stages {
+        let at = APP_UNIFORMS_MAX + j * BLOCK_BYTES;
+        put(at, block);
+        put(at + STAGE_AT, &spread_stage(j, stages));
+    }
+    bytes
+}
+
+/// Where a stage of the gas's blur goes in the grid's uniforms (`k11`).
+const STAGE_AT: usize = 13 * 16;
 /// The widest eddies [`Effects::swirl_size`] keeps, cells.
 const SWIRL_SIZE_MAX: f32 = 128.0;
 /// Cells across, at least and at most; rows out, the same.
@@ -394,6 +440,11 @@ fn plan(last: Option<f64>, t: f64) -> Option<f64> {
 /// [`Effects::share`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effects {
+    /// How fast the flow runs at most, cells a second, where the app knows it (a liquid's, read
+    /// back): friction is solved as hard as that needs. `None`: as the fastest flow would.
+    pub fastest: Option<f32>,
+    /// Nothing reads how fast the fluid swirls (the read grid's w): it is left at 0.
+    pub unread_swirl: bool,
     /// How much of the energy drag and the carry's smoothing took that swirl may put back, 0 to 1.
     pub share: f32,
     /// How fast the fluid's pressure waves run, design units a second (the material's: a liquid
@@ -480,6 +531,8 @@ pub struct Effects {
 impl Default for Effects {
     fn default() -> Effects {
         Effects {
+            fastest: None,
+            unread_swirl: false,
             share: 1.0,
             wave: 0.0,
             squeeze: 0.0,
@@ -546,11 +599,15 @@ struct Friction {
 /// planned for, a second: about a finger's stir. (How thick each cell is comes from its own
 /// shear, whatever it is; this only sets how many sweeps settle it.)
 const SHEAR_PLANNED: f32 = 100.0;
-/// The fastest flow a friction solve is planned for, cells a step: what the eddies' viscosity
+/// The fastest flow a friction solve is planned for where the app doesn't say
+/// ([`Effects::fastest`]), cells a step: what the eddies' viscosity
 /// ([`Effects::turbulence`] × speed) reaches at most is planned at this.
 const CARRY_MOST_CELLS: f32 = 16.0;
 /// What a friction solve leaves of the error it starts with, at most.
 const FRICTION_LEFT: f32 = 0.01;
+/// The same where the flow's speed is known ([`Effects::fastest`]): a twentieth of what friction
+/// changes in a step is far less than an eighth-bit map shows.
+const FRICTION_LEFT_KNOWN: f32 = 0.05;
 /// A friction solve's multigrid cycles (each leaves about a tenth), and the sweeps on its
 /// coarsest grid.
 const FRICTION_CYCLES: usize = 2;
@@ -576,7 +633,10 @@ fn friction(e: &Effects, drag: f32, cell: f32, dt: f32, coarser: usize) -> Optio
         1.0
     };
     // The eddies' viscosity (length × speed) at the fastest a step carries the flow.
-    let eddies = e.turbulence.max(0.0) * CARRY_MOST_CELLS * cell / dt.max(1e-6);
+    let crossed = e.fastest.map_or(CARRY_MOST_CELLS, |v| {
+        (v.max(0.0) * dt).min(CARRY_MOST_CELLS)
+    });
+    let eddies = e.turbulence.max(0.0) * crossed * cell / dt.max(1e-6);
     let a = (e.viscosity.max(0.0) * thickens + eddies) * dt / (cell * cell).max(1e-12);
     // (A layer on a floor: the forces take its drag, `sim_force`.)
     let solved = if e.depth > 0.0 { 0.0 } else { drag.max(0.0) };
@@ -586,7 +646,12 @@ fn friction(e: &Effects, drag: f32, cell: f32, dt: f32, coarser: usize) -> Optio
     let sweeps = if left < 1e-6 {
         1.0
     } else {
-        (FRICTION_LEFT.ln() / left.ln()).ceil().max(1.0)
+        let most = if e.fastest.is_some() {
+            FRICTION_LEFT_KNOWN
+        } else {
+            FRICTION_LEFT
+        };
+        (most.ln() / left.ln()).ceil().max(1.0)
     };
     if sweeps <= 3.0 || coarser == 0 {
         return Some(Friction {
@@ -602,6 +667,37 @@ fn friction(e: &Effects, drag: f32, cell: f32, dt: f32, coarser: usize) -> Optio
         levels: levels.min(coarser),
         cycles: FRICTION_CYCLES,
     })
+}
+
+/// How many stages the gas's blur takes to go as wide as `e` asks in a step of `dt` seconds on
+/// cells `cell` wide: `s` of them reach (s² + s) / 2 times what one does. None where nothing
+/// blurs, or where the gas is made anew each step (`fade` a second: a liquid's, the same
+/// everywhere).
+fn spread_stages(e: &Effects, fade: f32, cell: f32, dt: f32) -> usize {
+    let eddies = if e.turbulence > 0.0 { EDDIES_MOST } else { 0.0 };
+    let spread = e.spread.max(0.0) + e.colour.unwrap_or(0.0).max(0.0);
+    let wide = spread * dt / (cell * cell).max(1e-12) + eddies;
+    if wide <= 0.0 || fade * dt > MADE_ANEW {
+        return 0;
+    }
+    let s = (0.25 + 2.0 * wide / SPREAD_A_STAGE).sqrt() - 0.5;
+    let s = (s - 1e-3).ceil().max(1.0) as usize;
+    // Three grids take turns: one that ends in the borrowed one goes on for a stage.
+    (s + usize::from(s % 3 == 2)).min(SPREAD_STAGES_MOST)
+}
+
+/// The most of a cell the gas's small eddies blur in a step (solver.wgsl's SIM_EDDIES_MOST).
+const EDDIES_MOST: f32 = 0.24;
+/// How many times over a gas fades in a step to be made anew each step (e^−16: nothing left).
+const MADE_ANEW: f32 = 16.0;
+
+/// Stage `j` of `s` (from 1) of the gas's blur: what it keeps of the stage before and of the one
+/// before that, and the share of the step it blurs by (the first-order Runge-Kutta-Legendre
+/// scheme, Meyer, Balsara and Aslam 2012).
+fn spread_stage(j: usize, s: usize) -> [f32; 3] {
+    let (j, s) = (j as f32, s as f32);
+    let mu = (2.0 * j - 1.0) / j;
+    [mu, (1.0 - j) / j, mu * 2.0 / (s * s + s)]
 }
 
 /// Cells across a grid `w` by `h` design units with cells `cell` big, at most `most` cells in
@@ -669,6 +765,12 @@ impl Step {
         (e.swirl_size / self.cell(size).max(1e-6)).clamp(1.0, SWIRL_SIZE_MAX)
     }
 
+    /// Whether what the small eddies take is kept apart from what the carry smooths away: where
+    /// both are put back, the one by Backscatter and the other by Swirl.
+    fn keeps_taken(&self, e: &Effects) -> bool {
+        self.swirl > 0.0 && e.backscatter > 0.0 && e.turbulence > 0.0
+    }
+
     /// The grid's own uniforms for a grid `size` stepped `dt` seconds; `friction`: drag is
     /// solved with the viscosity ([`friction`]).
     fn sim_block(
@@ -678,7 +780,7 @@ impl Step {
         size: [u32; 2],
         dt: f32,
         friction: bool,
-    ) -> [f32; 52] {
+    ) -> [f32; 56] {
         let r = self.rect;
         let (corner, ring_k) = match self.ring() {
             Some([a, b]) => (
@@ -739,9 +841,13 @@ impl Step {
             0.0,
             0.0,
             e.shallow.clamp(0.0, 1.0),
-            0.0,
+            if self.keeps_taken(e) { 1.0 } else { 0.0 },
             if e.walls_give_back { 1.0 } else { 0.0 },
             if e.lift_tilts { 1.0 } else { 0.0 },
+            1.0,
+            0.0,
+            1.0,
+            if e.unread_swirl { 1.0 } else { 0.0 },
         ]
     }
 }
@@ -762,8 +868,9 @@ struct Sim {
     uniforms: wgpu::Buffer,
     /// The app's uniforms' size, bytes (its binding's size).
     app_bytes: u64,
-    /// Bind groups by the grids a pass reads and the one it writes.
-    binds: HashMap<([usize; 3], usize), wgpu::BindGroup>,
+    /// Bind groups by the grids a pass reads, the one it writes and its stage (0, or the gas's
+    /// blur's).
+    binds: HashMap<([usize; 3], usize, usize), wgpu::BindGroup>,
     v: usize,
     d: usize,
     p: usize,
@@ -1208,6 +1315,8 @@ impl Fluid {
             Some(last) if squeezable => (sim.soft_dt / soft_dt).min(last as f32 / dt as f32),
             _ => 1.0,
         };
+        // A fluid that starts, or starts afresh: its eddies have taken nothing yet to give back.
+        let starts = sim.dt.is_none();
         sim.soft_dt = soft_dt;
         sim.squeezable = squeezable;
         sim.dt = Some(dt);
@@ -1229,9 +1338,7 @@ impl Fluid {
             }
         };
 
-        let mut bytes = vec![0u8; BUFFER_BYTES];
-        let n = s.uniforms.len().min(APP_UNIFORMS_MAX);
-        bytes[..n].copy_from_slice(&s.uniforms[..n]);
+        let stages = spread_stages(e, s.fade, s.cell(size), dt as f32);
         let friction = friction(e, s.drag, s.cell(size), dt as f32, sim.levels.len());
         let mut block = s.sim_block(e, &motion, size, dt as f32, friction.is_some());
         // The backscatter's noise drifts on smoothly in time: it is two noises' blend, a new
@@ -1240,12 +1347,11 @@ impl Fluid {
         block[45] = sim.scatter.floor() as f32;
         block[46] = sim.scatter.fract() as f32;
         block[47] = dt as f32 / SCATTER_TIME;
-        for (i, v) in block.iter().enumerate() {
-            let at = APP_UNIFORMS_MAX + i * 4;
-            bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        if starts && s.keeps_taken(e) {
+            block[43] = 0.0;
         }
-        bytes[RESCALE..RESCALE + 4].copy_from_slice(&rescale.to_le_bytes());
-        queue.write_buffer(&sim.uniforms, 0, &bytes);
+        block[(RESCALE - APP_UNIFORMS_MAX) / 4] = rescale;
+        queue.write_buffer(&sim.uniforms, 0, &uniforms(&s.uniforms, &block, stages));
 
         // Colour starts afresh each time it is turned on: what it held is long gone with the gas.
         let colour = e.colour.is_some();
@@ -1260,7 +1366,13 @@ impl Fluid {
         let picture = self.pictures.get(key).unwrap_or(&self.no_picture);
         let mixture = self.mixtures.get(key).unwrap_or(&self.no_mixture);
         let mut run = Run::new(device, &self.layouts, picture, &self.sampler, mixture);
-        sim.step_once(&mut run, e.cling > 0.0 && s.body.is_some(), friction);
+        let does = Does {
+            sink: e.cling > 0.0 && s.body.is_some(),
+            friction,
+            taken: s.keeps_taken(e),
+            stages,
+        };
+        sim.step_once(&mut run, &does);
         sim.passes = run.passes;
         run.pass_with(sim, Pass::Out, [D[sim.d], V[sim.v], MASS[sim.m]], READ);
         if self.hold {
@@ -1269,6 +1381,79 @@ impl Fluid {
             queue.submit([run.finish()]);
         }
         Ok(())
+    }
+
+    /// Fluid `key` carried by place from the grid it lies on onto one of `size` cells that lies on
+    /// it as `m` says (`with` set to it): its flow, mass and pressure go on where they were, or
+    /// all come to rest ([`regrid::Move::still`]). Recorded into `encoder`, which goes to the card
+    /// before the fluid's next feed. Nothing to do before its first step.
+    fn regrid(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        with: &regrid::Regrid,
+        key: &str,
+        size: [u32; 2],
+        m: &regrid::Move,
+    ) {
+        use regrid::Carried;
+        let Some(Ok(was)) = self.sims.get(key) else {
+            return;
+        };
+        let mut new = if was.size == size {
+            None
+        } else {
+            match self.make(
+                device,
+                was.pipelines.clone(),
+                size,
+                was.ring,
+                was.app_bytes as usize,
+            ) {
+                Ok(sim) => Some(sim),
+                Err(_) => return,
+            }
+        };
+        // On a grid of the same size, into the other grid of each pair (and by way of a spare).
+        let to = new.as_ref().unwrap_or(was);
+        let (v, p, mass) = match &new {
+            Some(_) => (0, 0, 0),
+            None => (1 - was.v, 1 - was.p, 1 - was.m),
+        };
+        for (what, from, into) in [
+            (Carried::Flow, V[was.v], V[v]),
+            (Carried::Push, P[was.p], P[p]),
+            (Carried::Mass, MASS[was.m], MASS[mass]),
+            (Carried::Aux, AUX, REACH),
+        ] {
+            let grids = [&was.grids[from], &was.feed, &to.grids[into]];
+            with.carry(device, encoder, what, grids);
+        }
+        encoder.copy_texture_to_texture(
+            to.grids[REACH].as_image_copy(),
+            to.grids[AUX].as_image_copy(),
+            to.grids[AUX].size(),
+        );
+        if let Some(sim) = &mut new {
+            sim.last = was.last;
+            sim.dt = was.dt;
+            sim.squeezable = was.squeezable;
+            sim.soft_dt = was.soft_dt;
+            sim.steps = was.steps;
+            sim.scatter = was.scatter;
+        }
+        if let Some(sim) = new {
+            self.sims.insert(key.to_owned(), Ok(sim));
+        }
+        let Some(Ok(sim)) = self.sims.get_mut(key) else {
+            return;
+        };
+        (sim.v, sim.p, sim.m) = (v, p, mass);
+        // The softness goes by a cell's size: the same fluid's on this grid.
+        sim.soft_dt *= m.ratio * m.ratio;
+        if m.still {
+            sim.dt = None;
+        }
     }
 
     /// How many times a fluid's passes were compiled: once a fluid, whatever sizes it runs at.
@@ -1337,8 +1522,10 @@ impl Fluid {
                     size,
                     match i {
                         READ | HUE => READ_FORMAT,
-                        _ if P.contains(&i) || THICK.contains(&i) || i == NONE => PRESSURE_FORMAT,
-                        _ if D.contains(&i) || WHIRL.contains(&i) || MASS.contains(&i) => {
+                        _ if P.contains(&i) || THICK.contains(&i) || i == NONE || i == WHIRL[1] => {
+                            PRESSURE_FORMAT
+                        }
+                        _ if D.contains(&i) || MASS.contains(&i) || i == WHIRL[0] || i == TAKEN => {
                             GAS_FORMAT
                         }
                         _ => GRID_FORMAT,
@@ -1538,18 +1725,17 @@ impl Sim {
         );
     }
 
-    /// One step: forces, the flow carried, friction (`friction`: how it is solved, for a flow
+    /// One step: forces, the flow carried, friction (`does.friction`: how it is solved, for a flow
     /// with viscosity), divergence (less what the mass past its rest asks), the pressure solved,
-    /// the flow pushed by it, the mass moved by the flow, and the gas carried. `sink`: the gas
-    /// settles toward the body ([`Effects::cling`]).
-    fn step_once(&mut self, run: &mut Run, sink: bool, friction: Option<Friction>) {
+    /// the flow pushed by it, the mass moved by the flow, and the gas carried and blurred.
+    fn step_once(&mut self, run: &mut Run, does: &Does) {
         run.pass(self, Pass::WhirlX, AUX, AUX, WHIRL[0]);
-        run.pass(self, Pass::WhirlY, WHIRL[0], AUX, WHIRL[1]);
+        run.pass_with(self, Pass::WhirlY, [WHIRL[0], AUX, TAKEN], WHIRL[1]);
         let v = self.v;
         run.pass_with(self, Pass::Force, [V[v], AUX, WHIRL[1]], V[1 - v]);
         run.pass(self, Pass::Advect, V[1 - v], AUX, V[v]);
-        if let Some(f) = friction {
-            self.thicken(run, f);
+        if let Some(f) = does.friction {
+            self.thicken(run, f, does.taken);
         }
         let v = self.v;
         // The mass moves by the flow before the pressure's push, then the pressure undoes what
@@ -1578,9 +1764,16 @@ impl Sim {
         let d = self.d;
         run.pass(self, Pass::Dye, D[d], V[self.v], D[1 - d]);
         self.d = 1 - d;
+        let blurred = self.blur(
+            run,
+            Pass::Spread,
+            [D[self.d], D[1 - self.d], WHIRL[0]],
+            does.stages,
+        );
+        self.d = if blurred == D[0] { 0 } else { 1 };
         // Settling, a step of its own after the carry (worked out from the gas before it was
         // carried, it moved gas that had already gone and made bright blobs and stripes).
-        if sink {
+        if does.sink {
             run.pass(self, Pass::Sink, D[self.d], V[self.v], D[1 - self.d]);
             self.d = 1 - self.d;
         }
@@ -1589,7 +1782,10 @@ impl Sim {
             let t = self.t;
             run.pass(self, Pass::Tint, TINT[t], V[self.v], TINT[1 - t]);
             self.t = 1 - t;
-            if sink {
+            let grids = [TINT[self.t], TINT[1 - self.t], REACH];
+            let blurred = self.blur(run, Pass::SpreadTint, grids, does.stages);
+            self.t = if blurred == TINT[0] { 0 } else { 1 };
+            if does.sink {
                 let t = self.t;
                 run.pass(self, Pass::SinkTint, TINT[t], V[self.v], TINT[1 - t]);
                 self.t = 1 - t;
@@ -1599,7 +1795,30 @@ impl Sim {
     }
 }
 
+/// What a step does besides ([`Sim::step_once`]).
+struct Does {
+    /// The gas settles toward the body ([`Effects::cling`]).
+    sink: bool,
+    friction: Option<Friction>,
+    /// What the small eddies take is kept in its own grid ([`Step::keeps_taken`]).
+    taken: bool,
+    /// How many stages its blur takes ([`spread_stages`]).
+    stages: usize,
+}
+
 impl Sim {
+    /// The gas in grid `g[0]` (or its colour) blurred in `stages`, `g[1]` and `g[2]` to work in:
+    /// the grid it ends in (one of the first two, as many stages as [`spread_stages`] says).
+    fn blur(&mut self, run: &mut Run, pass: Pass, g: [usize; 3], stages: usize) -> usize {
+        for j in 1..=stages {
+            // (The first stage keeps nothing of one before the last.)
+            let before = if j == 1 { g[0] } else { g[(j - 2) % 3] };
+            let reads = [g[(j - 1) % 3], V[self.v], before];
+            run.pass_stage(self, pass, j, reads, g[j % 3]);
+        }
+        g[stages % 3]
+    }
+
     /// The mass carried by the flow before the pressure's push (in `V[self.v]`): how far each
     /// side's flow reaches; then, along one way and along the other (across first, and down
     /// first every other step, so neither comes first for good), the reaches uncrossed (so no
@@ -1632,7 +1851,7 @@ impl Sim {
     /// for the end of the step as `f` says: the change in the flow swept on the grid, and for a
     /// thick fluid on the pressure solve's coarser grids too (free until the pressure is
     /// solved), each coarser answer added back and swept again.
-    fn thicken(&mut self, run: &mut Run, f: Friction) {
+    fn thicken(&mut self, run: &mut Run, f: Friction, taken: bool) {
         let v = self.v;
         // How thick each cell is (in a whirl grid, free once the forces have read them).
         // (The aux grid is free from the forces to the divergence.)
@@ -1679,6 +1898,9 @@ impl Sim {
             if !levels.is_empty() {
                 now = 1 - now;
             }
+        }
+        if taken {
+            run.pass(self, Pass::Taken, V[v], THICK[now], TAKEN);
         }
         run.pass(self, Pass::ThickAdd, V[v], THICK[now], V[1 - v]);
         self.v = 1 - v;
@@ -1817,6 +2039,18 @@ impl<'a> Run<'a> {
 
     /// Pass `which` from grids `reads` (its a, b and c) into grid `into`.
     fn pass_with(&mut self, sim: &mut Sim, which: Pass, reads: [usize; 3], into: usize) {
+        self.pass_stage(sim, which, 0, reads, into);
+    }
+
+    /// Pass `which` as [`Run::pass_with`], stage `stage` of the gas's blur (0: no stage's).
+    fn pass_stage(
+        &mut self,
+        sim: &mut Sim,
+        which: Pass,
+        stage: usize,
+        reads: [usize; 3],
+        into: usize,
+    ) {
         self.passes += 1;
         let (uniforms, views, app_bytes) = (&sim.uniforms, &sim.views, sim.app_bytes);
         let feed = &sim.feed_view;
@@ -1824,7 +2058,7 @@ impl<'a> Run<'a> {
         let (device, out) = (self.device, which.writes());
         let layout = &self.layouts[out as usize].0;
         let [a, b, c] = reads;
-        let bind = sim.binds.entry((reads, into)).or_insert_with(|| {
+        let bind = sim.binds.entry((reads, into, stage)).or_insert_with(|| {
             let block = |offset, size| {
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: uniforms,
@@ -1842,7 +2076,10 @@ impl<'a> Run<'a> {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: block(APP_UNIFORMS_MAX as u64, SIM_BYTES as u64),
+                        resource: block(
+                            (APP_UNIFORMS_MAX + stage * BLOCK_BYTES) as u64,
+                            SIM_BYTES as u64,
+                        ),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,

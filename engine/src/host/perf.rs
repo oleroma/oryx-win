@@ -1,6 +1,6 @@
-//! Performance levels: how much the engine may spend, the same three levels and settings in every
-//! app (the Performance group: Power, then Battery saver, Balanced and Smooth, each with its
-//! frame rate, liquid steps, detail and sparkles). Power picks the level, or follows the system's
+//! Performance levels: how much the engine may spend, the same five levels and settings in every
+//! app (the Performance group: Power, then Light, Battery saver, Balanced, Smooth and Ultra, each
+//! with its frame rate, liquid steps, detail and sparkles). Power picks the level, or follows the system's
 //! power mode, which the app reads (an operating-system call) and hands in
 //! ([`Host::set_power`]). The level is where the governor starts from: it drops the frame rate
 //! from there when the device can't keep up, and only then brakes the grid.
@@ -9,15 +9,26 @@ use super::{Host, S};
 use crate::frame::quality::{self, AnimQuality};
 use crate::governor::Mode;
 
-/// Power's choices, by its value.
-pub const POWER_OPTIONS: &[&str] = &["Follow system", "Battery saver", "Balanced", "Smooth"];
+/// Power's choices, by its value (a new one goes last: the apps save the value).
+pub const POWER_OPTIONS: &[&str] = &[
+    "Follow system",
+    "Battery saver",
+    "Balanced",
+    "Smooth",
+    "Light",
+    "Ultra",
+];
 
-/// A performance level.
+/// A performance level, from the lightest to the finest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    /// For small panels on battery: only Power picks it.
+    Light,
     Saver,
     Balanced,
     Smooth,
+    /// For a device that needn't spare anything: only Power picks it.
+    Ultra,
 }
 
 impl Level {
@@ -28,6 +39,8 @@ impl Level {
             1 => Level::Saver,
             2 => Level::Balanced,
             3 => Level::Smooth,
+            4 => Level::Light,
+            5 => Level::Ultra,
             _ => match system {
                 Mode::Battery => Level::Saver,
                 Mode::Performance => Level::Smooth,
@@ -39,6 +52,12 @@ impl Level {
     /// Its settings: frame rate, liquid steps, detail, sparkles.
     fn settings(self) -> [S; 4] {
         match self {
+            Level::Light => [
+                S::LIGHT_FPS,
+                S::LIGHT_STEPS,
+                S::LIGHT_DETAIL,
+                S::LIGHT_SPARKLES,
+            ],
             Level::Saver => [
                 S::SAVER_FPS,
                 S::SAVER_STEPS,
@@ -57,18 +76,35 @@ impl Level {
                 S::SMOOTH_DETAIL,
                 S::SMOOTH_SPARKLES,
             ],
+            Level::Ultra => [
+                S::ULTRA_FPS,
+                S::ULTRA_STEPS,
+                S::ULTRA_DETAIL,
+                S::ULTRA_SPARKLES,
+            ],
         }
     }
 
     /// The level as Swipely's animation quality modes number it (`frame::quality`).
     pub fn quality_mode(self) -> i32 {
         match self {
-            Level::Saver => quality::BATTERY,
+            Level::Light | Level::Saver => quality::BATTERY,
             Level::Balanced => quality::BALANCED,
-            Level::Smooth => quality::SMOOTH,
+            Level::Smooth | Level::Ultra => quality::SMOOTH,
+        }
+    }
+
+    /// The graphics chip's cost limit at this level: the grid never has more cells.
+    pub fn chip_most_cells(self) -> i32 {
+        match self {
+            Level::Ultra => super::CHIP_MOST_CELLS_ULTRA,
+            _ => super::CHIP_MOST_CELLS,
         }
     }
 }
+
+/// The most sparkles a level may carry, times as many as the liquid has at a share of 1.
+pub const MOST_SPARKLES: f32 = 3.0;
 
 /// What a level may spend.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,7 +116,7 @@ pub struct Budget {
     pub steps: i32,
     /// The detail, px a cell.
     pub detail: f32,
-    /// The share of the sparkles carried, 0..1.
+    /// The share of the sparkles carried, 0 to [`MOST_SPARKLES`].
     pub sparkles: f32,
 }
 
@@ -92,7 +128,7 @@ pub fn budget(vals: &[f32], level: Level) -> Budget {
         fps: fps.round().max(24.0) as i32,
         steps: steps.round().max(10.0) as i32,
         detail: detail.max(0.05),
-        sparkles: sparkles.clamp(0.0, 1.0),
+        sparkles: sparkles.clamp(0.0, MOST_SPARKLES),
     }
 }
 
@@ -116,7 +152,7 @@ impl Budget {
             sparkles: self.sparkles,
             liquid_cells,
             rim_lobes: quality::rim_lobes_of(mode),
-            liquid_rim: self.level != Level::Saver,
+            liquid_rim: mode != quality::BATTERY,
             idle_fps: quality::idle_fps_of(mode),
         }
     }
@@ -149,6 +185,45 @@ mod tests {
         assert_eq!(Level::of(&vals, Mode::Performance), Level::Saver);
         vals[S::POWER as usize] = 3.0;
         assert_eq!(Level::of(&vals, Mode::Battery), Level::Smooth);
+    }
+
+    #[test]
+    fn only_power_picks_the_lightest_and_the_finest_level() {
+        let mut vals: Vec<f32> = SETTINGS.iter().map(|s| s.default).collect();
+        for system in [Mode::Battery, Mode::Normal, Mode::Performance] {
+            assert!(!matches!(
+                Level::of(&vals, system),
+                Level::Light | Level::Ultra
+            ));
+        }
+        vals[S::POWER as usize] = 4.0;
+        assert_eq!(Level::of(&vals, Mode::Performance), Level::Light);
+        vals[S::POWER as usize] = 5.0;
+        assert_eq!(Level::of(&vals, Mode::Battery), Level::Ultra);
+        assert_eq!(
+            POWER_OPTIONS.len(),
+            SETTINGS[S::POWER as usize].max as usize + 1
+        );
+    }
+
+    #[test]
+    fn the_levels_go_from_light_to_fine() {
+        let vals: Vec<f32> = SETTINGS.iter().map(|s| s.default).collect();
+        let levels = [
+            Level::Light,
+            Level::Saver,
+            Level::Balanced,
+            Level::Smooth,
+            Level::Ultra,
+        ]
+        .map(|l| budget(&vals, l));
+        for w in levels.windows(2) {
+            assert!(w[0].detail > w[1].detail, "{w:?}");
+            assert!(w[0].fps <= w[1].fps && w[0].steps <= w[1].steps, "{w:?}");
+            assert!(w[0].sparkles <= w[1].sparkles, "{w:?}");
+            assert!(w[0].level.chip_most_cells() <= w[1].level.chip_most_cells());
+        }
+        assert_eq!(levels[0].sparkles, 0.0);
     }
 
     #[test]

@@ -22,6 +22,9 @@ struct Spark {
     // the sound's pan's half width (radii), a shape's (1) or the dot's (0), the shallows' cover a
     // flake can't pass (above 1: none), the grid was made anew (1)
     pan: vec4<f32>,
+    // how the grid moved over the liquid since the last step: its middle (radii), a radius's size
+    // before over now
+    moved: vec4<f32>,
 };
 struct Flake {
     at: vec2<f32>,
@@ -46,8 +49,10 @@ struct Out {
 @group(0) @binding(2) var t_fed: texture_2d<f32>;
 @group(0) @binding(3) var t_ink: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read_write> div: array<f32>;
-@group(0) @binding(5) var<storage, read_write> p0: array<f32>;
-@group(0) @binding(6) var<storage, read_write> p1: array<f32>;
+// The pressure that takes the flow's squeeze out, kept from step to step: the next starts from it.
+@group(0) @binding(5) var<storage, read_write> press: array<f32>;
+// What each cell lies next to: OPEN and WAYS' bits, none for a cell the pressure isn't solved in.
+@group(0) @binding(6) var<storage, read_write> open_to: array<u32>;
 // The flow without its squeeze, each cell.
 @group(0) @binding(7) var<storage, read_write> s: array<vec2<f32>>;
 @group(0) @binding(8) var<storage, read_write> flakes: array<Flake>;
@@ -88,69 +93,82 @@ fn flow(c: vec2<i32>) -> vec2<f32> {
 
 // ---- The flow without its squeeze: its divergence taken out (FluidCore::without_squeeze) ----
 
+// The bits of `open_to`: the cell itself, and its neighbours across and down that are open.
+const OPEN: u32 = 1u;
+const EAST: u32 = 2u;
+const WEST: u32 = 4u;
+const SOUTH: u32 = 8u;
+const NORTH: u32 = 16u;
+
 fn div_cell(c: vec2<i32>) {
     let k = idx(c);
-    p0[k] = 0.0;
-    p1[k] = 0.0;
+    // On a grid made anew, or where a flow that ran away left none to start from: from nothing.
+    if (u.pan.w > 0.5 || !(abs(press[k]) < 1e6)) {
+        press[k] = 0.0;
+    }
     if (c.x < 1 || c.y < 1 || c.x >= cols() - 1 || c.y >= rows() - 1 || !open(c)) {
         div[k] = 0.0;
+        open_to[k] = 0u;
         return;
     }
     // A wall's side carries nothing through it.
     let f = flow(c);
-    let e = select(-f.x, flow(c + vec2<i32>(1, 0)).x, open(c + vec2<i32>(1, 0)));
-    let w = select(-f.x, flow(c - vec2<i32>(1, 0)).x, open(c - vec2<i32>(1, 0)));
-    let n = select(-f.y, flow(c + vec2<i32>(0, 1)).y, open(c + vec2<i32>(0, 1)));
-    let so = select(-f.y, flow(c - vec2<i32>(0, 1)).y, open(c - vec2<i32>(0, 1)));
-    div[k] = (e - w + n - so) / (2.0 * u.grid.z);
+    var to = OPEN;
+    var e = -f.x;
+    var w = -f.x;
+    var so = -f.y;
+    var n = -f.y;
+    if (open(c + vec2<i32>(1, 0))) { to |= EAST; e = flow(c + vec2<i32>(1, 0)).x; }
+    if (open(c - vec2<i32>(1, 0))) { to |= WEST; w = flow(c - vec2<i32>(1, 0)).x; }
+    if (open(c + vec2<i32>(0, 1))) { to |= SOUTH; so = flow(c + vec2<i32>(0, 1)).y; }
+    if (open(c - vec2<i32>(0, 1))) { to |= NORTH; n = flow(c - vec2<i32>(0, 1)).y; }
+    div[k] = (e - w + so - n) / (2.0 * u.grid.z);
+    open_to[k] = to;
 }
 
-// One sweep of ∇²p = div (a wall's p is its open neighbour's: nothing pushes through it).
-fn sweep(c: vec2<i32>, from_first: bool) {
-    if (c.x < 1 || c.y < 1 || c.x >= cols() - 1 || c.y >= rows() - 1 || !open(c)) {
+// The pressure in the cells next to cell `k` (east, west, south, north), whose neighbours `to`
+// says are open: a wall's is the cell's own (nothing pushes through it).
+fn press_round(k: i32, to: u32) -> vec4<f32> {
+    var p = vec4<f32>(press[k]);
+    if ((to & EAST) != 0u) { p.x = press[k + 1]; }
+    if ((to & WEST) != 0u) { p.y = press[k - 1]; }
+    if ((to & SOUTH) != 0u) { p.z = press[k + cols()]; }
+    if ((to & NORTH) != 0u) { p.w = press[k - cols()]; }
+    return p;
+}
+
+// One cell of a sweep of ∇²p = div, over-relaxed.
+fn sweep(k: i32) {
+    let to = open_to[k];
+    if (to == 0u) {
         return;
     }
-    let k = idx(c);
-    var sum = 0.0;
-    let own = select(p1[k], p0[k], from_first);
-    for (var t = 0; t < 4; t++) {
-        let d = select(select(vec2<i32>(0, -1), vec2<i32>(0, 1), t == 2), select(vec2<i32>(-1, 0), vec2<i32>(1, 0), t == 0), t < 2);
-        let q = c + d;
-        let pq = select(p1[idx(q)], p0[idx(q)], from_first);
-        sum += select(own, pq, open(q));
-    }
     let h = u.grid.z;
-    let v = (sum - h * h * div[k]) / 4.0;
-    if (from_first) {
-        p1[k] = v;
-    } else {
-        p0[k] = v;
-    }
+    let v = 0.25 * (dot(press_round(k, to), vec4<f32>(1.0)) - h * h * div[k]);
+    press[k] = mix(press[k], v, RELAX);
 }
 
-// The flow less its pressure's push (p0 holds the last sweep's: an even count of them).
+// The flow less its pressure's push.
 fn unsqueeze_cell(c: vec2<i32>) {
     let k = idx(c);
     var f = flow(c);
-    if (c.x >= 1 && c.y >= 1 && c.x < cols() - 1 && c.y < rows() - 1 && open(c)) {
-        let own = p0[k];
-        let at = vec4<f32>(
-            select(own, p0[idx(c + vec2<i32>(1, 0))], open(c + vec2<i32>(1, 0))),
-            select(own, p0[idx(c - vec2<i32>(1, 0))], open(c - vec2<i32>(1, 0))),
-            select(own, p0[idx(c + vec2<i32>(0, 1))], open(c + vec2<i32>(0, 1))),
-            select(own, p0[idx(c - vec2<i32>(0, 1))], open(c - vec2<i32>(0, 1))),
-        );
-        f -= vec2<f32>(at.x - at.y, at.z - at.w) / (2.0 * u.grid.z);
+    let to = open_to[k];
+    if (to != 0u) {
+        let p = press_round(k, to);
+        f -= vec2<f32>(p.x - p.y, p.z - p.w) / (2.0 * u.grid.z);
     }
     s[k] = f;
 }
 
-// The sweeps of the pressure (an even count: p0 holds the last).
-const SWEEPS: i32 = 60;
+// The pressure's sweeps, each over the cells of a chequerboard's one colour and then the other's,
+// over-relaxed by RELAX and started from the last step's pressure. (Until 2026-12-23: 60 plain
+// sweeps from nothing, ten times the work, which left half as much of the squeeze again.)
+const SWEEPS: i32 = 6;
+const RELAX: f32 = 1.8;
 const PROJECT: i32 = 256;
 
 // All of it in one workgroup, the whole grid between barriers: one dispatch for every sweep
-// (sixty dispatches cost the processor more than the graphics chip's work in them).
+// (a dispatch each cost the processor more than the graphics chip's work in them).
 @compute @workgroup_size(256)
 fn cs_project(@builtin(local_invocation_index) li: u32) {
     let n = cols() * rows();
@@ -159,9 +177,14 @@ fn cs_project(@builtin(local_invocation_index) li: u32) {
     }
     storageBarrier();
     workgroupBarrier();
-    for (var t = 0; t < SWEEPS; t++) {
-        for (var k = i32(li); k < n; k += PROJECT) {
-            sweep(vec2<i32>(k % cols(), k / cols()), t % 2 == 0);
+    let half = (cols() + 1) / 2;
+    for (var t = 0; t < 2 * SWEEPS; t++) {
+        for (var j = i32(li); j < half * rows(); j += PROJECT) {
+            let y = j / half;
+            let x = 2 * (j % half) + ((y + t) & 1);
+            if (x < cols()) {
+                sweep(y * cols() + x);
+            }
         }
         storageBarrier();
         workgroupBarrier();
@@ -406,6 +429,9 @@ fn cs_sparkle(@builtin(global_invocation_id) id: vec3<u32>) {
         flakes[k].b = 2.0;
         flakes[k].wall = -1e3;
         flakes[k].at = vec2<f32>(1e3);
+    }
+    if (flakes[k].at.x <= 100.0) {
+        flakes[k].at = flakes[k].at * u.moved.z - u.moved.xy;
     }
     if (flakes[k].at.x > 100.0 && !spawn(k)) {
         return;

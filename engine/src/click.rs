@@ -459,7 +459,7 @@ impl From<&GooPhysics> for Goo {
 impl Goo {
     /// The goo's viscosity as the sound reads it (its step, 0..1), and its settling, ms; with no
     /// goo, water and the default gel.
-    fn of(g: Option<&Goo>) -> (f32, f32) {
+    pub fn of(g: Option<&Goo>) -> (f32, f32) {
         match g {
             Some(w) => (viscosity_of(w.mode_damp), w.settle_ms),
             None => (fx::WATER_VISCOSITY, fx::DEFAULT_SETTLE_MS),
@@ -532,6 +532,14 @@ impl ClickSetup {
         )
     }
 
+    /// The goo a click or a goo's sound at `at` is in: its level's own body, or the global one.
+    pub fn goo_at<'a>(&'a self, at: &'a GooAt) -> Option<&'a Goo> {
+        match at {
+            GooAt::Global => self.wobble.as_ref(),
+            GooAt::Own(g) => g.as_ref(),
+        }
+    }
+
     /// The tuning with the effects that shape each note (`ClickSound.withFx`).
     pub fn with_fx(&self, wobble: Option<&Goo>) -> ClickTuning {
         let mut t = self.tuning.clone();
@@ -546,7 +554,8 @@ impl ClickSetup {
 }
 
 /// Where a click happens: its place `index` among `count` in its level, a stable hash of what it
-/// is (`key`), each item's screen y (`ys`), for pitch that follows the screen, the item's own note
+/// is (`key`), each item's screen y (`ys`), for pitch that follows the screen (it follows the
+/// list's order when they aren't all there), the item's own note
 /// (`note`: semitones from the plain pitch, in place of any scale or tune), and the gel body of the
 /// level it is in when that level has its own (`goo`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -572,7 +581,12 @@ pub enum GooAt {
 impl ClickAt<'_> {
     /// Its place counted the way `direction` says the pitch rises: 0 is the lowest.
     pub fn place(&self, direction: &str) -> i32 {
-        let Some(ys) = self.ys else { return self.index };
+        let Some(ys) = self
+            .ys
+            .filter(|ys| ys.len() as i64 >= i64::from(self.count))
+        else {
+            return self.index;
+        };
         if direction == SoundFx::DIR_SWIPE || !(0..self.count).contains(&self.index) {
             return self.index;
         }
@@ -666,10 +680,7 @@ impl Click {
         }
         cents = cents.clamp(-SoundFx::RANGE_CENTS, SoundFx::RANGE_CENTS);
         let goo_at = at.map_or(GooAt::Global, |a| a.goo);
-        let physics = match &goo_at {
-            GooAt::Global => s.wobble.as_ref(),
-            GooAt::Own(g) => g.as_ref(),
-        };
+        let physics = s.goo_at(&goo_at);
         let kick = if k == kind::TICK && physics.is_some() {
             m.kick
         } else {
@@ -950,6 +961,26 @@ mod tests {
         Click::new().play(&s, kind::TICK, Some(&at), m, &mut out);
         // C5 is 300 cents over the tune's middle: 3 semitones over note 42.
         assert!((out[0].hz - pitch::hz(45)).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_item_past_the_places_given_plays_by_its_place_in_the_list() {
+        // Swipely 2026-12-23: a pick past the 64 places it could hand over closed the app.
+        let ys: Vec<f32> = (0..64).map(|k| 40.0 * k as f32).collect();
+        let at = |index| ClickAt {
+            index,
+            count: 200,
+            ys: Some(&ys),
+            ..Default::default()
+        };
+        assert_eq!(at(64).place(SoundFx::DIR_UP), 64);
+        // The ones before it too: counted among only some places they would be out of tune.
+        assert_eq!(at(10).place(SoundFx::DIR_UP), 10);
+        let all = ClickAt {
+            count: 64,
+            ..at(10)
+        };
+        assert_eq!(all.place(SoundFx::DIR_UP), 53, "all there: by the screen");
     }
 
     #[test]

@@ -280,8 +280,16 @@ settings! {
         "How gently the floor slopes from the shallows' depth back to the liquid's full depth past the margin, for the flow and the drawn dip alike: 0 a hard step, 1 sloping over as far again as the shape's radius (an icon's, or half the letters' height).";
     SHALLOW_RISE = "Shallows" "shallow_rise" "Rise time" 0.0, 0.0, 3.0, 0.01,
         "How long the shallows take to come in when the liquid starts (a new swipe, or the launcher opening), s: the liquid first sloshes over everything, then the floor under the text or icons rises over this time and squeezes the water out (about two thirds of the way in this time, the rest soon after). Each newly active icon (Swipely's item) starts at full depth and sinks over it again; text, once in, follows the typing at once. 0: there at once.";
-    POWER = "Performance" "power" "Power" 0.0, 0.0, 3.0, 1.0,
-        "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always.";
+    POWER = "Performance" "power" "Power" 0.0, 0.0, 5.0, 1.0,
+        "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always. Light (for small panels on battery) and Ultra (for a device that needn't spare anything) are only ever picked here.";
+    LIGHT_FPS = "Performance" "light_fps" "Light: frame rate" 30.0, 24.0, 240.0, 1.0,
+        "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
+    LIGHT_STEPS = "Performance" "light_steps" "Light: liquid steps" 30.0, 10.0, 240.0, 1.0,
+        "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
+    LIGHT_DETAIL = "Performance" "light_detail" "Light: detail" 4.0, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    LIGHT_SPARKLES = "Performance" "light_sparkles" "Light: sparkles" 0.0, 0.0, 1.0, 0.01,
+        "The share of the sparkles the liquid carries at this level (0: none, and nothing is spent on them).";
     SAVER_FPS = "Performance" "saver_fps" "Battery saver: frame rate" 30.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     SAVER_STEPS = "Performance" "saver_steps" "Battery saver: liquid steps" 30.0, 10.0, 240.0, 1.0,
@@ -306,6 +314,14 @@ settings! {
         "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
     SMOOTH_SPARKLES = "Performance" "smooth_sparkles" "Smooth: sparkles" 1.0, 0.1, 1.0, 0.01,
         "The share of the sparkles the liquid carries at this level.";
+    ULTRA_FPS = "Performance" "ultra_fps" "Ultra: frame rate" 240.0, 24.0, 240.0, 1.0,
+        "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
+    ULTRA_STEPS = "Performance" "ultra_steps" "Ultra: liquid steps" 240.0, 10.0, 240.0, 1.0,
+        "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
+    ULTRA_DETAIL = "Performance" "ultra_detail" "Ultra: detail" 0.8, 0.5, 8.0, 0.01,
+        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    ULTRA_SPARKLES = "Performance" "ultra_sparkles" "Ultra: sparkles" 1.0, 0.0, 3.0, 0.01,
+        "The share of the sparkles the liquid carries at this level: 1 as many as Smooth, 3 three times as many.";
 }
 
 /// Each bucket's settings, in order from its Hue (Bucket 1's at [`S::B1_HUE`], the next's after).

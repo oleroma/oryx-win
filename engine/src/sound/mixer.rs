@@ -20,12 +20,75 @@ pub(crate) enum Edge {
 
 const LOOK: usize = 48;
 
+/// What a voice's note was struck as, for as long as it sounds.
+#[derive(Clone, Copy, Debug)]
+struct Struck {
+    /// How loud its state makes it: a held sound's follows the state, and stays as it was once
+    /// the sound is let go (its release alone fades it); 1 for a note.
+    state_level: f32,
+    /// When its sound had last played before it, ms: if it is called off while it still waits,
+    /// that is when its sound last played.
+    after: i64,
+    /// Its sound belongs to a bank taken away: its effects stay as they last were.
+    bank_gone: bool,
+}
+
+impl Default for Struck {
+    fn default() -> Self {
+        Self {
+            state_level: 1.0,
+            after: i64::MIN / 2,
+            bank_gone: false,
+        }
+    }
+}
+
+/// The events of one envelope still to come, soonest first or not: when (ms) and how big.
+#[derive(Clone, Copy, Debug, Default)]
+struct Coming {
+    at: [i64; Self::MOST],
+    size: [f32; Self::MOST],
+    n: usize,
+}
+
+impl Coming {
+    /// More than one snap foretells (its landing, or its rim's [`crate::taps::BounceTaps::MAX`]
+    /// hits); the next snap calls them off.
+    const MOST: usize = 8;
+
+    fn add(&mut self, at: i64, size: f32) {
+        if self.n < Self::MOST {
+            self.at[self.n] = at;
+            self.size[self.n] = size;
+            self.n += 1;
+        }
+    }
+
+    /// The last that is due by `now`, those due before it gone with it.
+    fn due(&mut self, now: i64) -> Option<(i64, f32)> {
+        let mut last: Option<(i64, f32)> = None;
+        let mut left = Self::default();
+        for k in 0..self.n {
+            let (at, size) = (self.at[k], self.size[k]);
+            if at > now {
+                left.add(at, size);
+            } else if last.is_none_or(|l| at >= l.0) {
+                last = Some((at, size));
+            }
+        }
+        *self = left;
+        last
+    }
+}
+
 /// The live synth's mixer (swipely's `SynthMixer`).
 #[derive(Clone, Debug)]
 pub struct SynthMixer {
     pub block: usize,
     pub wobble: WobbleFollower,
     pub voices: Vec<Voice>,
+    /// What each voice's note was struck as.
+    struck: Vec<Struck>,
     order: i64,
     left: Vec<f32>,
     right: Vec<f32>,
@@ -56,8 +119,7 @@ pub struct SynthMixer {
     smooth_k2: f32,
     env_at: [i64; signal::ENVELOPES],
     env_size: [f32; signal::ENVELOPES],
-    env_next_at: [i64; signal::ENVELOPES],
-    env_next_size: [f32; signal::ENVELOPES],
+    env_coming: [Coming; signal::ENVELOPES],
     pub stir: f32,
     pub flow: f32,
     pub side: f32,
@@ -94,7 +156,11 @@ impl Default for SynthMixer {
 }
 
 impl SynthMixer {
-    pub const VOICES: usize = 24;
+    /// Room for notes, sounding or waiting for their start: a click's repeats wait up to four
+    /// seconds, five at a time, while the next clicks strike theirs.
+    pub const VOICES: usize = 256;
+    /// The most that sound at once ([`max_voices`](Self::max_voices) at its highest).
+    pub const MOST_SOUNDING: i32 = 20;
     pub const SOUNDS: usize = 32;
     pub const LIQUID_MS: f32 = 15.0;
     pub const GOO_LEVEL: f32 = 0.3;
@@ -118,6 +184,7 @@ impl SynthMixer {
             block,
             wobble: WobbleFollower::new(b as f32 / SR as f32),
             voices: vec![Voice::default(); Self::VOICES],
+            struck: vec![Struck::default(); Self::VOICES],
             order: 0,
             left: vec![0.0; block],
             right: vec![0.0; block],
@@ -146,8 +213,7 @@ impl SynthMixer {
             smooth_k2: 1.0 - jm::exp((-b) as f32 * 1000.0 / SR as f32 / Self::SMOOTH_SLOW_MS),
             env_at: [i64::MIN / 2; signal::ENVELOPES],
             env_size: [0.0; signal::ENVELOPES],
-            env_next_at: [i64::MAX; signal::ENVELOPES],
-            env_next_size: [0.0; signal::ENVELOPES],
+            env_coming: [Coming::default(); signal::ENVELOPES],
             stir: 0.0,
             flow: 0.0,
             side: 0.0,
@@ -186,14 +252,57 @@ impl SynthMixer {
         &self.bank
     }
 
+    /// Time that passed with nothing mixed, in `frames`: gaps and events' envelopes count it.
+    pub fn rest(&mut self, frames: i64) {
+        self.clock += frames.max(0);
+    }
+
+    /// Whether anything is there to be heard: a note, sounding or waiting, or a state a sound
+    /// listens to ([`listens`](Self::listens)). While it is, the mixer has to be played.
+    pub fn calls(&mut self) -> bool {
+        self.listens() || self.voices.iter().any(|v| v.active)
+    }
+
+    /// Whether a sound that starts, ends or holds on a state has it past its gate, now or as
+    /// soon as the liquid's levels ease there.
+    pub fn listens(&mut self) -> bool {
+        let n = self.bank.sounds.len().min(Self::SOUNDS);
+        let mut any = false;
+        for i in 0..n {
+            let s = &self.bank.sounds[i];
+            if !s.on {
+                continue;
+            }
+            any |= match s.trigger {
+                Some(Trigger::Bubble) => jm::max(self.eddies, self.eddies_to) >= Self::BUBBLE_GATE,
+                Some(Trigger::While(st) | Trigger::Starts(st) | Trigger::Ends(st)) => {
+                    let gate = s.gate_pct.clamp(1, 95) as f32 / 100.0;
+                    let past = jm::max(self.drone_value(st), self.state_to(st)) >= gate;
+                    if !past && self.edge_state[i] == Edge::Unknown {
+                        self.edge_state[i] = Edge::Off;
+                    }
+                    past || self.edge_state[i] == Edge::On
+                }
+                _ => false,
+            };
+        }
+        any
+    }
+
     /// A new bank: what each sound was doing belonged to the old one.
     pub fn set_bank(&mut self, bank: SoundBank) {
         self.bank = bank;
-        for v in self.voices.iter_mut() {
-            if v.active && v.source >= 0 {
-                v.drone = false;
-                v.release(Some(Self::STEAL_FADE_MS));
+        for (v, struck) in self.voices.iter_mut().zip(&mut self.struck) {
+            if !v.active || v.source < 0 {
+                continue;
             }
+            if v.waiting() {
+                v.stop();
+                continue;
+            }
+            v.drone = false;
+            v.release(Some(Self::STEAL_FADE_MS));
+            struck.bank_gone = true;
         }
         self.last_at = [i64::MIN / 2; Self::SOUNDS];
         self.drones = [None; Self::SOUNDS];
@@ -252,6 +361,7 @@ impl SynthMixer {
         self.order += 1;
         self.voices[i].output = self.output;
         self.voices[i].start(p, self.order);
+        self.struck[i] = Struck::default();
         if p.wob_alone && p.delay_ms <= 0.0 && (self.voices[i].wobbles() || (n > 0 && wob_fx)) {
             self.wobble.alone(p.wob_hz, p.wob_settle_ms);
         }
@@ -307,12 +417,20 @@ impl SynthMixer {
         } else {
             jm::coerce(size, 0.0, 1.5)
         };
+        self.events_due(k);
         if delay_ms <= 1.0 {
             self.env_at[k] = self.now_ms();
             self.env_size[k] = sz;
         } else {
-            self.env_next_at[k] = self.now_ms() + delay_ms as i64;
-            self.env_next_size[k] = sz;
+            self.env_coming[k].add(self.now_ms() + delay_ms as i64, sz);
+        }
+    }
+
+    /// Envelope `k`'s events whose time has come happen.
+    fn events_due(&mut self, k: usize) {
+        if let Some((at, size)) = self.env_coming[k].due(self.now_ms()) {
+            self.env_at[k] = at;
+            self.env_size[k] = size;
         }
     }
 
@@ -332,11 +450,7 @@ impl SynthMixer {
         }
         let k = k as usize;
         let now = self.now_ms();
-        if self.env_next_at[k] <= now {
-            self.env_at[k] = self.env_next_at[k];
-            self.env_size[k] = self.env_next_size[k];
-            self.env_next_at[k] = i64::MAX;
-        }
+        self.events_due(k);
         let age = now - self.env_at[k];
         if age < 0 || age > 8 * e.fade_ms as i64 {
             return 0.0;
@@ -443,19 +557,7 @@ impl SynthMixer {
             if snap { size / GelBody::MAX_GAIN } else { size },
         );
         if snap {
-            for v in self.voices.iter_mut() {
-                if !v.active || !v.waiting() || v.source < 0 {
-                    continue;
-                }
-                let t = self
-                    .bank
-                    .sounds
-                    .get(v.source as usize)
-                    .and_then(|s| s.trigger);
-                if matches!(t, Some(Trigger::Landing | Trigger::Rim)) {
-                    v.stop();
-                }
-            }
+            self.call_off();
         }
         let n = self.bank.sounds.len().min(Self::SOUNDS);
         for i in 0..n {
@@ -471,6 +573,27 @@ impl SynthMixer {
                 way,
                 Play::Strike,
             );
+        }
+    }
+
+    /// The landings and rim hits the last snap foretold and that haven't come are called off: a
+    /// new snap has its own. They never played, so they hold no later one back by their gap.
+    fn call_off(&mut self) {
+        for (v, struck) in self.voices.iter_mut().zip(&self.struck) {
+            if !v.active || !v.waiting() || v.source < 0 {
+                continue;
+            }
+            let i = v.source as usize;
+            let t = self.bank.sounds.get(i).and_then(|s| s.trigger);
+            if matches!(t, Some(Trigger::Landing | Trigger::Rim)) {
+                v.stop();
+                self.last_at[i] = self.last_at[i].min(struck.after);
+            }
+        }
+        for env in [signal::ENV_LANDING, signal::ENV_RIM] {
+            let k = signal::envelope_index(env) as usize;
+            self.events_due(k);
+            self.env_coming[k] = Coming::default();
         }
     }
 
@@ -499,7 +622,7 @@ impl SynthMixer {
                 return None;
             }
         }
-        self.last_at[i] = due;
+        let after = std::mem::replace(&mut self.last_at[i], due);
         let mut p = self.strike_patch;
         let r = self.random();
         fill_patch(&mut p, &self.bank.sounds[i], r);
@@ -520,6 +643,7 @@ impl SynthMixer {
         self.strike_patch = p;
         let v = v?;
         self.voices[v].drone = how == Play::Hold;
+        self.struck[v].after = after;
         Some(v)
     }
 
@@ -542,6 +666,19 @@ impl SynthMixer {
             let size = self.random() * (0.5 + 0.5 * e);
             let place = self.random() * 2.0 - 1.0;
             self.play(i, 0.0, size, 1.0, place, Play::Strike);
+        }
+    }
+
+    /// Where the liquid's levels and the finger's ease to for state `s`, 0..1
+    /// ([`drone_value`](Self::drone_value) is where they are).
+    fn state_to(&self, s: State) -> f32 {
+        match s {
+            State::Shear if self.shear_to > 0.0 => self.shear_to,
+            State::Shear | State::Stir => self.stir_to,
+            State::Eddies => self.eddies_to,
+            State::Flow => self.flow_to,
+            State::Wobble => self.wobble_amount(),
+            State::Fast => self.finger_to,
         }
     }
 
@@ -644,6 +781,9 @@ impl SynthMixer {
     }
 
     fn modulate(&mut self, vi: usize, fk: f32) {
+        if self.struck[vi].bank_gone {
+            return;
+        }
         let mut mods = [1.0f32, 0.0, 1.0, 0.0];
         let source = self.voices[vi].source;
         let n = self.effects_of(source).map_or(0, |f| f.len());
@@ -663,9 +803,10 @@ impl SynthMixer {
                     Some(Trigger::While(st)) => self.drone_value(st),
                     _ => 0.0,
                 };
-                mods[0] *= x * jm::sqrt(x);
+                self.struck[vi].state_level = x * jm::sqrt(x);
             }
         }
+        mods[0] *= self.struck[vi].state_level;
         let v = &mut self.voices[vi];
         v.mod_level = mods[0];
         v.mod_cents = jm::coerce(mods[1], -2_400.0, 2_400.0);
@@ -722,7 +863,7 @@ impl SynthMixer {
         self.smooth1 = [0.0; Self::LIVE];
         self.smooth2 = [0.0; Self::LIVE];
         self.env_at = [i64::MIN / 2; signal::ENVELOPES];
-        self.env_next_at = [i64::MAX; signal::ENVELOPES];
+        self.env_coming = [Coming::default(); signal::ENVELOPES];
         self.reverb.clear();
         self.cut_l.clear();
         self.cut_r.clear();
@@ -736,7 +877,7 @@ impl SynthMixer {
     }
 
     fn make_room(&mut self) {
-        let cap = self.max_voices.clamp(1, Self::VOICES as i32 - 4);
+        let cap = self.max_voices.clamp(1, Self::MOST_SOUNDING);
         loop {
             let mut count = 0;
             let mut oldest: Option<usize> = None;

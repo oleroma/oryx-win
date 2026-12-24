@@ -48,10 +48,14 @@ struct FluidSim {
     // that noise to the next (0..1), and the step's length in the noise's time (dt / SCATTER_TIME)
     k9: vec4<f32>,
     // how far the floor the app feeds (`sim_feed`'s w, 0 to 1) rises, as a share of the rest
-    // depth (0: none fed), how hard it rubs besides (a second, over water a rest depth thin),
+    // depth (0: none fed), whether what the small eddies took is kept in a grid of its own (1),
     // whether the walls give back the mass they hold the way the app fed (1), and whether the
     // lift is a tilt of one liquid's level (1; 0: it pulls each cell by the gas it holds)
     k10: vec4<f32>,
+    // a stage of the gas's blur (`sim_spread_stage`): how much of the stage before it and of the
+    // one before that it keeps, and the share of the step it blurs by; and whether nothing reads how
+    // fast the gas swirls (1: `sim_out` leaves it at 0)
+    k11: vec4<f32>,
 };
 @group(0) @binding(1) var<uniform> u_sim: FluidSim;
 @group(0) @binding(2) var t_a: texture_2d<f32>;

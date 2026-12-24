@@ -8,7 +8,7 @@
 
 pub mod json;
 
-use crate::click::{fill, kind, Click, ClickAt, ClickMoment, ClickSetup};
+use crate::click::{fill, kind, Click, ClickAt, ClickMoment, ClickSetup, Goo, GooAt};
 use crate::feedback::signal;
 use crate::sound::{fill_patch, offline, Output, Patch, SoundBank, SynthMixer, Trigger, Voice, SR};
 
@@ -232,7 +232,7 @@ impl Player {
         out: &mut Vec<Do>,
     ) {
         out.clear();
-        self.menu_sounds(k, look, m, out);
+        self.menu_sounds(k, look, at.map_or(GooAt::Global, |a| a.goo), m, out);
         let (s, note) = match usize::try_from(look).ok().and_then(|i| self.looks.get(i)) {
             Some(Some(l)) => (&l.setup, l.note),
             _ => (&self.setup.click, None),
@@ -249,13 +249,14 @@ impl Player {
     }
 
     /// The goo sounds put on menu moment `k`, each as its chance and gap let it, from where the
-    /// finger is across the screen; and the moment's pulse.
-    fn menu_sounds(&mut self, k: i32, look: i32, m: ClickMoment, out: &mut Vec<Do>) {
+    /// finger is across the screen, in the goo `goo` says; and the moment's pulse.
+    fn menu_sounds(&mut self, k: i32, look: i32, goo: GooAt, m: ClickMoment, out: &mut Vec<Do>) {
         let s = self.setup_at(look).0;
         if !s.on {
             return;
         }
         let volume = s.volume_pct.clamp(0, 100) as f32 / 100.0;
+        let (viscosity, settle_ms) = Goo::of(s.goo_at(&goo));
         let place = match m.x {
             Some(x) if !x.is_nan() => (x * 2.0 - 1.0).clamp(-1.0, 1.0),
             _ => 0.0,
@@ -289,6 +290,7 @@ impl Player {
                 1.0
             };
             p.place = place;
+            (p.viscosity, p.settle_ms) = (viscosity, settle_ms);
             p.level *= volume;
             out.push(Do::Start(p));
         }
@@ -356,6 +358,7 @@ impl Player {
         p.size = size;
         p.kick = kick;
         p.place = 0.0;
+        (p.viscosity, p.settle_ms) = Goo::of(self.setup.click.wobble.as_ref());
         p.level *= self.setup.click.volume_pct.clamp(0, 100) as f32 / 100.0;
         if held {
             p.hold = HELD;

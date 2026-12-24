@@ -134,6 +134,32 @@ fn goo_sounds_on_a_pick_keep_their_gap() {
 }
 
 #[test]
+fn goo_sounds_on_a_pick_are_in_the_goo_it_lands_in() {
+    let mut p = player(
+        r#"{"on":true,"pick":false,"goo":{"hz":5,"settle":420,"damp":0.05},"bank":{"sounds":[{"trigger":"pick"}]}}"#,
+    );
+    let goo = |p: &Patch| (p.viscosity, p.settle_ms);
+    let thick = (crate::click::viscosity_of(0.05), 420.0);
+    let mut out = vec![];
+    p.play(kind::TICK, NO_LOOK, None, moment(0), &mut out);
+    assert_eq!(goo(notes(&out)[0]), thick, "the global goo");
+    // A level with a body of its own, as its click is in it.
+    let at = ClickAt {
+        goo: GooAt::Own(Some(crate::click::Goo {
+            hz: 5.0,
+            settle_ms: 90.0,
+            mode_damp: 0.0,
+        })),
+        ..Default::default()
+    };
+    p.play(kind::TICK, NO_LOOK, Some(&at), moment(2_000), &mut out);
+    assert_eq!(notes(&out)[0].settle_ms, 90.0);
+    // And the editor's Play.
+    let n = p.audition(r#"{"trigger":"pick"}"#, -1, 0.0, 1.0, false);
+    assert_eq!(goo(&n.unwrap()), thick);
+}
+
+#[test]
 fn a_part_switched_off_takes_its_sounds_and_effects_with_it() {
     let (bank, off) = json::bank(crate::bank::json::Json::parse(
         r#"{"click":[{"signal":"stir","param":"level","amount":50},{"signal":"size","param":"pitch","amount":20}],

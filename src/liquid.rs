@@ -365,7 +365,7 @@ impl EngineGoo {
     pub fn uniforms(&self, names: &[&str]) -> Vec<f32> {
         let b = self.shape_box();
         // No finger on the liquid: Rings under the stream ring where the tab's pour falls.
-        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: self.host.stream(&b) };
+        let at = engine::host::Shown { x: b.cx, y: b.cy, pointer: self.host.stream(&b, (b.cx, b.cy)) };
         let mut out = Vec::new();
         self.host.uniforms(names, &b, &at, &mut out);
         out.truncate(names.len() * 4);
@@ -921,6 +921,10 @@ mod tests {
                     1.0
                 } else if d.name.starts_with("smooth") {
                     3.0
+                } else if d.name.starts_with("light") {
+                    4.0
+                } else if d.name.starts_with("ultra") {
+                    5.0
                 } else {
                     2.0
                 };

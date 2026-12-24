@@ -202,7 +202,9 @@ impl FluidCore {
     }
 
     pub(super) fn particles(&mut self, dt: f32, f: &FluidLook, o: &mut FluidOutput) {
-        let want = if self.domain.is_some() {
+        let want = if self.sparkle_share <= 0.0 {
+            0
+        } else if self.domain.is_some() {
             // As many to the area as the dot has.
             coerce_i(
                 (260.0 * f.density * self.sparkle_share * self.area / PI_F) as i32,

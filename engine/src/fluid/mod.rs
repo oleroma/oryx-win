@@ -297,9 +297,10 @@ pub struct FluidInput {
     /// Which liquid pours in (in `ink_color`'s colour, as much of it as its alpha says): 0 the
     /// base liquid, 1 to `bucket_count` that bucket.
     pub pour_from: usize,
-    /// The bucket taken away since the last step, if one was (1 on): its liquid in the water
-    /// turns into the base liquid, and those after it move down one.
-    pub removed: Option<usize>,
+    /// The buckets taken away since the last step, in the order they were (1 on, each numbered as
+    /// the ones before it left them): its liquid in the water turns into the base liquid, and
+    /// those after it move down one.
+    pub removed: Vec<usize>,
 }
 
 impl Default for FluidInput {
@@ -357,7 +358,7 @@ impl Default for FluidInput {
             buckets: [Bucket::WATER; FluidInput::BUCKETS],
             bucket_count: 0,
             pour_from: 0,
-            removed: None,
+            removed: Vec::new(),
         }
     }
 }
@@ -496,6 +497,13 @@ pub struct FluidCore {
     time: f32,
     /// Seconds since the shape last changed (how fast its walls moved).
     since_fit: f32,
+    /// The mean flow of the liquid on the graphics chip, radii a second ([`FluidCore::flows`];
+    /// none on the processor, whose flow is its own).
+    chip_flow: (f32, f32),
+    /// How far the dot's parts reach, easing back in ([`FluidCore::feed`]'s grid follows it).
+    eased_reach: f32,
+    /// A radius's size, px, when the grid was last fitted to a shape.
+    fit_r: f32,
     calm_loss: f32,
     drift: Drift,
     flow_acc: f32,
@@ -684,6 +692,9 @@ impl FluidCore {
             last_vy: 0.0,
             time: 0.0,
             since_fit: 0.0,
+            chip_flow: (0.0, 0.0),
+            eased_reach: Self::MIN_R,
+            fit_r: 0.0,
             calm_loss: 0.0,
             drift: Drift {
                 size: Self::WALL,
@@ -761,9 +772,24 @@ impl FluidCore {
     /// Fits the grid to `d`: cells as big as the dot's at rest (fewer when that would be more than
     /// the grid holds), reaching a little past the shape. The fields are carried over unless the
     /// grid was just made afresh.
-    fn fit(&mut self, d: &std::sync::Arc<Domain>, most_cells: i32, shift: (f32, f32), slosh: f32) {
-        let old = (self.g.rx, self.g.ry, self.g.h, self.g.w, self.g.wy);
-        let was = self.domain.as_ref().map(|o| (o.half_x, o.half_y));
+    fn fit(&mut self, d: &std::sync::Arc<Domain>, i: &FluidInput) {
+        let (most_cells, shift, slosh) = (i.most_cells, (i.shift_x, i.shift_y), i.move_slosh);
+        // The old grid and shape in the radii of now: a radius that changed (a ripple, at most
+        // half a shape's smaller side) moves no liquid and no wall.
+        let k = if self.fit_r > 0.0 {
+            self.fit_r / jm::max(i.r, 1e-6)
+        } else {
+            1.0
+        };
+        self.fit_r = i.r;
+        let old = (
+            self.g.rx * k,
+            self.g.ry * k,
+            self.g.h * k,
+            self.g.w,
+            self.g.wy,
+        );
+        let was = self.domain.as_ref().map(|o| (o.half_x * k, o.half_y * k));
         let carry = !self.resized && self.domain.is_some();
         self.domain = Some(d.clone());
         self.most = most_cells;
@@ -824,7 +850,7 @@ impl FluidCore {
             }
         }
         if n > 0.0 {
-            (u / n, v / n)
+            (u / n + self.chip_flow.0, v / n + self.chip_flow.1)
         } else {
             (0.0, 0.0)
         }
@@ -964,6 +990,14 @@ impl FluidCore {
 
     /// The dot's grid reaches as far as its parts do (swipely's, unchanged).
     fn reach(&mut self, i: &FluidInput, dt: f32, ink: bool) {
+        let want = self.wanted_reach(i);
+        let r = self.g.r
+            + (want - self.g.r) * jm::min(1.0, dt * (if want > self.g.r { 14.0 } else { 3.0 }));
+        self.reaches(r, ink);
+    }
+
+    /// How far the dot's parts reach, radii.
+    fn wanted_reach(&self, i: &FluidInput) -> f32 {
         let (cx, cy, r, parts, part_n) = (i.cx, i.cy, i.r, &i.parts, i.part_n);
         let mut want = Self::MIN_R;
         let ir = 1.0 / jm::max(r, 1.0);
@@ -978,10 +1012,13 @@ impl FluidCore {
                     * 1.05,
             );
         }
-        want = jm::min(want, Self::MAX_R);
+        jm::min(want, Self::MAX_R)
+    }
+
+    /// The dot's grid reaching `r` radii each way, its fields carried onto it (`ink`: the dyes').
+    fn reaches(&mut self, r: f32, ink: bool) {
         let old_r = self.g.r;
-        self.g.r +=
-            (want - self.g.r) * jm::min(1.0, dt * (if want > self.g.r { 14.0 } else { 3.0 }));
+        self.g.r = r;
         self.g.h = 2.0 * self.g.r / self.g.n as f32;
         self.g.rx = self.g.r;
         self.g.ry = self.g.r;

@@ -84,7 +84,7 @@ impl FluidCore {
                 .is_some_and(|had| std::sync::Arc::ptr_eq(had, d))
                 || self.most != i.most_cells
             {
-                self.fit(d, i.most_cells, (i.shift_x, i.shift_y), i.move_slosh);
+                self.fit(d, i);
             }
             let len = self.g.w * self.g.wy;
             for map in [&mut o.height, &mut o.liquid, &mut o.ink] {
