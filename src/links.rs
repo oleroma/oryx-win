@@ -9,8 +9,11 @@ pub fn web(url: &str) -> Option<&str> {
     if !["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) {
         return None;
     }
-    let host = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
-    (!host.is_empty() && !url.contains(char::is_control)).then_some(url)
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A written-out address has none of these: a browser started with it could take what follows
+    // a quote for its own switches.
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "\"<>\\`".contains(c);
+    (!host.is_empty() && !url.contains(odd)).then_some(url)
 }
 
 /// What Oryx's own script in a page says, without the `secret` it starts with: the page can send
@@ -40,6 +43,8 @@ mod tests {
             "https://",
             "https:///etc",
             "https://a\n.com",
+            r#"https://x:p" --some-switch "y"#,
+            r"https:\\x\y",
         ] {
             assert_eq!(web(bad), None, "{bad}");
         }

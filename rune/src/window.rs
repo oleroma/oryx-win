@@ -73,6 +73,12 @@ pub fn go(hwnd: isize) {
     }
 }
 
+/// The window in front.
+pub fn front() -> isize {
+    // SAFETY: a plain query.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
 /// Whether the window in front is one of Oryx (Rune)'s own: the launcher or its settings.
 pub fn front_is_ours() -> bool {
     // SAFETY: plain calls; the id is written into a local.

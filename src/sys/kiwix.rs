@@ -455,8 +455,8 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
 /// How often a stopped download is looked at again.
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
-/// How long a download may take to stop: a connection that hangs gives up well before.
-const STOPS_WITHIN: Duration = Duration::from_secs(180);
+/// How long a download may take to stop: a connection that hangs gives up after 5 minutes.
+const STOPS_WITHIN: Duration = Duration::from_secs(330);
 
 /// How far the catalog's size for a book may be off from the real file, in bytes. Wikipedia's
 /// 127 GB book is listed 800 bytes bigger than the server sends.

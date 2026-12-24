@@ -105,15 +105,22 @@ impl Keep {
     /// The presets for llama-server: for the models it has (a preset for one it doesn't have
     /// would stop it starting), with the devices this llama.cpp finds.
     fn presets(&self, exe: &Path) -> String {
-        // A twin on the integrated graphics for each model that runs on the card with a
-        // fallback, to answer while a game has the card.
-        let twins: Vec<(String, String)> = known_models()
-            .iter()
+        let source = |m: String| {
+            let source = twin_source(&self.models_dir, &m);
+            (m, source)
+        };
+        let twins: Vec<(String, String)> = self.with_twins().into_iter().map(source).collect();
+        self.presets_with(exe, &twins)
+    }
+
+    /// The models that get a twin on the integrated graphics, to answer while a game has the card:
+    /// each that runs on the card with a fallback.
+    fn with_twins(&self) -> Vec<String> {
+        known_models()
+            .into_iter()
             .filter(|m| self.busy_load > 0 && !crate::meaning::is_embedder(m))
             .filter(|m| self.place(m) == ai::Place::Card)
-            .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
-            .collect();
-        self.presets_with(exe, &twins)
+            .collect()
     }
 
     /// The presets with these `twins`.
@@ -147,7 +154,7 @@ impl Keep {
 
     /// What tells one way of starting the server from another, to notice a change. The twins are
     /// left out: each model that arrives brings one, and starting the server again for it would
-    /// cut off whatever it does for others; they come with its next start.
+    /// cut off whatever it does for others; they wait until it holds no model (`lacks_twins`).
     fn summary(&self, exe: &Path) -> String {
         let twins = if self.busy_load > 0 { "with twins" } else { "no twins" };
         let origins = format!("{ORIGINS_SETTING}={OWN_PAGES_ONLY}");
@@ -434,6 +441,22 @@ fn options_file() -> std::path::PathBuf {
     paths::llama_dir().join("server-options.txt")
 }
 
+/// Where the models with a twin at the server's last start are kept.
+fn twins_file() -> std::path::PathBuf {
+    paths::llama_dir().join("server-twins.txt")
+}
+
+/// Whether a model that should have a twin came after the server started, and starting it again
+/// for that disturbs nobody: it holds no model now.
+fn lacks_twins(setup: &Setup, list: &[Model]) -> bool {
+    let held = |m: &Model| matches!(m.status, Status::Loaded | Status::Loading | Status::Sleeping);
+    if list.iter().any(held) {
+        return false;
+    }
+    let had = std::fs::read_to_string(twins_file()).unwrap_or_default();
+    setup.keep.with_twins().iter().any(|m| !had.lines().any(|line| line == m))
+}
+
 fn started_with_old_options(setup: &Setup) -> bool {
     let Some(exe) = llama_server_exe() else { return false };
     std::fs::read_to_string(options_file()).ok().as_deref() != Some(&setup.keep.summary(&exe))
@@ -467,7 +490,7 @@ fn needs_restart(setup: &Setup, list: &[Model]) -> bool {
     setup.run_server
         && !downloading(list)
         && setup.endpoint().is_ok_and(|e| e.is_local())
-        && started_with_old_options(setup)
+        && (started_with_old_options(setup) || lacks_twins(setup, list))
 }
 
 /// Whether the server is getting a model, which stopping it would cut off.
@@ -576,6 +599,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup, bare: bool) -> R
         .map_err(|e| format!("couldn't start llama-server: {e}"))?;
     *SERVER.lock().unwrap() = Some(child);
     _ = std::fs::write(options_file(), setup.keep.summary(exe));
+    _ = std::fs::write(twins_file(), setup.keep.with_twins().join("\n"));
     Ok(())
 }
 
@@ -1093,6 +1117,7 @@ fn stream_answer(
     let mut stream = ai::Stream::default();
     let mut raw = Vec::new();
     let mut ended = false;
+    let mut failed = None;
     let status = http::request(endpoint, "POST", &endpoint.path("/v1/chat/completions"), Some(body), SLOW, |bytes| {
         if raw.len() < RAW_KEPT {
             raw.extend_from_slice(bytes);
@@ -1100,15 +1125,19 @@ fn stream_answer(
         for piece in stream.feed(bytes) {
             match piece {
                 Piece::Done => ended = true,
+                Piece::Error(err) => failed = Some(err),
                 piece => send(Event::Piece(piece)),
             }
         }
-        !ended && !stop.load(Ordering::SeqCst)
+        !ended && failed.is_none() && !stop.load(Ordering::SeqCst)
     })?;
     if status != 200 {
         return Err(ai::error_message(&raw).unwrap_or_else(|| format!("the server answered {status}")));
     }
-    if !ended && !stop.load(Ordering::SeqCst) {
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    if !ended && !stream.finished && !stop.load(Ordering::SeqCst) {
         return Err("The answer broke off: the model server stopped".into());
     }
     log::info!("ai: {model} answered in {:.1}s", started.elapsed().as_secs_f32());

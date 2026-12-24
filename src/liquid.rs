@@ -269,17 +269,25 @@ impl EngineGoo {
         if vals.len() == SETTINGS.len() && vals != self.host.vals.as_slice() {
             self.host.vals = vals.to_vec();
             self.gel = Gel::from_engine(vals);
+            self.pace();
         }
+    }
+
+    /// Tells the host the power mode and how many frames a second are shown, by which it keeps to
+    /// the level's liquid steps a second on a faster screen.
+    fn pace(&mut self) {
+        self.host.set_power(self.physics.power, self.physics.fps.round() as i32);
     }
 
     /// Oryx's own settings: the gel body the tab is made of, and how often it's drawn.
     pub fn set_physics(&mut self, physics: Physics) {
         // The engine's Performance level follows Windows' power mode (Power: Follow system);
         // the host starts at the normal one, as Physics does.
-        if physics.power != self.physics.power {
-            self.host.set_power(physics.power, 60);
-        }
+        let paced = (physics.power, physics.fps) != (self.physics.power, self.physics.fps);
         self.physics = physics;
+        if paced {
+            self.pace();
+        }
     }
 
     /// The shape's area, DIPs².

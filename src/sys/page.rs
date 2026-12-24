@@ -156,6 +156,8 @@ struct Parked {
     shown: Shown,
     source: PageSource,
     home: String,
+    /// It finished loading: until then it may still redirect.
+    loaded: bool,
 }
 
 struct Shown {
@@ -691,13 +693,13 @@ fn park_page(key: String) {
     }
     _ = front.view.focus_parent();
     _ = front.view.set_visible(false);
-    let (source, home) = CURRENT.with(|c| {
+    let (source, home, loaded) = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         c.send = None;
-        (c.source, c.home.clone())
+        (c.source, c.home.clone(), c.loaded)
     });
     log::info!("page: kept {} for its pin", origin(&front.url));
-    PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, source, home }));
+    PARKED.with(|p| p.borrow_mut().insert(key, Parked { shown: front, source, home, loaded }));
     // The view behind, if any, shows the next page.
     let Some(back) = BACK.with(|b| b.borrow_mut().take()) else {
         FRONT.with(|f| f.set(0));
@@ -725,8 +727,8 @@ fn unpark_page(key: &str, send: Rc<dyn Fn(PageEvent)>) {
     {
         BACK.with(|b| *b.borrow_mut() = Some(Back { view: old.view, id: old.id, loading: None, finished: false }));
     }
-    let Parked { shown: mut front, source, home } = parked;
-    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), source, home, loaded: true });
+    let Parked { shown: mut front, source, home, loaded } = parked;
+    CURRENT.with(|c| *c.borrow_mut() = Current { send: Some(send), source, home, loaded });
     FRONT.with(|f| f.set(front.id));
     if let Some(bounds) = PLACED.with(Cell::get) {
         front.bounds = bounds;
@@ -1190,6 +1192,11 @@ fn on_page_load(id: u32, event: &PageLoadEvent, url: &str) {
         ask(Ask::Glow);
         return;
     }
+    PARKED.with(|p| {
+        if let Some(parked) = p.borrow_mut().values_mut().find(|parked| parked.shown.id == id) {
+            parked.loaded = true;
+        }
+    });
     let behind_done = BACK.with(|b| match b.borrow_mut().as_mut() {
         Some(back) if back.id == id && back.loading.is_some() => {
             back.finished = true;

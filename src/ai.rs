@@ -332,6 +332,8 @@ pub enum Piece {
 #[derive(Default)]
 pub struct Stream {
     pending: Vec<u8>,
+    /// The model said that its answer is whole. Not every server ends with "[DONE]" too.
+    pub finished: bool,
 }
 
 impl Stream {
@@ -341,10 +343,17 @@ impl Stream {
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
             let line = String::from_utf8_lossy(&line);
+            self.finished |= says_finished(line.trim());
             pieces.extend(read_line(line.trim()));
         }
         pieces
     }
+}
+
+fn says_finished(line: &str) -> bool {
+    let Some(data) = line.strip_prefix("data:").filter(|data| data.contains("finish_reason")) else { return false };
+    serde_json::from_str::<Value>(data)
+        .is_ok_and(|value| value.pointer("/choices/0/finish_reason").is_some_and(|reason| !reason.is_null()))
 }
 
 fn read_line(line: &str) -> Option<Piece> {
@@ -729,6 +738,17 @@ pub fn split_url(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_whole_answer_from_one_that_broke_off() {
+        let word = br#"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}"#;
+        let last = br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let mut stream = Stream::default();
+        assert_eq!(stream.feed(&[word.as_slice(), b"\n\n"].concat()), [Piece::Text("Hi".into())]);
+        assert!(!stream.finished, "the server went away here");
+        stream.feed(&[last.as_slice(), b"\n\n"].concat());
+        assert!(stream.finished);
+    }
 
     #[test]
     fn knows_its_own_llama_builds_from_other_folders() {

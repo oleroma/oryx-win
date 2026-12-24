@@ -233,7 +233,8 @@ impl State {
     /// After a restart, puts the pinned items back with their text, and the one that had the
     /// chip back in it, showing its page or answer again.
     pub(super) fn restore_pin(&mut self, tx: &mut Tx) {
-        if !self.apps.loaded() || std::mem::replace(&mut self.pin_restored, true) {
+        // Settings that don't read have no pins to put back, and the next save would forget them.
+        if !self.apps.loaded() || !self.store.readable() || std::mem::replace(&mut self.pin_restored, true) {
             return;
         }
         let config = &self.store.config;

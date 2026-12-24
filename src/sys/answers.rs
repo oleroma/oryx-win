@@ -14,6 +14,9 @@ static HISTORY: Mutex<Option<History>> = Mutex::new(None);
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
 static VERSION: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// A backup or a virus scanner may hold the file for a moment.
+const READ_TRIES: usize = 4;
+const BETWEEN_TRIES: std::time::Duration = std::time::Duration::from_millis(30);
 /// Held while the file is written, so an older history never lands over a newer one.
 static SAVING: Mutex<()> = Mutex::new(());
 
@@ -64,32 +67,44 @@ fn file() -> std::path::PathBuf {
 
 fn with_history<T>(f: impl FnOnce(&mut History) -> T) -> T {
     let mut history = HISTORY.lock().unwrap();
-    f(history.get_or_insert_with(read))
+    if history.is_none() {
+        *history = read();
+    }
+    // Not to be read now: what's asked of it goes nowhere, and the file is left alone.
+    f(history.as_mut().unwrap_or(&mut History::default()))
 }
 
-/// The history on disk. One that doesn't read is copied next to itself first, as the next save
-/// writes over it.
-fn read() -> History {
-    let text = match std::fs::read_to_string(file()) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return History::default(),
-        Err(err) => {
-            keep_broken(&err.to_string());
-            return History::default();
+/// The history on disk. One that's broken is copied next to itself first, as the next save writes
+/// over it. None while it can't be read, or that copy can't be made: it's looked at again later.
+fn read() -> Option<History> {
+    let mut tries = 1;
+    let text = loop {
+        match std::fs::read_to_string(file()) {
+            Ok(text) => break text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(History::default()),
+            // Not text at all: as broken as one that doesn't parse.
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => break String::new(),
+            Err(err) if tries == READ_TRIES => {
+                log::warn!("answers: couldn't read them: {err}");
+                return None;
+            }
+            Err(_) => tries += 1,
         }
+        std::thread::sleep(BETWEEN_TRIES);
     };
-    History::parse(&text).unwrap_or_else(|err| {
-        keep_broken(&err);
-        History::default()
-    })
-}
-
-fn keep_broken(err: &str) {
+    let err = match History::parse(&text) {
+        Ok(history) => return Some(history),
+        Err(err) => err,
+    };
     let copy = file().with_file_name(format!("answers.broken-{}.json", now()));
     match std::fs::copy(file(), &copy) {
         Ok(_) => log::warn!("answers: the file doesn't read ({err}); kept as {}", copy.display()),
-        Err(copying) => log::warn!("answers: the file doesn't read ({err}) and couldn't be copied: {copying}"),
+        Err(copying) => {
+            log::warn!("answers: the file doesn't read ({err}) and couldn't be copied: {copying}");
+            return None;
+        }
     }
+    Some(History::default())
 }
 
 fn save() {
@@ -99,7 +114,7 @@ fn save() {
 /// Writes the history as it is now, whole or not at all.
 fn save_now() {
     let _saving = SAVING.lock().unwrap();
-    let json = with_history(|h| h.to_json());
+    let Some(json) = HISTORY.lock().unwrap().as_ref().map(History::to_json) else { return };
     let temp = file().with_extension("json.tmp");
     if let Err(err) = std::fs::write(&temp, json).and_then(|()| std::fs::rename(&temp, file())) {
         log::warn!("answers: couldn't save: {err}");
@@ -108,14 +123,11 @@ fn save_now() {
 
 /// Keeps what the questions still being answered have so far, as Oryx quits.
 pub fn quit() {
-    let live = std::mem::take(&mut *LIVE.lock().unwrap());
-    if live.is_empty() {
-        return;
-    }
-    for live in live {
+    for live in LIVE.lock().unwrap().drain(..) {
         live.stop.store(true, Ordering::SeqCst);
         put(&live.conversation.clone(), live.turn(Some(INTERRUPTED.into())));
     }
+    // One that just finished may not be saved yet either.
     save_now();
 }
 
@@ -131,8 +143,11 @@ pub fn search(query: &str) -> Vec<Conversation> {
 /// Deletes a conversation. What's still being answered in it stops, so it doesn't come back.
 pub fn remove(id: &str) {
     stop(id);
-    LIVE.lock().unwrap().retain(|l| l.conversation != id);
-    with_history(|h| h.remove(id));
+    {
+        let mut live = LIVE.lock().unwrap();
+        live.retain(|l| l.conversation != id);
+        with_history(|h| h.remove(id));
+    }
     save();
     bump();
 }
@@ -192,9 +207,14 @@ fn update(id: u64, f: impl FnOnce(&mut Live)) {
 
 /// Asks a question in a conversation, as a follow-up to what's kept of it. A Deep answer reads
 /// many sources and says so with a notification when it's done. One being answered already isn't
-/// asked again.
+/// asked again, unless it was stopped.
 pub fn ask(setup: Setup, conversation: String, question: String, deep: bool) {
-    let same = |l: &Live| l.conversation == conversation && l.question == question && l.deep == deep;
+    let same = |l: &Live| {
+        l.conversation == conversation
+            && l.question == question
+            && l.deep == deep
+            && !l.stop.load(Ordering::SeqCst)
+    };
     if LIVE.lock().unwrap().iter().any(same) {
         return;
     }
@@ -238,19 +258,22 @@ pub fn ask(setup: Setup, conversation: String, question: String, deep: bool) {
             Event::Piece(Piece::Error(err)) => update(id, |l| l.error = Some(err)),
             Event::Piece(Piece::Done) => {}
         });
-        let finished = {
+        // Out of the running ones and into the history in one go: deleting the conversation or
+        // quitting meanwhile finds it in one of the two.
+        let (question, problem) = {
             let mut list = LIVE.lock().unwrap();
-            let at = list.iter().position(|l| l.id == id);
-            at.map(|at| list.remove(at))
+            // Deleted, or kept already as Oryx quits.
+            let Some(at) = list.iter().position(|l| l.id == id) else { return };
+            let live = list.remove(at);
+            let problem = if stop.load(Ordering::SeqCst) { Some(STOPPED.to_string()) } else { live.error.clone() };
+            let turn = live.turn(problem);
+            let said = (turn.question.clone(), turn.problem.clone());
+            if turn.worth_keeping() {
+                put(&conversation, turn);
+            }
+            said
         };
-        // Deleted, or kept already as Oryx quits.
-        let Some(live) = finished else { return };
-        let problem = if stop.load(Ordering::SeqCst) { Some(STOPPED.to_string()) } else { live.error.clone() };
-        let turn = live.turn(problem);
-        let (question, problem) = (turn.question.clone(), turn.problem.clone());
-        if turn.worth_keeping() {
-            keep(&conversation, turn);
-        }
+        save();
         bump();
         match problem.as_deref() {
             None if deep => _ = super::toasts::show("Deep answer ready", &question),

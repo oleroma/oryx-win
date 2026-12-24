@@ -76,10 +76,18 @@ impl Config {
     /// Reads the file; none at all is the defaults. Notepad and PowerShell can save it with a
     /// byte order mark or in UTF-16, which read as well.
     pub fn read(path: &Path) -> Result<Config, String> {
-        match fs::read(path) {
-            Ok(bytes) => Config::parse(&text_of(&bytes)?),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(err) => Err(err.to_string()),
+        // A backup or a virus scanner may hold it for a moment.
+        const TRIES: usize = 4;
+        const BETWEEN: std::time::Duration = std::time::Duration::from_millis(30);
+        let mut tries = 1;
+        loop {
+            match fs::read(path) {
+                Ok(bytes) => return Config::parse(&text_of(&bytes)?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+                Err(err) if tries == TRIES => return Err(err.to_string()),
+                Err(_) => tries += 1,
+            }
+            std::thread::sleep(BETWEEN);
         }
     }
 

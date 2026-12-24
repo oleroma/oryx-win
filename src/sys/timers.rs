@@ -5,7 +5,7 @@ use super::{paths, shell, toasts};
 use crate::duration::clock_text;
 use crate::timers::{Back, Kept};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
 use windows::core::{HSTRING, w};
@@ -20,6 +20,8 @@ struct Timer {
 
 static TIMERS: Mutex<Vec<Timer>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Whether the running timers are kept on disk: only by the Oryx that goes on with them.
+static KEPT: AtomicBool = AtomicBool::new(false);
 
 fn file() -> std::path::PathBuf {
     paths::log_dir().with_file_name("timers.json")
@@ -34,6 +36,9 @@ fn now() -> u64 {
 fn change(f: impl FnOnce(&mut Vec<Timer>)) {
     let mut timers = TIMERS.lock().unwrap();
     f(&mut timers);
+    if !KEPT.load(Ordering::SeqCst) {
+        return;
+    }
     let kept: Vec<Kept> = timers.iter().map(|t| t.kept.clone()).collect();
     let temp = file().with_extension("json.tmp");
     let saved = std::fs::write(&temp, crate::timers::to_json(&kept)).and_then(|()| std::fs::rename(&temp, file()));
@@ -46,6 +51,7 @@ fn change(f: impl FnOnce(&mut Vec<Timer>)) {
 /// once at start.
 pub fn restore() {
     let kept = crate::timers::parse(&std::fs::read_to_string(file()).unwrap_or_default());
+    KEPT.store(true, Ordering::SeqCst);
     let mut over = Vec::new();
     for timer in kept {
         match timer.back(now()) {

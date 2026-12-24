@@ -11,6 +11,7 @@ impl Default for Runner {
                 asks: Vec::new(),
                 until: std::time::Instant::now(),
                 frame: None,
+                rested: false,
                 stop: false,
             }),
             wake: std::sync::Condvar::new(),
@@ -49,6 +50,7 @@ impl Runner {
             let was = inbox.until;
             inbox.until = std::time::Instant::now() + std::time::Duration::from_millis(300);
             if was <= std::time::Instant::now() {
+                inbox.rested = true;
                 self.shared.wake.notify_one();
             }
         }
@@ -154,11 +156,13 @@ impl Runner {
     /// frame: it's what the liquid there moves on by, a step a frame at whatever rate the screen
     /// shows them.
     pub fn take_fed(&self) -> Vec<engine::fluid::FluidInput> {
+        // Taken before it's told of the frame, so what it makes for this one goes in the next.
+        let fed = self.shared.fed.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
         if let Ok(mut inbox) = self.shared.inbox.lock() {
             inbox.frame = Some(std::time::Instant::now());
         }
         self.shared.wake.notify_one();
-        self.shared.fed.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
+        fed
     }
 
     /// The graphics chip's maps after a step, read back.
@@ -181,19 +185,17 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
     loop {
         let (asks, frame) = {
             let Ok(mut inbox) = shared.inbox.lock() else { return };
-            let mut slept = false;
             // On the graphics chip there's nothing to do until a frame shows or something is read
             // back from it: sleeping as long as a step instead made the steps' rate its own.
             let idle = |inbox: &Inbox| goo.chip && inbox.frame.is_none() && inbox.asks.is_empty();
             while !inbox.stop && (std::time::Instant::now() >= inbox.until || idle(&inbox)) {
-                slept |= std::time::Instant::now() >= inbox.until;
                 let Ok(woken) = shared.wake.wait(inbox) else { return };
                 inbox = woken;
             }
             if inbox.stop {
                 return;
             }
-            if slept {
+            if std::mem::take(&mut inbox.rested) {
                 last = std::time::Instant::now();
             }
             (std::mem::take(&mut inbox.asks), inbox.frame.take())
@@ -238,7 +240,7 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
         let before = goo.steps;
         if let Some(at) = if goo.chip { frame } else { Some(now) } {
             goo.advance(at.saturating_duration_since(last).as_secs_f32());
-            last = at;
+            last = last.max(at);
         }
         if goo.chip {
             let made = goo.take_fed();

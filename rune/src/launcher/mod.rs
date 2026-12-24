@@ -156,6 +156,30 @@ pub struct Reply {
     stop: Arc<AtomicBool>,
 }
 
+impl Reply {
+    /// Nothing more comes: what was said is kept for the answer page, with what went wrong if it
+    /// isn't whole.
+    fn finish(&mut self) {
+        self.waiting = None;
+        self.done = true;
+        self.done_at = Some(Instant::now());
+        if self.text.trim().is_empty() {
+            return;
+        }
+        let sources = self.sources.clone().unwrap_or_default();
+        let turn = oryx_win::answers::Turn {
+            question: self.question.clone(),
+            answer: self.text.clone(),
+            unchecked: sources.is_empty(),
+            sources,
+            model: self.model.clone().unwrap_or_default(),
+            deep: false,
+            problem: self.error.clone(),
+        };
+        answers::keep(&self.conversation, turn);
+    }
+}
+
 impl Drop for Reply {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -274,6 +298,9 @@ pub struct State {
     /// Whether the launcher has been in front since it last showed, so another app coming in
     /// front afterwards is a click elsewhere.
     was_front: bool,
+    /// The other app's window it stayed open for: asked once a window, as the mouse coming back
+    /// to the launcher's display isn't a click elsewhere.
+    stayed_for: isize,
     gov: oryx_win::frame_gov::FrameGov,
     power: oryx_win::sys::power::Watch,
     gov_clock: Instant,
@@ -420,6 +447,7 @@ impl State {
             opened: None,
             parked: None,
             was_front: false,
+            stayed_for: 0,
             gov: new_governor(),
             power: oryx_win::sys::power::Watch::default(),
             gov_clock: Instant::now(),
@@ -468,12 +496,16 @@ impl State {
         }
         if crate::window::front_is_ours() {
             self.was_front = true;
+            self.stayed_for = 0;
             return;
         }
-        if !self.was_front {
+        let front = crate::window::front();
+        if !self.was_front || front == self.stayed_for {
             return;
         }
-        if !self.stays_open() {
+        if self.stays_open() {
+            self.stayed_for = front;
+        } else {
             self.hide(tx);
         }
     }
@@ -538,6 +570,7 @@ impl State {
         oryx_win::sys::shell::set_esc_anywhere(self.store.config.esc_anywhere());
         oryx_win::sys::shell::launcher_shown(true);
         self.was_front = false;
+        self.stayed_for = 0;
         self.shared.stir(Stir::Burst);
         self.query.focused = true;
         // It comes first; what it readies for what's typed next follows.
@@ -886,6 +919,7 @@ impl State {
             self.config_checked = Some(Instant::now());
             if self.store.reload_if_changed() {
                 self.settings_changed();
+                self.restore_pin(tx);
                 changed = true;
             }
         }

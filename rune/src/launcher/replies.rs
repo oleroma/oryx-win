@@ -387,31 +387,10 @@ impl State {
                     }
                 }
                 oryx_win::ai::Piece::Error(error) => {
-                    reply.waiting = None;
                     reply.error = Some(error);
-                    reply.done = true;
-                    reply.done_at = Some(Instant::now());
+                    reply.finish();
                 }
-                oryx_win::ai::Piece::Done => {
-                    reply.waiting = None;
-                    reply.done = true;
-                    reply.done_at = Some(Instant::now());
-                    if !reply.text.trim().is_empty() {
-                        let sources = reply.sources.clone().unwrap_or_default();
-                        answers::keep(
-                            &reply.conversation,
-                            oryx_win::answers::Turn {
-                                question: reply.question.clone(),
-                                answer: reply.text.clone(),
-                                unchecked: sources.is_empty(),
-                                sources,
-                                model: reply.model.clone().unwrap_or_default(),
-                                deep: false,
-                                problem: None,
-                            },
-                        );
-                    }
-                }
+                oryx_win::ai::Piece::Done => reply.finish(),
             },
         }
     }

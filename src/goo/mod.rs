@@ -382,6 +382,8 @@ struct Inbox {
     until: std::time::Instant,
     /// A frame was shown then, and the graphics chip's liquid hasn't moved on for it yet.
     frame: Option<std::time::Instant>,
+    /// It's shown again after a rest, which isn't time the liquid moves on by.
+    rested: bool,
     stop: bool,
 }
 
