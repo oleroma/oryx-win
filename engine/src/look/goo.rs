@@ -11,6 +11,8 @@ pub const LIQ_CATCH: f32 = 0.8f32;
 pub const SKY_FLAT: f32 = 0.2925f32;
 pub const LAMP_Z0: f32 = 0.66063f32;
 pub const LAMP_FLAT: f32 = 0.75071f32;
+pub const DOME_CELLS: f32 = 40.0f32;
+pub const DOME_LOW: f32 = 0.25f32;
 pub const HGT_CLEAR: f32 = 0.35f32;
 pub const FLOW_FAST: f32 = 3.0f32;
 pub const FLOW_SHEAR: f32 = 20.0f32;
@@ -438,6 +440,16 @@ pub trait Goo {
         let mut q: f32 = nh * nh * (a2 - 1.0f32) + 1.0f32;
         let mut s: f32 = a2 / max(q, 0.0001f32);
         return s * s;
+    }
+
+    #[inline]
+    fn domeHeight(&self, mut t: V4) -> f32 {
+        return (t.x * 256.0f32 + t.y) * (255.0f32 / 65535.0f32) * (1.0f32 + DOME_LOW) - DOME_LOW;
+    }
+
+    #[inline]
+    fn domeDepth(&self, mut d: f32, mut h: f32, mut wl: f32) -> f32 {
+        return if d < 0.0f32 { wl * (sqrt(clamp(1.0f32 - h, 0.0f32, 1.0f32)) - 1.0f32) } else { d };
     }
 
     #[inline]

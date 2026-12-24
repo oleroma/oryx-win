@@ -265,7 +265,10 @@ pub struct Host {
     /// The maps: flow, dye, surface, sparkles, and the text (device px, centred on the shape; 1 by
     /// 1 and empty with no text): its cover in red, green and blue, 0..255, and its shallows'
     /// zone in alpha ([`Host::set_text`]).
-    pub maps: [Map; 5],
+    /// The last is the shape's dome ([`Host::shape_dome`]).
+    pub maps: [Map; 6],
+    /// The shape its dome was made for: its half width, half height and corner over its half.
+    dome_for: Option<[f32; 3]>,
     /// Whether there's any text, and the floor it lays under the liquid, with the ripple and
     /// device px it was made for.
     text: bool,
@@ -336,6 +339,7 @@ impl Default for Host {
             left: 0.0,
             waited: 0.0,
             maps: Default::default(),
+            dome_for: None,
             text: false,
             floor: None,
             parts: Vec::new(),
@@ -1361,6 +1365,23 @@ impl Host {
         std::mem::take(&mut self.fed)
     }
 
+    /// The dome over the shape, for the look (`engine::look::dome`, `maps[5]`): made when its
+    /// proportions change, never by its size. Take it before [`Host::uniforms`].
+    pub fn shape_dome(&mut self, b: &Shape) {
+        let half = b.half().max(1e-3);
+        let made = [b.hx / half, b.hy / half, b.rc / half];
+        if self.dome_for == Some(made) {
+            return;
+        }
+        let (w, h, rgba) = crate::look::dome::of_box(made[0], made[1], made[2]);
+        self.maps[5] = Map {
+            w: w as u32,
+            h: h as u32,
+            rgba,
+        };
+        self.dome_for = Some(made);
+    }
+
     /// The engine's maps as swipely's goo shader reads them.
     pub fn make_maps(&mut self) {
         let o = &self.out;
@@ -1370,7 +1391,7 @@ impl Host {
             (d && m.len() >= n as usize).then_some(m)
         }
         let n = cols * rows;
-        let [liq, ink, hgt, glints, _] = &mut self.maps;
+        let [liq, ink, hgt, glints, _, _] = &mut self.maps;
         liq.fill(
             cols,
             rows,
