@@ -666,6 +666,14 @@ class ReportPr(RepoCase):
         self.assertEqual(posted, ["repos/olex/app/issues/7/comments"])
 
 
+class CiMain(RepoCase):
+    def test_where_ci_builds_are_published_main_goes_through_publish(self):
+        self.commit(".agents/hooks/build", "")
+        c = self.ctx("agent-build")
+        c.run_fallback = lambda: self.fail("started CI")
+        self.assertIn("agent-publish ci", self.ends("failed", build.Build(c, ["ci", "main"]).run).lines[0])
+
+
 class LocalBuilds(RepoCase):
     """A repo with .agents/hooks/local-builds on main: its PC builds put nothing on GitHub."""
 
@@ -750,9 +758,21 @@ class LocalBuilds(RepoCase):
         self.assertEqual(c.pick_mode("feature", "--pc-offline", "checks"), "ci")
         self.ends("local-only", lambda: publish.publish(self.ctx("agent-publish"), ["pc"]))
 
+    def test_ci_builds_main_as_it_is_on_github(self):
+        main = self.git("rev-parse", "origin/main")
+        c = self.ctx("agent-build")
+        c.api = lambda path, **_: [{**self.draft(8), "target_commitish": main}]
+        ran = []
+        c.run_fallback = lambda: ran.append((c.branch, c.git("rev-parse", c.head))) or (True, 1, "the run")
+        end = self.ends("done", build.Build(c, ["ci", "main"]).run)
+        self.assertEqual(ran, [("main", main)])
+        self.assertIn("releases/tag/untagged-8", "\n".join(end.lines))
+        self.assertNotIn("merge", "\n".join(end.lines))
+
     def merge(self, *args, checked=True):
         c = self.ctx("agent-merge")
         c.checked = lambda sha: checked
+        c.own_prs = lambda: []
         m = branch.Merge(c, list(args))
         m.merge_into_main = lambda: core.die("reached the merge")
         return m
@@ -771,7 +791,9 @@ class MergeUnbuilt(RepoCase):
     def merge(self, file):
         self.git("switch", "-q", "-c", "feature")
         self.commit(file, "new")
-        m = branch.Merge(self.ctx("agent-merge"), ["--unbuilt"])
+        c = self.ctx("agent-merge")
+        c.own_prs = lambda: []
+        m = branch.Merge(c, ["--unbuilt"])
         m.merge_into_main = lambda: core.die("reached the merge")
         self.ends("failed", m.run)
         return m.unbuilt
@@ -791,6 +813,7 @@ class MergeUnbuilt(RepoCase):
         c = self.ctx("agent-merge")
         c.published_build = lambda sha: True
         c.checked = lambda sha: checked
+        c.own_prs = lambda: []
         m = branch.Merge(c, list(args))
         m.merge_into_main = lambda: core.die("reached the merge")
         return m
@@ -817,6 +840,19 @@ class MergeUnbuilt(RepoCase):
         self.ends("failed", m.run)
         self.assertEqual((m.unbuilt, m.unchecked), (False, False))
         self.assertIn("without a build", m.build_line())
+
+    def test_an_engine_that_isnt_released_never_merges(self):
+        m = self.built("--unbuilt", checked=True)
+        m.c.repo_settings = lambda: {"merge": "free"}
+        for title in ("TEST, don't merge: engine 12", "TEST: engine", "TEST"):
+            m.c.own_prs = lambda: [pr(7, "feature", title=title)]
+            self.ends("not-released", m.run)
+        m.c.own_prs = lambda: None
+        self.assertIn("GitHub didn't answer", self.ends("failed", m.run).lines[0])
+        for prs in ([pr(7, "feature", title="Test the pad")], [pr(7, "feature", title="Testing")],
+                    [pr(7, "feature", title="TESTING")], [pr(8, "engine-test", title="TEST"), pr(7, "feature", title="Pad")]):
+            m.c.own_prs = lambda: prs
+            self.assertIn("reached the merge", self.ends("failed", m.run).lines[0])
 
     def test_the_merge_setting_is_kept_and_described(self):
         self.assertEqual(repo_settings.clean({"merge": "free"}), {"merge": "free"})
