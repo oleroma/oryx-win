@@ -423,6 +423,9 @@ fn extent(points: &[Point]) -> (f32, f32, f32, f32) {
 /// its HLSL shader (`gel_shader::uniforms`, in `goo.hlsl`'s order).
 fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, host: &[f32], out: &mut Vec<f32>) {
     out.clear();
+    let of = |name: &str| names.iter().position(|n| *n == name).and_then(|k| host.get(k * 4..k * 4 + 2));
+    // How far the liquid's middle in the picture is from where the host has it.
+    let off = of("flowK").map_or((0.0, 0.0), |at| (h[14][0] - at[0], h[14][1] - at[1]));
     for (k, name) in names.iter().enumerate() {
         // As Goo lab sets them (`engine::host::Host::uniforms`, worked out with each step), but
         // where the frame is in the picture and what presses it: Oryx's own.
@@ -430,13 +433,17 @@ fn look_block(names: &[&str], h: &oryx_win::gel_shader::Uniforms, host: &[f32], 
         let v: [f32; 4] = match (*name, set) {
             ("flowK", _) => h[14],
             ("fxF", _) => [h[1][0], h[1][1], 0.0, 0.0],
-            ("surfF", _) => [h[8][2], h[8][3], 0.0, 0.0],
+            // Where the tab's pour falls, for Rings under the stream; far off when nothing pours.
+            ("surfF", Some(v)) if v[0] > NOWHERE => [v[0] + off.0, v[1] + off.1, 0.0, 0.0],
             (_, Some(v)) => v,
             (n, None) => oryx_look(n, h),
         };
         out.extend_from_slice(&v);
     }
 }
+
+/// Left of this many pixels, the host means that nothing presses the liquid.
+const NOWHERE: f32 = -1e4;
 
 /// Look uniform `name` as Oryx worked it out itself, before the liquid's first step.
 fn oryx_look(name: &str, h: &oryx_win::gel_shader::Uniforms) -> [f32; 4] {
@@ -975,6 +982,23 @@ impl<St: 'static> Compositor<St> for GooPaint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings → Animation's "Rings under the stream" did nothing: the place the tab pours at was
+    /// always written over with "nowhere".
+    #[test]
+    fn rings_are_where_the_tab_pours() {
+        let names = ["flowK", "surfF"];
+        let mut h: oryx_win::gel_shader::Uniforms = [[0.0; 4]; _];
+        (h[8][2], h[8][3]) = (-1e5, -1e5);
+        h[14] = [120.0, 50.0, 20.0, 1.0];
+        let mut out = Vec::new();
+        let mut rings = |host: [f32; 8]| {
+            look_block(&names, &h, &host, &mut out);
+            [out[4], out[5]]
+        };
+        assert_eq!(rings([100.0, 40.0, 20.0, 0.0, 30.0, 35.0, 0.0, 0.0]), [50.0, 45.0]);
+        assert_eq!(rings([100.0, 40.0, 20.0, 0.0, -1e5, -1e5, 0.0, 0.0]), [-1e5, -1e5], "nothing pours");
+    }
 
     #[test]
     fn column_tops_start_where_the_shape_does() {

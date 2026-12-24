@@ -5,6 +5,7 @@
 //! cloaked, while its frame for next time is drawn. The hotkey then only lifts the cloak: the
 //! frame is there already, so the launcher shows on the very next screen refresh.
 
+use oryx_win::config::{Config, Theme};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
@@ -15,7 +16,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SPI_GETWHEELSCROLLLINES, SW_SHOWNA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WHEEL_DELTA, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
 };
 
 /// The window that had the focus before the launcher came, to hand it back as it goes.
@@ -72,6 +73,12 @@ pub fn go(hwnd: isize) {
     }
 }
 
+/// The window in front.
+pub fn front() -> isize {
+    // SAFETY: a plain query.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
 /// Whether the window in front is one of Oryx (Rune)'s own: the launcher or its settings.
 pub fn front_is_ours() -> bool {
     // SAFETY: plain calls; the id is written into a local.
@@ -105,6 +112,15 @@ pub fn system_dark() -> bool {
     result.is_ok() && value == 0
 }
 
+/// Whether Oryx's windows are dark, as Settings → Look says.
+pub fn dark(config: &Config) -> bool {
+    match config.theme() {
+        Theme::Light => false,
+        Theme::Dark => true,
+        Theme::System => system_dark(),
+    }
+}
+
 /// Where the page view lies in the launcher window, in its pixels (left, top, width, height),
 /// with the window's scale; none while no page shows.
 static PAGE_AREA: std::sync::Mutex<Option<([f32; 4], f32)>> = std::sync::Mutex::new(None);
@@ -120,15 +136,17 @@ pub fn set_page_area(area: Option<([f32; 4], f32)>) {
 
 /// The wheel turned over the page view scrolls it at once, while the launcher keeps the keyboard.
 /// Windows sends the wheel to the launcher, which has the focus, and Rune can't tell where the
-/// pointer is over the page view's own window, so the launcher's window takes it first here.
-pub fn scroll_page_on_hover(hwnd: isize) {
+/// pointer is over the page view's own window, so the launcher's window takes it first here. A
+/// click in the launcher round the page takes the keyboard back from the page the same way: both
+/// are parts of one window in front, so Windows leaves the keyboard where it is.
+pub fn watch_page_mouse(hwnd: isize) {
     // SAFETY: a window of this thread; the procedure stays for the window's life.
     unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as _), Some(page_wheel), 1, 0);
+        let _ = SetWindowSubclass(HWND(hwnd as _), Some(page_mouse), 1, 0);
     }
 }
 
-unsafe extern "system" fn page_wheel(
+unsafe extern "system" fn page_mouse(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -136,6 +154,9 @@ unsafe extern "system" fn page_wheel(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg == WM_LBUTTONDOWN && PAGE_AREA.lock().unwrap().is_some() {
+        oryx_win::sys::page::focus_launcher();
+    }
     if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
         && let Some(([x, y, w, h], scale)) = *PAGE_AREA.lock().unwrap()
     {

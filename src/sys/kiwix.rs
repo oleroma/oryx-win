@@ -251,8 +251,8 @@ fn title_hits(endpoint: &Endpoint, book: &str, question: &str) -> Vec<kiwix::Hit
         hits.push(hit);
     }
     if !hits.is_empty() {
-        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
-        log::info!("kiwix: titles for {question:?}: {}", titles.join(", "));
+        // How many, never which: the log says nothing of what's asked.
+        log::info!("kiwix: {} articles by their titles", hits.len());
     }
     hits
 }
@@ -386,6 +386,7 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
             let mut tries = 0;
             let mut server_total = None;
             loop {
+                let had = part_size(&to);
                 let mut last = Instant::now();
                 let result = http::download_resume(&host, &url_path, &part, |done, total| {
                     if cancelled(&path) {
@@ -410,10 +411,20 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
                 match result {
                     Ok(()) => break,
                     Err(err) if err == http::STOPPED => return Err(err),
+                    // Taken off the list while the connection was down.
+                    Err(_) if cancelled(&path) => return Err(http::STOPPED.to_string()),
                     Err(err) if tries < 20 && !err.contains("answered 4") => {
-                        tries += 1;
+                        // Tries in a row that got nothing: a big book may lose its connection
+                        // any number of times.
+                        tries = if part_size(&to) > had { 1 } else { tries + 1 };
                         log::warn!("kiwix: {err}; going on in a moment (try {tries})");
-                        std::thread::sleep(Duration::from_secs(5 * tries.min(6)));
+                        let until = Instant::now() + Duration::from_secs(5 * tries.min(6));
+                        while Instant::now() < until {
+                            if cancelled(&path) {
+                                return Err(http::STOPPED.to_string());
+                            }
+                            std::thread::sleep(LOOK_AGAIN);
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -440,6 +451,12 @@ pub fn download(title: String, url: String, bytes: u64, to: PathBuf) {
         }
     });
 }
+
+/// How often a stopped download is looked at again.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
+/// How long a download may take to stop: a connection that hangs gives up after 5 minutes.
+const STOPS_WITHIN: Duration = Duration::from_secs(330);
 
 /// How far the catalog's size for a book may be off from the real file, in bytes. Wikipedia's
 /// 127 GB book is listed 800 bytes bigger than the server sends.
@@ -480,14 +497,14 @@ pub fn forget(file: &str) {
     let part = part_file(Path::new(file));
     let file = file.to_string();
     std::thread::spawn(move || {
-        // The download stops at its next chunk; then its file can go.
-        for _ in 0..20 {
-            if !state().downloads.iter().any(|(p, _, _)| *p == file) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        // The download stops at its next chunk; then its file can go. Not before: it's the
+        // download's own, or another's, asked for again meanwhile.
+        let downloading = || state().downloads.iter().any(|(p, _, _)| *p == file);
+        let until = Instant::now() + STOPS_WITHIN;
+        while downloading() && Instant::now() < until {
+            std::thread::sleep(LOOK_AGAIN);
         }
-        if part.is_file() {
+        if part.is_file() && !downloading() {
             match std::fs::remove_file(&part) {
                 Ok(()) => log::info!("kiwix: deleted {}", part.display()),
                 Err(err) => log::warn!("kiwix: couldn't delete {}: {err}", part.display()),

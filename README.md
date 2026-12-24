@@ -17,17 +17,20 @@ so does a click elsewhere unless Settings > Look says otherwise.
 - **The deck.** Rows of items above the input that take the typed text somewhere: apps
   (through their own links or command lines, never by pasting), websites, Terminal, Copy,
   Share, saved Text, Timer (`10m tea`), Settings pages, Screenshot and Ask. Tab moves
-  through the items that take text. The deck is edited in Settings > Deck.
+  through the items that take text. The deck is edited in Settings > Deck. A running timer goes
+  on after a restart, and one that ended meanwhile says so.
 - **Answer popup.** Right below the input: a website item's results as a page (phone pages
   in a narrow popup), an article from the offline sources, or the local model's answer.
-  The popup keeps no sign-ins. A page waits for typing to pause (Settings > General, 0.3 s
+  The popup keeps no sign-ins: cookies and what sites stored are cleared once each time Oryx
+  starts, so sites ask about cookies again then. A page waits for typing to pause (Settings > General, 0.3 s
   unless set) before it loads the new text.
 - **Answer window.** A conversation with the local model, with follow-up questions, Deep
   answers that read many sources in the background, and a searchable history saved as
-  Markdown.
+  Markdown. An answer that was stopped or broke off is kept as far as it got, and says why.
 - **Local AI.** Oryx talks to `llama-server` (llama.cpp) over the OpenAI-style API, starts it
   when needed, keeps llama.cpp up to date and downloads models. The server keeps running
-  after Oryx quits, so other apps can use the same models. Settings > AI picks a Popup and
+  after Oryx quits, so other apps can use the same models; web pages open in a browser can't
+  (with a llama.cpp that has `--cors-origins`). Settings > AI picks a Popup and
   an Answer window model, each with its own GPU placement.
 - **Offline sources.** Kiwix ZIM files (Wikipedia, medical, dictionaries, recipes, Q&A)
   downloaded in Settings > Sources and served by `kiwix-serve`, searched for answers.
@@ -70,7 +73,9 @@ make and install only Oryx (Rune) now (Start menu "Oryx (Rune)"), not this Oryx;
 
 ## Files
 
-- Settings: `%APPDATA%\Oryx\config.json`, one hand-editable JSON file; unknown fields are kept.
+- Settings: `%APPDATA%\Oryx\config.json`, one hand-editable JSON file; unknown fields are kept. While it
+  doesn't read (a slip in an edit), Oryx keeps the settings it had, says so, and saves nothing over it.
+- Answers and running timers: `%LOCALAPPDATA%\Oryx\answers.json` and `timers.json`.
 - Log: `%LOCALAPPDATA%\Oryx\logs\oryx.log` (restarted past 1 MB), commands in `commands.log` beside it.
 - Caches (apps, icons, rates, meaning vectors): `%LOCALAPPDATA%\Oryx\cache\`.
 - Models: `D:\models` when there's a D: drive, else `%USERPROFILE%\models`, unless set in Settings > AI.

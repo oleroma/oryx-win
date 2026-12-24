@@ -59,7 +59,7 @@ impl Shell {
             // Output as UTF-8, so non-English text survives the pipe.
             Shell::Pwsh | Shell::PowerShell => {
                 let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; {command}");
-                format!("-NoLogo -NonInteractive -Command \"{}\"", script.replace('"', "\\\""))
+                format!("-NoLogo -NonInteractive -Command {}", crate::deck::quote_arg(&script))
             }
             Shell::Cmd => format!("/d /s /c \"chcp 65001 >nul & {command}\""),
             Shell::Wsl => format!("-e bash -lc {}", crate::deck::quote_arg(command)),
@@ -78,7 +78,7 @@ impl Shell {
             };
         }
         match self {
-            Shell::Pwsh | Shell::PowerShell => format!("-NoLogo -NoExit -Command \"{}\"", command.replace('"', "\\\"")),
+            Shell::Pwsh | Shell::PowerShell => format!("-NoLogo -NoExit -Command {}", crate::deck::quote_arg(command)),
             Shell::Cmd => format!("/k {command}"),
             Shell::Wsl => format!("-e bash -c {}", crate::deck::quote_arg(&format!("{command}; exec bash"))),
         }
@@ -158,6 +158,9 @@ mod tests {
         assert_eq!(Shell::parse("PWSH"), Some(Shell::Pwsh));
         assert_eq!(Shell::Cmd.arguments("dir"), "/d /s /c \"chcp 65001 >nul & dir\"");
         assert!(Shell::Pwsh.arguments("echo \"hi\"").ends_with("echo \\\"hi\\\"\""));
+        // A path's last backslash doesn't take the quote after it.
+        assert!(Shell::Pwsh.arguments(r#"dir "C:\my dir\""#).ends_with(r#"dir \"C:\my dir\\\"""#));
+        assert_eq!(Shell::Pwsh.interactive_arguments(r"dir C:\"), r#"-NoLogo -NoExit -Command "dir C:\\""#);
         assert_eq!(Shell::Wsl.arguments("ls -la"), "-e bash -lc \"ls -la\"");
     }
 }

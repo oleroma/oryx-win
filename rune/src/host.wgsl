@@ -20,7 +20,7 @@ struct Frame {
     glowCol: vec4f,   // ga: the skin glow's colour
     reach: vec4f,     // the liquid's reach each way (radii), its cells across and down
     glint: vec4f,     // the sparkles' cells across and down, a cell's size (radii)
-    light: array<vec4f, 12>, // the rim's light, per layer: colour (straight alpha), then full for, fading over (px)
+    light: array<vec4f, 24>, // the rim's light, per layer: colour (straight alpha), then full for, fading over (px)
     lightN: vec4f,    // how many layers, how far in it reaches at most (px), and with the flicker (px), flicker on (1)
     line: vec4f,      // the plate's border (straight alpha); its width (px) in the shade's w
     fill: vec4f,      // the plate's fill (straight alpha)

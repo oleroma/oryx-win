@@ -126,7 +126,7 @@ fn perform(job: Job, launcher: HWND, owner: HWND) {
         Job::Terminal { command, shell } => terminal(&command, shell),
         Job::Share(text) => {
             // The dialog belongs in front, so it waits until the launcher is gone.
-            wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+            wait_until(Duration::from_millis(500), || reveal::is_gone(launcher));
             super::shell::share(text);
         }
         Job::System(action) => system(action, launcher),
@@ -189,7 +189,7 @@ fn system(action: SystemAction, launcher: HWND) {
         VK_A, VK_D, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_TAB, VK_VOLUME_DOWN,
         VK_VOLUME_MUTE, VK_VOLUME_UP,
     };
-    wait_until(Duration::from_millis(500), || !reveal::is_visible(launcher));
+    wait_until(Duration::from_millis(500), || reveal::is_gone(launcher));
     if !wait_until(Duration::from_secs(3), modifiers_up) {
         toast("Let go of the keys and try again");
         return;

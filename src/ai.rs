@@ -332,6 +332,8 @@ pub enum Piece {
 #[derive(Default)]
 pub struct Stream {
     pending: Vec<u8>,
+    /// The model said that its answer is whole. Not every server ends with "[DONE]" too.
+    pub finished: bool,
 }
 
 impl Stream {
@@ -341,10 +343,17 @@ impl Stream {
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
             let line = String::from_utf8_lossy(&line);
+            self.finished |= says_finished(line.trim());
             pieces.extend(read_line(line.trim()));
         }
         pieces
     }
+}
+
+fn says_finished(line: &str) -> bool {
+    let Some(data) = line.strip_prefix("data:").filter(|data| data.contains("finish_reason")) else { return false };
+    serde_json::from_str::<Value>(data)
+        .is_ok_and(|value| value.pointer("/choices/0/finish_reason").is_some_and(|reason| !reason.is_null()))
 }
 
 fn read_line(line: &str) -> Option<Piece> {
@@ -386,6 +395,15 @@ impl LlamaBuild {
     pub fn version(&self) -> String {
         format!("{}-{}", self.tag, self.kind)
     }
+}
+
+/// Whether a folder is named as a llama.cpp build of Oryx's, like "b11669-cuda-vulkan".
+pub fn is_build_folder(name: &str) -> bool {
+    let Some((tag, kind)) = name.split_once('-') else { return false };
+    let number = tag.strip_prefix('b').unwrap_or_default();
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && ["cuda", "cuda-vulkan", "vulkan"].contains(&kind)
 }
 
 /// The llama.cpp build to install on this PC. With an NVIDIA card, the CUDA 13 build with
@@ -720,6 +738,27 @@ pub fn split_url(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_whole_answer_from_one_that_broke_off() {
+        let word = br#"data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}"#;
+        let last = br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let mut stream = Stream::default();
+        assert_eq!(stream.feed(&[word.as_slice(), b"\n\n"].concat()), [Piece::Text("Hi".into())]);
+        assert!(!stream.finished, "the server went away here");
+        stream.feed(&[last.as_slice(), b"\n\n"].concat());
+        assert!(stream.finished);
+    }
+
+    #[test]
+    fn knows_its_own_llama_builds_from_other_folders() {
+        for ours in ["b11669-cuda", "b11669-vulkan", "b1-cuda-vulkan"] {
+            assert!(is_build_folder(ours), "{ours}");
+        }
+        for other in ["", "models", "b-cuda", "b11669", "b11669-cuda-old", "backup-cuda", "b12x-vulkan"] {
+            assert!(!is_build_folder(other), "{other}");
+        }
+    }
 
     #[test]
     fn reads_server_addresses() {

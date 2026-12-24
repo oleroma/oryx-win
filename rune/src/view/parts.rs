@@ -422,7 +422,7 @@ pub(super) fn markdown(k: &Kit, source: String, streaming: bool) -> El {
                 .map(|p| p.local.clone());
             match local {
                 Some(local) => s.show_page(local, s.text(), PageSource::Offline),
-                None => launch::open(url),
+                None => launch::open_link(url),
             }
         })
         .build(k)
@@ -498,10 +498,9 @@ pub(super) fn card(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
 /// The answer from an Ask item, as it's written, with where it's from.
 pub(super) fn reply(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> {
     let reply = s.reply.as_ref()?;
-    let body = if let Some(error) = &reply.error {
-        text(error.clone()).font(BODY).color(p.danger).wrap()
-    } else if reply.text.is_empty() {
-        text(reply.waiting.clone().unwrap_or_else(dots)).font(BODY).color(p.muted)
+    let error = reply.error.as_ref().map(|error| text(error.clone()).font(BODY).color(p.danger).wrap());
+    let body = if reply.text.is_empty() {
+        error.unwrap_or_else(|| text(reply.waiting.clone().unwrap_or_else(dots)).font(BODY).color(p.muted))
     } else {
         let passages = reply.sources.as_deref().unwrap_or_default();
         let mut source = oryx_win::kiwix::link_citations(&reply.text, passages);
@@ -519,7 +518,12 @@ pub(super) fn reply(s: &State, p: &Palette, k: &Kit, height: f32) -> Option<El> 
                 source.push_str(&format!("\n\\[{n}\\] [{}]({url}) · {}  ", passage.title, passage.book));
             }
         }
-        markdown(k, source, !reply.done)
+        // An answer that broke off stays, with what went wrong under it.
+        let said = markdown(k, source, !reply.done);
+        match error {
+            Some(error) => col().w_full().gap(8.0).child(said).child(error),
+            None => said,
+        }
     };
     let mut words = Vec::new();
     if let Some(model) = &reply.model {

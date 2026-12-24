@@ -155,6 +155,7 @@ mod app {
                     ShellEvent::Update | ShellEvent::Recorded(_) => {}
                     ShellEvent::Quit => {
                         crate::log::line("quitting");
+                        oryx_win::sys::answers::quit();
                         shell.remove_icon();
                         me.quit();
                     }
@@ -188,12 +189,12 @@ mod app {
         }
     }
 
-    /// Whether the key remaps and Space taps are Oryx (Rune)'s now: only while the GPUI Oryx
-    /// isn't running, so they never fire twice.
-    fn keys_ours() -> bool {
+    /// Whether the GPUI Oryx runs now. The key remaps and Space taps are Oryx (Rune)'s only while
+    /// it doesn't, so they never fire twice.
+    pub fn gpui_runs() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
         let gpui = windows::core::HSTRING::from(oryx_win::sys::GPUI.shell_class);
-        unsafe { FindWindowW(&gpui, None) }.is_err()
+        unsafe { FindWindowW(&gpui, None) }.is_ok()
     }
 
     /// What `follow_keys` follows: whether the remaps and taps are ours, the remaps, the taps
@@ -208,7 +209,7 @@ mod app {
         std::thread::spawn(move || {
             let mut was: Option<Keys> = None;
             loop {
-                let ours = keys_ours();
+                let ours = !gpui_runs();
                 let config = crate::store::Store::load().config;
                 oryx_win::sys::shell::set_esc_anywhere(config.esc_anywhere());
                 let taps = if config.space_taps() == SpaceTaps::Off { 0 } else { config.space_tap_count() };
@@ -261,9 +262,10 @@ mod app {
         }
         let config = store.config;
         kiwix::resume_downloads(&config.sources());
+        oryx_win::sys::timers::restore();
         ai::watch_games(ai::Setup::from(&config));
         if config.ai_load() == AiLoad::Start {
-            ai::preload(ai::Setup::from(&config));
+            ai::preload(ai::Setup::quick(&config));
         }
     }
 
@@ -286,8 +288,11 @@ mod app {
         gfx::warm();
         rune::set_app_icon_resource(1);
 
-        let config = crate::store::Store::load().config;
-        autostart::sync(config.autostart());
+        let store = crate::store::Store::load();
+        if store.readable() {
+            autostart::sync(store.config.autostart());
+        }
+        let config = store.config;
         let (events_tx, events) = futures::channel::mpsc::unbounded();
         if start == Start::Show {
             let _ = events_tx.unbounded_send(ShellEvent::Show(Instant::now()));
@@ -329,9 +334,8 @@ mod app {
             .windows_window(WindowsWindowOptions::default().tool_window(true))
             .keep_running()
             .on_focus(|s, focused, tx| {
-                // The page takes the focus when clicked; the launcher stays while it's open.
-                if !focused && s.page.is_none() {
-                    s.hide(tx);
+                if !focused {
+                    s.focus_lost(tx);
                 }
             })
             .on_window({
@@ -371,7 +375,7 @@ mod app {
 }
 
 #[cfg(windows)]
-pub use app::{open_path, rescan};
+pub use app::{gpui_runs, open_path, rescan};
 
 fn main() {
     #[cfg(windows)]

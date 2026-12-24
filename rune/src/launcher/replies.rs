@@ -16,12 +16,17 @@ impl State {
             && self.hint.is_none()
             && oryx_win::answers::worth_answering(query, config.ai_min_words())
             && !(config.ai_only_without_matches() && self.rows.iter().any(|row| matches!(row, Row::Entry(_))));
-        self.waits.retain(|(_, w)| !matches!(w, Wait::Card(_)));
+        // The same text again (the app list came, a suggestion did) keeps the wait it has.
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Card(asked) if !wanted || asked != query));
         if !wanted {
             self.card = None;
             return;
         }
-        if self.card.as_ref().is_some_and(|card| card.query == query) || self.card_dismissed.as_deref() == Some(query) {
+        let waiting = self.waits.iter().any(|(_, w)| matches!(w, Wait::Card(_)));
+        if waiting
+            || self.card.as_ref().is_some_and(|card| card.query == query)
+            || self.card_dismissed.as_deref() == Some(query)
+        {
             return;
         }
         self.card_dismissed = None;
@@ -319,6 +324,8 @@ impl State {
             extra = if extra.trim().is_empty() { passed } else { format!("{}\n\n{passed}", extra.trim()) };
         }
         self.close_page();
+        // Asked now: nothing asks it once more, and no card comes over it.
+        self.waits.retain(|(_, w)| !matches!(w, Wait::Ask(..) | Wait::Card(_)));
         self.runs += 1;
         let run = self.runs;
         let stop = Arc::new(AtomicBool::new(false));
@@ -380,30 +387,10 @@ impl State {
                     }
                 }
                 oryx_win::ai::Piece::Error(error) => {
-                    reply.waiting = None;
                     reply.error = Some(error);
-                    reply.done = true;
-                    reply.done_at = Some(Instant::now());
+                    reply.finish();
                 }
-                oryx_win::ai::Piece::Done => {
-                    reply.waiting = None;
-                    reply.done = true;
-                    reply.done_at = Some(Instant::now());
-                    if !reply.text.trim().is_empty() {
-                        let sources = reply.sources.clone().unwrap_or_default();
-                        answers::keep(
-                            &reply.conversation,
-                            oryx_win::answers::Turn {
-                                question: reply.question.clone(),
-                                answer: reply.text.clone(),
-                                unchecked: sources.is_empty(),
-                                sources,
-                                model: reply.model.clone().unwrap_or_default(),
-                                deep: false,
-                            },
-                        );
-                    }
-                }
+                oryx_win::ai::Piece::Done => reply.finish(),
             },
         }
     }
@@ -441,6 +428,7 @@ impl State {
                     sources: card.passages.clone(),
                     model: ai::short_name(&card.model),
                     deep: false,
+                    problem: None,
                 },
             );
             self.hide(tx);
@@ -477,7 +465,7 @@ impl State {
         move |event| {
             let Some(me) = &me else { return };
             me.update(move |s, tx| match event {
-                page::PageEvent::Open(url) | page::PageEvent::Failed(url) => s.handoff(Job::Open(url), tx),
+                page::PageEvent::Failed(url) => s.handoff(Job::Open(url), tx),
                 page::PageEvent::OpenBehind(url) => launch::open_behind(&url),
                 // Esc pressed in the page: as Esc in the launcher.
                 page::PageEvent::Close => s.dismiss(tx),

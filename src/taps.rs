@@ -26,6 +26,24 @@ pub enum TapKey {
     Other,
 }
 
+/// Whether `vk` is a modifier key: Shift, Ctrl, Alt or Win, either side.
+pub fn is_modifier(vk: u32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+impl TapKey {
+    /// Which key an event of `vk` is: `ours` when it's the hotkey's key, `held` whether its
+    /// modifiers are down. Its release is ours even after the modifiers are up, or it would count
+    /// as held for good.
+    pub fn of(vk: u32, down: bool, ours: bool, held: impl Fn() -> bool) -> TapKey {
+        match ours {
+            _ if is_modifier(vk) => TapKey::Modifier,
+            true if !down || held() => TapKey::Ours,
+            _ => TapKey::Other,
+        }
+    }
+}
+
 impl Taps {
     /// Takes one key event, up or `down`: true when it makes `needed` taps, each within `gap`
     /// of the last.
@@ -78,6 +96,21 @@ mod tests {
         assert!(tap(&mut taps, 1600));
         // Counting starts over after firing.
         assert!(!tap(&mut taps, 1800));
+    }
+
+    #[test]
+    fn letting_go_of_the_modifier_first_ends_the_tap() {
+        let mut taps = Taps::default();
+        let mut event =
+            |down: bool, alt: bool, time: u32| taps.on_key(TapKey::of(0x20, down, true, || alt), down, time, 3, 250);
+        assert!(!event(true, true, 0));
+        // Alt went up before Space did.
+        assert!(!event(false, false, 40));
+        assert!(!event(true, true, 100));
+        assert!(!event(false, true, 140));
+        assert!(event(true, true, 200));
+        assert_eq!(TapKey::of(0x20, true, true, || false), TapKey::Other);
+        assert_eq!(TapKey::of(0xA4, false, false, || true), TapKey::Modifier);
     }
 
     #[test]

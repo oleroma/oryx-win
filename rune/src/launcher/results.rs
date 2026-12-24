@@ -34,8 +34,18 @@ impl State {
             }
         }
         if submit {
+            // Return was pressed before the apps were known: the rows are only now theirs.
+            self.refresh();
             self.submit(tx);
         }
+    }
+
+    /// Lists the rows again with what's just been found, keeping the row chosen though it may
+    /// have moved.
+    fn refresh_keeping_row(&mut self) {
+        let chosen = self.selected.and_then(|at| self.rows.get(at).copied());
+        self.refresh();
+        self.selected = chosen.and_then(|chosen| self.rows.iter().position(|row| *row == chosen));
     }
 
     pub fn placeholder(&self) -> String {
@@ -151,7 +161,13 @@ impl State {
                         && !shown
                         && let Some(item) = self.chip_item().cloned()
                     {
-                        self.run_item(item, typed, tx);
+                        let url = self.page_url(&item, &typed);
+                        match &mut self.page {
+                            // Another text for the same page, such as a space more: it stays, as
+                            // running the item again would open it in the browser.
+                            Some((shown, text)) if url.as_ref() == Some(shown) => *text = typed,
+                            _ => self.run_item(item, typed, tx),
+                        }
                     }
                 }
                 Wait::Ask(id, typed) => {
@@ -179,9 +195,7 @@ impl State {
                 if s.text() == query {
                     s.suggestions = list;
                     s.suggested_for = query;
-                    let selected = s.selected;
-                    s.refresh();
-                    s.selected = selected;
+                    s.refresh_keeping_row();
                 }
             });
         });
@@ -219,9 +233,7 @@ impl State {
             me.update(move |s, _| {
                 if s.text() == query {
                     s.meaning = (query, found);
-                    let selected = s.selected;
-                    s.refresh();
-                    s.selected = selected;
+                    s.refresh_keeping_row();
                 }
             });
         });

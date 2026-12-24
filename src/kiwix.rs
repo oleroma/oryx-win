@@ -219,6 +219,8 @@ pub fn html_text(html: &str) -> Vec<String> {
     let mut paragraphs = Vec::new();
     let mut current = String::new();
     let mut skip_depth: Vec<String> = Vec::new();
+    // Where a raised part (`<sup>`) begins in the text.
+    let mut raised = None;
     let mut rest = html;
     let flush = |current: &mut String, paragraphs: &mut Vec<String>| {
         let text = current.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -252,7 +254,13 @@ pub fn html_text(html: &str) -> Vec<String> {
             .collect::<String>()
             .to_ascii_lowercase();
         let lower = tag.to_ascii_lowercase();
-        let hidden = matches!(name.as_str(), "script" | "style" | "head" | "nav" | "sup" | "math" | "figure" | "table")
+        // What's in a script or a style isn't HTML: a "<" in it starts no tag.
+        if !closing && !tag.ends_with('/') && matches!(name.as_str(), "script" | "style") {
+            rest = after_closing(rest, &name);
+            continue;
+        }
+        let hidden = matches!(name.as_str(), "head" | "nav" | "math" | "figure" | "table")
+            || (!closing && name == "sup" && lower.contains("reference"))
             || (!closing
                 && ["reflist", "references", "navbox", "toc\"", "mw-editsection", "infobox", "hatnote", "noprint"]
                     .iter()
@@ -275,6 +283,15 @@ pub fn html_text(html: &str) -> Vec<String> {
             skip_depth.push(name);
             continue;
         }
+        if skip_depth.is_empty() && name == "sup" {
+            if !closing {
+                raised = Some(current.len());
+            } else if let Some(part) = raised.take().and_then(|at| current.get(at..).map(str::to_string)) {
+                current.truncate(current.len() - part.len());
+                current.push_str(&raise(&part));
+            }
+            continue;
+        }
         if skip_depth.is_empty()
             && matches!(
                 name.as_str(),
@@ -289,6 +306,47 @@ pub fn html_text(html: &str) -> Vec<String> {
     }
     flush(&mut current, &mut paragraphs);
     paragraphs
+}
+
+/// What follows the closing tag of `name`; nothing when it never closes.
+fn after_closing<'a>(html: &'a str, name: &str) -> &'a str {
+    let tag = format!("</{name}");
+    let at = html.as_bytes().windows(tag.len()).position(|w| w.eq_ignore_ascii_case(tag.as_bytes()));
+    at.and_then(|at| html[at..].find('>').map(|end| &html[at + end + 1..])).unwrap_or_default()
+}
+
+/// Raised text as plain text: 10 and a raised 6 read 10⁶, not 106. Words such as the "st" of 1st
+/// stay as they are, and a footnote's [1] goes.
+fn raise(text: &str) -> String {
+    const RAISED: [(char, char); 16] = [
+        ('0', '⁰'),
+        ('1', '¹'),
+        ('2', '²'),
+        ('3', '³'),
+        ('4', '⁴'),
+        ('5', '⁵'),
+        ('6', '⁶'),
+        ('7', '⁷'),
+        ('8', '⁸'),
+        ('9', '⁹'),
+        ('+', '⁺'),
+        ('-', '⁻'),
+        ('−', '⁻'),
+        ('n', 'ⁿ'),
+        ('(', '⁽'),
+        (')', '⁾'),
+    ];
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('[') {
+        return String::new();
+    }
+    let raised: Option<String> =
+        text.chars().map(|c| RAISED.iter().find(|(plain, _)| *plain == c).map(|(_, up)| *up)).collect();
+    match raised {
+        Some(raised) => raised,
+        None if text.chars().count() > 1 && text.chars().all(char::is_alphabetic) => text.to_string(),
+        None => format!("^{text}"),
+    }
 }
 
 fn is_void(name: &str) -> bool {
@@ -710,6 +768,16 @@ mod tests {
             html_text(html),
             vec!["Ray Charles was an American singer and pianist.", "Soul", "R&B", "He was blind from age 7."]
         );
+    }
+
+    #[test]
+    fn raised_numbers_and_scripts_read_right() {
+        let html = "<p>About 10<sup>6</sup> people<sup class=\"reference\">[2]</sup>, 5 m<SUP>−2</SUP>, the \
+                    1<sup>st</sup>, x<sup>y</sup><sup>[3]</sup>.</p>";
+        assert_eq!(html_text(html), ["About 10⁶ people, 5 m⁻², the 1st, x^y."]);
+        let html = "<p>Before</p><script>if (a<b) { x = \"<table>\" }</SCRIPT><p>After</p><style>a<b{}</style>";
+        assert_eq!(html_text(html), ["Before", "After"]);
+        assert!(html_text("<script>never closed <p>text</p>").is_empty());
     }
 
     #[test]

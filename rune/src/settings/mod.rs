@@ -2,9 +2,9 @@
 //! same order, with the same settings. They save to the same settings file, so a change in either
 //! shows in both.
 //!
-//! Some settings act in the GPUI Oryx's process, which owns the keyboard hook: shortcut remaps,
-//! hotkey taps, start at login and the tray. Oryx (Rune) saves them, and the GPUI Oryx takes them
-//! up when its launcher next shows, as it does for a change made to the file by hand.
+//! While the GPUI Oryx runs, it has the keyboard hook: Oryx (Rune) saves shortcut remaps and hotkey
+//! taps, and the GPUI Oryx takes them up when its launcher next shows, as it does for a change made
+//! to the file by hand.
 
 mod deck;
 mod pages;
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use oryx_win::config::{Choice, Config, Theme};
+use oryx_win::config::{Choice, Config};
 use oryx_win::hotkey::HotkeyFor;
 use oryx_win::sys::{ai, kiwix};
 use rune::{
@@ -207,11 +207,7 @@ impl Page {
     }
 
     pub(crate) fn dark(&self) -> bool {
-        match self.store.config.theme() {
-            Theme::Light => false,
-            Theme::Dark => true,
-            Theme::System => crate::window::system_dark(),
-        }
+        crate::window::dark(&self.store.config)
     }
 
     pub(crate) fn toggle(&mut self, key: &str) {
@@ -352,6 +348,8 @@ impl Ui<'_> {
         now: &str,
         set: impl Fn(&mut Page, &str, &mut Tx) + Clone + 'static,
     ) -> El {
+        // The kit hands back the label picked, so no two may be the same.
+        let choices = oryx_win::labels::distinct(choices);
         let labels: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
         let current = choices.iter().find(|(v, _)| v == now).map(|(_, l)| l.as_str());
         let open = self.p.open.as_deref() == Some(key);

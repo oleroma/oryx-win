@@ -4,6 +4,7 @@ use oryx_win::config::{Config, EscCloses, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, Spa
 use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
+use oryx_win::sys::shell::{self, ShellEvent};
 use oryx_win::sys::{paths, rates};
 use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
@@ -20,9 +21,13 @@ pub(super) fn general(ui: &mut Ui) -> Vec<El> {
     let note = ui.p.key_note.unwrap_or("");
     let login = ui.switch_with(
         "Start at login",
-        "Starts Oryx hidden in the tray when you sign in. The GPUI Oryx sets it up when it next starts.",
+        "Starts Oryx (Rune) hidden in the tray when you sign in.",
         config.autostart(),
-        |p, on| p.save(|c| c.set_autostart(on)),
+        |p, on| {
+            p.save(|c| c.set_autostart(on));
+            // Windows' own entry and the tray's check follow.
+            shell::send(ShellEvent::SetAutostart(on));
+        },
     );
     let tray = ui.pick(
         "Double-click on the tray icon",
@@ -263,7 +268,8 @@ pub(super) fn record_key(p: &mut Page, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Saves a recorded hotkey for one Oryx, when it has a modifier and isn't the other Oryx's.
+/// Saves a recorded hotkey for one Oryx, when it has a modifier and isn't the other Oryx's while
+/// that one runs.
 fn save_hotkey(p: &mut Page, of: HotkeyFor, keys: Hotkey) {
     let other = match of {
         HotkeyFor::Rune => HotkeyFor::Gpui,
@@ -271,7 +277,7 @@ fn save_hotkey(p: &mut Page, of: HotkeyFor, keys: Hotkey) {
     };
     if !keys.has_modifier() {
         p.key_note = Some("A hotkey needs Ctrl, Alt, Shift or Win.");
-    } else if keys == p.config().hotkey(other) {
+    } else if keys == p.config().hotkey(other) && (other == HotkeyFor::Rune || crate::gpui_runs()) {
         p.key_note = Some("The other Oryx has that hotkey: pick another, so both can run.");
     } else if keys != p.config().hotkey(of) {
         p.save(|c| c.set_hotkey_text(of, &keys.to_string()));
