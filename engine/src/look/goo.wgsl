@@ -435,6 +435,20 @@ fn skinSpec(n_in: vec3f, a2_in: f32) -> f32 {
     var s: f32 = a2 / max(q, 0.0001);
     return s * s;
 }
+const DOME_CELLS: f32 = 40.0;
+const DOME_LOW: f32 = 0.25;
+
+fn domeHeight(t_in: vec4f) -> f32 {
+    var t = t_in;
+    return (t.r * 256.0 + t.g) * (255.0 / 65535.0) * (1.0 + DOME_LOW) - DOME_LOW;
+}
+
+fn domeDepth(d_in: f32, h_in: f32, wl_in: f32) -> f32 {
+    var d = d_in;
+    var h = h_in;
+    var wl = wl_in;
+    return select(d, wl * (sqrt(clamp(1.0 - h, 0.0, 1.0)) - 1.0), d < 0.0);
+}
 
 fn domeAt(d_in: f32, wl_in: f32) -> f32 {
     var d = d_in;

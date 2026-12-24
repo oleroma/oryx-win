@@ -12,6 +12,7 @@
 // Made by the generator, laid out as it writes it.
 #[rustfmt::skip]
 pub mod goo;
+pub mod dome;
 pub mod golden;
 pub mod rt;
 
