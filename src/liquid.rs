@@ -79,7 +79,7 @@ impl Default for EngineGoo {
 /// The engine's settings for Oryx: its "oryx-win" profile (Goo lab's Oryx tab), each setting
 /// the profile lacks as made.
 pub fn engine_settings() -> Vec<f32> {
-    engine::link::profile("oryx-win")
+    engine::host::profile::values("oryx-win")
         .filter(|v| v.len() == SETTINGS.len())
         .unwrap_or_else(|| SETTINGS.iter().map(|s| s.default).collect())
 }
@@ -681,7 +681,7 @@ impl Gel {
     /// The look as the engine's Oryx profile has it (Goo lab's Look and Lamp settings), the rest
     /// as [`Gel::default`].
     pub fn profiled() -> Gel {
-        match engine::link::profile("oryx-win") {
+        match engine::host::profile::values("oryx-win") {
             Some(vals) if vals.len() == SETTINGS.len() => Gel::from_engine(&vals),
             _ => Gel::default(),
         }
@@ -907,8 +907,9 @@ mod tests {
             out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
             // The text's zone, which the look draws its dip from (the text's settings work there).
             out += &format!("{:?}", g.host.maps[4].rgba);
-            // The tab's gel body (the Gel body group), as the frame's spring takes it.
-            out += &format!("{:?}", crate::goo::Physics::from_engine(vals).body);
+            // The tab's gel body (the Gel body group).
+            out += &format!("{:?}", engine::host::gel::physics(vals, &Default::default()));
+            out += &format!("{}", vals[S::GEL_SOFTNESS as usize]);
             // What the Performance level spends (the launcher's governor aims at its frame rate).
             out += &format!("{:?}", g.host.budget());
             out

@@ -376,7 +376,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The input's frame with the chosen pill's tab: its plate, the deck's shade falling into it
     // from its top, drawn by the graphics card under the deck's pills.
     let goo_box = |e: El| e.absolute(g.left, g.top).size(g.width, g.input_bottom);
-    layer("plate", vec![goo_box(el().key("goo-plate").effect(crate::gfx::SLOT_PLATE))]);
+    layer("plate", vec![goo_box(el().key("goo-plate").effect(crate::card::SLOT_PLATE))]);
     deck_pills(s, &p, &mut out);
     layer("deck", std::mem::take(&mut out));
     if let Some(pill) = g.pills.iter().find(|pill| pill.chosen) {
@@ -402,7 +402,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     layer("answer", std::mem::take(&mut out));
     // The goo filling the frame, lit from within along its edge, and the tab's shadow on the
     // pills beside it: over everything in the panel, as the GPUI Oryx draws it.
-    layer("goo", vec![goo_box(el().key("goo").effect(crate::gfx::SLOT_GOO))]);
+    layer("goo", vec![goo_box(el().key("goo").effect(crate::card::SLOT_GOO))]);
     if let Some(side) = &g.open {
         side_button(s, &p, side, SideButton::Open, &mut out);
     }

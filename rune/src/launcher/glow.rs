@@ -63,36 +63,25 @@ impl State {
 
     /// The Animation settings as the frame-time governor lets them run now: the engine's
     /// Performance level (Power, or with Follow system Windows' power mode) sets the frame rate it
-    /// aims at, the liquid's steps, the grid (Feature size over the level's detail; the liquid runs
-    /// on the graphics chip, whose cost limit holds it) and the sparkles; the governor drops below
-    /// it only when the PC can't keep up.
-    pub(super) fn governed(&mut self, power: oryx_win::frame_gov::Power, hz: i32) -> oryx_win::goo::Physics {
-        let mut physics = self.store.config.goo_physics();
-        let vals = self.store.config.engine_vals();
-        let budget = oryx_win::liquid::budget(&vals, power.mode());
-        physics.power = power.mode();
-        physics.detail = budget.dot_cells(physics.ripple) as f32;
-        physics.rate = budget.steps as f32;
-        let cells = physics.detail.round() as i32;
-        let key = (cells, budget.steps, power, hz, budget.fps);
-        if self.goo_cells.is_none_or(|(k, _)| k != key) {
-            crate::log::line(&format!(
-                "goo grid: {cells} cells across 5.2 ripples (Feature size {:.1} px, {:?} detail {:.2} px a cell, {power:?}, {hz} Hz)",
-                physics.ripple, budget.level, budget.detail,
-            ));
-            self.goo_cells = Some((key, cells));
-        }
-        let base = engine::governor::Base {
-            liquid_cells: cells,
-            liquid_hz: budget.steps,
-            sparkles: budget.sparkles,
-            rim_lobes: oryx_win::spring::RIM_LOBES,
-        };
-        self.gov.set(power, Some(budget.fps), hz, base);
+    /// aims at and what the liquid may cost; the governor drops below it only when the PC can't
+    /// keep up.
+    pub(super) fn govern(&mut self, power: oryx_win::frame_gov::Power, hz: i32) {
+        let vals = self.store.config.engine_values();
+        self.gov.set(power, &vals, hz);
         let plan = self.gov.plan();
-        physics.fps = plan.fps as f32;
-        physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
-        physics
+        let spent = format!(
+            "goo: {} level ({power:?}, {hz} Hz): {} fps, detail {:.2} px a cell",
+            self.gov.level(),
+            plan.level_fps,
+            plan.detail,
+        );
+        if self.spent != spent {
+            crate::log::line(&spent);
+            self.spent = spent;
+        }
+        let mut look = self.shared.look.lock().unwrap();
+        (look.engine, look.power) = (vals, power.mode());
+        (look.fps, look.lobes) = (plan.fps, plan.lobes);
     }
 
     /// Each tick: things waited for, the frame rate's brake, and the readied frame's landing.
@@ -115,8 +104,10 @@ impl State {
     /// The engine's debug line (Settings → Animation → Debug): Goo lab's readout of the liquid,
     /// then the frame-time governor as the GPUI Oryx has it.
     pub(super) fn engine_debug_line(&self, clock: f64) -> String {
-        let mut line = format!("{}   {}   {}", crate::chip::readout(), self.gov.line(), self.gov.recorder.countdown(clock));
-        let tune = engine::tune::status();
+        let liquid = self.shared.goo.lock().unwrap().flow();
+        let record = self.gov.recorder.countdown(clock);
+        let mut line = format!("{}   {}   {record}", liquid.readout, self.gov.line());
+        let tune = engine::link::tools::tune_status();
         if !tune.is_empty() && !tune.contains("no file") {
             line = format!("{line}   {tune}");
         }

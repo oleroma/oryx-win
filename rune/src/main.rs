@@ -15,11 +15,12 @@
 // Elsewhere only the tests run: the app's parts are there for them.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-mod chip;
+mod card;
 mod frame;
 mod gfx;
 mod goo;
 mod gpu;
+mod liquid;
 mod log;
 mod words;
 
@@ -52,7 +53,7 @@ mod app {
     use oryx_win::sys::catalog::{self, Scanner};
     use oryx_win::sys::instance::{self, Start};
     use oryx_win::sys::shell::{Shell, ShellEvent};
-    use oryx_win::sys::{ai, autostart, kiwix, logger, open_app, remapper};
+    use oryx_win::sys::{ai, autostart, engine_file, kiwix, logger, open_app, remapper};
     use rune::{App, AppHandle, AppSpec, Tx, WindowOptions, WindowsWindowOptions};
 
     use crate::launcher::State;
@@ -285,7 +286,10 @@ mod app {
         crate::notes::start();
         let shared = goo::shared();
         log::line(&format!("Oryx (Rune) {} starting; {chip}", env!("ORYX_VERSION")));
-        gfx::warm();
+        // The engine as a file of its own (engine.dll next to Oryx), swapped in while Oryx runs.
+        let follows = shared.clone();
+        engine_file::start(move || follows.goo.lock().unwrap().follow());
+        gfx::warm(shared.clone());
         rune::set_app_icon_resource(1);
 
         let store = crate::store::Store::load();
@@ -390,7 +394,7 @@ mod tests {
 
     #[test]
     fn the_goo_shader_is_valid_wgsl() {
-        let code = gfx::goo_shader();
+        let code = card::shader(&engine::link::tools::look());
         assert!(code.contains("fn look("), "the look is spliced in");
         let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&code)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())

@@ -307,8 +307,8 @@ pub struct State {
     /// When the frame record was last written, and the engine debug line as last drawn.
     gov_written: Instant,
     pub debug_line: Option<String>,
-    /// The liquid's grid picked for this PC, and what it was picked for.
-    goo_cells: Option<(GridKey, i32)>,
+    /// What the governor spends on the liquid, as last logged.
+    spent: String,
     /// How many letters were typed, for the liquid to feel one added or taken away.
     typed_len: usize,
     last_frame: Option<Instant>,
@@ -356,18 +356,9 @@ fn rates_for(config: &oryx_win::config::Config) -> Option<Arc<oryx_win::rates::R
     if config.currency_conversion() { rates::current() } else { None }
 }
 
-/// The frame governor, starting balanced at 60 frames a second with the liquid's finest cells.
+/// The frame governor, starting balanced.
 fn new_governor() -> oryx_win::frame_gov::FrameGov {
-    oryx_win::frame_gov::FrameGov::new(
-        oryx_win::frame_gov::Power::Balanced,
-        60,
-        engine::governor::Base {
-            liquid_cells: engine::governor::CELLS[0],
-            liquid_hz: 60,
-            sparkles: 1.0,
-            rim_lobes: oryx_win::spring::RIM_LOBES,
-        },
-    )
+    oryx_win::frame_gov::FrameGov::new(oryx_win::frame_gov::Power::Balanced)
 }
 
 impl State {
@@ -453,7 +444,7 @@ impl State {
             gov_clock: Instant::now(),
             gov_written: Instant::now(),
             debug_line: None,
-            goo_cells: None,
+            spent: String::new(),
             typed_len: 0,
             last_frame: None,
             config_checked: None,
@@ -875,8 +866,8 @@ impl State {
         let mut changed = self.run_waits(tx);
         // Where Esc would do nothing, the app in front keeps it.
         oryx_win::sys::shell::set_esc_acts(self.esc_now() != EscNow::Nothing);
-        if let Some([energy, fx, fy, curl, shear]) = self.shared.churn.lock().unwrap().take() {
-            self.sound.liquid(energy, (fx, fy), curl, shear);
+        if let Some(churn) = self.shared.churn.lock().unwrap().take() {
+            self.sound.liquid(churn);
         }
         if let Some((_, at)) = &self.status
             && at.elapsed() >= STATUS_FOR
@@ -926,14 +917,7 @@ impl State {
         // The governor's frame rate: one frame each step, never faster.
         let (power, hz) =
             if self.hwnd != 0 { self.power.now(self.hwnd()) } else { (oryx_win::frame_gov::Power::Balanced, 60) };
-        let physics = self.governed(power, hz);
-        let lobes = self.gov.plan().rim_lobes;
-        {
-            let mut look = self.shared.look.lock().unwrap();
-            look.physics = physics;
-            look.engine = self.store.config.engine_vals();
-            look.lobes = lobes;
-        }
+        self.govern(power, hz);
         let plan_fps = self.gov.plan().fps.max(24) as f32;
         let step = Duration::from_secs_f32(1.0 / plan_fps);
         *self.shared.step.lock().unwrap() = step;
@@ -969,10 +953,6 @@ pub struct FrameAt {
     pub pill: Option<(f32, f32, f32)>,
     pub extra: f32,
 }
-
-/// What the liquid's grid was picked for: Liquid detail, its rate, the power mode, the screen's
-/// refresh rate and a set frame rate.
-type GridKey = (i32, i32, oryx_win::frame_gov::Power, i32, i32);
 
 fn text_len(text: &str) -> usize {
     text.chars().count()

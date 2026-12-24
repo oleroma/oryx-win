@@ -82,7 +82,7 @@ pub fn lay(widths: &[f32], at: usize, view: f32, tab_was: Option<f32>, room: f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spring::{Body, TabMove, TabSpring};
+    use crate::spring::{TabMove, TabSpring};
 
     /// Tab pressed `presses` times (`forward` or back) along a row in a panel `room` wide, each a
     /// quarter of a second apart, the tab's spring following as the launcher drives it: after
@@ -92,8 +92,8 @@ mod tests {
     }
 
     fn follow_at(widths: &[f32], room: f32, presses: usize, forward: bool, gap: usize) {
-        let body = Body::default();
         let mut spring = TabSpring::default();
+        spring.set(&engine::link::tools::Values::of("oryx-win"));
         let (mut view, mut tab_was) = (0.0, None);
         let mut at = 0usize;
         let n = widths.len();
@@ -117,7 +117,7 @@ mod tests {
                     let l = lay_now(at, &mut view, &mut tab_was);
                     spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
                 }
-                spring.step(1.0 / 120.0, &body);
+                spring.step(1.0 / 120.0);
             }
             if gap < 60 && press + 1 < presses {
                 continue;
@@ -125,9 +125,9 @@ mod tests {
             for _ in 0..240 {
                 let l = lay_now(at, &mut view, &mut tab_was);
                 spring.aim(Some((l.x, l.x + widths[at])), TabMove::Carried, l.slid);
-                spring.step(1.0 / 120.0, &body);
+                spring.step(1.0 / 120.0);
             }
-            let drawn = spring.drawn(&body, 36.0, 20.0, (-1e4, 1e4)).unwrap();
+            let drawn = spring.drawn(36.0, 20.0, (-1e4, 1e4)).unwrap();
             assert!(
                 (drawn.0 - pill.0).abs() < 1.0 && (drawn.1 - pill.1).abs() < 1.0,
                 "press {press} (to {at}): drawn {drawn:?}, pill {pill:?}"

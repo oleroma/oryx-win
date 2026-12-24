@@ -80,8 +80,6 @@ pub struct Physics {
     /// the size of, in DIPs (so the same on any screen, as swipely's dp), at most the frame's
     /// own half thickness.
     pub ripple: f32,
-    /// The gel body the tab moves with from pill to pill.
-    pub body: crate::spring::Body,
     /// Windows' power mode, as the engine's Performance group reads it (Power: Follow system).
     pub power: engine::governor::Mode,
 }
@@ -125,7 +123,6 @@ impl Default for Physics {
             ink_spread: 1.0,
             ink_saturation: 0.93,
             ripple: 14.0,
-            body: crate::spring::Body::default(),
             power: engine::governor::Mode::Normal,
         }
     }
@@ -294,7 +291,6 @@ impl Physics {
         }
         p.ripple = crate::liquid::setting(vals, S::FEATURE);
         p.detail = crate::liquid::grid_cells(vals, p.power) as f32;
-        p.body = crate::spring::Body::from_engine(vals);
         p
     }
 }

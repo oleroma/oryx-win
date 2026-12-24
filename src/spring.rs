@@ -1,55 +1,19 @@
 //! How the chosen tab moves from one pill to the next, as swipely's goo dot moves between
-//! items. The motion is the shared engine's (`engine::trail::GooTrail`, a line-by-line port of
-//! swipely's `GooTrail` with its gel body, proven against swipely's own traces): its head runs to
+//! items. The motion is the shared engine's (`engine::link::motion::Trail`: swipely's `GooTrail`
+//! with its gel body, as the engine in use has it): its head runs to
 //! the new pill and its tail follows more slowly, so it stretches across and snaps together there;
 //! each switch kicks its gel body, which carries it past the pill and back and flattens it as it
 //! lands. This module only maps pills to the engine's items and back. Plain numbers, no drawing.
 
-use engine::body::GelBody;
-use engine::host::settings::S;
-use engine::physics::{GooPhysics, Settings};
-use engine::trail::GooTrail;
+pub use engine::link::motion::RIM_LOBES;
+use engine::link::motion::{Stride, Trail};
+use engine::link::tools::Values;
 
 /// The longest a pill counts for when the tab is thrown past it, in its heights: a long pill
 /// throws it no further than a few heights.
 const ITEM: f32 = 3.0;
-/// How many lobes the rim may ring in at most: swipely's animation quality, Custom as Olex has
-/// it. The frame-time governor may lower it ([`TabSpring::set_rim_lobes`]).
-pub const RIM_LOBES: i32 = 4;
 /// Switches further apart than this, ms, are thrown as plain snaps (no finger speed).
 const THROW_GAP_MS: f32 = 1000.0;
-
-/// The gel body the tab is made of: the engine's (`engine::host::gel`), from its Gel body group
-/// (Settings → Animation, the same group as Goo lab's and Swipely's) and the liquid's Viscosity,
-/// Gravity and Skin › Tightness.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Body {
-    /// How much it stretches on its way and flattens as it lands (Softness, 0 to 1).
-    pub squash: f32,
-    /// How it moves; `None` when it neither swings nor squashes.
-    pub physics: Option<GooPhysics>,
-}
-
-impl Body {
-    /// The gel body the engine's settings `vals` make, with `over` standing over the group's
-    /// (`engine::host::gel::physics`).
-    pub fn new(vals: &[f32], over: &Settings) -> Body {
-        let softness = over.softness.map_or(vals[S::GEL_SOFTNESS as usize], |v| v as f32);
-        Body { squash: softness / 100.0, physics: engine::host::gel::physics(vals, over) }
-    }
-
-    /// As the engine's settings `vals` have it.
-    pub fn from_engine(vals: &[f32]) -> Body {
-        Body::new(vals, &Settings::default())
-    }
-}
-
-impl Default for Body {
-    /// As the engine's Oryx profile has it.
-    fn default() -> Self {
-        Body::from_engine(&crate::liquid::engine_settings())
-    }
-}
 
 /// How the tab came to its pill this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,9 +39,8 @@ impl TabMove {
 /// The tab's spring: see the module. Pills become the engine's items in the order the tab
 /// visits them: each switch is a snap of one item the way it went, and the pills of the last few
 /// items are kept, so a head between two items is drawn between their pills.
-#[derive(Clone, Debug)]
 pub struct TabSpring {
-    trail: GooTrail,
+    trail: Trail,
     /// The item it goes to, and the pills of the items it last visited (item, left, right).
     item: i32,
     pills: Vec<(i32, f32, f32)>,
@@ -89,12 +52,24 @@ pub struct TabSpring {
     speed: f32,
     moving: bool,
     rim_lobes: i32,
+    /// The liquid's push since the last step ([`TabSpring::liquid`]).
+    pushed: Option<Push>,
+}
+
+/// How the liquid pushes the body: how fast it flows along the row and how it moves at the walls
+/// (radii a second), over `dt` seconds, an item `per_item` radii long.
+#[derive(Clone, Copy, Debug)]
+struct Push {
+    along: f32,
+    flat: f32,
+    per_item: f32,
+    dt: f32,
 }
 
 impl Default for TabSpring {
     fn default() -> Self {
         TabSpring {
-            trail: GooTrail::new(),
+            trail: Trail::default(),
             item: Self::HOME,
             pills: Vec::new(),
             clock: 1.0,
@@ -102,6 +77,7 @@ impl Default for TabSpring {
             speed: f32::NAN,
             moving: false,
             rim_lobes: RIM_LOBES,
+            pushed: None,
         }
     }
 }
@@ -113,6 +89,12 @@ impl TabSpring {
     /// target), so the count starts well up and steps back home whenever it rests far from it.
     const HOME: i32 = 1000;
     const AWAY: i32 = 800;
+
+    /// The gel body the tab is made of: the engine's Gel body group (Settings → Animation, the
+    /// same as Goo lab's and Swipely's), with the liquid's Viscosity and Skin › Tightness.
+    pub fn set(&mut self, vals: &Values) {
+        self.trail.set(vals);
+    }
 
     /// The most lobes its rim rings in (the governor's plan).
     pub fn set_rim_lobes(&mut self, lobes: i32) {
@@ -148,8 +130,7 @@ impl TabSpring {
             self.trail.reset();
             if !self.pills.is_empty() {
                 // Placed there now, so the next switch snaps from it.
-                let now = self.now();
-                self.trail.step(self.item, now, None, f32::NAN, self.rim_lobes);
+                self.stride(f32::NAN);
             }
             return;
         };
@@ -174,8 +155,7 @@ impl TabSpring {
                 p.0 += back;
             }
             self.trail.reset();
-            let now = self.now();
-            self.trail.step(self.item, now, None, f32::NAN, self.rim_lobes);
+            self.stride(f32::NAN);
         }
         let now = self.now();
         // Switches in quick succession throw it as a fast swipe does: one item per gap.
@@ -200,8 +180,25 @@ impl TabSpring {
         }
     }
 
-    /// Moves on by `dt` seconds, ringing as `body` has it.
-    pub fn step(&mut self, dt: f32, body: &Body) {
+    /// The trail's step to its item now, thrown at `speed` items a second (NaN: plainly).
+    fn stride(&mut self, speed: f32) {
+        let push = self.pushed.take();
+        let Push { along, flat, per_item, dt } = push.unwrap_or(Push { along: 0.0, flat: 0.0, per_item: 0.0, dt: 0.0 });
+        self.trail.step(&Stride {
+            to: self.item.into(),
+            now: self.now(),
+            speed,
+            lobes: self.rim_lobes,
+            pushed: push.is_some(),
+            along,
+            flat,
+            per_item,
+            dt,
+        });
+    }
+
+    /// Moves on by `dt` seconds.
+    pub fn step(&mut self, dt: f32) {
         if dt.is_finite() && dt > 0.0 {
             self.clock += dt as f64 * 1000.0;
         }
@@ -209,27 +206,22 @@ impl TabSpring {
             self.moving = false;
             return;
         }
-        let physics = body.physics;
-        let now = self.now();
-        self.moving = self.trail.step(self.item, now, physics.as_ref(), self.speed, self.rim_lobes);
+        self.stride(self.speed);
+        self.moving = self.trail.pose.moving;
     }
 
     /// The liquid inside pushes the body back over `dt` seconds, as swipely's: `along` is how
     /// fast it flows along the row and `flat` how it moves at the walls (see `goo::Field::push`),
     /// both in the frame's half thickness a second, for pills `pill` high, whose half height is
     /// that thickness (one of the engine's radii).
-    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, body: &Body, pill: f32) {
-        let (Some(to), Some(physics)) = (self.pill(), body.physics) else {
-            return;
-        };
+    pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, pill: f32) {
+        let Some(to) = self.pill() else { return };
         if pill <= 0.0 {
             return;
         }
         // An item, in radii: the pill it goes to, never more than a few heights.
         let per_item = (to.1 - to.0).min(pill * ITEM) / (pill / 2.0);
-        // Only its flattening is drawn on a pill: the rim's lobes get no push.
-        let push = [0.0, 0.0, 0.0, 0.0, 0.0, flat];
-        self.trail.liquid_push(&physics, along, per_item, Some(&push), 0.0, dt, self.rim_lobes);
+        self.pushed = Some(Push { along, flat, per_item, dt });
     }
 
     /// Whether it still moves or rings.
@@ -262,20 +254,20 @@ impl TabSpring {
 
     /// Where the tab is drawn now (left, right): `pill` high pills, never narrower than
     /// `least`, never outside `bounds`.
-    pub fn drawn(&self, body: &Body, pill: f32, least: f32, bounds: (f32, f32)) -> Option<(f32, f32)> {
+    pub fn drawn(&self, pill: f32, least: f32, bounds: (f32, f32)) -> Option<(f32, f32)> {
         let to = self.pill()?;
         let cap = pill * ITEM;
-        let (head, tail) = (self.trail.head(), self.trail.tail());
+        let pose = &self.trail.pose;
+        let (head, tail) = (pose.head, pose.tail);
         // The edge in front is the head's, the one behind the tail's.
-        let (mut left, mut right) = if self.trail.direction() >= 0.0 {
+        let (mut left, mut right) = if pose.way >= 0.0 {
             (self.edge_at(tail, true, cap), self.edge_at(head, false, cap))
         } else {
             (self.edge_at(head, true, cap), self.edge_at(tail, false, cap))
         };
         // Flattened along its path as it lands: narrower by this much at each side (one of the
         // engine's radii is half a pill's height).
-        let flat = GelBody::limit(self.trail.body.flat(), GooTrail::FLAT_KNEE, GooTrail::FLAT_TOP);
-        let pinch = body.squash * GooTrail::FLATTEN * flat * pill / 2.0;
+        let pinch = pose.pinch * pill / 2.0;
         // Never pinched in past its pill's own edges: once it's there, the whole pill is lit.
         (left, right) = ((left + pinch).min(left.max(to.0)), (right - pinch).max(right.min(to.1)));
         // And once it has arrived (both ends within half a pill of the pill's), its ringing only
@@ -299,20 +291,34 @@ impl TabSpring {
 mod tests {
     use super::*;
 
-    fn run(spring: &mut TabSpring, secs: f32, body: &Body) -> Vec<(f32, f32)> {
+    /// A tab made of the gel body Oryx's profile has, but for `over`.
+    fn tab(over: &[(&str, f32)]) -> TabSpring {
+        let mut spring = TabSpring::default();
+        spring.set(&body(over));
+        spring
+    }
+
+    fn body(over: &[(&str, f32)]) -> Values {
+        let mut vals = Values::of("oryx-win");
+        for (name, v) in over {
+            assert!(vals.set(name, *v), "no setting {name}");
+        }
+        vals
+    }
+
+    fn run(spring: &mut TabSpring, secs: f32) -> Vec<(f32, f32)> {
         let frames = (secs * 120.0) as usize;
         (0..frames)
             .map(|_| {
-                spring.step(1.0 / 120.0, body);
-                spring.drawn(body, 36.0, 20.0, (0.0, 1000.0)).unwrap()
+                spring.step(1.0 / 120.0);
+                spring.drawn(36.0, 20.0, (0.0, 1000.0)).unwrap()
             })
             .collect()
     }
 
     #[test]
     fn switches_back_past_the_first_item_still_land() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((500.0, 600.0)), TabMove::Carried, 0.0);
         spring.item += 3 - TabSpring::HOME;
         spring.pills = vec![(spring.item, 500.0, 600.0)];
@@ -320,34 +326,32 @@ mod tests {
         for k in 1..=5 {
             let pill = (500.0 - 100.0 * k as f32, 600.0 - 100.0 * k as f32);
             spring.aim(Some(pill), TabMove::Along, 0.0);
-            let frames = run(&mut spring, 1.5, &body);
+            let frames = run(&mut spring, 1.5);
             assert_eq!(frames.last(), Some(&pill), "switch {k}");
         }
         // And forward again.
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
-        assert_eq!(run(&mut spring, 1.5, &body).last(), Some(&(100.0, 200.0)));
+        assert_eq!(run(&mut spring, 1.5).last(), Some(&(100.0, 200.0)));
     }
 
     #[test]
     fn a_switch_as_the_row_slides_starts_from_where_the_old_pill_went() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((300.0, 400.0)), TabMove::Along, 0.0);
         // The row slid 100 left as the tab went on to the next pill.
         spring.aim(Some((300.0, 420.0)), TabMove::Along, -100.0);
-        let first = run(&mut spring, 1.0 / 120.0, &body)[0];
+        let first = run(&mut spring, 1.0 / 120.0)[0];
         assert!(first.0 < 250.0, "{first:?}");
-        let frames = run(&mut spring, 1.5, &body);
+        let frames = run(&mut spring, 1.5);
         assert_eq!(frames.last(), Some(&(300.0, 420.0)));
     }
 
     #[test]
     fn once_there_the_whole_pill_is_lit() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((300.0, 420.0)), TabMove::Along, 0.0);
-        let frames = run(&mut spring, 1.5, &body);
+        let frames = run(&mut spring, 1.5);
         // Landing flattens it and it rings, but never in past the pill's ends.
         let there = frames.iter().position(|f| f.0 > 290.0).unwrap();
         for f in &frames[there..] {
@@ -358,13 +362,12 @@ mod tests {
 
     #[test]
     fn a_switch_slides_stretches_overshoots_and_lands_exactly() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
-        assert_eq!(spring.drawn(&body, 36.0, 20.0, (0.0, 1000.0)), Some((100.0, 200.0)));
+        assert_eq!(spring.drawn(36.0, 20.0, (0.0, 1000.0)), Some((100.0, 200.0)));
         assert!(!spring.moving());
         spring.aim(Some((300.0, 420.0)), TabMove::Along, 0.0);
-        let frames = run(&mut spring, 1.5, &body);
+        let frames = run(&mut spring, 1.5);
         // Stretched on the way: wider than either pill.
         assert!(frames.iter().any(|(l, r)| r - l > 150.0));
         // Once there it swings on past the pill and back, never uncovering it nor reaching the next one.
@@ -383,66 +386,73 @@ mod tests {
 
     #[test]
     fn a_pill_that_only_moves_carries_the_tab_without_a_kick() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((130.0, 230.0)), TabMove::Carried, 0.0);
         assert!(!spring.moving());
-        assert_eq!(spring.drawn(&body, 36.0, 20.0, (0.0, 1000.0)), Some((130.0, 230.0)));
+        assert_eq!(spring.drawn(36.0, 20.0, (0.0, 1000.0)), Some((130.0, 230.0)));
         // Another row: straight there, but it still rings.
         spring.aim(Some((400.0, 500.0)), TabMove::Across, 0.0);
         assert!(spring.moving());
-        let frames = run(&mut spring, 1.5, &body);
+        let frames = run(&mut spring, 1.5);
         assert!(frames.iter().all(|(l, r)| (l - 400.0).abs() < 25.0 && (r - 500.0).abs() < 25.0));
         assert_eq!(frames.last(), Some(&(400.0, 500.0)));
     }
 
     #[test]
     fn no_overshoot_or_squash_only_slides_and_stays_in_bounds() {
-        let vals = crate::liquid::engine_settings();
-        let body = Body::new(&vals, &Settings { elasticity: Some(0), softness: Some(0), ..Settings::default() });
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[("gel_elasticity", 0.0), ("gel_softness", 0.0)]);
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((880.0, 990.0)), TabMove::Along, 0.0);
-        let frames = run(&mut spring, 1.0, &body);
+        let frames = run(&mut spring, 1.0);
         assert!(frames.iter().all(|(l, r)| *l >= 99.9 && *r <= 990.01));
-        let lively = Body::new(&vals, &Settings { elasticity: Some(100), softness: Some(100), ..Settings::default() });
+        spring.set(&body(&[("gel_elasticity", 100.0), ("gel_softness", 100.0)]));
         spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
         spring.aim(Some((880.0, 995.0)), TabMove::Along, 0.0);
-        assert!(run(&mut spring, 1.0, &lively).iter().all(|(l, r)| *l >= 0.0 && *r <= 1000.01));
+        assert!(run(&mut spring, 1.0).iter().all(|(l, r)| *l >= 0.0 && *r <= 1000.01));
     }
 
     #[test]
     fn the_liquid_swings_a_moving_tab_but_never_wakes_one_at_rest_with_its_drift() {
-        let body = Body::default();
-        let mut spring = TabSpring::default();
+        let mut spring = tab(&[]);
         spring.aim(Some((100.0, 200.0)), TabMove::Carried, 0.0);
         // At rest, the liquid's restless drift leaves it be.
         for _ in 0..120 {
-            spring.liquid(0.3, 0.2, 1.0 / 60.0, &body, 30.0);
-            spring.step(1.0 / 60.0, &body);
+            spring.liquid(0.3, 0.2, 1.0 / 60.0, 30.0);
+            spring.step(1.0 / 60.0);
         }
         assert!(!spring.moving());
-        // Sloshing hard along the row, it throws the tab that way, never past a swing.
-        spring.aim(Some((300.0, 400.0)), TabMove::Along, 0.0);
-        let mut most: f32 = 0.0;
-        for _ in 0..30 {
-            spring.liquid(40.0, 0.0, 1.0 / 60.0, &body, 30.0);
-            spring.step(1.0 / 60.0, &body);
-            most = most.max(spring.trail.body.swing().abs());
-        }
-        assert!(spring.trail.body.swing() > 0.0 || spring.trail.body.swing_vel() > 0.0);
-        assert!(most <= 1.0 + GelBody::PUSH_TOP);
-        // None pushes nothing.
-        let mut still = TabSpring::default();
+        // Sloshing hard along the row, it throws the tab on past where it would swing alone.
+        let furthest = |along: f32| {
+            let mut spring = tab(&[]);
+            spring.aim(Some((100.0, 200.0)), TabMove::Carried, 0.0);
+            spring.aim(Some((300.0, 400.0)), TabMove::Along, 0.0);
+            (0..30).fold(0.0f32, |most, _| {
+                spring.liquid(along, 0.0, 1.0 / 60.0, 30.0);
+                spring.step(1.0 / 60.0);
+                most.max(spring.drawn(30.0, 20.0, (0.0, 1000.0)).unwrap().1)
+            })
+        };
+        let (alone, thrown) = (furthest(0.0), furthest(40.0));
+        assert!(thrown > alone + 0.2 && thrown < 400.0 + 3.0 * 90.0, "{alone} {thrown}");
+        // At Liquid on rim 0 nothing pushes.
+        let mut still = tab(&[("gel_liquid_rim", 0.0)]);
         still.aim(Some((100.0, 200.0)), TabMove::Carried, 0.0);
-        still.liquid(
-            40.0,
-            40.0,
-            1.0 / 60.0,
-            &Body::new(&crate::liquid::engine_settings(), &Settings { liquid_rim_pct: Some(0), ..Settings::default() }),
-            30.0,
-        );
+        still.liquid(40.0, 40.0, 1.0 / 60.0, 30.0);
+        still.step(1.0 / 60.0);
         assert!(!still.moving());
+    }
+
+    #[test]
+    fn the_same_tab_moves_on_in_another_engine() {
+        // The engine swapped mid-way: the new one puts the tab on its pill and rings on from there.
+        let mut spring = tab(&[]);
+        spring.aim(Some((100.0, 200.0)), TabMove::Along, 0.0);
+        spring.aim(Some((300.0, 420.0)), TabMove::Along, 0.0);
+        run(&mut spring, 0.05);
+        engine::link::install(Some(engine::link::Link::built_in()), "");
+        let after = run(&mut spring, 1.5);
+        assert!(after.iter().all(|(l, r)| l.is_finite() && r > l));
+        assert_eq!(after.last(), Some(&(300.0, 420.0)));
     }
 }

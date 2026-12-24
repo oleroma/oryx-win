@@ -2,6 +2,7 @@
 
 use crate::deck::{DEFAULT_ROWS, Deck, DeckItem, MAX_ROWS};
 use crate::hotkey::{Hotkey, HotkeyFor};
+use engine::link::tools::Values;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -413,31 +414,39 @@ impl Config {
         .clamped()
     }
 
-    /// The engine's settings (Settings → Animation, as Goo lab's): the engine's Oryx profile,
-    /// each one saved under "engine" (by its name) instead, held to its range. Unsaved ones take
-    /// the profile, so a new engine moves them.
-    pub fn engine_vals(&self) -> Vec<f32> {
-        let mut vals = crate::liquid::engine_settings();
-        let saved = self.root.get("engine").and_then(Value::as_object);
-        for (v, d) in vals.iter_mut().zip(engine::host::settings::SETTINGS) {
-            let old = OLD_GEL
-                .iter()
-                .find(|(_, name, _)| *name == d.name)
-                .and_then(|(key, _, unit)| Some(self.root.get(*key)?.as_f64()? * unit));
-            if let Some(n) = saved.and_then(|s| s.get(d.name)).and_then(Value::as_f64).or(old) {
-                *v = (n as f32).clamp(d.min, d.max);
+    /// The engine's settings (Settings → Animation, as Goo lab's), by name: the Oryx profile of
+    /// the engine in use, each one saved under "engine" instead, held to its range. Unsaved ones
+    /// take the profile, so a new engine moves them.
+    pub fn engine_values(&self) -> Values {
+        let mut vals = Values::of("oryx-win");
+        for s in vals.settings() {
+            if let Some(v) = self.saved_engine(&s.name) {
+                vals.set(&s.name, v);
             }
         }
         // Gravity, saved before Wave speed replaced it (engine 0.48.0, one fluid model): the
         // waves it gave at the Layer depth, until Wave speed is saved anew.
-        let get = |name: &str| saved.and_then(|s| s.get(name)).and_then(Value::as_f64);
-        if let (Some(g), None) = (get("gravity"), get("wave")) {
-            use engine::host::settings::{S, SETTINGS};
-            let d = &SETTINGS[S::WAVE as usize];
-            let wave = engine::material::Layer::wave_of(g as f32, vals[S::DEPTH as usize]);
-            vals[S::WAVE as usize] = wave.clamp(d.min, d.max);
+        if let (Some(gravity), None) = (self.saved_engine("gravity"), self.saved_engine("wave")) {
+            let depth = vals.get("depth").unwrap_or_default();
+            vals.set("wave", engine::material::Layer::wave_of(gravity, depth));
         }
         vals
+    }
+
+    /// Engine setting `name` as saved: under "engine", else as the tab's own gel body had it.
+    fn saved_engine(&self, name: &str) -> Option<f32> {
+        let now = self.root.get("engine").and_then(|saved| saved.get(name)).and_then(Value::as_f64);
+        let old = || {
+            let (key, _, unit) = OLD_GEL.iter().find(|(_, new, _)| *new == name)?;
+            Some(self.root.get(*key)?.as_f64()? * unit)
+        };
+        now.or_else(old).map(|v| v as f32)
+    }
+
+    /// [`Config::engine_values`] in the order of the engine built into Oryx.
+    pub fn engine_vals(&self) -> Vec<f32> {
+        let vals = self.engine_values();
+        engine::host::settings::SETTINGS.iter().map(|d| vals.get(d.name).unwrap_or(d.default)).collect()
     }
 
     /// Saves engine setting `name` (see [`Config::engine_vals`]).
@@ -966,7 +975,6 @@ mod tests {
         assert_eq!(vals[S::GEL_SOFTNESS as usize], 70.0);
         assert!((vals[S::SKIN_TIGHT as usize] - 0.2).abs() < 1e-6, "Tightness is 0 to 1");
         assert_eq!(vals[S::GEL_STIFFNESS as usize], 400.0, "held to the group's range");
-        assert_eq!(config.goo_physics().body.squash, 0.7);
         config.set_engine("gel_softness", 10.0);
         assert_eq!(config.engine_vals()[S::GEL_SOFTNESS as usize], 10.0, "the saved one wins");
         config.reset_goo();

@@ -41,6 +41,12 @@ so does a click elsewhere unless Settings > Look says otherwise.
   (`engine/`) and drawn on the integrated GPU when there is one, with its click sounds. The
   engine's Performance level (Settings → Animation → Performance) sets its frame rate, liquid
   steps, detail and sparkles; with Power at Follow system it follows Windows' power mode.
+- **A new engine without a new Oryx.** Put an `engine.dll` next to Oryx (Rune) (modules'
+  `engine/dev.sh oryx-win` builds and puts it there) and Oryx goes over to it within a second,
+  while it runs: the liquid, its look, the tab's motion, the click sounds, the frame-rate governor
+  and the settings on the Animation page are all the file's. The liquid starts again from calm.
+  Oryx runs the engine it was built with when there is no file, when the file is older than Oryx,
+  and when the file fails; the engine debug line says which one runs, and why.
 
 ## Settings
 

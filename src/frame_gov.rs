@@ -1,15 +1,17 @@
-//! The shared engine's frame-time governor (`engine::governor`, the same code swipely runs on the
-//! phone) as the launcher uses it: it keeps the goo's frame rate up by lowering its fidelity to
+//! The shared engine's frame-time governor (`engine::link::motion::Pace`, the same code swipely runs on
+//! the phone, as the engine in use has it) as the launcher uses it: it keeps the goo's frame rate up by lowering its fidelity to
 //! what this PC manages right now, liquid grid first, and raising it again when there's room.
 //! Windows' power mode sets the frame rate it aims at, as Android's does on the phone: Energy saver
-//! or Best power efficiency 30 fps, Balanced 60 up to the screen's rate, Best performance 120, never
-//! below 24. The Animation settings set the quality it starts from.
+//! or Best power efficiency, Balanced or Best performance, each the engine's Performance level of that
+//! name (Settings → Animation), which also sets the quality it starts from.
 //!
 //! Every frame the goo animates hands in its work and the time since the last one ([`FrameGov::frame`]).
 //! [`Recorder`] keeps those frames like swipely's EngineRecorder, so the PC's numbers and the phone's
 //! compare directly. Plain numbers; the launcher reads the power mode and writes the file.
 
-use engine::governor::{Base, Governor, Mode, Plan, Step};
+use engine::governor::{Mode, Step};
+use engine::link::motion::{Pace, Plan};
+use engine::link::tools::Values;
 
 /// Windows' power mode, as Settings → Power shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,46 +50,34 @@ impl Power {
 }
 
 /// The governor, what it's set from, and its record.
-#[derive(Clone, Debug)]
 pub struct FrameGov {
-    gov: Governor,
+    pace: Pace,
     power: Power,
-    /// The governor's mode: the power mode's own, or a frame rate set for it (Settings).
-    mode: Mode,
-    screen_hz: i32,
-    base: Base,
     /// When the last animated frame was, ms on the caller's clock.
     last_ms: Option<f64>,
     pub recorder: Recorder,
 }
 
 impl FrameGov {
-    pub fn new(power: Power, screen_hz: i32, base: Base) -> FrameGov {
-        FrameGov {
-            gov: Governor::new(power.mode(), screen_hz, base),
-            power,
-            mode: power.mode(),
-            screen_hz,
-            base,
-            last_ms: None,
-            recorder: Recorder::default(),
-        }
+    pub fn new(power: Power) -> FrameGov {
+        FrameGov { pace: Pace::default(), power, last_ms: None, recorder: Recorder::default() }
     }
 
-    /// The power mode, the screen's rate or the settings changed (or not: then nothing happens).
-    /// `fps`: a frame rate set for this power mode (Settings), else None for the mode's own.
-    pub fn set(&mut self, power: Power, fps: Option<i32>, screen_hz: i32, base: Base) {
-        let mode = fps.map_or(power.mode(), Mode::Custom);
-        if (power, mode, screen_hz, base) == (self.power, self.mode, self.screen_hz, self.base) {
-            return;
-        }
-        (self.power, self.mode, self.screen_hz, self.base) = (power, mode, screen_hz, base);
-        self.gov.set(mode, screen_hz, base);
+    /// The power mode, the engine's settings (its Performance group) and the screen's rate as they
+    /// are now.
+    pub fn set(&mut self, power: Power, vals: &Values, screen_hz: i32) {
+        self.power = power;
+        self.pace.set(vals, power.mode(), screen_hz);
     }
 
     /// What to spend on frames now.
     pub fn plan(&self) -> Plan {
-        self.gov.plan()
+        self.pace.plan()
+    }
+
+    /// The Performance level the settings and the power mode give.
+    pub fn level(&self) -> &str {
+        &self.pace.level
     }
 
     pub fn power(&self) -> Power {
@@ -105,25 +95,18 @@ impl FrameGov {
     pub fn frame(&mut self, now_ms: f64, work_ms: f32, liquid_ms: f32) -> Step {
         let gap = self.last_ms.map_or(f32::NAN, |last| (now_ms - last) as f32);
         self.last_ms = Some(now_ms);
-        let plan = self.gov.plan();
-        let step = if gap.is_nan() { Step::Stay } else { self.gov.frame(work_ms.max(liquid_ms), gap) };
-        self.recorder.frame(now_ms, if gap.is_nan() { 0.0 } else { gap }, work_ms, liquid_ms, self.gov.rung(), &plan);
+        let plan = self.pace.plan();
+        let step = if gap.is_nan() { Step::Stay } else { self.pace.frame(work_ms.max(liquid_ms), gap) };
+        let rung = self.pace.plan().rung;
+        self.recorder.frame(now_ms, if gap.is_nan() { 0.0 } else { gap }, (work_ms, liquid_ms), rung, &plan);
         step
     }
 
     /// For the debug line: power mode, frame rate, rung, liquid cells, and the work against its
     /// budget, ms (swipely's Gov line).
     pub fn line(&self) -> String {
-        let p = self.gov.plan();
-        format!(
-            "Gov{} {}fps r{} c{} {:.1}/{:.1}",
-            self.power.letter(),
-            p.fps,
-            self.gov.rung(),
-            p.liquid_cells,
-            self.gov.averages().0,
-            p.budget_ms()
-        )
+        let p = self.pace.plan();
+        format!("Gov{} {}fps r{} c{} {:.1}/{:.1}", self.power.letter(), p.fps, p.rung, p.cells, p.work_ms, p.budget_ms)
     }
 }
 
@@ -146,7 +129,7 @@ struct Row {
     gap_ms: f32,
     work_ms: f32,
     liquid_ms: f32,
-    rung: usize,
+    rung: i32,
     fps: i32,
     cells: i32,
     liquid_hz: i32,
@@ -158,21 +141,13 @@ impl Recorder {
     pub const PAUSE_MS: f32 = 250.0;
     pub const HEADER: &str = "t_ms,gap_ms,frame_us,liquid_us,gov_rung,gov_fps,liquid_cells,liquid_hz";
 
-    fn frame(&mut self, at_ms: f64, gap_ms: f32, work_ms: f32, liquid_ms: f32, rung: usize, plan: &Plan) {
+    fn frame(&mut self, at_ms: f64, gap_ms: f32, (work_ms, liquid_ms): (f32, f32), rung: i32, plan: &Plan) {
         if self.start_ms.is_none() || gap_ms > Self::PAUSE_MS {
             self.end();
             self.start_ms = Some(at_ms);
         }
-        let row = Row {
-            at_ms,
-            gap_ms,
-            work_ms,
-            liquid_ms,
-            rung,
-            fps: plan.fps,
-            cells: plan.liquid_cells,
-            liquid_hz: plan.liquid_hz,
-        };
+        let row =
+            Row { at_ms, gap_ms, work_ms, liquid_ms, rung, fps: plan.fps, cells: plan.cells, liquid_hz: plan.steps };
         self.run.push_back(row);
         while self.run.front().is_some_and(|r| at_ms - r.at_ms > Self::WINDOW_MS) {
             self.run.pop_front();
@@ -237,37 +212,45 @@ impl Recorder {
 mod tests {
     use super::*;
 
-    fn base() -> Base {
-        Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 }
+    fn gov(power: Power, hz: i32) -> FrameGov {
+        let mut g = FrameGov::new(power);
+        g.set(power, &Values::of("oryx-win"), hz);
+        g
     }
 
     #[test]
-    fn power_modes_aim_as_on_the_phone() {
-        let fps = |p: Power, hz: i32| FrameGov::new(p, hz, base()).plan().fps;
+    fn power_modes_aim_at_their_performance_levels_frame_rate() {
+        let fps = |p: Power, hz: i32| gov(p, hz).plan().fps;
         assert_eq!(fps(Power::Saver, 144), 30);
         assert_eq!(fps(Power::Efficiency, 60), 30);
-        assert_eq!(fps(Power::Balanced, 144), 144);
+        assert_eq!(fps(Power::Balanced, 60), 60);
         assert_eq!(fps(Power::Better, 60), 60);
-        assert_eq!(fps(Power::Best, 144), 120);
-        assert_eq!(fps(Power::Best, 60), 60);
+        assert_eq!(fps(Power::Best, 60), 60, "never past the screen's");
+        // A frame rate set for the level is the one aimed at.
+        let mut vals = Values::of("oryx-win");
+        assert!(vals.set("saver_fps", 40.0));
+        let mut g = gov(Power::Saver, 144);
+        g.set(Power::Saver, &vals, 144);
+        assert_eq!(g.plan().fps, 40);
+        assert_eq!(g.level(), "Saver");
     }
 
     #[test]
     fn slow_frames_step_down_and_never_below_24() {
-        let mut g = FrameGov::new(Power::Balanced, 60, base());
+        let mut g = gov(Power::Balanced, 60);
         let mut t = 0.0;
         for _ in 0..2000 {
             t += 1000.0 / 24.0;
             g.frame(t, 60.0, 0.0);
         }
         assert!(g.plan().fps >= 24);
-        assert!(g.plan().liquid_cells < 40);
+        assert!(g.plan().cells < gov(Power::Balanced, 60).plan().cells);
         assert!(g.line().starts_with("GovN 24fps"), "{}", g.line());
     }
 
     #[test]
     fn the_recorder_keeps_the_last_long_run_only() {
-        let mut g = FrameGov::new(Power::Balanced, 60, base());
+        let mut g = gov(Power::Balanced, 60);
         let mut t = 0.0;
         // A long run of 7 s at 60 fps: kept, its last 6 s.
         for _ in 0..420 {

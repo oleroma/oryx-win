@@ -586,8 +586,6 @@ impl Default for Governor {
         Governor {
         frame_gov: oryx_win::frame_gov::FrameGov::new(
             oryx_win::frame_gov::Power::Balanced,
-            60,
-            engine::governor::Base { liquid_cells: 40, liquid_hz: 120, sparkles: 1.0, rim_lobes: 4 },
         ),
         power_watch: Default::default(),
         render_ms: 0.0,

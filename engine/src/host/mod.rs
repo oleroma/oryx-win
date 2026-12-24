@@ -1,8 +1,7 @@
 //! The engine's host part: what every app does around the engine to show its liquid, so each app
 //! only draws. The one settings list ([`settings`]), the liquid in a rounded shape stepped on a
-//! fixed clock, text held shallow under the water, what moves it from outside (in the engine file
-//! when one is loaded, as the liquid itself), and what the look's shader takes: its four maps and
-//! its uniforms (`engine::look::WGSL`, swipely's `GooPass`). Goo lab, the web playground and Oryx
+//! fixed clock, text held shallow under the water, what moves it from outside, and what the look's
+//! shader takes: its four maps and its uniforms (`engine::look::WGSL`, swipely's `GooPass`). Goo lab, the web playground and Oryx
 //! use it; how the picture is put on the screen (wgpu, a window, a UI) stays in each app.
 //!
 //! Units: CSS px (DIPs), `dpr` device px each. A point is given from the shape's middle.
@@ -26,7 +25,6 @@ pub use icons::{Dip, Icon, Mask, DIP_MOST, ICONS_MOST};
 use crate::fluid::FluidCore;
 use crate::fluid::{Bucket, Domain, Floor, FluidInput, FluidLook, FluidOutput};
 use crate::frame::{glow, lamp::Lamp};
-use crate::link::{Fluid, LinkedPushes};
 use crate::material::LiquidPhysics;
 use crate::pushes::{Body, Feel, Finger, Pushes};
 use crate::slosh::{Grid, Slosh};
@@ -242,10 +240,12 @@ struct Ready<'a> {
 
 /// The liquid in its shape and what it needs to be drawn. Settings are by [`S`] in `vals`.
 pub struct Host {
-    core: Fluid,
+    core: Box<FluidCore>,
     input: FluidInput,
     out: FluidOutput,
-    pushes: LinkedPushes,
+    pushes: Pushes,
+    /// The surface liquid the pushes slosh.
+    slosh: Slosh,
     grid: Grid,
     /// Every setting's value, in [`SETTINGS`]' order.
     pub vals: Vec<f32>,
@@ -320,13 +320,14 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         let mut h = Host {
-            core: Fluid::new(),
+            core: Box::new(FluidCore::new()),
             input: FluidInput {
                 fresh: true,
                 ..FluidInput::default()
             },
             out: FluidOutput::default(),
-            pushes: LinkedPushes::new(11),
+            pushes: Pushes::default(),
+            slosh: Slosh::new(11),
             grid: Grid::default(),
             vals: SETTINGS.iter().map(|s| s.default).collect(),
             dpr: 1.0,
@@ -476,7 +477,7 @@ impl Host {
 
     /// Tab switches so far.
     pub fn switches(&self) -> i64 {
-        self.pushes.switches()
+        self.pushes.switches
     }
 
     /// How far the shape is shown from where the liquid feels it, CSS px.
@@ -1017,25 +1018,20 @@ impl Host {
 
     /// The surface liquid as it is now.
     pub fn slosh(&self) -> &Slosh {
-        &self.pushes
+        &self.slosh
     }
 
     /// How the liquid sounds now, for the app's mixer ([`crate::play::Cmd::liquid`]): its
     /// surface's energy and flow, and the curl and shear of what the liquid last gave back
     /// ([`Host::out`]).
     pub fn sound_liquid(&self) -> [crate::play::Cmd; 2] {
-        let st = &self.pushes;
+        let st = &self.slosh;
         crate::play::Cmd::liquid(
             st.energy,
             (st.flow_x, st.flow_y),
             self.out.curl,
             self.out.shear,
         )
-    }
-
-    /// Whether the liquid runs in a loaded engine file.
-    pub fn in_file(&self) -> bool {
-        self.core.in_file()
     }
 
     /// The liquid's look rules ([`RULES`]): the same wherever it runs, but how firmly a finger
@@ -1249,7 +1245,7 @@ impl Host {
         i: &mut FluidInput,
     ) {
         let lp = self.liquid();
-        let mut motion = self.core.motion(&lp, 0.4, SQUASH);
+        let mut motion = lp.motion(0.4, SQUASH);
         // Moving › Drift: the wander at rest is a setting, a cheat, 0 by default (Olex 2026-12-18:
         // a thin liquid wobbled on by itself and never stopped: the old rules' Temperature drove
         // a hidden drift at its most, 4, into every liquid).
@@ -1277,8 +1273,16 @@ impl Host {
             }
             None => None,
         };
-        self.pushes
-            .step(dt, &feel, body, finger, &mut motion, &self.grid, i);
+        self.pushes.step(
+            dt,
+            &feel,
+            body,
+            finger,
+            &mut motion,
+            &mut self.slosh,
+            &self.grid,
+            i,
+        );
         i.look.motion = motion;
     }
 
@@ -1432,7 +1436,7 @@ impl Host {
             tau: if inner > 0.0 { fx.tau() } else { 0.0 },
             fx,
             look,
-            st: &self.pushes,
+            st: &self.slosh,
             flow_lit: if (self.gpu || v(S::GLOW_LIQUID) > 0.0) && look.flow_glow {
                 v(S::GLOW_STIR).max(0.0)
             } else {

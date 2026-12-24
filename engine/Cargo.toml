@@ -11,8 +11,21 @@ publish = false
 # the same wgpu as Rune's. Off for swipely's library.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# wgpu's own, for the maps shared with an app on its Direct3D 12 device (src/gpu/handoff.rs).
+windows = { version = "0.62", default-features = false, optional = true, features = [
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+] }
+
 [features]
 gpu = ["dep:wgpu"]
+# The liquid on a device of the engine's own, its maps shared with the app's (Oryx through
+# engine::link, engine.dll).
+share = ["gpu", "dep:windows", "wgpu/dx12"]
 # The gpu tests: a real device (Vulkan on Linux, such as Mesa's lavapipe; DirectX 12 on Windows).
 gpu-test = ["gpu", "wgpu/vulkan", "wgpu/dx12"]
 

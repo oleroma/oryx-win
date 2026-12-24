@@ -1,6 +1,9 @@
 //! The General, Search, Keyboard, Look, Animation and Files pages, as the GPUI Oryx has them.
 
-use oryx_win::config::{Config, EscCloses, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick};
+use engine::link::tools::Values;
+use oryx_win::config::{
+    Config, EscCloses, GAP_MAX, PANEL_RADIUS_MIN, ShowOn, SpaceTaps, StayOpen, Theme, TrayDoubleClick,
+};
 use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
@@ -8,6 +11,8 @@ use oryx_win::sys::shell::{self, ShellEvent};
 use oryx_win::sys::{paths, rates};
 use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioItem};
+
+use crate::liquid::APP;
 
 use super::{BODY, Page, Recording, SMALL, Ui};
 
@@ -408,8 +413,7 @@ fn remap_table(ui: &mut Ui) -> El {
 /// The remap's Delete button, or while it's asked for, the question with Delete and Cancel.
 fn with_delete(mut line: El, k: &Kit, confirming: bool, i: usize, entry: &RemapEntry) -> El {
     if confirming {
-        let what =
-            if entry.from.is_empty() { "this remap".to_string() } else { format!("the {} remap", entry.from) };
+        let what = if entry.from.is_empty() { "this remap".to_string() } else { format!("the {} remap", entry.from) };
         let from = entry.clone();
         line = line
             .child(text(format!("Delete {what}?")).font(SMALL).color(k.c.text_base))
@@ -429,10 +433,7 @@ fn with_delete(mut line: El, k: &Kit, confirming: bool, i: usize, entry: &RemapE
                     .build(k),
             )
             .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|p: &mut Page| p.deleting = None)
-                    .build(k),
+                Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|p: &mut Page| p.deleting = None).build(k),
             );
     } else {
         line = line.child(
@@ -1019,13 +1020,6 @@ const TABS_A_ROW: usize = 5;
 /// lab's left panel, without its buckets, which are Goo lab's alone: Olex 2026-12-18).
 const LIQUIDS_GROUP: &str = "Liquids";
 
-/// Whether engine setting `d` has a row here, as in Goo lab: not Goo lab's own controls (its
-/// buckets among them: `settings::lab_only`), nor what a liquid has no use for (the gas's own:
-/// `settings::liquid_uses`).
-fn shown_here(d: &engine::host::settings::Setting) -> bool {
-    !engine::host::settings::lab_only(d.name) && engine::host::settings::liquid_uses(d.name)
-}
-
 /// The liquid's own group, here the Liquids category.
 fn liquid_group(g: &str) -> bool {
     g == "Base liquid"
@@ -1035,9 +1029,9 @@ fn liquid_group(g: &str) -> bool {
 /// in its order). Oryx has none of its own.
 pub(super) fn liquid_groups() -> Vec<&'static str> {
     let mut groups: Vec<&'static str> = vec![LIQUIDS_GROUP];
-    for d in engine::host::settings::SETTINGS {
-        if shown_here(d) && !liquid_group(d.group) && !groups.contains(&d.group) {
-            groups.push(d.group);
+    for d in Values::of(APP).settings() {
+        if d.liquid && !liquid_group(&d.group) && !groups.contains(&d.group.as_str()) {
+            groups.push(&d.group);
         }
     }
     groups
@@ -1105,19 +1099,21 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 /// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
 /// a switch for an on/off one, a choice's list (the surface pattern, Power).
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
-    use engine::host::settings::{self, SETTINGS};
-    let vals = ui.config().engine_vals();
+    let vals = ui.config().engine_values();
     let mut items = Vec::new();
-    for (i, d) in SETTINGS.iter().enumerate() {
-        if d.group != group || !shown_here(d) || !settings::shown(i, &vals) {
+    for (d, shown) in vals.settings().iter().zip(vals.shown()) {
+        // (Goo lab's own controls, its buckets among them, and what only a gas uses have no row.)
+        if d.group != group || !d.liquid || !shown {
             continue;
         }
-        let (name, v) = (d.name, vals[i]);
+        let (name, label, about) = (d.name.as_str(), d.label.as_str(), d.about.as_str());
+        let v = vals.get(name).unwrap_or(d.default);
         // A choice (the surface pattern, Performance › Power): the engine's list.
-        if let Some(list) = settings::options(name) {
-            let now = list[(v.round().max(0.0) as usize).min(list.len() - 1)];
-            let choices: Vec<(&str, &str)> = list.iter().map(|s| (*s, *s)).collect();
-            items.push(ui.choice(d.label, d.about, name, &choices, now, move |p, picked| {
+        let list = d.options.as_slice();
+        if !list.is_empty() {
+            let now = &list[(v.round().max(0.0) as usize).min(list.len() - 1)];
+            let choices: Vec<(&str, &str)> = list.iter().map(|s| (s.as_str(), s.as_str())).collect();
+            items.push(ui.choice(label, about, name, &choices, now, move |p, picked| {
                 if let Some(k) = list.iter().position(|s| *s == picked) {
                     p.save(|c| c.set_engine(name, k as f32));
                 }
@@ -1125,15 +1121,14 @@ fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
             continue;
         }
         if d.min == 0.0 && d.max == 1.0 && d.step == 1.0 {
-            items.push(ui.switch_with(d.label, d.about, v > 0.5, move |p, on| {
+            items.push(ui.switch_with(label, about, v > 0.5, move |p, on| {
                 p.save(|c| c.set_engine(name, if on { 1.0 } else { 0.0 }))
             }));
             continue;
         }
-        let control = ui.fine_slider(name, v, (d.min, d.max, d.step), settings::log_scale(name), move |p, v| {
-            p.save(|c| c.set_engine(name, v))
-        });
-        items.push(ui.item(d.label, d.about, control));
+        let control =
+            ui.fine_slider(name, v, (d.min, d.max, d.step), d.log, move |p, v| p.save(|c| c.set_engine(name, v)));
+        items.push(ui.item(label, about, control));
     }
     items
 }

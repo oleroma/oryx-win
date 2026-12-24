@@ -9,7 +9,6 @@ use oryx_win::sys::audio;
 use oryx_win::sys::autostart;
 use oryx_win::sys::catalog;
 use oryx_win::sys::command;
-use oryx_win::sys::engine_file;
 mod file_icon;
 mod gpu_goo;
 use oryx_win::sys::handoff;
@@ -80,8 +79,6 @@ pub fn run() {
     autostart::sync(config.autostart());
     // Live tuning: the engine looks at tune.json about twice a second, so a change shows with no build.
     engine::tune::watch(&paths::tune_file());
-    // The engine as a file of its own (engine.dll next to Oryx), swapped in while Oryx runs.
-    engine_file::start();
 
     let (events_tx, events) = futures::channel::mpsc::unbounded();
     if start == Start::Show || std::env::args().any(|arg| arg == update::LAUNCHER_ARG) {
