@@ -328,7 +328,7 @@ impl Card {
 
 /// The card of an engine swapped in, being compiled on a thread.
 pub struct Next {
-    generation: u32,
+    pub generation: u32,
     made: JoinHandle<Result<Card, String>>,
 }
 

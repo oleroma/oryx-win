@@ -5,7 +5,7 @@
 //! the engine's.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,8 @@ const SHOWN_FOR: Duration = Duration::from_millis(300);
 const COUNTED_FOR: Duration = Duration::from_millis(500);
 /// The longest wait for the liquid to let go of a graphics device.
 const LET_GO: Duration = Duration::from_secs(5);
+/// How long it moves on by for its first maps on a new graphics device, s.
+const FIRST_STEP: f32 = 1.0 / 60.0;
 
 /// The liquid as a frame draws it.
 #[derive(Clone, Debug, Default)]
@@ -438,9 +440,11 @@ impl Runner {
     }
 
     /// The liquid runs for a frame drawn on `device` from now on, its passes compiled ahead of
-    /// the first step.
-    pub fn draw_on(&self, device: &wgpu::Device) {
-        self.ask(Ask::On(Some(On::of(device)), None));
+    /// the first step: what's given back hears once they are.
+    pub fn draw_on(&self, device: &wgpu::Device) -> Receiver<()> {
+        let (done, wait) = sync_channel(1);
+        self.ask(Ask::On(Some(On::of(device)), Some(done)));
+        wait
     }
 
     /// Lets go of the frame's graphics device, and returns once it has: on Direct3D 12 nothing may
@@ -515,8 +519,10 @@ fn run(mut goo: Goo, shared: &Shared) {
         for (on, done) in devices {
             // (The frame has something to draw while the passes compile.)
             publish(goo.advance(None));
+            // A first step at once, so it's never drawn before it has maps.
+            let first = on.is_some().then_some(FIRST_STEP);
             goo.liquid.on(on);
-            publish(goo.advance(None));
+            publish(goo.advance(first));
             if let Some(done) = done {
                 // (Whoever waited may have given up.)
                 let _ = done.try_send(());

@@ -9,11 +9,13 @@
 //! The engine draws each step's maps into a set of its few, and leaves a set alone while the app
 //! holds the [`Maps`] of it.
 
+#[cfg(feature = "gpu")]
+use crate::gpu::handoff::Handed;
 use crate::pack::{self, Pack, Val};
 use std::sync::{Arc, Mutex};
 
 /// A set of maps the app let go of, by its number, for the engine to draw into again.
-pub(super) type Freed = Arc<Mutex<Vec<i64>>>;
+pub type Freed = Arc<Mutex<Vec<i64>>>;
 
 /// One map as bytes: RGBA, `w` by `h`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,6 +84,15 @@ impl Maps {
         Ok(maps)
     }
 
+    /// The maps an engine's device handed over, as an app gets them.
+    #[cfg(feature = "gpu")]
+    pub fn handed(handed: &Handed, uniform: &[f32], freed: &Freed) -> Result<Maps, String> {
+        let (mut out, mut maps) = (Pack::new(), Err("no maps".to_string()));
+        put(&mut out, uniform, handed);
+        pack::read(out.bytes(), |_, v| maps = Maps::read(&v, freed))?;
+        maps
+    }
+
     /// Its set is let go of to `freed` instead: another engine's than thought.
     pub(super) fn now_freed_to(&mut self, freed: &Freed) {
         if let Some((_, f)) = &mut self.slot {
@@ -125,6 +136,16 @@ fn put_map(out: &mut Pack, w: u32, h: u32, more: impl FnOnce(&mut Pack)) {
     p.i("", "h", i64::from(h));
     more(&mut p);
     out.bs("", "map", p.bytes());
+}
+
+/// Packs the maps the engine's own device handed over.
+#[cfg(feature = "gpu")]
+pub(super) fn put(out: &mut Pack, uniform: &[f32], handed: &Handed) {
+    match handed {
+        Handed::Bytes(b) => put_bytes(out, uniform, b.iter().map(|(w, h, m)| (*w, *h, &m[..]))),
+        #[cfg(all(feature = "share", windows))]
+        Handed::Shared(d) => shared::put(out, uniform, d),
+    }
 }
 
 /// Packs maps as bytes (each its size and RGBA).

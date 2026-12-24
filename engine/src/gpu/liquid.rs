@@ -720,6 +720,14 @@ impl Liquid {
         self.px_per_dp = d.max(0.1);
     }
 
+    /// Leaves the liquid there is: the next step starts another, whatever its shape.
+    pub(crate) fn start_over(&mut self) {
+        self.grids = None;
+        self.placed = None;
+        self.rest = Rest::default();
+        self.sparkles.start_over();
+    }
+
     /// How many sparkles ride the liquid (on the graphics chip, drawn in the glints map).
     pub fn sparkle_count(&self) -> usize {
         self.sparkles.count()

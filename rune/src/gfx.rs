@@ -48,6 +48,9 @@ static WARM: Mutex<Option<Card>> = Mutex::new(None);
 /// How long the goo readied at start waits for a window: a little longer than Rune's device does.
 const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(35);
 
+/// The longest a frame on a new device waits for the liquid to be ready on it.
+const READY_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// At start, on Rune's GPU thread: makes the device a window would take, the goo's pipelines on it
 /// and the liquid beside it, so the driver compiles the shaders now rather than on the first
 /// hotkey. A window shown within half a minute takes them as they are; later, the driver's own
@@ -56,7 +59,8 @@ pub fn warm(shared: Arc<Shared>) {
     let t0 = Instant::now();
     rune::warm_gpu_with(wgpu::Features::IMMEDIATES, move |device| {
         let t1 = Instant::now();
-        shared.goo.lock().unwrap().draw_on(device);
+        // (Nothing is shown yet, so nothing waits for the liquid.)
+        drop(shared.goo.lock().unwrap().draw_on(device));
         *WARM.lock().unwrap() = made_now(device);
         // Rune lets an unclaimed warm device go after half a minute; all that's on it goes too.
         std::thread::spawn(move || {
@@ -417,17 +421,28 @@ impl GooPaint {
             } else {
                 "frame: no goo from start on this device, making it now"
             });
-            self.shared.goo.lock().unwrap().draw_on(device);
+            // The liquid and its look are compiled side by side, and this frame waits for both.
+            let ready = self.shared.goo.lock().unwrap().draw_on(device);
             self.card = warm.or_else(|| made_now(device));
+            if ready.recv_timeout(READY_FOR).is_err() {
+                crate::log::line("frame: the liquid isn't ready on this device yet");
+            }
+            let flow = self.shared.goo.lock().unwrap().flow();
+            if self.card.as_ref().is_some_and(|c| c.look.generation == flow.generation) {
+                self.shown = flow;
+            }
             return;
         }
-        if self.next.as_ref().is_some_and(Next::done)
+        // (Once its engine's liquid is there too: each is drawn only with its own.)
+        let flow = self.shared.goo.lock().unwrap().flow();
+        let theirs = |n: &Next| n.generation == flow.generation && flow.maps.is_some();
+        if self.next.as_ref().is_some_and(|n| n.done() && (n.stale() || theirs(n)))
             && let Some(next) = self.next.take()
             && !next.stale()
             && let Some(card) = next.take()
         {
             crate::log::line(&format!("goo: drawn by {}", link::status()));
-            self.card = Some(card);
+            (self.card, self.shown) = (Some(card), flow);
             self.sent_field = None;
         }
         let Some(card) = &self.card else { return };
@@ -606,8 +621,9 @@ impl<St: 'static> Compositor<St> for GooPaint {
         let stirs = std::mem::take(&mut *shared.stirs.lock().unwrap());
         let dt = (f.dt as f32).clamp(0.0, 0.1);
         let (device, queue) = (f.device, f.queue);
-        self.follow(device);
         let polygon = self.frame(&look, &stirs, dt, scale);
+        // (After the liquid was told where it is, which a new device's start needs.)
+        self.follow(device);
         // The liquid moves on for the next frame while this one is drawn.
         shared.goo.lock().unwrap().shown();
         let gpu = Gpu { queue, encoder: &*f.encoder };

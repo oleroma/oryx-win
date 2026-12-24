@@ -10,7 +10,7 @@ use super::tools::{put_mode, read_mode, read_vals, Values};
 use super::{no_call, Part, Serve};
 use crate::governor::Mode;
 #[cfg(feature = "gpu")]
-use crate::gpu::handoff::{Graphics, Handed, On};
+use crate::gpu::handoff::{Graphics, On};
 #[cfg(feature = "gpu")]
 use crate::host::Chip;
 use crate::host::{argb, Host, Part as TextPart, Shape, Shown, EMISSION};
@@ -411,13 +411,7 @@ impl Served {
             return Ok(());
         };
         self.drawn = false;
-        match &handed {
-            Handed::Bytes(b) => {
-                maps::put_bytes(out, &uniform, b.iter().map(|(w, h, m)| (*w, *h, &m[..])));
-            }
-            #[cfg(all(feature = "share", windows))]
-            Handed::Shared(d) => maps::shared::put(out, &uniform, d),
-        }
+        maps::put(out, &uniform, &handed);
         Ok(())
     }
 }

@@ -48,6 +48,7 @@ impl Chip {
             self.liquid.step(&self.device, queue, &i, &layer)?;
         }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.liquid.start_over();
         Ok(())
     }
 

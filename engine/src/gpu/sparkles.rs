@@ -193,6 +193,12 @@ impl Sparkles {
         self.made
     }
 
+    /// The next step scatters every flake anew, over all of its liquid.
+    pub(super) fn start_over(&mut self) {
+        self.had = 0;
+        self.last = Readings::default();
+    }
+
     /// The grid moved over the liquid (`m`), its middle by `shift`: the flakes stay where they
     /// were in it, and its dye's unrest starts afresh.
     pub(super) fn moved(&mut self, shift: [f32; 2], m: &super::regrid::Move) {
