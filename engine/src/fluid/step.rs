@@ -83,6 +83,7 @@ impl FluidCore {
                 .as_ref()
                 .is_some_and(|had| std::sync::Arc::ptr_eq(had, d))
                 || self.most != i.most_cells
+                || self.cell != i.cell
             {
                 self.fit(d, i);
             }
@@ -176,7 +177,7 @@ impl FluidCore {
             let acc_x = i.tick_ax[t as usize] / rr;
             let acc_y = i.tick_ay[t as usize] / rr;
             if sloshes {
-                self.slosh_tick(i.move_slosh, acc_x, acc_y, lag, share);
+                self.slosh_tick((i.move_slosh, i.push_unit), acc_x, acc_y, lag, share);
             }
             let al = jm::hypot(acc_x, acc_y);
             if al <= 1.0 {
@@ -205,7 +206,7 @@ impl FluidCore {
     /// speeding up, a higher most, and a faster run.
     pub(super) fn slosh_tick(
         &mut self,
-        amount: f32,
+        (amount, unit): (f32, f32),
         acc_x: f32,
         acc_y: f32,
         lag: (f32, f32),
@@ -215,7 +216,7 @@ impl FluidCore {
         let al = jm::hypot(acc_x, acc_y);
         let felt = jm::soft_limit(
             al * Self::SLOSH_GAIN * ms,
-            Self::SLOSH_MOST * jm::max(ms, 1.0),
+            Self::SLOSH_MOST * unit * jm::max(ms, 1.0),
             1.0,
         );
         let (dx, dy) = if al > 0.0 {
@@ -224,9 +225,9 @@ impl FluidCore {
             (0.0, 0.0)
         };
         // And it runs only so fast against its walls: the push fades out as the liquid's mean
-        // flow that way nears SLOSH_RUN (radii a second).
+        // flow that way nears SLOSH_RUN (a second, of `unit` radii each).
         let run = jm::max(lag.0 * dx + lag.1 * dy, 0.0);
-        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * jm::max(ms, 1.0)), 0.0);
+        let felt = felt * jm::max(1.0 - run / (Self::SLOSH_RUN * unit * jm::max(ms, 1.0)), 0.0);
         // A tick is the box speeding up for TICK seconds (as the dot's are): its push, spread
         // over this step.
         let (sx, sy) = (dx * felt * share, dy * felt * share);
@@ -307,7 +308,7 @@ impl FluidCore {
         self.splat(
             lx,
             ly,
-            Self::FINGER_REACH,
+            Self::FINGER_REACH * i.feature,
             mvx * m.drive * 0.8 * near,
             mvy * m.drive * 0.8 * near,
         );

@@ -3,12 +3,12 @@
 //! changed takes its default from here, so a new engine (or a live engine push) brings new
 //! defaults, while a setting the user changed stays as set until "Reset to defaults".
 //!
-//! A profile is a JSON file in `profiles/` (`{"settings": {"feature": 14, ...}}`, the names of
+//! A profile is a JSON file in `profiles/` (`{"settings": {"nu": 0.012, ...}}`, the names of
 //! [`SETTINGS`]); a setting it leaves out takes the list's own default, and a name that is no
 //! setting (an older engine's) is passed over. [`AppKey`] tables say
 //! how each app's own settings read from it.
 
-use super::settings::{lab_only, SETTINGS};
+use super::settings::{feature_cells_of, lab_only, S, SETTINGS};
 use crate::bank::json::Json;
 
 /// The apps with a profile, by the name their repository has.
@@ -45,6 +45,16 @@ pub fn read(text: &str) -> Result<Vec<f32>, String> {
                 vals[k] = x.clamp(s.min, s.max);
             }
         }
+    }
+    // Feature size saved in px, by an engine before 0.52.
+    let has = |n: &str| {
+        given
+            .iter()
+            .find(|(k, _)| k == n)
+            .and_then(|(_, v)| v.num())
+    };
+    if let (Some(px), None) = (has("feature"), has("feature_cells")) {
+        vals[S::FEATURE_CELLS as usize] = feature_cells_of(px as f32, vals[S::DETAIL as usize]);
     }
     Ok(vals)
 }

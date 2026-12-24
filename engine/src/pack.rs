@@ -7,22 +7,19 @@
 //! built from different engine versions, as long as both speak this format ([`API`]).
 //!
 //! The format: entries one after another, each its name (a length byte, then UTF-8), a kind byte,
-//! then the value, little-endian: `F` an f32, `I` an i64, `B` a byte, `FS`/`IS` a u32 count and
-//! that many f32s / i32s.
-
-use crate::fluid::{FluidInput, FluidLook, FluidOutput, SurfaceMotion};
-use crate::material::LiquidPhysics;
-use crate::slosh::{Grid, Slosh};
+//! then the value, little-endian: `F` an f32, `I` an i64, `B` a byte, `FS`/`IS`/`BS` a u32 count
+//! and that many f32s / i32s / bytes (bytes also hold text, and values packed inside a value).
 
 /// The version of this format and of [`crate::link::Api`]. Bump it only when either changes in
 /// a way an older app or engine can't read: new names never need it.
-pub const API: u32 = 1;
+pub const API: u32 = 2;
 
 const F: u8 = 0;
 const I: u8 = 1;
 const B: u8 = 2;
 const FS: u8 = 3;
 const IS: u8 = 4;
+const BS: u8 = 5;
 
 /// Values being packed.
 #[derive(Clone, Debug, Default)]
@@ -31,8 +28,8 @@ pub struct Pack {
 }
 
 impl Pack {
-    pub fn new() -> Pack {
-        Pack::default()
+    pub const fn new() -> Pack {
+        Pack { buf: Vec::new() }
     }
     pub fn clear(&mut self) {
         self.buf.clear();
@@ -76,10 +73,18 @@ impl Pack {
             self.buf.extend_from_slice(&x.to_le_bytes());
         }
     }
-    /// Text (UTF-8), packed as an `IS` list of one byte each.
+    pub fn bs(&mut self, pre: &str, name: &str, v: &[u8]) {
+        self.name(pre, name, BS);
+        self.buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(v);
+    }
+    /// Text (UTF-8), as its bytes.
     pub fn text(&mut self, pre: &str, name: &str, v: &str) {
-        let bytes: Vec<i32> = v.bytes().map(i32::from).collect();
-        self.is(pre, name, &bytes);
+        self.bs(pre, name, v.as_bytes());
+    }
+    /// Everything packed in `other`, after what's here.
+    pub fn append(&mut self, other: &Pack) {
+        self.buf.extend_from_slice(&other.buf);
     }
 }
 
@@ -92,6 +97,7 @@ pub enum Val<'a> {
     /// Little-endian f32s / i32s, still as bytes.
     Fs(&'a [u8]),
     Is(&'a [u8]),
+    Bs(&'a [u8]),
 }
 
 impl<'a> Val<'a> {
@@ -153,16 +159,23 @@ impl<'a> Val<'a> {
     pub fn len(&self) -> usize {
         match *self {
             Val::Fs(b) | Val::Is(b) => b.len() / 4,
+            Val::Bs(b) => b.len(),
             _ => 1,
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// The list as text (see [`Pack::text`]).
+    /// The bytes ([`Pack::bs`]); none for any other kind.
+    pub fn bytes(&self) -> &'a [u8] {
+        match *self {
+            Val::Bs(b) => b,
+            _ => &[],
+        }
+    }
+    /// The bytes as text ([`Pack::text`]).
     pub fn text(&self) -> String {
-        let bytes: Vec<u8> = self.i32s().map(|c| c.clamp(0, 255) as u8).collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy(self.bytes()).into_owned()
     }
 }
 
@@ -200,6 +213,10 @@ pub fn read<'a>(bytes: &'a [u8], mut each: impl FnMut(&'a str, Val<'a>)) -> Resu
                 } else {
                     Val::Is(s)
                 }
+            }
+            BS => {
+                let count = u32::from_le_bytes(four(take(&mut at, 4)?)) as usize;
+                Val::Bs(take(&mut at, count)?)
             }
             k => return Err(format!("unknown kind {k} for {name}")),
         };
@@ -266,52 +283,6 @@ macro_rules! fields {
 
 pub(crate) use fields;
 
-fields!(SurfaceMotion {
-    f slosh, f settle_ms, f curve, f inertia_ms, f drift, f turbulence, f finer, f drive, f squash,
-});
-
-fields!(FluidLook {
-    f density, f brightness, f size, f twinkle, f ink, f ink_pour, f ink_diffusion, f flake_gloss,
-    f flake_reflect, f flake_glow, f half_x, f half_y, f half_z, f pearl, f surface_from_liquid,
-    f compress, f see_through, b depth_glow, b flow_glow, b flow_clear, f cloud, f soft_edges,
-    f wave, f drag, f viscosity, f flow_index, f shear, f shear_time,
-} nested { motion });
-
-// The input's shared shapes (domain, floor, marks, region) are sent apart, only when they change:
-// see `link::RemoteFluid`.
-fields!(FluidInput {
-    f cx, f cy, f r, i shape, f squash, f angle, fa parts, u part_n, i base_color, i ink_color,
-    f sparkles, f finger_x, f finger_y, f finger_vx, f finger_vy, f body_vx, f body_vy,
-    fa tick_ax, fa tick_ay, u tick_n, f drift_x, f drift_y, f drift_way, f dt, f slow, i cells,
-    b fresh, b forget, fa rim, b want_push, f pour_x, f pour_y, f shift_x, f shift_y, i most_cells,
-    f move_swirls, f move_slosh, f swirl_burst, f shallow, f shallow_drag, f shallow_soft,
-    f shallow_rise,
-} nested { look });
-
-fields!(FluidOutput {
-    iv glints, iv height, iv liquid, iv ink, f ink_unrest, b glints_drawn, b height_drawn,
-    b liquid_drawn, b ink_drawn, f reach, i cells, f top, f swirl, f flow_x, f flow_y, f core_x,
-    f core_y, f kinetic, f curl, f shear, fa glint_ev, u glint_n, fa wall_ev, u wall_n, fa push,
-    i cells_x, i cells_y, i glint_cols, i glint_rows, f glint_cell, f reach_x, f reach_y,
-});
-
-fields!(LiquidPhysics {
-    i density, i viscosity, i flow, i temperature, i slip, i grip, i eddies,
-});
-
-fields!(Grid { b on, f flow_x, f flow_y, f spin, f kinetic });
-
-fields!(crate::pushes::Feel { f r, f carry, f move_swirls, f typing, f stirred });
-
-fields!(crate::pushes::Finger { f x, f y, f vx, f vy });
-
-// What the app reads of the surface liquid after a step (its own state stays in the engine).
-fields!(Slosh {
-    f energy, f drift_x, f drift_y, f drift_way, f clock, f slip_x, f slip_y, f vel_x, f vel_y,
-    f flow_x, f flow_y, f offset_x, f offset_y, f time, f warp, f zoom, f m00, f m01, f m10, f m11,
-    f w1x, f w1y, f w2x, f w2y,
-});
-
 /// Packs all of `x`'s fields with no prefix.
 pub fn pack<T: Fields>(x: &T) -> Pack {
     let mut p = Pack::new();
@@ -334,28 +305,42 @@ pub fn unpack<T: Fields>(x: &mut T, bytes: &[u8]) -> Result<usize, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn values_cross_by_name() {
-        let mut i = FluidInput {
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Inner {
+        drift: f32,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Outer {
+        cx: f32,
+        cells: i32,
+        steps: i64,
+        parts: usize,
+        fresh: bool,
+        push: [f32; 6],
+        inner: Inner,
+    }
+
+    fields!(Inner { f drift });
+    fields!(Outer { f cx, i cells, l steps, u parts, b fresh, fa push } nested { inner });
+
+    fn some() -> Outer {
+        Outer {
             cx: 3.5,
             cells: 42,
+            steps: 1 << 40,
+            parts: 2,
             fresh: true,
-            part_n: 2,
-            ..FluidInput::default()
-        };
-        i.look.density = 7.0;
-        i.look.motion.drift = 0.25;
-        i.tick_ax[3] = -1.5;
-        let p = pack(&i);
-        let mut back = FluidInput::default();
-        assert_eq!(unpack(&mut back, p.bytes()), Ok(0));
-        assert_eq!(back.cx, 3.5);
-        assert_eq!(back.cells, 42);
-        assert!(back.fresh);
-        assert_eq!(back.part_n, 2);
-        assert_eq!(back.look.density, 7.0);
-        assert_eq!(back.look.motion.drift, 0.25);
-        assert_eq!(back.tick_ax[3], -1.5);
+            push: [1.0, 2.0, 3.0, 4.0, 5.0, -1.5],
+            inner: Inner { drift: 0.25 },
+        }
+    }
+
+    #[test]
+    fn values_cross_by_name() {
+        let mut back = Outer::default();
+        assert_eq!(unpack(&mut back, pack(&some()).bytes()), Ok(0));
+        assert_eq!(back, some());
     }
 
     #[test]
@@ -363,36 +348,41 @@ mod tests {
         let mut p = Pack::new();
         p.f("", "cx", 2.0);
         p.f("", "no_such_thing", 1.0);
-        p.f("look.", "nope", 1.0);
-        let mut i = FluidInput {
-            cy: 9.0,
-            ..FluidInput::default()
-        };
-        assert_eq!(unpack(&mut i, p.bytes()), Ok(2));
-        assert_eq!(i.cx, 2.0);
-        assert_eq!(i.cy, 9.0);
+        p.f("inner.", "nope", 1.0);
+        let mut x = some();
+        assert_eq!(unpack(&mut x, p.bytes()), Ok(2));
+        assert_eq!(x, Outer { cx: 2.0, ..some() });
     }
 
     #[test]
-    fn lists_and_text_round_trip() {
-        let o = FluidOutput {
-            liquid: vec![1, -2, 0x7fff_ffff],
-            push: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-            ..FluidOutput::default()
-        };
-        let mut back = FluidOutput::default();
-        unpack(&mut back, pack(&o).bytes()).unwrap();
-        assert_eq!(back.liquid, o.liquid);
-        assert_eq!(back.push, o.push);
+    fn lists_text_and_packs_in_packs_round_trip() {
         let mut p = Pack::new();
-        p.text("", "t", "engine 1.2");
-        read(p.bytes(), |_, v| assert_eq!(v.text(), "engine 1.2")).unwrap();
+        p.is("", "is", &[1, -2, 0x7fff_ffff]);
+        p.fs("", "fs", &[0.5, -1.0]);
+        p.text("", "text", "engine 1.2");
+        p.bs("", "inner", pack(&some()).bytes());
+        let mut seen = 0;
+        read(p.bytes(), |n, v| {
+            seen += 1;
+            match n {
+                "is" => assert!(v.i32s().eq([1, -2, 0x7fff_ffff])),
+                "fs" => assert!(v.f32s().eq([0.5, -1.0])),
+                "text" => assert_eq!(v.text(), "engine 1.2"),
+                _ => {
+                    let mut back = Outer::default();
+                    unpack(&mut back, v.bytes()).unwrap();
+                    assert_eq!(back, some());
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, 4);
     }
 
     #[test]
     fn a_cut_short_pack_is_an_error() {
-        let p = pack(&FluidInput::default());
+        let p = pack(&some());
         let cut = &p.bytes()[..p.bytes().len() - 2];
-        assert!(unpack(&mut FluidInput::default(), cut).is_err());
+        assert!(unpack(&mut Outer::default(), cut).is_err());
     }
 }

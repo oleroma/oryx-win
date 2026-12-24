@@ -220,7 +220,7 @@ impl FluidCore {
     pub fn chip_sparkles(&self, i: &FluidInput) -> SparklePlan {
         let f = i.look;
         let share = i.sparkles;
-        let want = if f.brightness <= 0.0 || share <= 0.0 {
+        let want = if f.brightness <= 0.0 || share <= 0.0 || f.density <= 0.0 {
             0
         } else if self.domain.is_some() {
             coerce_i(
