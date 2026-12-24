@@ -4,8 +4,8 @@
 //! are listed by the engine itself (`engine::tune::knobs_json`), not here.
 //!
 //! The liquid runs on the processor (as the apps run it today) or on the graphics chip
-//! (`engine::gpu::liquid`, the physically based one), and both read the same six settings, each
-//! a real quantity, none doing what another does: Feature size and the level's
+//! (`engine::gpu::liquid`, the physically based one), and both read the same settings, each
+//! a real quantity, none doing what another does: the level's
 //! Cell size (Performance), and the liquid's Viscosity, Flow index, Layer depth and Gravity. So the same settings
 //! are the same liquid wherever it runs.
 
@@ -172,6 +172,8 @@ settings! {
         "Which bucket a tap pours from.";
     INK_POUR = "Pouring" "ink_pour" "Pour" 1.0, 0.0, 2.0, 0.01,
         "How fast a pour comes in where you tap.";
+    POUR_WIDTH = "Pouring" "pour_width" "Pour width" 7.7, 3.0, 40.0, 0.1,
+        "How wide a pour comes in, in cells of the grid (7.7 cells of 1.82 px are 14 px): on the screen it is this many times the level's Cell size.";
     INK_SPREAD = "Pouring" "ink_spread" "Spread" 0.44, 0.0, 5.0, 0.01,
         "How fast what's poured blurs into what's round it, mm² a second.";
     INK_FADE = "Pouring" "ink_fade" "Fade" 0.0, 0.0, 60.0, 0.1,
@@ -248,6 +250,10 @@ settings! {
         "Random swirls all through the liquid while it moves (Oryx's first liquid's way).";
     SHAKE = "Moving" "shake" "Snap kick" 1.0, 0.0, 3.0, 0.01,
         "How hard each snap throws the liquid: a tab switch in Oryx, the dot snapping to an item in Swipely (1 as made, 0 none).";
+    SNAP_SWIRL = "Moving" "snap_swirl" "Snap swirl size" 3.85, 3.0, 40.0, 0.05,
+        "How wide the random swirls are that a throw leaves (a snap, a tab switch, a burst, Swirls when moved), in cells of the grid (3.85 cells of 1.82 px are 7 px): on the screen it is this many times the level's Cell size. They stir as much of the liquid at any size: small ones are many, big ones few. How hard they turn is Snap kick's.";
+    FINGER_WIDTH = "Moving" "finger_width" "Finger width" 7.7, 3.0, 40.0, 0.1,
+        "How wide a push at one spot is (a finger's, a typed character's at the caret, the stream's), across at half its strength, in cells of the grid (7.7 cells of 1.82 px are 14 px): on the screen it is this many times the level's Cell size. How hard it pushes is Finger grip's, Typing push's and Stream strength's.";
     FINGER_GRIP = "Moving" "finger_grip" "Finger grip" 0.8, 0.0, 2.0, 0.01,
         "How firmly a finger (or pointer) on the liquid drags it along as it moves: 1 its whole speed, against the liquid's weight; 0 a finger only parts it.";
     DRIFT = "Moving" "drift" "Drift" 0.0, 0.0, 4.0, 0.01,
@@ -280,8 +286,6 @@ settings! {
         "How long the shallows take to come in when the liquid starts (a new swipe, or the launcher opening), s: the liquid first sloshes over everything, then the floor under the text or icons rises over this time and squeezes the water out (about two thirds of the way in this time, the rest soon after). Each newly active icon (Swipely's item) starts at full depth and sinks over it again; text, once in, follows the typing at once. 0: there at once.";
     POWER = "Performance" "power" "Power" 0.0, 0.0, 5.0, 1.0,
         "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always. Light (for small panels on battery) and Ultra (for a device that needn't spare anything) are only ever picked here.";
-    FEATURE_CELLS = "Performance" "feature_cells" "Feature size" 7.7, 3.0, 40.0, 0.1,
-        "How big what touches the liquid is, in cells of the grid: how far a finger and a pour reach, and the scale of the sparkles and the shine. One for every level, so on the screen it is this many times the level's Cell size, and grows and shrinks with it (7.7 cells of 1.82 px are 14 px, 2.2 mm). At most half the shape's smaller side. It pushes nothing: how hard a switch, typing or a stream push is theirs alone.";
     BRAKE = "Performance" "brake" "Bigger cells when slow" 1.0, 0.0, 1.0, 1.0,
         "When the device can't hold even 24 frames a second, the cells get bigger (one step, until the app starts again). Off: they stay as Cell size says, and the frame rate drops further.";
     LIGHT_FPS = "Performance" "light_fps" "Light: frame rate" 30.0, 24.0, 240.0, 1.0,
@@ -289,7 +293,7 @@ settings! {
     LIGHT_STEPS = "Performance" "light_steps" "Light: liquid steps" 30.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
     LIGHT_DETAIL = "Performance" "light_detail" "Light: cell size" 4.0, 0.5, 8.0, 0.01,
-        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Finger width, Pour width and Snap swirl size are counted in these cells and follow it.";
     LIGHT_MOST_CELLS = "Performance" "light_most_cells" "Light: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
         "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     LIGHT_SPARKLES = "Performance" "light_sparkles" "Light: sparkles" 0.0, 0.0, 1.0, 0.01,
@@ -299,7 +303,7 @@ settings! {
     SAVER_STEPS = "Performance" "saver_steps" "Battery saver: liquid steps" 30.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
     SAVER_DETAIL = "Performance" "saver_detail" "Battery saver: cell size" 2.6, 0.5, 8.0, 0.01,
-        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Finger width, Pour width and Snap swirl size are counted in these cells and follow it.";
     SAVER_MOST_CELLS = "Performance" "saver_most_cells" "Battery saver: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
         "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     SAVER_SPARKLES = "Performance" "saver_sparkles" "Battery saver: sparkles" 0.5, 0.1, 1.0, 0.01,
@@ -309,7 +313,7 @@ settings! {
     BALANCED_STEPS = "Performance" "balanced_steps" "Balanced: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
     DETAIL = "Performance" "detail" "Balanced: cell size" 1.82, 0.5, 8.0, 0.01,
-        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Finger width, Pour width and Snap swirl size are counted in these cells and follow it.";
     BALANCED_MOST_CELLS = "Performance" "balanced_most_cells" "Balanced: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
         "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     BALANCED_SPARKLES = "Performance" "balanced_sparkles" "Balanced: sparkles" 1.0, 0.1, 1.0, 0.01,
@@ -319,7 +323,7 @@ settings! {
     SMOOTH_STEPS = "Performance" "smooth_steps" "Smooth: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
     SMOOTH_DETAIL = "Performance" "smooth_detail" "Smooth: cell size" 1.3, 0.5, 8.0, 0.01,
-        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Finger width, Pour width and Snap swirl size are counted in these cells and follow it.";
     SMOOTH_MOST_CELLS = "Performance" "smooth_most_cells" "Smooth: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
         "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     SMOOTH_SPARKLES = "Performance" "smooth_sparkles" "Smooth: sparkles" 1.0, 0.1, 1.0, 0.01,
@@ -329,7 +333,7 @@ settings! {
     ULTRA_STEPS = "Performance" "ultra_steps" "Ultra: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
     ULTRA_DETAIL = "Performance" "ultra_detail" "Ultra: cell size" 0.8, 0.5, 8.0, 0.01,
-        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Finger width, Pour width and Snap swirl size are counted in these cells and follow it.";
     ULTRA_MOST_CELLS = "Performance" "ultra_most_cells" "Ultra: most cells" 1000000.0, 20000.0, 1000000.0, 10000.0,
         "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     ULTRA_SPARKLES = "Performance" "ultra_sparkles" "Ultra: sparkles" 1.0, 0.0, 3.0, 0.01,
@@ -408,11 +412,61 @@ pub fn liquid_uses(name: &str) -> bool {
         .any(|s| SETTINGS[*s as usize].name == name)
 }
 
-/// Feature size in cells for one saved in px, as it was until engine 0.53 (setting "feature"), at
-/// the Cell size `cell` it was used with: the same size on the screen, to the slider's step.
-pub fn feature_cells_of(px: f32, cell: f32) -> f32 {
-    let d = &SETTINGS[S::FEATURE_CELLS as usize];
-    ((px / cell.max(0.05) * 10.0).round() / 10.0).clamp(d.min, d.max)
+/// The settings counted in cells of the grid: on the screen, so many times the level's Cell size.
+pub const IN_CELLS: [S; 3] = [S::FINGER_WIDTH, S::POUR_WIDTH, S::SNAP_SWIRL];
+
+/// Feature size, as it was saved until engine 0.54, which did several settings' work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FeatureSize {
+    /// "feature", before 0.53.
+    Px(f32),
+    /// "feature_cells", 0.53.
+    Cells(f32),
+}
+
+impl FeatureSize {
+    /// The one saved, `saved` giving a saved setting by its name.
+    pub fn saved(saved: impl Fn(&str) -> Option<f32>) -> Option<FeatureSize> {
+        let cells = saved("feature_cells").map(FeatureSize::Cells);
+        cells.or_else(|| saved("feature").map(FeatureSize::Px))
+    }
+
+    /// Its size in cells of `cell` px, the Cell size it was used with, to the slider's step.
+    pub fn cells(self, cell: f32) -> f32 {
+        let d = &SETTINGS[S::FINGER_WIDTH as usize];
+        let cells = match self {
+            FeatureSize::Px(px) => px / cell.max(0.05),
+            FeatureSize::Cells(cells) => cells,
+        };
+        ((cells * 10.0).round() / 10.0).clamp(d.min, d.max)
+    }
+
+    /// What it set, into `vals` ([`SETTINGS`]' order, the saved ones in already) at the Cell size
+    /// `cell` it was used with, so the liquid stays as it was: Finger width and Pour width as wide,
+    /// where `saved` has none of their own, and in a shape (`shape`: not Swipely's dot) the
+    /// sparkles as many times their Size.
+    pub fn carry(
+        self,
+        saved: impl Fn(&str) -> Option<f32>,
+        cell: f32,
+        shape: bool,
+        vals: &mut [f32],
+    ) {
+        for s in [S::FINGER_WIDTH, S::POUR_WIDTH] {
+            if saved(SETTINGS[s as usize].name).is_none() {
+                vals[s as usize] = self.cells(cell);
+            }
+        }
+        if shape {
+            let d = &SETTINGS[S::SPARKLE_SIZE as usize];
+            let times = match self {
+                FeatureSize::Px(px) => px,
+                FeatureSize::Cells(cells) => cells * cell,
+            } / crate::pushes::UNIT;
+            let size = vals[S::SPARKLE_SIZE as usize] * times;
+            vals[S::SPARKLE_SIZE as usize] = ((size * 100.0).round() / 100.0).clamp(d.min, d.max);
+        }
+    }
 }
 
 /// Settings whose slider runs evenly over the value's logarithm (they span decades).

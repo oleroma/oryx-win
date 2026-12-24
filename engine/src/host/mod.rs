@@ -28,7 +28,7 @@ use crate::frame::{glow, lamp::Lamp};
 use crate::material::LiquidPhysics;
 use crate::pushes::{Body, Feel, Finger, Pushes};
 use crate::slosh::{Grid, Slosh};
-use settings::{BUCKET_SETTINGS, S, SETTINGS};
+use settings::{BUCKET_SETTINGS, IN_CELLS, S, SETTINGS};
 use std::sync::Arc;
 
 /// Settings the slider audit (tests/audit.rs) found doing what another does, or nothing seen,
@@ -748,7 +748,7 @@ impl Host {
         Some(f)
     }
 
-    /// The engine's cells across its dot (5.2 ripples) for so many cells a ripple.
+    /// The engine's cells across its dot (5.2 radii) for so many cells a radius.
     pub(super) fn dot_cells_of(cells_a_ripple: f32) -> i32 {
         (cells_a_ripple * 2.0 * FluidCore::MIN_R)
             .round()
@@ -762,17 +762,20 @@ impl Host {
         Self::dot_cells_of(self.ripple(b) / self.cell(b))
     }
 
-    /// One ripple (the engine's radius), CSS px, in shape `b`: Feature size (at most half the
-    /// shape).
+    /// One ripple (the engine's radius, what its lengths are reckoned in), CSS px, in shape `b`:
+    /// [`UNIT`](crate::pushes::UNIT), whatever the settings are (at most half the shape). The
+    /// sparkles and the shine go by it.
     pub fn ripple(&self, b: &Shape) -> f32 {
-        self.ripple_asked().clamp(0.5, b.half().max(0.5))
+        crate::pushes::UNIT.clamp(0.5, b.half().max(0.5))
     }
 
-    /// The ripple asked for, CSS px, before the shape's size (at most half of it) changes it:
-    /// Feature size, so many of the level's Cell size. (The governor's brake coarsens the cells,
-    /// not the liquid: it leaves this as it was.)
-    pub fn ripple_asked(&self) -> f32 {
-        self.get(S::FEATURE_CELLS) * self.budget().detail
+    /// How wide what stirs the liquid is, into its input `i`: Finger width, Pour width and Snap
+    /// swirl size, each so many cells of `cell` radii. An app that steps the liquid itself runs
+    /// it too, after [`Host::settled`].
+    pub fn widths(&self, i: &mut FluidInput, cell: f32) {
+        i.finger_width = self.get(S::FINGER_WIDTH) * cell;
+        i.pour_width = self.get(S::POUR_WIDTH) * cell;
+        i.swirl_width = self.get(S::SNAP_SWIRL) * cell;
     }
 
     /// The cost limit: the grid never has more cells than this, the level's Most cells (on the
@@ -786,9 +789,9 @@ impl Host {
         }
     }
 
-    /// One grid cell, CSS px, as asked: the performance level's Cell size, whatever Feature size
-    /// is (Olex 2026-12-24: the "engine should not change one parameter silently depending on
-    /// other"; it was held to 3.1 to 40 cells a Feature size until then), coarser only by the
+    /// One grid cell, CSS px, as asked: the performance level's Cell size, whatever else
+    /// is set (Olex 2026-12-24: the "engine should not change one parameter silently depending on
+    /// other"), coarser only by the
     /// governor's brake, when even 24 frames a second can't be held. (The cost limit may coarsen it: the cell in use is
     /// [`Host::cell_in_use`] on the processor, `engine::gpu::liquid::Liquid::cell` on the chip.)
     pub fn cell(&self, _b: &Shape) -> f32 {
@@ -807,8 +810,8 @@ impl Host {
     }
 
     /// What setting `s` comes to in shape `b` where that isn't the number set, for the app to
-    /// show beside it: the running level's Cell size when the cells in use are bigger, Feature
-    /// size in px, and How many sparkles the level carries.
+    /// show beside it: the running level's Cell size when the cells in use are bigger, the widths
+    /// counted in cells ([`IN_CELLS`]) in px, and How many sparkles the level carries.
     pub fn note(&self, s: S, b: &Shape) -> Option<String> {
         let budget = self.budget();
         if s == self.level().cell_size() {
@@ -821,15 +824,7 @@ impl Host {
             return (cell > budget.detail * 1.001).then(|| format!("{cell:.2} px now: {why}"));
         }
         match s {
-            S::FEATURE_CELLS => {
-                let (r, asked) = (self.ripple(b), self.ripple_asked());
-                let held = if r < asked * 0.999 {
-                    ": half the shape"
-                } else {
-                    ""
-                };
-                Some(format!("{r:.1} px{held}"))
-            }
+            s if IN_CELLS.contains(&s) => Some(format!("{:.1} px", self.get(s) * budget.detail)),
             S::SPARKLE_COUNT => {
                 let n = self.get(s) * budget.sparkles;
                 (budget.sparkles != 1.0).then(|| format!("{n:.0} at this level"))
@@ -848,8 +843,7 @@ impl Host {
     /// The shape, in ripples, made anew when its size in ripples changed: a rounded rectangle
     /// (a circle when its corners are as round as it is big).
     fn domain(&mut self, b: &Shape, r: f32) -> Arc<Domain> {
-        // Its distances are sampled 2.6 a cell or finer, in ripples: a small Feature size made a
-        // big shape millions of samples, far finer than its grid.
+        // Its distances are sampled 2.6 a cell or finer, in ripples.
         let step = (0.385 * self.cell(b) / r).max(0.05);
         if let Some(outline) = &self.outline {
             if let Some((was, d)) = &self.outline_domain {
@@ -1249,6 +1243,8 @@ impl Host {
         let dots = b.area() / (std::f32::consts::PI * r * r);
         let mut i = std::mem::take(&mut self.input);
         self.settled(&mut i, dots, mm);
+        // The cells as set: the governor's brake coarsens the grid, not what stirs the liquid.
+        self.widths(&mut i, self.budget().detail / r);
         self.input = i;
         if self.gpu {
             self.fed.push(self.input.clone());

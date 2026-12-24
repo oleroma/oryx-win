@@ -191,11 +191,11 @@ impl FluidCore {
                 // worth of liquid at a time (the dot's own push and eddies, tile by tile),
                 // not only round its middle.
                 if i.move_swirls > 0.0 {
-                    self.carry_tiles(&d, dx, dy, k * i.move_swirls, al, churn);
+                    self.carry_tiles(&d, (dx, dy), k * i.move_swirls, al, churn, i.swirl_width);
                 }
                 continue;
             }
-            self.shake_dot(dx, dy, k, al, churn);
+            self.shake_dot(dx, dy, k, al, churn, i.swirl_width);
         }
     }
 
@@ -240,8 +240,8 @@ impl FluidCore {
     }
 
     /// The dot shaken `k` hard the way (`dx`, `dy`): one push off its middle and a few eddies,
-    /// more the harder the box sped up (`al`).
-    pub(super) fn shake_dot(&mut self, dx: f32, dy: f32, k: f32, al: f32, churn: f32) {
+    /// more the harder the box sped up (`al`), `width` radii wide on average.
+    pub(super) fn shake_dot(&mut self, dx: f32, dy: f32, k: f32, al: f32, churn: f32, width: f32) {
         self.splat(
             dx * 0.45 * Self::WALL,
             dy * 0.45 * Self::WALL,
@@ -249,7 +249,8 @@ impl FluidCore {
             dx * k,
             dy * k,
         );
-        let eddies = 2 + (jm::min(al, Self::MOST_ACC) / 150.0) as i32;
+        let sized = width / FluidInput::SWIRL_WIDTH;
+        let eddies = tiles::as_many(2 + (jm::min(al, Self::MOST_ACC) / 150.0) as i32, sized);
         for _ in 0..eddies {
             let a = self.random.next_float() * 2.0 * PI_F;
             let d = jm::sqrt(self.random.next_float()) * 0.7 * Self::WALL;
@@ -260,7 +261,7 @@ impl FluidCore {
             };
             let ex = jm::cos(a) * d;
             let ey = jm::sin(a) * d;
-            let es = (0.2 + self.random.next_float() * 0.2) * Self::WALL;
+            let es = (0.2 + self.random.next_float() * 0.2) * Self::WALL * sized;
             let ek = k * 0.8 * churn * turn * (0.5 + self.random.next_float());
             self.vortex(ex, ey, es, ek);
         }
@@ -279,7 +280,14 @@ impl FluidCore {
             + Self::EDDY_TURN * jm::max(m.turbulence, 0.0) / Self::TURBULENCE;
         let a = self.random.next_float() * 2.0 * PI_F;
         let k = Self::MOST_ACC * m.slosh * Self::SHAKE * (Self::TICK / dt) * i.swirl_burst;
-        self.carry_tiles(&d, jm::cos(a), jm::sin(a), k, Self::MOST_ACC, churn);
+        self.carry_tiles(
+            &d,
+            (jm::cos(a), jm::sin(a)),
+            k,
+            Self::MOST_ACC,
+            churn,
+            i.swirl_width,
+        );
     }
 
     /// The finger on the liquid, pushing it as it moves against the body.
@@ -308,7 +316,7 @@ impl FluidCore {
         self.splat(
             lx,
             ly,
-            Self::FINGER_REACH * i.feature,
+            Self::FINGER_REACH * i.finger_width,
             mvx * m.drive * 0.8 * near,
             mvy * m.drive * 0.8 * near,
         );
@@ -372,7 +380,7 @@ impl FluidCore {
         };
         self.ink.ink_wait = 0.0;
         self.ink.ink_grid = grid;
-        self.paint(wait, &f, i.base_color, i.ink_color, fresh, o);
+        self.paint(wait, &f, i, fresh, o);
     }
 
     /// What the flow does as a whole, read over its open cells into `o`: its mean, its turning,

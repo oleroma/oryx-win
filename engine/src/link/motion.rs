@@ -7,7 +7,7 @@ use super::{no_call, Part, Serve};
 use crate::body::GelBody;
 use crate::governor::{Base, Governor, Mode, Step};
 use crate::host::settings::S;
-use crate::host::{gel, perf, Host};
+use crate::host::{gel, perf};
 use crate::pack::{self, fields, Fields, Pack};
 use crate::physics::{GooPhysics, Settings};
 use crate::trail::GooTrail;
@@ -188,7 +188,7 @@ impl ServedGovernor {
         let level = perf::Level::of(&self.vals, self.mode.unwrap_or(Mode::Normal));
         let budget = perf::budget(&self.vals, level);
         let base = Base {
-            liquid_cells: Host::dot_cells_of(self.vals[S::FEATURE_CELLS as usize]),
+            liquid_cells: budget.dot_cells(perf::DOT_R),
             liquid_hz: budget.steps,
             sparkles: budget.sparkles,
             rim_lobes: RIM_LOBES,

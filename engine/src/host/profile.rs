@@ -8,7 +8,7 @@
 //! setting (an older engine's) is passed over. [`AppKey`] tables say
 //! how each app's own settings read from it.
 
-use super::settings::{feature_cells_of, lab_only, S, SETTINGS};
+use super::settings::{lab_only, FeatureSize, S, SETTINGS};
 use crate::bank::json::Json;
 
 /// The apps with a profile, by the name their repository has.
@@ -46,15 +46,17 @@ pub fn read(text: &str) -> Result<Vec<f32>, String> {
             }
         }
     }
-    // Feature size saved in px, by an engine before 0.52.
+    // Feature size, by an engine before 0.54.
     let has = |n: &str| {
         given
             .iter()
             .find(|(k, _)| k == n)
             .and_then(|(_, v)| v.num())
     };
-    if let (Some(px), None) = (has("feature"), has("feature_cells")) {
-        vals[S::FEATURE_CELLS as usize] = feature_cells_of(px as f32, vals[S::DETAIL as usize]);
+    let has = |n: &str| has(n).map(|v| v as f32);
+    if let Some(size) = FeatureSize::saved(has) {
+        let cell = vals[S::DETAIL as usize];
+        size.carry(has, cell, false, &mut vals);
     }
     Ok(vals)
 }
@@ -88,7 +90,7 @@ fn fmt(v: f32) -> String {
     format!("{v}")
 }
 
-/// The default ripple (Feature size, 14 px), mm.
+/// A ripple as made (14 px), mm.
 const RIPPLE_MM: f32 = 14.0 * crate::material::MM_PER_DIP;
 /// Oryx's made ink spread ("100 %"): Pouring › Spread's default, mm² a second.
 const INK_SPREAD_MADE: f32 = 0.44;

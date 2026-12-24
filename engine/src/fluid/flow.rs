@@ -225,17 +225,17 @@ impl FluidCore {
     }
 
     /// A move's push in a shape ([`Domain`]): the round dot's push (`k` the other way from the
-    /// move, `dx`/`dy`, toward the side it lags to) and its eddies, in each dot-sized tile of
+    /// move, `way`, toward the side it lags to) and its eddies, `width` radii wide on average, in each dot-sized tile of
     /// the shape that liquid fills, so a wide frame feels the move everywhere at the strength
     /// a dot does.
     pub(super) fn carry_tiles(
         &mut self,
         d: &Domain,
-        dx: f32,
-        dy: f32,
+        way: (f32, f32),
         k: f32,
         al: f32,
         churn: f32,
+        width: f32,
     ) {
         tiles::tiles(
             &self.g,
@@ -243,11 +243,11 @@ impl FluidCore {
             &mut self.random,
             d,
             Self::WALL,
-            dx,
-            dy,
+            way,
             k,
             al,
             churn,
+            width / FluidInput::SWIRL_WIDTH,
         );
     }
 
