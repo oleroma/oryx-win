@@ -7,7 +7,7 @@ use super::{no_call, Part, Serve};
 use crate::body::GelBody;
 use crate::governor::{Base, Governor, Mode, Step};
 use crate::host::settings::S;
-use crate::host::{gel, perf};
+use crate::host::{gel, perf, Host};
 use crate::pack::{self, fields, Fields, Pack};
 use crate::physics::{GooPhysics, Settings};
 use crate::trail::GooTrail;
@@ -67,7 +67,7 @@ pub struct Plan {
     /// Which rung of its ladder that is, from the top, and how the last frames' work averages, ms.
     pub rung: i32,
     pub work_ms: f32,
-    /// The level's own frame rate and detail (px a cell).
+    /// The level's own frame rate and Cell size, px.
     pub level_fps: i32,
     pub detail: f32,
 }
@@ -188,7 +188,7 @@ impl ServedGovernor {
         let level = perf::Level::of(&self.vals, self.mode.unwrap_or(Mode::Normal));
         let budget = perf::budget(&self.vals, level);
         let base = Base {
-            liquid_cells: budget.dot_cells(self.vals[S::FEATURE as usize]),
+            liquid_cells: Host::dot_cells_of(self.vals[S::FEATURE_CELLS as usize]),
             liquid_hz: budget.steps,
             sparkles: budget.sparkles,
             rim_lobes: RIM_LOBES,
@@ -197,6 +197,7 @@ impl ServedGovernor {
         let gov = self
             .gov
             .get_or_insert_with(|| Governor::new(mode, self.hz, base));
+        gov.may_brake(self.vals[S::BRAKE as usize] > 0.5);
         if self.set != Some(set) {
             gov.set(mode, self.hz, base);
             self.set = Some(set);

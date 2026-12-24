@@ -3,8 +3,8 @@
 
 use super::{current, no_call, Part, Serve, VERSION};
 use crate::governor::Mode;
-use crate::host::settings::{self, SETTINGS};
-use crate::host::{perf, profile};
+use crate::host::settings::{self, S, SETTINGS};
+use crate::host::{perf, profile, Host, Shape};
 use crate::pack::{self, Pack, Val};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -34,6 +34,7 @@ impl Serve for Served {
                     out.b("", d.name, settings::shown(k, &vals));
                 }
             }
+            "notes" => put_notes(input, out)?,
             "look" => {
                 out.text("", "wgsl", crate::look::WGSL);
                 out.text("", "maps", crate::look::MAPS_WGSL);
@@ -81,6 +82,33 @@ fn put_settings(app: &str, out: &mut Pack) -> Result<(), String> {
             p.text("", "option", o);
         }
         out.bs("", d.name, p.bytes());
+    }
+    Ok(())
+}
+
+/// What each setting comes to in a box of a size, on the graphics chip, where that isn't the
+/// number set ([`Host::note`]).
+fn put_notes(input: &[u8], out: &mut Pack) -> Result<(), String> {
+    let mut host = Host::default();
+    host.gpu = true;
+    let mut told = Ok(());
+    let mut half = Vec::new();
+    pack::read(input, |n, v| match n {
+        "settings" => told = read_vals(v.bytes()).map(|vals| host.vals = vals),
+        "mode" => host.set_power(read_mode(&v), 60),
+        "size" => half = v.f32s().map(|side| side / 2.0).collect(),
+        _ => {}
+    })?;
+    told?;
+    let [hx, hy] = half[..] else {
+        return Err("a box has two sides".into());
+    };
+    let (cx, cy, rc) = (hx, hy, 0.0);
+    let shape = Shape { cx, cy, hx, hy, rc };
+    for (k, d) in SETTINGS.iter().enumerate() {
+        if let Some(note) = S::of(k).and_then(|s| host.note(s, &shape)) {
+            out.text("", d.name, &note);
+        }
     }
     Ok(())
 }
@@ -229,6 +257,22 @@ impl Values {
             },
         );
         shown
+    }
+
+    /// What a setting comes to in a liquid `w` by `h` px where that isn't the number set, by its
+    /// name, for the app to show beside it ([`Host::note`]); `mode` is the system's power mode.
+    pub fn notes(&self, mode: Mode, (w, h): (f32, f32)) -> Vec<(String, String)> {
+        let mut notes = Vec::new();
+        ask(
+            "notes",
+            |p| {
+                p.settings(self);
+                put_mode(mode, p);
+                p.fs("", "size", &[w, h]);
+            },
+            |n, v| notes.push((n.to_string(), v.text())),
+        );
+        notes
     }
 }
 

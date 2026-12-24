@@ -5,8 +5,9 @@
 //! [`Pushes::step`] turns them into the liquid's input ([`FluidInput`]: px, as swipely's) and the
 //! surface liquid's ([`Slosh`]: surface sizes a second), and [`Pushes::measured`] turns what the
 //! liquid measured ([`FluidOutput`]: ripples a second) back into the surface liquid's [`Grid`].
-//! One surface size is one ripple (`r`), as swipely's dot's is its radius at Surface size 100 %;
-//! the surface pattern is drawn at its own size and changes none of this.
+//! One surface size is `r` px, [`UNIT`]: a size of its own, so Feature size changes no push (Olex
+//! 2026-12-24: the "engine should not change one parameter silently depending on other"). The
+//! surface pattern is drawn at its own size and changes none of this.
 //!
 //! Oryx's window and Goo lab's shape feel their own moving through a critically damped follower
 //! ([`FEEL`]): the liquid feels where the shape was a moment ago catching up, so a drag sloshes
@@ -20,10 +21,13 @@ use crate::slosh::{Grid, Slosh, SloshStep};
 
 /// How fast the felt place follows where the shape is shown, radians a second (critically damped).
 pub const FEEL: f32 = 30.0;
-/// A tab switch's kick, ripples a second over a 60th, and the share of it the landing throws back.
+/// What the pushes are measured in, px: a push so many of these a second is as hard whatever the
+/// grid and Feature size are.
+pub const UNIT: f32 = 14.0;
+/// A tab switch's kick, [`UNIT`]s a second over a 60th, and the share of it the landing throws back.
 pub const KICK: f32 = 600.0;
 pub const LAND: f32 = 0.6;
-/// A typed character pushes the liquid at the caret this fast, ripples a second, for this long
+/// A typed character pushes the liquid at the caret this fast, [`UNIT`]s a second, for this long
 /// (seconds, whatever the rate): a short jet that rolls up into a pair of swirls. At most two
 /// characters' pushes wait, so it never runs on after the typing stops.
 pub const TYPE_PUSH: f32 = 60.0;
@@ -47,7 +51,7 @@ pub struct Finger {
 /// The app's settings for one step.
 #[derive(Clone, Copy, Debug)]
 pub struct Feel {
-    /// One ripple, px: the engine's unit of length.
+    /// One [`UNIT`] on the screen, px.
     pub r: f32,
     /// Slosh when moved: how much of the shape's moving the liquid feels (0..3).
     pub carry: f32,
@@ -62,7 +66,7 @@ pub struct Feel {
 impl Default for Feel {
     fn default() -> Self {
         Feel {
-            r: 14.0,
+            r: UNIT,
             carry: 1.5,
             move_swirls: 0.0,
             typing: 1.0,
@@ -186,7 +190,7 @@ impl Pushes {
                 }
             })
         });
-        // The surface liquid: the shape's and the finger's speed in surface sizes (ripples) a
+        // The surface liquid: the shape's and the finger's speed in surface sizes a
         // second, and what the grid measured.
         let (fx, fy) = finger.map_or((0.0, 0.0), |f| (f.vx / r, f.vy / r));
         slosh.step(&SloshStep {

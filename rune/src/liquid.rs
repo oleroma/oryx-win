@@ -34,6 +34,9 @@ const FAST: f32 = 3.0;
 const BY_SHEAR: f32 = 0.75;
 /// How long it still moves on after the last frame that showed it.
 const SHOWN_FOR: Duration = Duration::from_millis(300);
+/// "Bigger cells when slow", which Settings leaves out: the liquid here keeps its cells on a slow
+/// PC, and only the frame rate drops.
+pub const NO_BRAKE: &str = "brake";
 /// How long the readout counts before it's made anew.
 const COUNTED_FOR: Duration = Duration::from_millis(500);
 /// The longest wait for the liquid to let go of a graphics device.
@@ -118,7 +121,7 @@ impl Goo {
     /// and the goo's half thickness.
     fn fit(&mut self, shape: &[Point], at: Point, half: f32) {
         let resized = shape != self.shape || half != self.half;
-        let size = shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)));
+        let size = size_of(shape);
         if let Some(was) = self.at {
             self.moved(was, at, resized.then_some(size));
         }
@@ -372,6 +375,21 @@ impl Drop for Runner {
     }
 }
 
+/// Windows' power mode and the size of the box the liquid was last in, for [`notes`].
+static LAST: Mutex<Option<(Mode, Point)>> = Mutex::new(None);
+
+/// What a setting comes to in the frame as it was last shown, where that isn't the number set, by
+/// its name ([`Values::notes`]); none before a frame was shown.
+pub fn notes(vals: &Values) -> Vec<(String, String)> {
+    let last = LAST.lock().ok().and_then(|l| *l);
+    last.map_or(Vec::new(), |(mode, size)| vals.notes(mode, size))
+}
+
+/// The size of the box `shape` (points from its top left) lies in.
+fn size_of(shape: &[Point]) -> Point {
+    shape.iter().fold((0.0f32, 0.0f32), |(w, h), &(x, y)| (w.max(x), h.max(y)))
+}
+
 impl Runner {
     fn ask(&self, ask: Ask) {
         let at_once = ask.at_once();
@@ -404,6 +422,9 @@ impl Runner {
     pub fn fit(&mut self, shape: Vec<Point>, at: Point, half: f32) {
         let now = (shape, at, half);
         if self.fitted.as_ref() != Some(&now) {
+            if let Ok(mut last) = LAST.lock() {
+                *last = Some((self.power.map_or(Mode::Normal, |p| p.0), size_of(&now.0)));
+            }
             self.ask(Ask::Fit(now.clone()));
             self.fitted = Some(now);
         }

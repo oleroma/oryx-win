@@ -1413,6 +1413,7 @@ fn uniforms(
         pour = [a * ch(16), a * ch(8), a * ch(0), a];
     }
     let pouring = if i.ink_color != 0 { 1.0 } else { 0.0 };
+    let pour_r = FluidCore::POUR_R * i.feature;
     // How fast the inks fade, a share a second (0: never).
     let fade = if i.ink_fade > 0.0 {
         1.0 / i.ink_fade
@@ -1435,7 +1436,7 @@ fn uniforms(
         i.pour_x,
         i.pour_y,
         pouring * FluidCore::POUR_FAST * f.ink_pour * f.ink_pour,
-        FluidCore::POUR_R * FluidCore::POUR_R,
+        pour_r * pour_r,
         pour[0],
         pour[1],
         pour[2],
@@ -1452,7 +1453,7 @@ fn uniforms(
         STIR_MEMORY,
         shallow,
         fade,
-        0.0,
+        i.push_unit.max(1e-3),
         0.0,
         k.fresh_from as f32,
         i.pour_from.min(POURED - 1) as f32,

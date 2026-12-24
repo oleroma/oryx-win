@@ -294,7 +294,7 @@ impl Served {
         ]
     }
 
-    /// The grid and the Detail and Feature size it's drawn at, and why when not the ones asked
+    /// The grid and the Cell size and Feature size it's drawn at, and why when not the ones asked
     /// for: Goo lab's readout.
     fn grid(&self) -> String {
         let (h, b) = (&self.host, &self.shape);
@@ -312,7 +312,7 @@ impl Served {
             ""
         };
         format!(
-            "grid {}×{} · detail {cell:.2} px a cell{coarser} · feature {ripple:.1} px{capped}",
+            "grid {}×{} · cell size {cell:.2} px{coarser} · feature {ripple:.1} px{capped}",
             u[2] as i32, u[3] as i32
         )
     }

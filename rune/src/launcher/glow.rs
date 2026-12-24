@@ -70,7 +70,7 @@ impl State {
         self.gov.set(power, &vals, hz);
         let plan = self.gov.plan();
         let spent = format!(
-            "goo: {} level ({power:?}, {hz} Hz): {} fps, detail {:.2} px a cell",
+            "goo: {} level ({power:?}, {hz} Hz): {} fps, cells of {:.2} px",
             self.gov.level(),
             plan.level_fps,
             plan.detail,

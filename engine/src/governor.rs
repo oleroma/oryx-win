@@ -234,6 +234,8 @@ pub struct Governor {
     base: Base,
     /// The brake is on: the grid is one level coarser for good.
     pub braked: bool,
+    /// Whether it may brake ([`Governor::may_brake`]).
+    brakes: bool,
     rung: usize,
     /// Stays at rung 0 (bit-exact runs, or the debug switch).
     pub fixed: bool,
@@ -259,6 +261,7 @@ impl Governor {
             screen_hz,
             base,
             braked: false,
+            brakes: true,
             rungs,
             rung: 0,
             fixed: false,
@@ -305,7 +308,18 @@ impl Governor {
         if self.braked {
             base.liquid_cells = coarser(base.liquid_cells).unwrap_or(base.liquid_cells);
         }
-        ladder_of(self.mode, self.screen_hz, base, !self.braked)
+        ladder_of(self.mode, self.screen_hz, base, self.brakes && !self.braked)
+    }
+
+    /// Whether it may brake (Performance › Bigger cells when slow). Off, a brake that is on comes
+    /// off and the ladder ends at the frame rate's floor.
+    pub fn may_brake(&mut self, on: bool) {
+        if self.brakes == on {
+            return;
+        }
+        self.brakes = on;
+        self.braked = false;
+        self.set(self.mode, self.screen_hz, self.base);
     }
 
     /// The brake went on: the ladder is made again without it, at the same frame rate.

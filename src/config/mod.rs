@@ -14,6 +14,9 @@ pub use choices::*;
 /// it means it takes the common one.
 pub const GAP_MAX: u64 = 40;
 
+/// Each Performance level's Cell size setting, by Power's value (0, Follow system: Balanced's).
+const LEVEL_CELLS: [&str; 6] = ["detail", "saver_detail", "detail", "smooth_detail", "light_detail", "ultra_detail"];
+
 /// The tab's gel body as Oryx kept it before the engine's Gel body group (#25 Single entry point):
 /// each old key and the engine setting it is now, read from the old key until that setting is
 /// saved anew.
@@ -429,6 +432,13 @@ impl Config {
         if let (Some(gravity), None) = (self.saved_engine("gravity"), self.saved_engine("wave")) {
             let depth = vals.get("depth").unwrap_or_default();
             vals.set("wave", engine::material::Layer::wave_of(gravity, depth));
+        }
+        // Feature size, saved in px before it was counted in cells (engine 0.53.0): as big, in the
+        // cells of the level Power picks (Balanced's when it follows Windows), until it's saved anew.
+        if let (Some(px), None) = (self.saved_engine("feature"), self.saved_engine("feature_cells")) {
+            let level = vals.get("power").unwrap_or_default().round() as usize;
+            let cell = vals.get(LEVEL_CELLS.get(level).unwrap_or(&"detail")).unwrap_or(1.0);
+            vals.set("feature_cells", engine::host::settings::feature_cells_of(px, cell));
         }
         vals
     }
@@ -991,6 +1001,19 @@ mod tests {
         assert!((wave - (9810.0f32 * 0.0224 * 1.5).sqrt()).abs() < 0.01, "{wave}");
         config.set_engine("wave", 30.0);
         assert_eq!(config.engine_vals()[S::WAVE as usize], 30.0, "the saved one wins");
+    }
+
+    #[test]
+    fn a_feature_size_saved_in_px_stays_as_big_until_its_saved_in_cells() {
+        // Engine 0.53 counts Feature size in cells: the px saved before was dropped.
+        let cells = |config: &Config| config.engine_vals()[engine::host::settings::S::FEATURE_CELLS as usize];
+        let mut config = Config::parse(r#"{"engine": {"feature": 20.0, "detail": 2.0}}"#).unwrap();
+        assert_eq!(cells(&config), 10.0);
+        config.set_engine("power", 5.0);
+        config.set_engine("ultra_detail", 0.8);
+        assert_eq!(cells(&config), 25.0, "at Ultra, in Ultra's cells");
+        config.set_engine("feature_cells", 5.0);
+        assert_eq!(cells(&config), 5.0, "the saved one wins");
     }
 
     #[test]

@@ -57,15 +57,8 @@ const CHIP_STEP: (f32, f32) = (1.0 / 500.0, 1.0 / 20.0);
 /// too far at once: stirred with a wide reach at 20 steps a second the layer emptied patches of
 /// cells and ran away, at 60 it stayed whole.
 const CHIP_LONGEST_STEP: f32 = 1.0 / 50.0;
-/// The graphics chip's cost limit: the grid never has more cells than this. A shape that at
-/// Detail would need more gets coarser cells (the liquid and Feature size stay as they are).
-/// (Half a million cells step in a few milliseconds on a desktop chip; the limit keeps the
-/// processor's part, a wall and a push for every cell each frame, under a millisecond or two.)
-pub const CHIP_MOST_CELLS: i32 = 250_000;
-/// The same at Ultra, the level that spares nothing.
-pub const CHIP_MOST_CELLS_ULTRA: i32 = 1_000_000;
-/// The processor's cost limit, as the chip's: a shape that at Detail would need more cells gets
-/// coarser ones. (The processor steps every cell itself: a 240 × 120 px pill at Detail 0.9 is
+/// The processor's own cost limit, under the level's Most cells: a shape that at Cell size would need more cells gets
+/// coarser ones. (The processor steps every cell itself: a 240 × 120 px pill at Cell size 0.9 is
 /// 37,000 cells; Oryx's input, 680 × 56 px, would be 51,000 there and is drawn at about 1 px.)
 pub const PROCESSOR_MOST_CELLS: i32 = 40_000;
 /// How many times a second the processor's liquid is stepped (its flow moves on 60 times a
@@ -91,9 +84,6 @@ const RULES: LiquidPhysics = LiquidPhysics {
 /// the default Gravity and at ten times it (measured: the thickness map's spread 2 to 4 s into
 /// a 2 s stir, within a tenth).
 const PROCESSOR_WAVE: f32 = 0.68;
-/// The cells a ripple the engine's grid takes, fewest and most (its dot is 5.2 ripples across,
-/// [`FluidCore::MIN_N`] to [`FluidCore::MAX_N_SHAPE`] cells).
-const CELLS_A_RIPPLE: (f32, f32) = (3.1, 40.0);
 /// The page's background (sRGB), Goo lab's: the look blends the thin edge into it.
 pub const BACK: [f32; 3] = [0.035, 0.035, 0.045];
 /// One map as the shader takes it: `w` by `h` texels, RGBA bytes.
@@ -255,7 +245,7 @@ pub struct Host {
     pub back: [f32; 3],
     /// The shape as the engine has it, and its size in ripples (half width, half height, corner)
     /// it was made for.
-    domain: Option<([f32; 3], Arc<Domain>)>,
+    domain: Option<([f32; 4], Arc<Domain>)>,
     /// Steps taken, and the time since the last one (s).
     pub steps: u64,
     left: f32,
@@ -297,7 +287,7 @@ pub struct Host {
     /// The shape's own outline, if it isn't the rounded box (CSS px from the shape's middle,
     /// clockwise), and the engine's shape made of it for a ripple.
     outline: Option<Vec<(f32, f32)>>,
-    outline_domain: Option<(f32, Arc<Domain>)>,
+    outline_domain: Option<([f32; 2], Arc<Domain>)>,
     /// How far the shape's middle moved through the liquid since the last step, CSS px.
     shift: (f32, f32),
     /// How much the app keeps the liquid stirred now (0..1, as Kept stirred), till the next step.
@@ -765,55 +755,87 @@ impl Host {
             .clamp(FluidCore::MIN_N as f32, FluidCore::MAX_N_SHAPE as f32) as i32
     }
 
-    /// The engine's cells across its dot (5.2 ripples) in shape `b`: as many cells a ripple as
-    /// Feature size holds cells of the performance level's detail (3.1 to 40).
+    /// The engine's cells across its dot (5.2 ripples) in shape `b`, whole and held to what its
+    /// dot takes: how many sweeps the processor's pressure takes goes by it. A cell is
+    /// [`Host::cell`], whatever this is.
     pub fn dot_cells(&self, b: &Shape) -> i32 {
-        // The governor's brake, when even 24 frames a second can't be held: coarser cells.
-        let cells = self.ripple(b) / self.budget().detail / self.brake_ratio();
-        Self::dot_cells_of(cells.clamp(CELLS_A_RIPPLE.0, CELLS_A_RIPPLE.1))
+        Self::dot_cells_of(self.ripple(b) / self.cell(b))
     }
 
-    /// One cell, in ripples, in shape `b`: as asked, before any cost limit.
-    fn cell_r(&self, b: &Shape) -> f32 {
-        2.0 * FluidCore::MIN_R / self.dot_cells(b) as f32
-    }
-
-    /// One ripple (the engine's radius), CSS px, in shape `b`: Feature size, whatever the grid
-    /// (at most half the shape).
+    /// One ripple (the engine's radius), CSS px, in shape `b`: Feature size (at most half the
+    /// shape).
     pub fn ripple(&self, b: &Shape) -> f32 {
-        self.get(S::FEATURE).clamp(0.5, b.half().max(0.5))
+        self.ripple_asked().clamp(0.5, b.half().max(0.5))
     }
 
     /// The ripple asked for, CSS px, before the shape's size (at most half of it) changes it:
-    /// Feature size.
+    /// Feature size, so many of the level's Cell size. (The governor's brake coarsens the cells,
+    /// not the liquid: it leaves this as it was.)
     pub fn ripple_asked(&self) -> f32 {
-        self.get(S::FEATURE)
+        self.get(S::FEATURE_CELLS) * self.budget().detail
     }
 
-    /// The cost limit: the grid never has more cells than this, on the graphics chip
-    /// ([`Level::chip_most_cells`](perf::Level::chip_most_cells)) or the processor ([`PROCESSOR_MOST_CELLS`]).
+    /// The cost limit: the grid never has more cells than this, the level's Most cells (on the
+    /// processor at most [`PROCESSOR_MOST_CELLS`]).
     pub fn most_cells(&self) -> i32 {
+        let most = self.budget().most_cells;
         if self.gpu {
-            self.level().chip_most_cells()
+            most
         } else {
-            PROCESSOR_MOST_CELLS
+            most.min(PROCESSOR_MOST_CELLS)
         }
     }
 
-    /// One grid cell, CSS px, as asked. (The cost limit may coarsen it: the cell in use is
+    /// One grid cell, CSS px, as asked: the performance level's Cell size, whatever Feature size
+    /// is (Olex 2026-12-24: the "engine should not change one parameter silently depending on
+    /// other"; it was held to 3.1 to 40 cells a Feature size until then), coarser only by the
+    /// governor's brake, when even 24 frames a second can't be held. (The cost limit may coarsen it: the cell in use is
     /// [`Host::cell_in_use`] on the processor, `engine::gpu::liquid::Liquid::cell` on the chip.)
-    pub fn cell(&self, b: &Shape) -> f32 {
-        self.ripple(b) * self.cell_r(b)
+    pub fn cell(&self, _b: &Shape) -> f32 {
+        self.budget().detail * self.brake_ratio()
     }
 
-    /// One of the processor's grid's cells as its last step had them, CSS px, the cost limit
-    /// counted; as asked before the first step.
+    /// One grid cell in shape `b`, CSS px, with the cost limit counted, as the grid is fitted
+    /// (`FluidCore::fit`): bigger than [`Host::cell`] only where Most cells says so.
     pub fn cell_in_use(&self, b: &Shape) -> f32 {
-        let o = &self.out;
-        if self.gpu || self.steps == 0 || o.cells_x <= 0 || o.reach_x <= 0.0 {
-            return self.cell(b);
+        let most = self.most_cells() as f32;
+        let mut h = self.cell(b);
+        while Self::cells_for(b.hx, b.hy, h) > most && h < 1e4 {
+            h *= 1.01;
         }
-        self.ripple(b) * 2.0 * o.reach_x / o.cells_x as f32
+        h
+    }
+
+    /// What setting `s` comes to in shape `b` where that isn't the number set, for the app to
+    /// show beside it: the running level's Cell size when the cells in use are bigger, Feature
+    /// size in px, and How many sparkles the level carries.
+    pub fn note(&self, s: S, b: &Shape) -> Option<String> {
+        let budget = self.budget();
+        if s == self.level().cell_size() {
+            let cell = self.cell_in_use(b);
+            let why = if cell > self.cell(b) * 1.001 {
+                "most cells"
+            } else {
+                "slow device"
+            };
+            return (cell > budget.detail * 1.001).then(|| format!("{cell:.2} px now: {why}"));
+        }
+        match s {
+            S::FEATURE_CELLS => {
+                let (r, asked) = (self.ripple(b), self.ripple_asked());
+                let held = if r < asked * 0.999 {
+                    ": half the shape"
+                } else {
+                    ""
+                };
+                Some(format!("{r:.1} px{held}"))
+            }
+            S::SPARKLE_COUNT => {
+                let n = self.get(s) * budget.sparkles;
+                (budget.sparkles != 1.0).then(|| format!("{n:.0} at this level"))
+            }
+            _ => None,
+        }
     }
 
     /// The cells the engine's grid has for a shape this many ripples across (half width, half
@@ -826,22 +848,25 @@ impl Host {
     /// The shape, in ripples, made anew when its size in ripples changed: a rounded rectangle
     /// (a circle when its corners are as round as it is big).
     fn domain(&mut self, b: &Shape, r: f32) -> Arc<Domain> {
+        // Its distances are sampled 2.6 a cell or finer, in ripples: a small Feature size made a
+        // big shape millions of samples, far finer than its grid.
+        let step = (0.385 * self.cell(b) / r).max(0.05);
         if let Some(outline) = &self.outline {
             if let Some((was, d)) = &self.outline_domain {
-                if (was - r).abs() < 1e-4 {
+                if (was[0] - r).abs() < 1e-4 && (was[1] - step).abs() < 1e-4 {
                     return d.clone();
                 }
             }
             let pts: Vec<(f32, f32)> = outline.iter().map(|&(x, y)| (x / r, y / r)).collect();
-            let d = Arc::new(Domain::polygon(&pts, 0.05));
-            self.outline_domain = Some((r, d.clone()));
+            let d = Arc::new(Domain::polygon(&pts, step));
+            self.outline_domain = Some(([r, step], d.clone()));
             return d;
         }
-        let key = [b.hx / r, b.hy / r, b.rc / r];
+        let key = [b.hx / r, b.hy / r, b.rc / r, step];
         match &self.domain {
             Some((was, d)) if was.iter().zip(&key).all(|(a, b)| (a - b).abs() < 1e-3) => d.clone(),
             _ => {
-                let [hx, hy, rc] = key;
+                let [hx, hy, rc, _] = key;
                 let (ix, iy) = ((hx - rc).max(0.0), (hy - rc).max(0.0));
                 let n = 40;
                 let mut pts: Vec<(f32, f32)> = Vec::with_capacity(4 * n);
@@ -860,7 +885,7 @@ impl Host {
                         }
                     }
                 }
-                let d = Arc::new(Domain::polygon(&pts, 0.05));
+                let d = Arc::new(Domain::polygon(&pts, step));
                 self.domain = Some((key, d.clone()));
                 d
             }
@@ -1185,9 +1210,9 @@ impl Host {
         self.input.cy = b.cy;
         self.input.r = r;
         let mut i = std::mem::take(&mut self.input);
-        self.push(dt, r, None, finger.map(|f| f.0), &mut i);
+        self.push(dt, crate::pushes::UNIT, None, finger.map(|f| f.0), &mut i);
         self.input = i;
-        let dot_cells = self.dot_cells(b);
+        let (dot_cells, cell) = (self.dot_cells(b), self.cell(b) / r);
         let most_cells = self.most_cells();
         // Millimetres a grid unit: a ripple is `r` px on the screen.
         let mm = r.max(1e-3) * crate::material::MM_PER_DIP;
@@ -1201,9 +1226,11 @@ impl Host {
         i.domain = Some(domain);
         let shift = std::mem::take(&mut self.shift);
         (i.shift_x, i.shift_y) = (shift.0 / r, shift.1 / r);
-        // One grid: cells of Detail, coarsened (the ripple kept) only past the cost limit.
+        // One grid: cells of Cell size, coarsened (the ripple kept) only past the cost limit.
         i.cells = dot_cells;
+        i.cell = cell;
         i.most_cells = most_cells;
+        i.push_unit = crate::pushes::UNIT / r;
         // The text's floor (Shallows › Depth): the water over its zone is that deep, so it
         // passes there only as much as that depth lets it (none at 0: it goes round) and rubs
         // on the floor as thin water does; its dip is drawn at every pixel from the same zone
@@ -1237,7 +1264,8 @@ impl Host {
     /// What moves the liquid this step of `dt` s, into its input `i` (`i.cx`, `i.cy` set first):
     /// the shape's moving (or `body`'s, a body that moves by itself, as swipely's dot), `finger`
     /// (px from the shape's middle), a switch, typing, a burst and being kept stirred, as the
-    /// settings say; and the liquid's surface motion (`i.look.motion`). `r`: one ripple, px.
+    /// settings say; and the liquid's surface motion (`i.look.motion`). `r`: one
+    /// [`UNIT`](crate::pushes::UNIT) on the screen, px (`i.r`, a ripple, set first).
     /// [`Host::step`] runs it; an app that steps its liquid itself runs it too, then hands
     /// [`Host::measured`] what the step gave, so its liquid is pushed as every app's is.
     pub fn push(
@@ -1277,6 +1305,14 @@ impl Host {
             }
             None => None,
         };
+        // What the liquid measured, ripples a second, in the pushes' own unit.
+        let k = i.r / r.max(1e-3);
+        let grid = Grid {
+            flow_x: self.grid.flow_x * k,
+            flow_y: self.grid.flow_y * k,
+            kinetic: self.grid.kinetic * k * k,
+            ..self.grid
+        };
         self.pushes.step(
             dt,
             &feel,
@@ -1284,7 +1320,7 @@ impl Host {
             finger,
             &mut motion,
             &mut self.slosh,
-            &self.grid,
+            &grid,
             i,
         );
         i.look.motion = motion;
@@ -1536,7 +1572,8 @@ impl Host {
             "surf" => [
                 k.kind,
                 v(S::SURFACE_STRENGTH),
-                v(S::SURFACE_SIZE).clamp(0.25, 3.0),
+                // The look takes it in ripples (a dot an app steps itself: in the dot's radius).
+                v(S::SURFACE_SIZE).clamp(0.25, 3.0) * self.input.push_unit,
                 k.st.time,
             ],
             "surfF" => [k.ring.0, k.ring.1, 0.0, 0.0],
@@ -1548,7 +1585,11 @@ impl Host {
             "flowS" => [k.look.brightness, k.look.size, 0.0, 0.0],
             // The maps shown are this old (s): each sparkle is drawn carried on along the flow
             // since, as in swipely, so they glide between the liquid's steps.
-            "flowAge" => [k.age, 0.0, 0.0, 0.0],
+            // (The chip's flow map is in the pushes' own unit, the sparkles' places in ripples.)
+            "flowAge" => {
+                let unit = if self.gpu { self.input.push_unit } else { 1.0 };
+                [k.age * unit, 0.0, 0.0, 0.0]
+            }
             "flake" => [
                 k.look.flake_gloss,
                 k.look.flake_reflect,

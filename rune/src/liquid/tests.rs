@@ -119,7 +119,8 @@ fn oryx_runs_its_liquid_exactly_as_goo_lab_does() {
 
 /// What nothing here shows: what only the graphics chip's liquid does (the engine's own tests of it
 /// do), and the rim's wobble, as a tab's ends are drawn straight.
-const NOT_HERE: [&str; 12] = [
+const NOT_HERE: [&str; 13] = [
+    NO_BRAKE,
     "gel_rim",
     "turbulence",
     "backscatter",
@@ -191,10 +192,22 @@ fn every_setting_oryx_shows_reaches_its_liquid() {
             let level = levels.iter().find(|(l, _)| d.name.starts_with(l)).map_or(2.0, |l| l.1);
             from.set("power", level);
         }
+        // A level's Most cells, with cells so small that the frame would have more.
+        let limit = d.name.strip_suffix("most_cells");
+        if let Some(level) = limit {
+            let level = if level == "balanced_" { "" } else { level };
+            assert!(from.set(&format!("{level}detail"), 0.5), "{}'s Cell size", d.name);
+        }
         let now = from.get(&d.name).expect("a setting of the list");
         let far = if now - d.min > d.max - now { d.min } else { d.max };
-        // Halfway; a switch or a choice all the way.
-        let to = if d.step >= 1.0 { far } else { now + (far - now) * 0.5 };
+        // Halfway; a switch, a choice or the most cells all the way.
+        let to = if limit.is_some() {
+            d.min
+        } else if d.step >= 1.0 {
+            far
+        } else {
+            now + (far - now) * 0.5
+        };
         let mut vals = from.clone();
         vals.set(&d.name, to);
         if run(&vals) == run(&from) {
