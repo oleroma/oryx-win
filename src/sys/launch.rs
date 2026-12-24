@@ -29,6 +29,15 @@ pub fn open(target: &str) {
     let _ = sender.send(target.to_string());
 }
 
+/// Opens a link from an answer or a page in the browser: web addresses only, as the rest could
+/// start a program.
+pub fn open_link(url: &str) {
+    match crate::links::web(url) {
+        Some(url) => open(url),
+        None => log::warn!("open: kept a link that isn't a web address from opening"),
+    }
+}
+
 /// Opens `target` behind Oryx: the app it goes to (a browser, for a new tab) may not take the
 /// front for a moment, so the launcher stays up. Any click or Alt undoes the lock early.
 pub fn open_behind(target: &str) {

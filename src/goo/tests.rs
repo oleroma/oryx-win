@@ -407,6 +407,32 @@ fn the_liquid_steps_on_its_own_thread_while_shown() {
     assert_eq!(runner.field().step, resting);
 }
 
+/// On the graphics chip the liquid stepped as often as its thread woke, about 60 times a second
+/// whatever the screen did: now a step for each frame shown, and none without one.
+#[test]
+fn on_the_chip_it_steps_with_the_frames_shown() {
+    let mut runner = Runner::default();
+    runner.fit(&[(0.0, 0.0), (400.0, 0.0), (400.0, 60.0), (0.0, 60.0)], (0.0, 0.0), 30.0);
+    runner.keep_alive();
+    runner.set_chip(true);
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(100));
+    // What it stepped on the processor before the chip took over goes first.
+    runner.take_fed();
+    settle();
+    let mut steps = 0;
+    for _ in 0..4 {
+        runner.keep_alive();
+        runner.take_fed();
+        // The frame's own step or steps, however long it took.
+        settle();
+        let first = runner.shared.fed.lock().unwrap().len();
+        settle();
+        assert_eq!(runner.shared.fed.lock().unwrap().len(), first, "it steps with no frame shown");
+        steps += first;
+    }
+    assert!(steps >= 4, "{steps} steps in 4 frames");
+}
+
 #[test]
 fn typing_pushes_the_liquid_out_and_swirls_it() {
     let mut goo = liquid();

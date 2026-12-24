@@ -1,8 +1,9 @@
 //! Timers from Timer items: each one waits on its own thread and ends with a notification and
 //! a sound. Running ones show in the tray menu, where a click cancels them.
 
-use super::{shell, toasts};
+use super::{paths, shell, toasts};
 use crate::duration::clock_text;
+use crate::timers::{Back, Kept};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -13,16 +14,78 @@ struct Timer {
     id: u32,
     label: String,
     ends: Instant,
+    /// How it's kept on disk, to go on after a restart.
+    kept: Kept,
 }
 
 static TIMERS: Mutex<Vec<Timer>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
+fn file() -> std::path::PathBuf {
+    paths::log_dir().with_file_name("timers.json")
+}
+
+/// Now, in seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Changes the running timers, and keeps them on disk as they are then.
+fn change(f: impl FnOnce(&mut Vec<Timer>)) {
+    let mut timers = TIMERS.lock().unwrap();
+    f(&mut timers);
+    let kept: Vec<Kept> = timers.iter().map(|t| t.kept.clone()).collect();
+    let temp = file().with_extension("json.tmp");
+    let saved = std::fs::write(&temp, crate::timers::to_json(&kept)).and_then(|()| std::fs::rename(&temp, file()));
+    if let Err(err) = saved {
+        log::warn!("timers: couldn't save them: {err}");
+    }
+}
+
+/// Goes on with the timers that ran when Oryx last closed, and says which ended meanwhile. Call
+/// once at start.
+pub fn restore() {
+    let kept = crate::timers::parse(&std::fs::read_to_string(file()).unwrap_or_default());
+    let mut over = Vec::new();
+    for timer in kept {
+        match timer.back(now()) {
+            Back::Running(left) => run(timer, left),
+            Back::Over => over.push(timer),
+        }
+    }
+    if over.is_empty() {
+        return;
+    }
+    change(|_| {});
+    std::thread::spawn(move || {
+        super::scan::init_com();
+        for timer in over {
+            let total = clock_text(u64::from(timer.seconds));
+            tell_done(&timer.label, &format!("The {total} timer ended while Oryx was closed"));
+        }
+        ring();
+    });
+}
+
 /// Starts a timer of `seconds`, named `label` (may be empty).
 pub fn start(seconds: u32, label: String) {
+    run(Kept { label, seconds, ends: now() + u64::from(seconds) }, seconds);
+}
+
+/// Says that a timer is over.
+fn tell_done(label: &str, text: &str) {
+    let title = if label.is_empty() { "Timer done".to_string() } else { format!("{label}: time's up") };
+    if !toasts::show(&title, text) {
+        shell::notify_titled(&title, text, false);
+    }
+}
+
+/// Runs a timer with `left` seconds to go.
+fn run(kept: Kept, left: u32) {
+    let (seconds, label) = (kept.seconds, kept.label.clone());
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let ends = Instant::now() + Duration::from_secs(u64::from(seconds));
-    TIMERS.lock().unwrap().push(Timer { id, label: label.clone(), ends });
+    let ends = Instant::now() + Duration::from_secs(u64::from(left));
+    change(|timers| timers.push(Timer { id, label: label.clone(), ends, kept }));
     log::info!("timer {id}: {seconds} s, label of {} characters", label.chars().count());
     let total = clock_text(u64::from(seconds));
     std::thread::Builder::new()
@@ -30,7 +93,7 @@ pub fn start(seconds: u32, label: String) {
         .spawn(move || {
             super::scan::init_com();
             let name = if label.is_empty() { format!("{total} timer") } else { format!("{label} ({total})") };
-            let shown = toasts::show_timer(id, &name, &local_time_after(seconds), &total, cancel);
+            let shown = toasts::show_timer(id, &name, &local_time_after(left), &clock_text(u64::from(left)), cancel);
             if !shown {
                 shell::toast(&format!("Timer for {total}: {label}"));
             }
@@ -53,13 +116,9 @@ pub fn start(seconds: u32, label: String) {
                     toasts::update_timer(id, done, &clock_text(left.as_secs()), sequence);
                 }
             }
-            TIMERS.lock().unwrap().retain(|t| t.id != id);
+            change(|timers| timers.retain(|t| t.id != id));
             toasts::remove_timer(id);
-            let title = if label.is_empty() { "Timer done".to_string() } else { format!("{label}: time's up") };
-            let text = format!("{total} timer finished");
-            if !toasts::show(&title, &text) {
-                shell::notify_titled(&title, &text, false);
-            }
+            tell_done(&label, &format!("{total} timer finished"));
             ring();
         })
         .expect("couldn't start a timer thread");
@@ -105,7 +164,7 @@ pub fn running() -> Vec<(u32, String)> {
 }
 
 pub fn cancel(id: u32) {
-    TIMERS.lock().unwrap().retain(|t| t.id != id);
+    change(|timers| timers.retain(|t| t.id != id));
     log::info!("timer {id}: cancelled");
 }
 

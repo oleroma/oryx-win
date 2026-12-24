@@ -6,7 +6,10 @@ use oryx_win::glow::{Layer, Light, Style, fading, layers};
 use std::time::{Duration, Instant};
 
 /// The glow's layers the shader takes at most.
-pub const LAYERS: usize = 6;
+/// Easing from one light to another shows both at once.
+pub const LAYERS: usize = 2 * LIGHT_LAYERS;
+/// The most layers one light has.
+const LIGHT_LAYERS: usize = 6;
 
 /// The glow inside the frame, as the GPUI Oryx has it: off; rainbow while something is worked
 /// on or written; a short fade when done; neon for a pinned item; white for a chosen one; and a
@@ -142,6 +145,18 @@ pub fn hairline(scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The layers past the last that fits were left out, so the glow jumped as it eased.
+    #[test]
+    fn both_lights_fit_while_one_eases_into_the_other() {
+        let mut g = GlowState::new();
+        g.style = Style { brightness: 1.0, shimmer: 1.0, burn: 1.0, ..Style::default() };
+        g.set(Glow::Writing);
+        g.set(Glow::Chosen);
+        let layers = g.layers(g.changed + SHIFT / 2).len();
+        assert!(layers <= LAYERS, "{layers} layers");
+        assert!(layers > LIGHT_LAYERS, "it shows both");
+    }
 
     #[test]
     fn the_glow_is_off_until_lit() {

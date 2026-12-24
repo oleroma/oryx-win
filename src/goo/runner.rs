@@ -7,7 +7,12 @@ impl Default for Runner {
         // The shared engine's liquid ([`crate::liquid`]); [`Goo`] was oryx-win's own.
         let goo = crate::liquid::EngineGoo::default();
         let shared = Arc::new(Shared {
-            inbox: std::sync::Mutex::new(Inbox { asks: Vec::new(), until: std::time::Instant::now(), stop: false }),
+            inbox: std::sync::Mutex::new(Inbox {
+                asks: Vec::new(),
+                until: std::time::Instant::now(),
+                frame: None,
+                stop: false,
+            }),
             wake: std::sync::Condvar::new(),
             field: std::sync::Mutex::new(goo.field()),
             work_ns: std::sync::atomic::AtomicU64::new(0),
@@ -145,8 +150,14 @@ impl Runner {
         }
     }
 
-    /// The steps' input since the last call, for the liquid on the graphics chip.
+    /// The steps' input since the last call, for the liquid on the graphics chip. Call once a
+    /// frame: it's what the liquid there moves on by, a step a frame at whatever rate the screen
+    /// shows them.
     pub fn take_fed(&self) -> Vec<engine::fluid::FluidInput> {
+        if let Ok(mut inbox) = self.shared.inbox.lock() {
+            inbox.frame = Some(std::time::Instant::now());
+        }
+        self.shared.wake.notify_one();
         self.shared.fed.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
     }
 
@@ -162,19 +173,22 @@ impl Runner {
     }
 }
 
-/// The liquid's thread: takes what was asked, steps it on in real time, hands the launcher
-/// each new state, and sleeps while it isn't shown.
+/// The liquid's thread: takes what was asked, steps it on in real time (on the graphics chip, with
+/// each frame shown), hands the launcher each new state, and sleeps while it isn't shown.
 pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
     let mut last = std::time::Instant::now();
     let mut measuring = false;
     loop {
-        let asks = {
+        let (asks, frame) = {
             let Ok(mut inbox) = shared.inbox.lock() else { return };
             let mut slept = false;
-            while !inbox.stop && std::time::Instant::now() >= inbox.until {
+            // On the graphics chip there's nothing to do until a frame shows or something is read
+            // back from it: sleeping as long as a step instead made the steps' rate its own.
+            let idle = |inbox: &Inbox| goo.chip && inbox.frame.is_none() && inbox.asks.is_empty();
+            while !inbox.stop && (std::time::Instant::now() >= inbox.until || idle(&inbox)) {
+                slept |= std::time::Instant::now() >= inbox.until;
                 let Ok(woken) = shared.wake.wait(inbox) else { return };
                 inbox = woken;
-                slept = true;
             }
             if inbox.stop {
                 return;
@@ -182,7 +196,7 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
             if slept {
                 last = std::time::Instant::now();
             }
-            std::mem::take(&mut inbox.asks)
+            (std::mem::take(&mut inbox.asks), inbox.frame.take())
         };
         let asked = !asks.is_empty();
         let mut fitted = false;
@@ -222,8 +236,10 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
         }
         let now = std::time::Instant::now();
         let before = goo.steps;
-        goo.advance((now - last).as_secs_f32());
-        last = now;
+        if let Some(at) = if goo.chip { frame } else { Some(now) } {
+            goo.advance(at.saturating_duration_since(last).as_secs_f32());
+            last = at;
+        }
         if goo.chip {
             let made = goo.take_fed();
             if !made.is_empty()
@@ -245,8 +261,9 @@ pub(super) fn run(mut goo: crate::liquid::EngineGoo, shared: Arc<Shared>) {
             }
         }
         shared.work_ns.fetch_add(now.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        // Until the next step is due.
-        let wait = goo.wait();
-        std::thread::sleep(std::time::Duration::from_secs_f32(wait));
+        if !goo.chip {
+            // Until the next step is due.
+            std::thread::sleep(std::time::Duration::from_secs_f32(goo.wait()));
+        }
     }
 }

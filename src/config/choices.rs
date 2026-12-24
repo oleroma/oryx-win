@@ -156,6 +156,28 @@ impl Choice for EscCloses {
     }
 }
 
+/// What a press of Esc does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscNow {
+    Nothing,
+    ClosePopup,
+    Hide,
+}
+
+impl EscNow {
+    /// What Esc does with the launcher kept open as `stay` says, closing `closes`, while its item
+    /// is `pinned` or not and a `popup` shows or not. A pinned item keeps its popup.
+    pub fn of(stay: StayOpen, closes: EscCloses, pinned: bool, popup: bool) -> EscNow {
+        // Closing only on the hotkey, Esc closes only the popup.
+        let closes = if stay == StayOpen::Hotkey { EscCloses::Popup } else { closes };
+        match closes {
+            EscCloses::Steps | EscCloses::Popup if popup && !pinned => EscNow::ClosePopup,
+            EscCloses::Steps | EscCloses::All => EscNow::Hide,
+            EscCloses::Popup => EscNow::Nothing,
+        }
+    }
+}
+
 /// What double-clicking the tray icon opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrayDoubleClick {

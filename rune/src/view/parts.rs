@@ -422,7 +422,7 @@ pub(super) fn markdown(k: &Kit, source: String, streaming: bool) -> El {
                 .map(|p| p.local.clone());
             match local {
                 Some(local) => s.show_page(local, s.text(), PageSource::Offline),
-                None => launch::open(url),
+                None => launch::open_link(url),
             }
         })
         .build(k)

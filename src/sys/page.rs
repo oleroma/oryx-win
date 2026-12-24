@@ -48,9 +48,7 @@ use wry::{
 
 /// What the page asks of the launcher.
 pub enum PageEvent {
-    /// Open this address in the browser.
-    Open(String),
-    /// Open it in a new browser tab behind the popup, which stays (a middle click).
+    /// Open this web address in a new browser tab behind the popup, which stays (a middle click).
     OpenBehind(String),
     /// Esc was pressed in the page.
     Close,
@@ -599,8 +597,9 @@ fn show_page(ShowAsk { parent, url, source, background, send }: ShowAsk) {
 /// A new search on a heavy web app shown already, like YouTube, runs inside it, as typing in
 /// its own search box would, instead of loading the whole app again. True when it did.
 fn search_in_app(url: &str, send: &Rc<dyn Fn(PageEvent)>) -> bool {
+    // `home` follows a link clicked to another site, where there's no search box to use.
     let in_app = IN_APP.contains(&origin(url).as_str())
-        && CURRENT.with(|c| c.borrow().loaded)
+        && CURRENT.with(|c| c.borrow().loaded && c.borrow().home == origin(url))
         && SHOWN.with(|shown| {
             shown.borrow().as_ref().is_some_and(|s| s.visible && s.url != url && origin(&s.url) == origin(url))
         });
@@ -682,7 +681,9 @@ fn scroll_page(x: f32, y: f32, dx: f32, dy: f32) {
 /// Keeps the page shown out of sight but still playing: a pinned item's music or video goes on
 /// in the background until it's unpinned.
 fn park_page(key: String) {
-    cancel_behind();
+    // The pinned item's page may still be loading behind the one before it: that's the one to
+    // keep, not the other item's in front.
+    swap();
     let Some(front) = SHOWN.with(|shown| shown.borrow_mut().take()) else { return };
     if !front.visible || front.url.is_empty() {
         SHOWN.with(|shown| *shown.borrow_mut() = Some(front));
@@ -832,9 +833,15 @@ fn hide() {
 }
 
 /// Clicks on links go to Oryx instead of navigating, and Esc closes the page. On an offline
-/// article, links within the same book still navigate there.
+/// article, links within the same book still navigate there. A page can send messages as this
+/// script does, so each starts with `ORYX_SECRET`, filled in anew each run: it's kept where the
+/// page can't read it, and sent by the browser's own function, taken before the page can change it.
 const SCRIPT: &str = r#"
 (function () {
+  'use strict';
+  var webview = window.chrome && window.chrome.webview;
+  var post = webview ? webview.postMessage.bind(webview) : function () {};
+  function tell(message) { post('ORYX_SECRET ' + message); }
   // No scrollbars: the page scrolls by the wheel, the keys or touch, and looks like part of
   // the popup.
   var css = 'html, body, * { scrollbar-width: none !important; } ' +
@@ -886,7 +893,7 @@ const SCRIPT: &str = r#"
     var painted = function () {
       if (told) return;
       told = true;
-      window.ipc.postMessage('painted');
+      tell('painted');
     };
     try {
       new PerformanceObserver(function (list) {
@@ -963,27 +970,27 @@ const SCRIPT: &str = r#"
   };
   // A middle click on a link opens it in a new browser tab, and the popup stays.
   document.addEventListener('auxclick', function (e) {
-    if (e.button !== 1) return;
+    if (e.button !== 1 || !e.isTrusted) return;
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a) return;
     var raw = a.getAttribute('href') || '';
     if (raw.charAt(0) === '#' || raw.indexOf('javascript:') === 0) return;
     e.preventDefault();
     e.stopPropagation();
-    window.ipc.postMessage('tab ' + a.href);
+    tell('tab ' + a.href);
   }, true);
   document.addEventListener('mousedown', function (e) {
     // No autoscroll circle on a middle click over a link.
     if (e.button === 1 && e.target && e.target.closest && e.target.closest('a[href]')) e.preventDefault();
   }, true);
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') { e.preventDefault(); window.ipc.postMessage('close'); }
+    if (e.key === 'Escape' && e.isTrusted) { e.preventDefault(); tell('close'); }
   }, true);
   // A real click or key in the page: what follows it may open the browser. A page that
   // leaves or opens a window by itself, with nobody touching it, is kept from doing so.
   ['pointerdown', 'keydown'].forEach(function (type) {
     document.addEventListener(type, function (e) {
-      if (e.isTrusted && e.key !== 'Tab' && e.key !== 'Escape') window.ipc.postMessage('gesture');
+      if (e.isTrusted && e.key !== 'Tab' && e.key !== 'Escape') tell('gesture');
     }, true);
   });
 })();
@@ -1011,6 +1018,14 @@ fn is_web(url: &str) -> bool {
 /// A new page in front starts untouched.
 fn untouched() {
     GESTURE.with(|g| g.set(None));
+}
+
+/// What Oryx's script in the pages starts its messages with: made up anew each run.
+fn secret() -> &'static str {
+    use std::hash::{BuildHasher, RandomState};
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    // Windows' own randomness seeds each `RandomState`.
+    SECRET.get_or_init(|| (0..4).map(|n| format!("{:016x}", RandomState::new().hash_one(n))).collect())
 }
 
 /// The launcher window, as the page view's parent.
@@ -1048,7 +1063,7 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
             .with_bounds(bounds.rect())
             .with_visible(false)
             .with_focused(false)
-            .with_initialization_script(SCRIPT)
+            .with_initialization_script(SCRIPT.replace("ORYX_SECRET", secret()))
             .with_ipc_handler(move |request| on_message(id, request.body()))
             .with_navigation_handler(move |to| may_navigate(id, &to))
             .with_on_page_load_handler(move |event, url| on_page_load(id, &event, &url))
@@ -1056,14 +1071,60 @@ fn make(parent: isize, url: &str, bounds: Bounds) -> Result<(WebView, u32), Stri
             .build_as_child(&Parent(parent))
             .map(|view| {
                 quiet_dialogs(&view);
+                forget_sign_ins(&view);
                 (view, id)
             })
             .map_err(|err| format!("Couldn't show the page: {err}"))
     })
 }
 
-/// A message from page view `id`'s script.
-fn on_message(id: u32, body: &str) {
+/// Forgets what earlier runs signed in to, once a run: cookies, what sites stored, and passwords
+/// and forms typed. The files sites load stay, so pages open as quickly. Also keeps the browser
+/// from saving passwords and forms at all.
+fn forget_sign_ins(view: &WebView) {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL, COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
+        ICoreWebView2_13, ICoreWebView2Profile2, ICoreWebView2Settings4,
+    };
+    use windows::core::Interface;
+    thread_local! {
+        static DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    // SAFETY: plain WebView2 calls on the page's own view, on the thread that made it.
+    let cleared = unsafe {
+        if let Ok(settings) = view.webview().Settings().and_then(|s| s.cast::<ICoreWebView2Settings4>()) {
+            _ = settings.SetIsPasswordAutosaveEnabled(false);
+            _ = settings.SetIsGeneralAutofillEnabled(false);
+        }
+        if DONE.with(|done| done.replace(true)) {
+            return;
+        }
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE;
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|result| {
+            if let Err(err) = result {
+                log::warn!("page: couldn't forget the last run's sign-ins: {err}");
+            }
+            Ok(())
+        }));
+        view.webview()
+            .cast::<ICoreWebView2_13>()
+            .and_then(|core| core.Profile())
+            .and_then(|profile| profile.cast::<ICoreWebView2Profile2>())
+            .and_then(|profile| profile.ClearBrowsingData(kinds, &handler))
+    };
+    if let Err(err) = cleared {
+        log::warn!("page: couldn't forget the last run's sign-ins: {err}");
+    }
+}
+
+/// A message from page view `id`: Oryx's script's, or one the page made up, which goes nowhere.
+fn on_message(id: u32, message: &str) {
+    let Some(body) = crate::links::own_message(secret(), message) else { return };
     // A page loading behind has drawn its first content: it shows now, without waiting for
     // the rest of it (pictures, ads, scripts) to finish loading.
     if body == "painted" {
@@ -1079,19 +1140,8 @@ fn on_message(id: u32, body: &str) {
         GESTURE.with(|g| g.set(Some(std::time::Instant::now())));
     } else if body == "close" {
         tell(PageEvent::Close);
-    } else if let Some(href) = body.strip_prefix("tab ") {
+    } else if let Some(href) = body.strip_prefix("tab ").and_then(crate::links::web) {
         tell(PageEvent::OpenBehind(href.to_string()));
-    } else if let Some(href) = body.strip_prefix("link ") {
-        // A link within an offline book goes there; anything else to the browser.
-        let stay = CURRENT.with(|c| {
-            let c = c.borrow();
-            c.source == PageSource::Offline && origin(href) == c.home
-        });
-        if stay {
-            ask(Ask::Load(href.to_string()));
-        } else {
-            tell(PageEvent::Open(href.to_string()));
-        }
     }
 }
 
@@ -1159,7 +1209,7 @@ fn on_new_window(id: u32, to: String) -> NewWindowResponse {
     if !is_front(id) {
         return NewWindowResponse::Deny;
     }
-    if touched() {
+    if touched() && crate::links::web(&to).is_some() {
         CURRENT.with(|c| c.borrow_mut().home = origin(&to));
         ask(Ask::Load(to));
     } else {

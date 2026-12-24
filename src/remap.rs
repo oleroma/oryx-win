@@ -222,9 +222,9 @@ pub struct Out {
 }
 
 impl Out {
-    /// The most one event can need: a mask tap, 8 releases, 4 presses and the key, or the
-    /// key's release, 4 releases and 8 presses back.
-    pub const CAPACITY: usize = 24;
+    /// The most one event can need: one remap ending (the key's release, 4 releases and 8
+    /// presses back) as the next starts (a mask tap, 8 releases, 4 presses and the key).
+    pub const CAPACITY: usize = 28;
 
     pub fn new() -> Out {
         Out { keys: [Send { vk: 0, down: false }; Out::CAPACITY], len: 0 }
@@ -312,6 +312,21 @@ impl Engine {
         self.active.is_some() || self.recorded_vk.is_some() || self.masked != 0
     }
 
+    /// Forgets modifiers that aren't `down` any more: Windows keeps keys from the hook while the
+    /// PC is locked, so a Win let go after Win+L would count as held for good. While a remap runs,
+    /// the ones it let go read as up, so they're left alone.
+    pub fn forget_released(&mut self, down: impl Fn(u16) -> bool) {
+        if self.held == 0 || self.active.is_some() {
+            return;
+        }
+        for (i, &(vk, _)) in MODIFIERS.iter().enumerate() {
+            if self.held & (1 << i) != 0 && !down(vk) {
+                self.held &= !(1 << i);
+            }
+        }
+        self.masked &= self.held;
+    }
+
     fn mods(&self) -> Hotkey {
         let has = |kind: Kind| self.held & kind.bits() != 0;
         Hotkey { ctrl: has(Kind::Ctrl), alt: has(Kind::Alt), shift: has(Kind::Shift), win: has(Kind::Win), vk: 0 }
@@ -361,6 +376,11 @@ impl Engine {
         else {
             return Verdict::Pass;
         };
+        // The next shortcut pressed before the last one's key was let go: that one ends first, or
+        // what it pressed would stay down.
+        if let Some(active) = self.active {
+            self.finish(active, out);
+        }
         match remap.action {
             Action::Keys(to) => self.start(vk, to, out),
             Action::Open(index) => {
@@ -552,6 +572,48 @@ mod tests {
         assert_eq!(key(&mut e, K, false), (Verdict::Swallow, vec![(C, false), (CTRL, false), (WIN, true)]));
         // Win's release is masked, so the Start menu stays shut.
         assert_eq!(key(&mut e, WIN, false).1, vec![(MASK_KEY, true), (MASK_KEY, false), (WIN, false)]);
+    }
+
+    #[test]
+    fn a_second_remap_ends_the_first() {
+        let mut e = engine(&[("Alt+C", "Ctrl+C"), ("Alt+J", "Down"), ("Alt+K", "app:notes")]);
+        key(&mut e, ALT, true);
+        key(&mut e, C, true);
+        // Rolled into the next one: C and Ctrl come up before Down goes down.
+        let (verdict, sent) = key(&mut e, J, true);
+        assert_eq!(verdict, Verdict::Swallow);
+        assert_eq!(sent[..2], [(C, false), (CTRL, false)]);
+        assert_eq!(sent.last(), Some(&(DOWN, true)));
+        // An app's shortcut ends it too.
+        assert_eq!(key(&mut e, K, true).1, vec![(DOWN, false), (ALT, true)]);
+        key(&mut e, K, false);
+        key(&mut e, ALT, false);
+        assert!(!e.busy());
+    }
+
+    #[test]
+    fn a_remap_after_another_fits_what_is_sent() {
+        let mut e = engine(&[("Ctrl+Alt+Shift+Win+J", "Down"), ("Ctrl+Alt+Shift+Win+K", "C")]);
+        for (vk, _) in MODIFIERS {
+            key(&mut e, vk, true);
+        }
+        key(&mut e, J, true);
+        assert_eq!(key(&mut e, K, true).1.last(), Some(&(C, true)));
+    }
+
+    #[test]
+    fn a_modifier_let_go_unseen_is_forgotten() {
+        let mut e = engine(&[("Win+K", "Down")]);
+        key(&mut e, WIN, true);
+        // Win+L: the release never reached the hook.
+        e.forget_released(|_| false);
+        assert_eq!(key(&mut e, K, true), (Verdict::Pass, vec![]));
+        key(&mut e, WIN, true);
+        e.forget_released(|vk| vk == WIN);
+        assert_eq!(key(&mut e, K, true).0, Verdict::Swallow);
+        // Let go for the remap, so Windows has it up: it still counts.
+        e.forget_released(|_| false);
+        assert_eq!(key(&mut e, K, false), (Verdict::Swallow, vec![(DOWN, false), (WIN, true)]));
     }
 
     #[test]

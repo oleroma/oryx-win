@@ -262,6 +262,7 @@ fn live_turn(live: &answers::Live) -> Turn {
         sources: live.sources.clone().unwrap_or_default(),
         model: live.model.clone(),
         deep: live.deep,
+        problem: None,
         unchecked: live.sources.as_ref().is_none_or(|s: &Vec<Passage>| s.is_empty()),
     }
 }

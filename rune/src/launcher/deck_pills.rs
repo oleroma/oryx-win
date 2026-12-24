@@ -17,10 +17,26 @@ impl State {
                 }
             }
         }
-        if self.chip.as_ref().is_some_and(|id| !self.deck.items.iter().any(|item| &item.id == id)) {
-            self.chip = None;
-        }
+        self.forget_removed();
         self.load_site_icons();
+    }
+
+    /// Lets go of items taken off the deck: their pins and pages, and the chip with what it shows.
+    fn forget_removed(&mut self) {
+        let items = &self.deck.items;
+        let gone = |id: &String| !items.iter().any(|item| &item.id == id);
+        let pins: Vec<String> = self.pins.keys().filter(|id| gone(id)).cloned().collect();
+        let chip_gone = self.chip.as_ref().is_some_and(gone);
+        for id in pins {
+            self.pins.remove(&id);
+            page::unload(&id);
+        }
+        if chip_gone {
+            self.chip = None;
+            self.pinned = false;
+            self.reply = None;
+            self.close_page();
+        }
     }
 
     pub(super) fn load_site_icons(&mut self) {
@@ -166,9 +182,10 @@ impl State {
             page::park(&id);
         }
         self.pins.insert(id, Pin { text, reply, page });
+        // Saved before the input empties, as the settings take the chosen item's text from there.
+        self.save_pin();
         self.set_text("");
         self.typed_len = 0;
-        self.save_pin();
     }
 
     /// Brings back what a pinned item kept, now it has the chip again.
@@ -176,11 +193,12 @@ impl State {
         let Some(id) = self.chip.clone() else { return };
         let Some(pin) = self.pins.get_mut(&id) else { return };
         let (text, reply, kept) = (pin.text.clone(), pin.reply.take(), pin.page.take());
-        if reply.is_some() {
+        // What the item before it showed goes, unless this one's own text is about to replace it.
+        if reply.is_some() || kept.is_some() || text.trim().is_empty() {
+            self.close_page();
             self.reply = reply;
         }
         if let Some(kept) = kept {
-            self.close_page();
             self.reply = None;
             self.page = Some(kept);
             self.page_placed = None;
@@ -257,8 +275,22 @@ impl State {
         if !text.is_empty() && (popup || ask) && !(same && (self.page.is_some() || self.reply.is_some())) {
             if !same {
                 self.cycled_back = self.chosen_index().is_some_and(|i| i > index);
+                // A pinned item keeps its text: the next one starts empty, or with its own.
+                let carried = !self.pinned;
+                let kept = self.pins.get(&item.id).is_some_and(|pin| pin.reply.is_some() || pin.page.is_some());
                 self.set_chip(Some(item.id.clone()));
+                if kept {
+                    return;
+                }
+                if self.text().is_empty() {
+                    if !carried {
+                        return;
+                    }
+                    self.set_text(&text);
+                    self.typed_len = text.chars().count();
+                }
             }
+            let text = self.text();
             if ask {
                 self.ask(item, text);
             } else {
@@ -291,6 +323,12 @@ impl State {
         self.preview_chip(tx);
     }
 
+    /// The page a website item opens for a text.
+    pub(super) fn page_url(&self, item: &DeckItem, text: &str) -> Option<String> {
+        let amazon = handoff::amazon_domain(self.store.config.amazon());
+        deck::link_target(&item.template.replace("{amazon}", &amazon), text)
+    }
+
     /// Shows what the chosen item gives for the text typed: a website's page at once, an
     /// assistant's answer once Tab rests on it a moment.
     pub(super) fn preview_chip(&mut self, tx: &mut Tx) {
@@ -301,8 +339,7 @@ impl State {
             return;
         }
         if let Some(item) = self.chip_item().filter(|item| item.opens_in_popup(every)).cloned() {
-            let amazon = handoff::amazon_domain(self.store.config.amazon());
-            let url = deck::link_target(&item.template.replace("{amazon}", &amazon), &query);
+            let url = self.page_url(&item, &query);
             if url.is_some_and(|url| self.page.as_ref().is_none_or(|(shown, _)| *shown != url)) {
                 self.run_item(item, query, tx);
             }

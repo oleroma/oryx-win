@@ -105,6 +105,19 @@ impl Keep {
     /// The presets for llama-server: for the models it has (a preset for one it doesn't have
     /// would stop it starting), with the devices this llama.cpp finds.
     fn presets(&self, exe: &Path) -> String {
+        // A twin on the integrated graphics for each model that runs on the card with a
+        // fallback, to answer while a game has the card.
+        let twins: Vec<(String, String)> = known_models()
+            .iter()
+            .filter(|m| self.busy_load > 0 && !crate::meaning::is_embedder(m))
+            .filter(|m| self.place(m) == ai::Place::Card)
+            .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
+            .collect();
+        self.presets_with(exe, &twins)
+    }
+
+    /// The presets with these `twins`.
+    fn presets_with(&self, exe: &Path, twins: &[(String, String)]) -> String {
         let known = known_models();
         let places: Vec<(String, ai::Place)> = self
             .places
@@ -117,15 +130,7 @@ impl Keep {
             .as_ref()
             .filter(|m| known.contains(&m.model))
             .map(|m| (m.model.as_str(), m.place.with_mode(self.gpus)));
-        // A twin on the integrated graphics for each model that runs on the card with a
-        // fallback, to answer while a game has the card.
-        let twins: Vec<(String, String)> = known
-            .iter()
-            .filter(|m| self.busy_load > 0 && !crate::meaning::is_embedder(m))
-            .filter(|m| self.place(m) == ai::Place::Card)
-            .map(|m| (m.clone(), twin_source(&self.models_dir, m)))
-            .collect();
-        ai::presets(&ai::for_mode(&devices(exe), self.gpus), &places, embedder, &twins)
+        ai::presets(&ai::for_mode(&devices(exe), self.gpus), &places, embedder, twins)
     }
 
     /// Where a model is placed, with the setting for every model.
@@ -140,9 +145,13 @@ impl Keep {
         ai::runs_on(self.place(model), &ai::for_mode(devices, self.gpus))
     }
 
-    /// What tells one way of starting the server from another, to notice a change.
+    /// What tells one way of starting the server from another, to notice a change. The twins are
+    /// left out: each model that arrives brings one, and starting the server again for it would
+    /// cut off whatever it does for others; they come with its next start.
     fn summary(&self, exe: &Path) -> String {
-        format!("{}\n{}", self.args().join(" "), self.presets(exe))
+        let twins = if self.busy_load > 0 { "with twins" } else { "no twins" };
+        let origins = format!("{ORIGINS_SETTING}={OWN_PAGES_ONLY}");
+        format!("{}\n{origins}\n{twins}\n{}", self.args().join(" "), self.presets_with(exe, &[]))
     }
 }
 
@@ -364,10 +373,10 @@ fn all_models(endpoint: &Endpoint) -> Result<Vec<Model>, String> {
 pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
     STOPPED.store(false, Ordering::SeqCst);
     let endpoint = setup.endpoint()?;
-    if models(&endpoint).is_ok() {
+    if let Ok(list) = models(&endpoint) {
         // Started by an earlier Oryx with other options: start it again with these. A server
         // that isn't Oryx's own stays as it is.
-        if !(needs_restart(setup) && stop_old_servers() > 0) {
+        if !(needs_restart(setup, &list) && stop_old_servers() > 0) {
             return Ok(endpoint);
         }
         log::info!("ai: restarted llama-server for new options");
@@ -413,6 +422,13 @@ pub fn ensure_server(setup: &Setup) -> Result<Endpoint, String> {
 // stay free, so the desktop always has room, and an unused model is put to sleep, giving its
 // memory back to games. Oryx asks in text only, so the image and audio part isn't loaded.
 
+/// llama-server's setting for which web pages may use it, and its value for only its own. Any
+/// website open in a browser could ask it otherwise. Zed and other apps aren't web pages, so
+/// they're not affected. Set as an environment variable, which a llama.cpp from before the
+/// setting passes over; as an argument it would stop that one starting.
+const ORIGINS_SETTING: &str = "LLAMA_ARG_CORS_ORIGINS";
+const OWN_PAGES_ONLY: &str = "localhost";
+
 /// Where the options of the server Oryx started last are kept, to notice when they change.
 fn options_file() -> std::path::PathBuf {
     paths::llama_dir().join("server-options.txt")
@@ -445,10 +461,27 @@ fn remember_models(list: &[Model]) {
     }
 }
 
-/// Whether the server Oryx started runs with other options than the settings now say, so the
-/// next question starts it again.
-fn needs_restart(setup: &Setup) -> bool {
-    setup.run_server && setup.endpoint().is_ok_and(|e| e.is_local()) && started_with_old_options(setup)
+/// Whether the server Oryx started, with the models in `list`, runs with other options than the
+/// settings now say, so the next question starts it again. Not in the middle of a download.
+fn needs_restart(setup: &Setup, list: &[Model]) -> bool {
+    setup.run_server
+        && !downloading(list)
+        && setup.endpoint().is_ok_and(|e| e.is_local())
+        && started_with_old_options(setup)
+}
+
+/// Whether the server is getting a model, which stopping it would cut off.
+fn downloading(list: &[Model]) -> bool {
+    list.iter().any(|m| matches!(m.status, Status::Downloading { .. }))
+}
+
+/// Settings' "Start now": starts the server, and says in Settings when it couldn't.
+pub fn start_now(setup: &Setup) {
+    change(|info| info.problem = None);
+    if let Err(err) = ensure_server(setup) {
+        log::warn!("ai: {err}");
+        change(|info| info.problem = Some(err));
+    }
 }
 
 /// Where Oryx writes llama-server's model presets: which device each model runs on.
@@ -533,6 +566,7 @@ fn start_server(exe: &Path, endpoint: &Endpoint, setup: &Setup, bare: bool) -> R
         .arg(presets_file())
         // Downloads go to the models folder and the router serves what's there.
         .env("LLAMA_CACHE", &setup.models_dir)
+        .env(ORIGINS_SETTING, OWN_PAGES_ONLY)
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null())
@@ -716,7 +750,13 @@ pub fn apply_places(setup: Setup) {
 
 /// Closes Oryx's llama-server so the next question starts it with the graphics there are now
 /// and the places the settings say. Unlike "Stop AI server", loading ahead may start it again.
+/// While it downloads a model it only lets go of the graphics; it closes for a later question.
 pub fn restart_for_gpus(setup: &Setup) {
+    if setup.endpoint().and_then(|endpoint| models(&endpoint)).is_ok_and(|list| downloading(&list)) {
+        log::info!("ai: llama-server is downloading a model, so it only unloads the others for now");
+        unload_all(setup);
+        return look(setup.clone());
+    }
     let starting = STARTING.lock().unwrap();
     let stopped = stop_old_servers();
     drop(starting);
@@ -908,7 +948,7 @@ pub struct Request {
 /// `starting` is told when that happens.
 pub fn server(setup: &Setup, starting: impl FnOnce()) -> Result<Endpoint, String> {
     let endpoint = setup.endpoint()?;
-    if models(&endpoint).is_ok() && !needs_restart(setup) {
+    if models(&endpoint).is_ok_and(|list| !needs_restart(setup, &list)) {
         return Ok(endpoint);
     }
     starting();
@@ -1068,6 +1108,9 @@ fn stream_answer(
     if status != 200 {
         return Err(ai::error_message(&raw).unwrap_or_else(|| format!("the server answered {status}")));
     }
+    if !ended && !stop.load(Ordering::SeqCst) {
+        return Err("The answer broke off: the model server stopped".into());
+    }
     log::info!("ai: {model} answered in {:.1}s", started.elapsed().as_secs_f32());
     Ok(())
 }
@@ -1169,6 +1212,7 @@ fn try_install_llama() -> Result<String, String> {
     let version = build.version();
     if installed_llama().is_some_and(|(have, _)| have == version) {
         log::info!("ai: llama.cpp {version} is the newest");
+        remove_old_builds(&version);
         return Ok(version);
     }
     let dir = paths::llama_dir();
@@ -1190,7 +1234,24 @@ fn try_install_llama() -> Result<String, String> {
     stop_old_servers();
     std::fs::write(dir.join("current.txt"), &version).map_err(|e| e.to_string())?;
     log::info!("ai: llama.cpp {version} installed");
+    remove_old_builds(&version);
     Ok(version)
+}
+
+/// Deletes the llama.cpp builds from before `current`, a gigabyte or more each. One still in use
+/// goes after a later update.
+fn remove_old_builds(current: &str) {
+    let Ok(entries) = std::fs::read_dir(paths::llama_dir()) else { return };
+    for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == current || !ai::is_build_folder(&name) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => log::info!("ai: deleted llama.cpp {name}"),
+            Err(err) => log::warn!("ai: couldn't delete llama.cpp {name}: {err}"),
+        }
+    }
 }
 
 /// Unpacks a zip with Windows' own tar.

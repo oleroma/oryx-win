@@ -1,7 +1,7 @@
 //! The AI and Sources pages, as the GPUI Oryx has them: the model server, the models and where
 //! they run, search by meaning, answers as you type, and the offline books answers cite.
 
-use oryx_win::ai::{DEFAULT_INSTRUCTION, DEFAULT_SERVER, Place, STARTERS, Status, pick_gpus};
+use oryx_win::ai::{DEFAULT_INSTRUCTION, DEFAULT_SERVER, Place, STARTERS, Status, pick_gpus, pick_model};
 use oryx_win::config::{AiGpus, AiLoad, AsYouType, Config};
 use oryx_win::deck::{DeckItem, ItemKind};
 use oryx_win::kiwix::{Source, flavour_label, size_label};
@@ -29,7 +29,7 @@ pub(super) fn ai(ui: &mut Ui) -> Vec<El> {
             "Answers from a model on this PC. Type a question, then click the Ask item on the deck (or Tab to it).",
             general,
         ),
-        ui.group("Models", info.problem.as_deref().unwrap_or(""), models),
+        ui.group("Models", info.problem.as_deref().filter(|_| info.running == Some(true)).unwrap_or(""), models),
     ];
     if open {
         out.push(ui.group(
@@ -65,16 +65,17 @@ fn server_items(ui: &mut Ui, info: &ai::Info) -> Vec<El> {
         Some(false) => ui.button("Start now", |p, _| {
             let setup = setup(p);
             std::thread::spawn(move || {
-                if let Err(err) = ai::ensure_server(&setup) {
-                    log::warn!("ai: {err}");
-                }
+                ai::start_now(&setup);
                 ai::look(setup);
             });
         }),
         Some(true) => ui.button("Stop", |p, _| ai::stop_now(setup(p), false)),
         None => el(),
     };
-    let state = ui.item("Server", running, control);
+    // What went wrong shows here while there are no models for it to show over.
+    let problem = info.problem.as_ref().filter(|_| info.running != Some(true));
+    let running = problem.map_or(running.to_string(), |problem| format!("{problem}\n{running}"));
+    let state = ui.item("Server", &running, control);
     let llama_text = match (&info.busy, &info.llama) {
         (Some(busy), _) => busy.clone(),
         (None, Some(version)) => format!(
@@ -309,6 +310,8 @@ fn main_models(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
         )
     };
     let mut out = Vec::new();
+    // With none picked, the one the server's list gives a question.
+    let automatic = pick_model(&info.models, None).map(|m| m.id.clone()).unwrap_or_default();
     type ModelOf = fn(&Config) -> String;
     let sets: [(&str, &str, &str, ModelOf, &'static str); 2] = [
         (
@@ -327,18 +330,22 @@ fn main_models(ui: &mut Ui, info: &ai::Info, config: &Config) -> Vec<El> {
         ),
     ];
     for (title, place_title, description, get, key) in sets {
-        let model = get(config);
+        let picked = get(config);
+        let model = if picked.is_empty() { automatic.clone() } else { picked };
         let control = ui.dropdown(key, models.clone(), &model, move |p, v| p.save(|c| c.set_text(key, v)));
         out.push(ui.item(title, description, control));
-        let control =
-            ui.dropdown(&format!("{key}-place"), places.clone(), config.ai_place(&model).key(), move |p, v| {
-                let model = get(p.config());
-                if !model.is_empty() {
-                    p.save(|c| c.set_ai_place(&model, Place::parse(v)));
-                    ai::apply_places(setup(p));
-                }
-            });
-        out.push(ui.item(place_title, &place_words(&model), control));
+        let words = place_words(&model);
+        let place = config.ai_place(&model).key();
+        // With no model there's nothing to place.
+        let control = if model.is_empty() {
+            ui.note("Get a model first")
+        } else {
+            ui.dropdown(&format!("{key}-place"), places.clone(), place, move |p, v| {
+                p.save(|c| c.set_ai_place(&model, Place::parse(v)));
+                ai::apply_places(setup(p));
+            })
+        };
+        out.push(ui.item(place_title, &words, control));
     }
     out
 }

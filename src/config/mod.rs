@@ -42,6 +42,19 @@ pub struct Config {
     root: Map<String, Value>,
 }
 
+/// A settings file's text, whichever way an editor encoded it.
+fn text_of(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16(&units).map_err(|err| err.to_string())
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] | rest => String::from_utf8(rest.to_vec()).map_err(|err| err.to_string()),
+    }
+}
+
 /// What loading found, so the app can tell the user about a broken file.
 #[derive(Debug)]
 pub struct Loaded {
@@ -60,19 +73,20 @@ impl Config {
         }
     }
 
+    /// Reads the file; none at all is the defaults. Notepad and PowerShell can save it with a
+    /// byte order mark or in UTF-16, which read as well.
+    pub fn read(path: &Path) -> Result<Config, String> {
+        match fs::read(path) {
+            Ok(bytes) => Config::parse(&text_of(&bytes)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     /// Reads the file, or starts from defaults when there's none. A broken file is copied next to
     /// itself first, so the user's edits are never lost.
     pub fn load(path: &Path) -> Loaded {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Loaded { config: Config::default(), broken_copy: None, error: None };
-            }
-            Err(err) => {
-                return Loaded { config: Config::default(), broken_copy: None, error: Some(err.to_string()) };
-            }
-        };
-        match Config::parse(&text) {
+        match Config::read(path) {
             Ok(config) => Loaded { config, broken_copy: None, error: None },
             Err(error) => {
                 let copy = path.with_extension("broken.json");
@@ -873,6 +887,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn reads_what_other_editors_save() {
+        let path = temp_dir("encodings").join("config.json");
+        let text = r#"{"theme": "dark"}"#;
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            [mark.to_vec(), text.encode_utf16().flat_map(unit).collect()].concat()
+        };
+        let marked = [vec![0xEF, 0xBB, 0xBF], text.as_bytes().to_vec()].concat();
+        let files = [text.into(), marked, utf16([0xFF, 0xFE], u16::to_le_bytes), utf16([0xFE, 0xFF], u16::to_be_bytes)];
+        for bytes in files {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(Config::read(&path).unwrap().theme(), Theme::Dark);
+        }
+        fs::write(&path, r#"{"theme": "dark""#).unwrap();
+        assert!(Config::read(&path).is_err(), "a slip in the file isn't no settings");
+        assert_eq!(Config::read(&path.with_file_name("none.json")), Ok(Config::default()));
+    }
+
+    #[test]
+    fn esc_does_nothing_where_nothing_would_close() {
+        let now = |stay, closes, pinned, popup| EscNow::of(stay, closes, pinned, popup);
+        use EscCloses::{All, Popup, Steps};
+        use StayOpen::{Hotkey, Never};
+        assert_eq!(now(Never, Steps, false, true), EscNow::ClosePopup);
+        assert_eq!(now(Never, Steps, false, false), EscNow::Hide);
+        assert_eq!(now(Never, Steps, true, true), EscNow::Hide, "a pinned item keeps its popup");
+        assert_eq!(now(Never, All, false, true), EscNow::Hide);
+        assert_eq!(now(Never, Popup, false, true), EscNow::ClosePopup);
+        for (stay, closes, pinned, popup) in [
+            (Never, Popup, false, false),
+            (Never, Popup, true, true),
+            (Hotkey, Steps, false, false),
+            (Hotkey, All, true, true),
+        ] {
+            assert_eq!(now(stay, closes, pinned, popup), EscNow::Nothing, "{closes:?}: another app's Esc is its own");
+        }
     }
 
     #[test]

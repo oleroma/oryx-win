@@ -380,6 +380,8 @@ struct Inbox {
     asks: Vec<Ask>,
     /// Until when it's shown and so moves on; then its thread sleeps until asked again.
     until: std::time::Instant,
+    /// A frame was shown then, and the graphics chip's liquid hasn't moved on for it yet.
+    frame: Option<std::time::Instant>,
     stop: bool,
 }
 

@@ -56,21 +56,24 @@ pub struct Page {
     current: Option<String>,
     search: TextEdit,
     input: TextEdit,
-    /// The answers' version last drawn.
+    /// The answers' version last drawn, and whether that was dark.
     seen: u64,
     dark: bool,
+    store: Store,
 }
 
 impl Page {
     fn new() -> Page {
         let mut input = TextEdit::new("");
         input.focused = true;
+        let store = Store::load();
         Page {
             current: None,
             search: TextEdit::new(""),
             input,
             seen: answers::version(),
-            dark: crate::window::system_dark(),
+            dark: crate::window::dark(&store.config),
+            store,
         }
     }
 
@@ -137,13 +140,12 @@ impl Page {
 /// Answers come in on their own threads: drawn again while anything changes.
 fn poll(page: &mut Page, _: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::from_millis(120));
-    let now = answers::version();
-    if page.seen == now {
-        return false;
-    }
-    page.seen = now;
-    tx.scroll_into_view("thread-end");
-    true
+    page.store.reload_if_changed();
+    // The thread stays at its end by itself while it's there; scrolled up to read, it stays put.
+    let now = (answers::version(), crate::window::dark(&page.store.config));
+    let changed = now != (page.seen, page.dark);
+    (page.seen, page.dark) = now;
+    changed
 }
 
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
@@ -207,13 +209,16 @@ fn turn(key: String, turn: &Turn, live: Option<&answers::Live>, k: &Kit) -> El {
             source.push_str(&format!("\n\\[{}\\] [{}]({url}) · {}  ", n + 1, passage.title, passage.book));
         }
     }
-    let note = match (live, turn.deep, turn.unchecked) {
+    let mut note = match (live, turn.deep, turn.unchecked) {
         (Some(l), _, _) if l.error.is_some() => l.error.clone().unwrap_or_default(),
         (Some(l), _, _) => l.waiting.clone().unwrap_or_default(),
         (None, true, _) => format!("Deep answer · {}", turn.model),
         (None, false, true) => format!("From the model's own knowledge, unchecked · {}", turn.model),
         (None, false, false) => format!("From your offline sources · {}", turn.model),
     };
+    if let Some(problem) = &turn.problem {
+        note = if turn.answer.trim().is_empty() { problem.clone() } else { format!("{problem} · {}", turn.model) };
+    }
     let mut out = col()
         .key(key)
         .w_full()
@@ -226,7 +231,7 @@ fn turn(key: String, turn: &Turn, live: Option<&answers::Live>, k: &Kit) -> El {
             Markdown::new(source)
                 .selectable(true)
                 .streaming(live.is_some())
-                .on_link(|_: &mut Page, url: &str| launch::open(url))
+                .on_link(|_: &mut Page, url: &str| launch::open_link(url))
                 .build(k),
         );
     }
@@ -242,6 +247,7 @@ fn live_turn(live: &answers::Live) -> Turn {
         model: live.model.clone(),
         deep: live.deep,
         unchecked: live.sources.as_ref().is_none_or(|s| s.is_empty()),
+        problem: None,
     }
 }
 

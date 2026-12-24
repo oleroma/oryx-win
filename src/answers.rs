@@ -41,6 +41,27 @@ pub struct Turn {
     /// Whether the model answered without sources, from what it knows.
     #[serde(default)]
     pub unchecked: bool,
+    /// Why the answer isn't whole, when it isn't: it was stopped, or something went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// What a question is kept with when its answer was stopped.
+pub const STOPPED: &str = "Stopped before it finished";
+/// What it's kept with when Oryx quit meanwhile.
+pub const INTERRUPTED: &str = "Oryx closed before it finished";
+
+impl Turn {
+    /// Whether it's worth keeping once it ends: always, but for one stopped before it said
+    /// anything.
+    pub fn worth_keeping(&self) -> bool {
+        !self.answer.trim().is_empty() || self.problem.as_deref().is_some_and(|p| p != STOPPED)
+    }
+
+    /// Whether the model answered it to the end.
+    fn answered(&self) -> bool {
+        self.problem.is_none() && !self.answer.trim().is_empty()
+    }
 }
 
 /// A question with its follow-ups.
@@ -99,6 +120,9 @@ impl Conversation {
             } else if turn.unchecked {
                 out.push_str("\n\n_From the model's own knowledge, unchecked._");
             }
+            if let Some(problem) = &turn.problem {
+                out.push_str(&format!("\n\n_{problem}._"));
+            }
         }
         out.push('\n');
         out
@@ -106,10 +130,12 @@ impl Conversation {
 }
 
 /// The earlier turns as chat messages, so a follow-up knows what was said. Sources of earlier
-/// turns stay out: the answers already carry what mattered.
+/// turns stay out: the answers already carry what mattered. So do turns without a whole answer:
+/// the model would take the broken one for its own.
 pub fn history_messages(turns: &[Turn]) -> Vec<Message> {
     turns
         .iter()
+        .filter(|t| t.answered())
         .flat_map(|t| {
             [
                 Message { role: "user", content: t.question.trim().to_string() },
@@ -160,8 +186,8 @@ pub struct History {
 pub const KEEP: usize = 500;
 
 impl History {
-    pub fn parse(text: &str) -> History {
-        serde_json::from_str(text).unwrap_or_default()
+    pub fn parse(text: &str) -> Result<History, String> {
+        serde_json::from_str(text).map_err(|err| err.to_string())
     }
 
     pub fn to_json(&self) -> String {
@@ -230,9 +256,23 @@ mod tests {
         });
         assert_eq!(history.conversations.len(), 2);
         assert_eq!(history.conversations[0].turns.len(), 2);
-        let back = History::parse(&history.to_json());
+        let back = History::parse(&history.to_json()).unwrap();
         assert_eq!(back.conversations, history.conversations);
-        assert_eq!(History::parse("not json").conversations.len(), 0);
+        assert!(History::parse("not json").is_err(), "a broken file isn't an empty history");
+    }
+
+    #[test]
+    fn a_broken_answer_says_so_and_is_not_passed_on() {
+        let broken = Turn { problem: Some(STOPPED.into()), ..turn("Why?", "Because the") };
+        let failed = Turn { problem: Some("the server stopped".into()), ..turn("Why?", "") };
+        let whole = turn("Who?", "A singer.");
+        assert!(broken.worth_keeping() && failed.worth_keeping());
+        assert!(!Turn { problem: Some(STOPPED.into()), ..turn("Why?", " ") }.worth_keeping());
+        assert_eq!(history_messages(&[broken.clone(), failed, whole]).len(), 2, "only the whole one");
+        let c = Conversation { id: "1".into(), started: 0, turns: vec![broken] };
+        assert!(c.markdown().contains("_Stopped before it finished._"));
+        let old = r#"{"conversations": [{"id": "1", "started": 1, "turns": [{"question": "a", "answer": "b"}]}]}"#;
+        assert_eq!(History::parse(old).unwrap().conversations[0].turns[0].problem, None);
     }
 
     #[test]

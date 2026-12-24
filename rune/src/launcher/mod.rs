@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryx_win::answers::CardPhase;
 use oryx_win::apps::{AppEntry, Catalog, ListState};
-use oryx_win::config::{AiLoad, AsYouType, EscCloses, ShowOn, StayOpen};
+use oryx_win::config::{AiLoad, AsYouType, EscNow, StayOpen};
 use oryx_win::deck::{self, Deck, DeckItem, ItemKind, Then};
 use oryx_win::icons::IconPixels;
 use oryx_win::search::rank;
@@ -262,7 +262,9 @@ pub struct State {
     pub prompt_cache: std::cell::RefCell<Option<PromptLines>>,
     /// When the window's cut, loose while the shapes change, is tightened.
     pub tighten_at: Option<Instant>,
-    pub page_placed: Option<[f32; 7]>,
+    pub page_placed: Option<[f32; 8]>,
+    /// The display the window was last placed on.
+    placed_on: Option<reveal::Display>,
     /// Whether the window is out: on screen, or being readied to come.
     pub out: bool,
     /// When the hotkey asked for it, until its first frame lands; when it was hidden, until
@@ -413,6 +415,7 @@ impl State {
             prompt_cache: Default::default(),
             tighten_at: None,
             page_placed: None,
+            placed_on: None,
             out: false,
             opened: None,
             parked: None,
@@ -470,12 +473,24 @@ impl State {
         if !self.was_front {
             return;
         }
-        let keep = match self.store.config.stay_open() {
+        if !self.stays_open() {
+            self.hide(tx);
+        }
+    }
+
+    /// Whether a click elsewhere leaves the launcher open (Settings → General).
+    fn stays_open(&self) -> bool {
+        match self.store.config.stay_open() {
             StayOpen::Always | StayOpen::Hotkey => true,
             StayOpen::OtherDisplay => reveal::cursor_on_other_monitor(self.hwnd()),
             StayOpen::Never => false,
-        };
-        if !keep {
+        }
+    }
+
+    /// The window lost the keyboard: the launcher goes, unless a page has it (a click in the page
+    /// takes it) or Settings keeps the launcher open.
+    pub fn focus_lost(&mut self, tx: &mut Tx) {
+        if self.page.is_none() && !self.stays_open() {
             self.hide(tx);
         }
     }
@@ -508,10 +523,9 @@ impl State {
         self.opened = Some(Instant::now());
         self.parked = None;
         self.system_dark = crate::window::system_dark();
-        // On another display than it was readied on, it goes there now.
-        if self.booting.take().is_some()
-            || (self.store.config.show_on() != ShowOn::Main && reveal::cursor_on_other_monitor(self.hwnd()))
-        {
+        // On another display than it was readied on, or one whose size or scale changed since, it
+        // goes there now.
+        if self.booting.take().is_some() || reveal::display_for(self.store.config.show_on()) != self.placed_on {
             self.place_window();
         }
         if self.store.reload_if_changed() {
@@ -556,7 +570,8 @@ impl State {
         let documents = self.meaning_documents(&setup);
         meaning::prepare(setup, documents);
         if config.ai_load() == AiLoad::Show || config.ai_as_you_type().answers() {
-            ai::preload(ai::Setup::from(config));
+            // The popup's model: the launcher's questions go to it.
+            ai::preload(ai::Setup::quick(config));
         }
     }
 
@@ -572,10 +587,13 @@ impl State {
             me.hide();
         }
         oryx_win::sys::shell::launcher_shown(false);
+        // Hidden in the middle of a drag, nothing else would let the cursor go.
+        if let Some(crate::view::Grip::Answer { .. }) = self.grip.take() {
+            oryx_win::sys::hold::stop();
+        }
         if self.pinned {
             // Pinned: everything stays as it is for the next show; the text is kept for a restart.
             self.save_pin();
-            self.grip = None;
             self.over = None;
             self.parked = Some(Instant::now());
             tx.request_poll();
@@ -595,7 +613,6 @@ impl State {
         self.apply_pending(tx);
         self.refresh();
         self.glow = GlowState::new();
-        self.grip = None;
         self.over = None;
         self.rounding = None;
         self.split = 0.0;
@@ -612,17 +629,17 @@ impl State {
     /// launcher; both at once; or only the popup. A pinned chip keeps its popup: Esc hides the
     /// launcher, unless Esc only closes popups.
     pub fn dismiss(&mut self, tx: &mut Tx) {
-        let popup = self.page.is_some() || self.card.is_some() || self.reply.is_some();
-        // Closing only on the hotkey, Esc closes only the popup.
-        let closes = match self.store.config.stay_open() {
-            StayOpen::Hotkey => EscCloses::Popup,
-            _ => self.store.config.esc_closes(),
-        };
-        match (closes, self.pinned, popup) {
-            (EscCloses::Popup, true, _) | (EscCloses::Popup, false, false) => {}
-            (EscCloses::Steps | EscCloses::Popup, false, true) => self.close_popup(),
-            (EscCloses::Steps | EscCloses::All, _, _) => self.hide(tx),
+        match self.esc_now() {
+            EscNow::Nothing => {}
+            EscNow::ClosePopup => self.close_popup(),
+            EscNow::Hide => self.hide(tx),
         }
+    }
+
+    /// What Esc does now.
+    fn esc_now(&self) -> EscNow {
+        let popup = self.page.is_some() || self.card.is_some() || self.reply.is_some();
+        EscNow::of(self.store.config.stay_open(), self.store.config.esc_closes(), self.pinned, popup)
     }
 
     /// Closes the page, card or answer under the input, and gives the input the keyboard.
@@ -639,7 +656,7 @@ impl State {
     /// done with; then it's cloaked and put in its place, readied out of sight (in `poll`).
     pub fn window_made(&mut self, hwnd: isize, scale: f32, tx: &mut Tx) {
         self.hwnd = hwnd;
-        crate::window::scroll_page_on_hover(hwnd);
+        crate::window::watch_page_mouse(hwnd);
         self.scale = scale;
         if let Some(me) = &self.me {
             me.set_position((-32000, -32000));
@@ -689,9 +706,13 @@ impl State {
         let height = self.desired_height();
         let (max_height, spot) = reveal::place_and_show(self.hwnd(), height, at);
         self.max_height = max_height;
+        self.placed_on = reveal::display_for(at.on);
         if let Some((window, top)) = spot {
             self.frame = window;
-            self.frame_top = top;
+            // As far up as it had risen for the prompt's lines, which are still there.
+            self.input_raised = self.input_raised.min(top - window).max(0.0);
+            self.frame_top = top - self.input_raised;
+            self.max_height += self.input_raised;
         }
         if let Some(spot) = reveal::spot(self.hwnd()) {
             self.window_h = {
@@ -819,6 +840,8 @@ impl State {
             }
         }
         let mut changed = self.run_waits(tx);
+        // Where Esc would do nothing, the app in front keeps it.
+        oryx_win::sys::shell::set_esc_acts(self.esc_now() != EscNow::Nothing);
         if let Some([energy, fx, fy, curl, shear]) = self.shared.churn.lock().unwrap().take() {
             self.sound.liquid(energy, (fx, fy), curl, shear);
         }

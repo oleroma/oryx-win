@@ -188,6 +188,17 @@ pub fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }
 
+/// Whether nothing of the window is on screen: hidden, or cloaked, as Oryx (Rune) hides.
+pub fn is_gone(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked = 0u32;
+    // SAFETY: reads a DWORD into `cloaked`, whose size is given.
+    let read = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32)
+    };
+    !is_visible(hwnd) || (read.is_ok() && cloaked != 0)
+}
+
 pub fn is_foreground(hwnd: HWND) -> bool {
     unsafe { GetForegroundWindow() == hwnd }
 }
@@ -229,22 +240,46 @@ fn monitor_at_cursor() -> Option<HMONITOR> {
     }
 }
 
-/// The display to open on: its work area in physical pixels and its scale factor.
-fn monitor_for(on: ShowOn) -> Option<(RECT, f32, u32)> {
+/// A display as the launcher was placed on it: which, its work area in physical pixels, and its
+/// DPI. Another one means the launcher has to be placed again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Display {
+    monitor: isize,
+    work: (i32, i32, i32, i32),
+    dpi: u32,
+}
+
+/// The display the launcher opens on now.
+pub fn display_for(on: ShowOn) -> Option<Display> {
+    let monitor = monitor_on(on)?;
+    let (work, _, dpi) = monitor_for(on)?;
+    Some(Display { monitor: monitor.0 as isize, work: (work.left, work.top, work.right, work.bottom), dpi })
+}
+
+/// Which monitor to open on.
+fn monitor_on(on: ShowOn) -> Option<HMONITOR> {
+    // SAFETY: plain queries.
     unsafe {
-        let monitor = match on {
-            ShowOn::Cursor => monitor_at_cursor()?,
-            ShowOn::Main => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        match on {
+            ShowOn::Cursor => monitor_at_cursor(),
+            ShowOn::Main => Some(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)),
             ShowOn::Window => {
                 let front = GetForegroundWindow();
                 // The desktop is on every display, so it says nothing: the cursor decides.
                 if front.is_invalid() || matches!(class_name(front).as_str(), "Progman" | "WorkerW") {
-                    monitor_at_cursor()?
+                    monitor_at_cursor()
                 } else {
-                    MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST)
+                    Some(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST))
                 }
             }
-        };
+        }
+    }
+}
+
+/// The display to open on: its work area in physical pixels and its scale factor.
+fn monitor_for(on: ShowOn) -> Option<(RECT, f32, u32)> {
+    let monitor = monitor_on(on)?;
+    unsafe {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(monitor, &mut info).ok().ok()?;
         let (mut dpi_x, mut dpi_y) = (96, 96);

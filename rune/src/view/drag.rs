@@ -66,7 +66,8 @@ impl State {
                 if let Some(Grip::Move { answer, .. }) = self.grip.take() {
                     let middle = spot.middle();
                     let home = spot.home_top();
-                    let (left, top) = (spot.left, self.frame_top);
+                    // Where it sits with one line typed: it rises from there for the others.
+                    let (left, top) = (spot.left, self.frame_top + self.input_raised);
                     // A length changed by the move is kept, as a drag of the bottom handle's is.
                     let height = answer
                         .map(|_| self.answer_size.min(self.answer_height() - HANDLE_HEIGHT).round().max(0.0) as u64);

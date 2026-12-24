@@ -261,17 +261,13 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 let Ok(mut state) = state.try_borrow_mut() else { return Verdict::Pass };
                 let needed = TAPS_NEEDED.load(Ordering::Relaxed);
                 if needed > 0 {
-                    let vk = key.vkCode;
-                    let modifier = matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
-                    let ours =
-                        vk == TAPS_KEY.load(Ordering::Relaxed) && modifiers_held(TAPS_MODS.load(Ordering::Relaxed));
-                    let kind = match (modifier, ours) {
-                        (true, _) => TapKey::Modifier,
-                        (false, true) => TapKey::Ours,
-                        (false, false) => TapKey::Other,
-                    };
+                    let ours = key.vkCode == TAPS_KEY.load(Ordering::Relaxed);
+                    let kind = TapKey::of(key.vkCode, down, ours, || modifiers_held(TAPS_MODS.load(Ordering::Relaxed)));
                     let gap = TAPS_GAP.load(Ordering::Relaxed);
                     tapped = state.taps.on_key(kind, down, key.time, needed, gap);
+                }
+                if down && !crate::taps::is_modifier(key.vkCode) {
+                    state.engine.forget_released(|vk| key_down(VIRTUAL_KEY(vk)));
                 }
                 let verdict = state.engine.on_key(key.vkCode as u16, down, &mut out, &mut signal);
                 if !out.keys().is_empty() {
@@ -296,13 +292,17 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Whether Windows has this key down now.
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
+}
+
 /// Whether exactly these modifiers are held (1 Alt, 2 Ctrl, 4 Shift, 8 Win).
 fn modifiers_held(mods: u32) -> bool {
-    let held = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
-    let now = u32::from(held(VK_MENU))
-        | u32::from(held(VK_CONTROL)) << 1
-        | u32::from(held(VK_SHIFT)) << 2
-        | u32::from(held(VK_LWIN) || held(VK_RWIN)) << 3;
+    let now = u32::from(key_down(VK_MENU))
+        | u32::from(key_down(VK_CONTROL)) << 1
+        | u32::from(key_down(VK_SHIFT)) << 2
+        | u32::from(key_down(VK_LWIN) || key_down(VK_RWIN)) << 3;
     now == mods
 }
 

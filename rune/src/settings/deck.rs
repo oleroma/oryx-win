@@ -752,8 +752,12 @@ fn icon_fields(ui: &mut Ui, item: &DeckItem) -> Vec<El> {
                 CONTROL,
                 |p| &mut p.glyph,
                 |p| {
+                    // Emptied to type another: the icon stays until there's one, as none at all
+                    // means the automatic icon, which has no field to type in.
                     let text = p.glyph.text.clone();
-                    p.edit_selected(|item| item.icon = text);
+                    if !text.trim().is_empty() {
+                        p.edit_selected(|item| item.icon = text);
+                    }
                 },
             );
             fields.push(ui.item("Letter or emoji", "Up to three letters, or an emoji.", field));

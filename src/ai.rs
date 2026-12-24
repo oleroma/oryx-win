@@ -388,6 +388,15 @@ impl LlamaBuild {
     }
 }
 
+/// Whether a folder is named as a llama.cpp build of Oryx's, like "b11669-cuda-vulkan".
+pub fn is_build_folder(name: &str) -> bool {
+    let Some((tag, kind)) = name.split_once('-') else { return false };
+    let number = tag.strip_prefix('b').unwrap_or_default();
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && ["cuda", "cuda-vulkan", "vulkan"].contains(&kind)
+}
+
 /// The llama.cpp build to install on this PC. With an NVIDIA card, the CUDA 13 build with
 /// its CUDA runtime, the fastest there (and the one that knows the newest cards); otherwise
 /// the Vulkan build, which uses any GPU (AMD, Intel) and falls back to the CPU. The CUDA build
@@ -720,6 +729,16 @@ pub fn split_url(url: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_llama_builds_from_other_folders() {
+        for ours in ["b11669-cuda", "b11669-vulkan", "b1-cuda-vulkan"] {
+            assert!(is_build_folder(ours), "{ours}");
+        }
+        for other in ["", "models", "b-cuda", "b11669", "b11669-cuda-old", "backup-cuda", "b12x-vulkan"] {
+            assert!(!is_build_folder(other), "{other}");
+        }
+    }
 
     #[test]
     fn reads_server_addresses() {

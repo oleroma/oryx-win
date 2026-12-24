@@ -182,6 +182,7 @@ impl Launcher {
                     sources: card.passages.clone(),
                     model: ai::short_name(&card.model),
                     deep: false,
+                    problem: None,
                 },
             );
             self.hide(window, cx);
@@ -573,6 +574,7 @@ impl Launcher {
                                 sources,
                                 model: reply.model.clone().unwrap_or_default(),
                                 deep: false,
+                                problem: None,
                             },
                         );
                     }
@@ -729,7 +731,7 @@ impl Launcher {
         self.page_task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = events.next().await {
                 let done = this.update_in(cx, |this, window, cx| match event {
-                    crate::win::page::PageEvent::Open(url) | crate::win::page::PageEvent::Failed(url) => {
+                    crate::win::page::PageEvent::Failed(url) => {
                         handoff::run(Job::Open(url), this.hwnd());
                         this.hide(window, cx);
                     }
