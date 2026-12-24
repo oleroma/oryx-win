@@ -64,6 +64,7 @@ impl Host {
             self.pace
                 .set(Mode::Custom(b.fps), self.power.1, base_of(&b));
         }
+        self.pace.may_brake(self.get(super::S::BRAKE) > 0.5);
     }
 
     /// The frame rate to draw at now, frames a second.

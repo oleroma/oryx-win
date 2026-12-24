@@ -4,7 +4,7 @@
 //! converts it to the device's own format), 4 ms blocks into a buffer of about 16 ms. The stream
 //! opens on the first sound and shuts after two seconds of quiet, so the card sleeps between.
 
-use crate::sound::{BLOCK, Cmd, RATE, Synth};
+use crate::sound::{BLOCK, Mail, RATE, Synth};
 use std::sync::mpsc::{Sender, channel};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -22,8 +22,8 @@ const QUIET_BLOCKS: u32 = 500;
 /// `WAVE_FORMAT_IEEE_FLOAT`.
 const FLOAT: u16 = 3;
 
-/// Starts the audio thread; the app sends it [`Cmd`]s through what this returns.
-pub fn start() -> Sender<Cmd> {
+/// Starts the audio thread; the app sends it [`Mail`] through what this returns.
+pub fn start() -> Sender<Mail> {
     let (tx, rx) = channel();
     let spawned = std::thread::Builder::new().name("goo-sound".into()).spawn(move || {
         let mut synth = Synth::new(rx);

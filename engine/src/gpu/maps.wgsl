@@ -19,7 +19,8 @@ struct Maps {
     // (seconds), how far the floor rises under the text where it covers a cell (of the rest
     // depth; 0 no text), how fast the inks fade (a share a second; 0 never)
     k3: vec4<f32>,
-    // unused, unused, the first field that starts afresh (a new bucket's), the field the pour
+    // the flow map's unit in radii (the pushes' own, a size on the screen, so the look's glow
+    // from the flow follows how fast it is there, whatever Feature size is), unused, the first field that starts afresh (a new bucket's), the field the pour
     // pours into
     k4: vec4<f32>,
     // how many liquids pour (the base liquid and the buckets: the fields' 0 to that less 1), how
@@ -527,7 +528,7 @@ fn cs_maps(@builtin(global_invocation_id) id: vec3<u32>) {
     let soft = u.k.z;
     let r = textureLoad(t_read, s, 0);
     // The flow: red across and green down, 128 still.
-    var fl = r.yz * (127.0 / VEL);
+    var fl = r.yz * (127.0 / (VEL * u.k4.x));
     let m = length(fl);
     if (soft > 0.0 && m > 0.0) {
         fl *= soft_limit(m, 127.0, soft) / m;

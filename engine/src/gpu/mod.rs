@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 
 /// The grid's uniforms, bindings and full-grid triangle; the app's WGSL comes after it.
+pub mod handoff;
 pub mod liquid;
 /// The liquid carried from one grid onto the next.
 mod regrid;
@@ -758,6 +759,11 @@ impl Step {
             Some([a, _]) => a * std::f32::consts::TAU / size[0] as f32,
             None => self.rect[2] / size[0] as f32,
         }
+    }
+
+    /// One of its grid's cells, design units (a ring's at its inner edge, the smallest).
+    pub fn cell_across(&self) -> f32 {
+        self.cell(self.size())
     }
 
     /// How many cells of a grid `size` wide the eddies [`Effects::swirl_size`] keeps spinning are.
@@ -2200,7 +2206,7 @@ mod tests {
 
     #[test]
     fn a_gas_with_eddies_and_no_viscosity_still_has_them_solved() {
-        // Olex 2026-12-18, Wall build 84: strands curdled at the finest Detail; a gas's small
+        // Olex 2026-12-18, Wall build 84: strands curdled at the finest Cell size; a gas's small
         // eddies (Eddy size) mix its flow with no viscosity of its own.
         let e = Effects {
             turbulence: 5.0,
@@ -2217,7 +2223,7 @@ mod tests {
     #[test]
     fn a_swirl_is_as_wide_whatever_the_grid_and_detail_only_sharpens_it() {
         // Olex 2026-12-18, Wall build 80: "granular". Swirl size counted cells, so a finer
-        // grid (his phone's screen scale, a finer Detail) rolled the gas into finer whirls.
+        // grid (his phone's screen scale, a smaller Cell size) rolled the gas into finer whirls.
         let s = Step {
             uniforms: Vec::new(),
             rect: [0.0, 0.0, 1272.0, 2772.0],

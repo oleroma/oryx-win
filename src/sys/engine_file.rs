@@ -17,24 +17,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const NAME: &str = "engine.dll";
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
-/// Starts looking at `engine.dll` next to the running exe, on a thread of its own. Call it after
-/// live tuning starts, so a loaded file is told where tune.json is.
-pub fn start() {
+/// Takes the `engine.dll` next to the running exe, if there is one, and from then on looks at it on
+/// a thread of its own, saying each time that the engine `changed`. Call it after live tuning
+/// starts, so a loaded file is told where tune.json is.
+pub fn start(changed: impl Fn() + Send + 'static) {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(file) = exe.parent().map(|d| d.join(NAME)) else { return };
     let built = modified(&exe);
-    let _ = std::thread::Builder::new().name("engine-file".into()).spawn(move || {
-        clean_copies();
-        let mut seen: Option<Option<SystemTime>> = None;
+    clean_copies();
+    let mut seen = modified(&file);
+    take(&file, seen, built);
+    let looking = std::thread::Builder::new().name("engine-file".into()).spawn(move || {
         loop {
-            let now = modified(&file);
-            if seen != Some(now) {
-                seen = Some(now);
-                take(&file, now, built);
-            }
             std::thread::sleep(LOOK_EVERY);
+            let now = modified(&file);
+            if seen != now {
+                seen = now;
+                take(&file, now, built);
+                changed();
+            }
         }
     });
+    if let Err(e) = looking {
+        log::warn!("engine: engine.dll isn't looked at again: {e}");
+    }
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {

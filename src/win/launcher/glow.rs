@@ -38,8 +38,7 @@ impl Launcher {
             self.liquid.goo_shown = newest;
             self.liquid.goo_secs = secs;
             // The sound follows how the liquid churns (a click held on by its eddies).
-            let [energy, fx, fy, curl, shear] = self.liquid.goo_shown.churn;
-            self.sound.liquid(energy, (fx, fy), curl, shear);
+            self.sound.liquid(self.liquid.goo_shown.churn);
             self.governor_frame(rate >= fps);
         }
         window.request_animation_frame();
@@ -54,7 +53,7 @@ impl Launcher {
 
     /// The Animation settings `physics` as the frame-time governor lets them run now: its frame
     /// rate, liquid cells, liquid rate, sparkles and rim lobes (see `oryx_win::frame_gov`).
-    pub(super) fn governed(&mut self, mut physics: oryx_win::goo::Physics) -> oryx_win::goo::Physics {
+    pub(super) fn governed(&mut self, mut physics: oryx_win::goo::Physics, cx: &App) -> oryx_win::goo::Physics {
         let (power, screen_hz) = self.gov.power_watch.now(self.hwnd());
         // The grid this PC runs at, picked from the liquid's measured steps (once they are): the
         // finest level at or under Liquid detail that fits the frame. The governor only ever
@@ -80,21 +79,16 @@ impl Launcher {
             }
             _ => detail,
         };
-        let base = engine::governor::Base {
-            liquid_cells: cells,
-            liquid_hz: rate,
-            sparkles: 1.0,
-            rim_lobes: oryx_win::spring::RIM_LOBES,
-        };
-        self.gov.frame_gov.set(power, fps, screen_hz, base);
+        let vals = Store::get(cx).config.engine_values();
+        self.gov.frame_gov.set(power, &vals, screen_hz);
         let plan = self.gov.frame_gov.plan();
         physics.fps = plan.fps as f32;
-        physics.rate = plan.liquid_hz as f32;
+        physics.rate = rate as f32;
         // The grid stays at the level picked for this PC: a busy PC slows the frame rate only, it
         // never makes the liquid coarser (Olex: no busy-PC brake).
         physics.detail = cells as f32;
         physics.sparkle_count = (physics.sparkle_count * plan.sparkles).round();
-        self.liquid.tab_spring.set_rim_lobes(plan.rim_lobes);
+        self.liquid.tab_spring.set_rim_lobes(plan.lobes);
         physics
     }
 
@@ -136,8 +130,6 @@ impl Launcher {
         if !tune.is_empty() && !tune.contains("no file") {
             text = format!("{text}   {tune}");
         }
-        // Which engine runs: the built-in one, or engine.dll (engine::link).
-        text = format!("{text}   {}", engine::link::status());
         Some(
             div()
                 .absolute()

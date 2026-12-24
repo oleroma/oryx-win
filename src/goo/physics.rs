@@ -1,7 +1,6 @@
 //! The liquid's settings: how it behaves and looks, and the knobs Settings → Animation shows.
 
 use super::*;
-use engine::host::settings::S;
 
 /// How the liquid behaves and looks, as Settings → Animation sets it; the defaults are Olex's
 /// swipely settings.
@@ -80,8 +79,6 @@ pub struct Physics {
     /// the size of, in DIPs (so the same on any screen, as swipely's dp), at most the frame's
     /// own half thickness.
     pub ripple: f32,
-    /// The gel body the tab moves with from pill to pill.
-    pub body: crate::spring::Body,
     /// Windows' power mode, as the engine's Performance group reads it (Power: Follow system).
     pub power: engine::governor::Mode,
 }
@@ -124,8 +121,7 @@ impl Default for Physics {
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
-            ripple: 14.0,
-            body: crate::spring::Body::default(),
+            ripple: 14.014,
             power: engine::governor::Mode::Normal,
         }
     }
@@ -281,10 +277,9 @@ impl Physics {
     }
 
     /// The liquid as the engine's settings `vals` make it (Settings → Animation, Goo lab's
-    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size and
-    /// its grid as Feature size over the Performance level's detail (Windows' normal power mode
-    /// here; the launcher picks the level for the mode it is in); the rest (Oryx's own: frame rates)
-    /// as [`Physics::default`].
+    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size,
+    /// so many of the Performance level's cells (Windows' normal power mode here; the launcher
+    /// picks the level for the mode it is in); the rest (Oryx's own: frame rates) as [`Physics::default`].
     pub fn from_engine(vals: &[f32]) -> Physics {
         let mut p = Physics::default();
         for knob in &KNOBS {
@@ -292,9 +287,8 @@ impl Physics {
                 (knob.set)(&mut p, v.clamp(knob.min, knob.max));
             }
         }
-        p.ripple = crate::liquid::setting(vals, S::FEATURE);
+        p.ripple = crate::liquid::ripple(vals, p.power);
         p.detail = crate::liquid::grid_cells(vals, p.power) as f32;
-        p.body = crate::spring::Body::from_engine(vals);
         p
     }
 }

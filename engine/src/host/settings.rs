@@ -5,8 +5,8 @@
 //!
 //! The liquid runs on the processor (as the apps run it today) or on the graphics chip
 //! (`engine::gpu::liquid`, the physically based one), and both read the same six settings, each
-//! a real quantity in real units, none doing what another does: the grid's Feature size and
-//! Detail, and the liquid's Viscosity, Flow index, Layer depth and Gravity. So the same settings
+//! a real quantity, none doing what another does: Feature size and the level's
+//! Cell size (Performance), and the liquid's Viscosity, Flow index, Layer depth and Gravity. So the same settings
 //! are the same liquid wherever it runs.
 
 /// One slider.
@@ -36,8 +36,6 @@ macro_rules! settings {
 }
 
 settings! {
-    FEATURE = "Grid" "feature" "Feature size" 14.0, 4.0, 60.0, 0.1,
-        "How big what touches the liquid is, px (1 px is 0.159 mm): how far a finger and a pour reach, and the scale of the sparkles and the shine. It never changes the grid or the liquid itself.";
     NU = "Liquid" "nu" "Viscosity" 0.012, 0.005, 5000.0, 0.0,
         "How thick the liquid is, mm² a second: water 1, olive oil 90, honey a few thousand; below 1 thinner than water. A thick liquid's eddies die sooner (one a millimetre wide lasts a tenth of a second in water, seconds only in a liquid a hundred times thinner) and the glass under it holds it harder.";
     FLOW = "Liquid" "flow" "Flow index" 2.0, 0.5, 2.0, 0.01,
@@ -49,13 +47,13 @@ settings! {
     TURBULENCE = "Liquid" "turbulence" "Turbulence" 1.0, 0.0, 5.0, 0.01,
         "How hard the layer's own 3D eddies (as big as it is deep) break its flow up, so big swirls fray instead of living on: 1 is real physics (the textbook model, Elder's), 0 a purely 2D flow, more is a cheat.";
     BACKSCATTER = "Liquid" "backscatter" "Backscatter" 0.3, 0.0, 2.0, 0.01,
-        "How much of what Turbulence takes comes back as small swirls where the flow tears, so it stays lively: a model (stochastic backscatter), real turbulence gives some back, how much is a guess; 0 none, 1 all it took, more a cheat.";
+        "How much of what Turbulence takes comes back as small swirls where the flow tears, so it stays lively: a model (stochastic backscatter), real turbulence gives some back, how much is a guess; 0 none, 1 all it took, more a cheat. The swirls are as wide as the layer is deep (Layer depth), as a layer's own eddies are, but at least 3 cells, the finest the grid can turn.";
     DRAG = "Liquid" "drag" "Drag" 0.0, 0.0, 10.0, 0.01,
         "How fast the flow slows by itself besides what its floor takes, a second (0 none): as air or a gas slows.";
     SWIRL = "Liquid" "swirl" "Swirl" 0.0, 0.0, 8.0, 0.01,
         "How hard the flow's own whirls are kept spinning (vorticity confinement: a cheat that puts back the curl the grid smears out), so it rolls into lasting curls; 0 none.";
-    SWIRL_SIZE = "Liquid" "swirl_size" "Swirl size" 0.0, 0.0, 20.0, 0.05,
-        "How wide the whirls Swirl keeps spinning are, mm (0: a grid cell, the finest it holds): a size, so a finer Detail draws the same whirls sharper.";
+    SWIRL_SIZE = "Liquid" "swirl_size" "Swirl size" 0.29, 0.29, 20.0, 0.01,
+        "How wide the whirls Swirl keeps spinning are, mm: a size, so a smaller Cell size draws the same whirls sharper. (A grid can't hold a whirl smaller than a cell: on cells bigger than this they are a cell wide.)";
     SWIRL_ENERGY = "Liquid" "swirl_energy" "Swirl energy" 1.0, 0.0, 1.0, 0.01,
         "How much of the energy the flow's drag and viscosity take Swirl may put back, 0 to 1.";
     RISE = "Rise" "rise" "Rise" 0.0, -250.0, 250.0, 1.0,
@@ -73,7 +71,7 @@ settings! {
     SPARKLES = "Sparkles" "sparkles" "Brightness" 1.4, 0.0, 3.0, 0.01,
         "How bright the sparkles are.";
     SPARKLE_COUNT = "Sparkles" "sparkle_count" "How many" 2500.0, 0.0, 8000.0, 50.0,
-        "How many sparkles ride the liquid.";
+        "How many sparkles ride the liquid at a level whose share of them is 1: each level carries its share (Performance).";
     SPARKLE_SIZE = "Sparkles" "sparkle_size" "Size" 1.21, 0.3, 3.0, 0.01,
         "How big each sparkle is.";
     TWINKLE = "Sparkles" "twinkle" "Twinkle" 1.0, 0.0, 1.0, 0.01,
@@ -195,7 +193,7 @@ settings! {
     CLEAR_THIN = "Body" "clear_thin" "Clear where thin" 3.0, 0.0, 3.0, 0.01,
         "How see-through the gel is where it is thin, in the lamp's light (needs Lamp).";
     SKIN_TIGHT = "Skin" "skin_tight" "Tightness" 0.5, 0.0, 1.0, 0.01,
-        "How tight the membrane over the gel is.";
+        "How tight the membrane over the gel is. It adds to Gel body's Surface tension, as a real skin does.";
     GLOW = "Skin" "glow" "Skin glow" 0.88, 0.0, 2.0, 0.01,
         "How bright the glowing shell at the skin is.";
     GLOW_THICKNESS = "Skin" "glow_thickness" "Skin glow thickness" 0.005, 0.001, 0.1, 0.001,
@@ -263,7 +261,7 @@ settings! {
     SURFACE_STRENGTH = "Surface" "surface_strength" "Surface strength" 0.5, 0.0, 1.0, 0.01,
         "How deep the pattern is (swipely's 50%).";
     SURFACE_SIZE = "Surface" "surface_size" "Surface size" 1.0, 0.25, 3.0, 0.01,
-        "How big the pattern is, in ripples.";
+        "How big the pattern is, times 14 px.";
     SURFACE_FINGER = "Surface" "surface_finger" "Rings under the stream" 1.0, 0.0, 1.0, 1.0,
         "The pattern rings out where the right button presses, as under swipely's finger (1 on).";
     TEXT_SIZE = "Text" "text_size" "Text size" 20.0, 10.0, 90.0, 1.0,
@@ -282,44 +280,58 @@ settings! {
         "How long the shallows take to come in when the liquid starts (a new swipe, or the launcher opening), s: the liquid first sloshes over everything, then the floor under the text or icons rises over this time and squeezes the water out (about two thirds of the way in this time, the rest soon after). Each newly active icon (Swipely's item) starts at full depth and sinks over it again; text, once in, follows the typing at once. 0: there at once.";
     POWER = "Performance" "power" "Power" 0.0, 0.0, 5.0, 1.0,
         "Which level below the engine runs at: Follow system (battery saver on: Battery saver; the system's performance mode: Smooth; else Balanced), or one level always. Light (for small panels on battery) and Ultra (for a device that needn't spare anything) are only ever picked here.";
+    FEATURE_CELLS = "Performance" "feature_cells" "Feature size" 7.7, 3.0, 40.0, 0.1,
+        "How big what touches the liquid is, in cells of the grid: how far a finger and a pour reach, and the scale of the sparkles and the shine. One for every level, so on the screen it is this many times the level's Cell size, and grows and shrinks with it (7.7 cells of 1.82 px are 14 px, 2.2 mm). At most half the shape's smaller side. It pushes nothing: how hard a switch, typing or a stream push is theirs alone.";
+    BRAKE = "Performance" "brake" "Bigger cells when slow" 1.0, 0.0, 1.0, 1.0,
+        "When the device can't hold even 24 frames a second, the cells get bigger (one step, until the app starts again). Off: they stay as Cell size says, and the frame rate drops further.";
     LIGHT_FPS = "Performance" "light_fps" "Light: frame rate" 30.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     LIGHT_STEPS = "Performance" "light_steps" "Light: liquid steps" 30.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
-    LIGHT_DETAIL = "Performance" "light_detail" "Light: detail" 4.0, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    LIGHT_DETAIL = "Performance" "light_detail" "Light: cell size" 4.0, 0.5, 8.0, 0.01,
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+    LIGHT_MOST_CELLS = "Performance" "light_most_cells" "Light: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
+        "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     LIGHT_SPARKLES = "Performance" "light_sparkles" "Light: sparkles" 0.0, 0.0, 1.0, 0.01,
         "The share of the sparkles the liquid carries at this level (0: none, and nothing is spent on them).";
     SAVER_FPS = "Performance" "saver_fps" "Battery saver: frame rate" 30.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     SAVER_STEPS = "Performance" "saver_steps" "Battery saver: liquid steps" 30.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
-    SAVER_DETAIL = "Performance" "saver_detail" "Battery saver: detail" 2.6, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    SAVER_DETAIL = "Performance" "saver_detail" "Battery saver: cell size" 2.6, 0.5, 8.0, 0.01,
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+    SAVER_MOST_CELLS = "Performance" "saver_most_cells" "Battery saver: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
+        "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     SAVER_SPARKLES = "Performance" "saver_sparkles" "Battery saver: sparkles" 0.5, 0.1, 1.0, 0.01,
         "The share of the sparkles the liquid carries at this level.";
     BALANCED_FPS = "Performance" "balanced_fps" "Balanced: frame rate" 240.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     BALANCED_STEPS = "Performance" "balanced_steps" "Balanced: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
-    DETAIL = "Performance" "detail" "Balanced: detail" 1.82, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    DETAIL = "Performance" "detail" "Balanced: cell size" 1.82, 0.5, 8.0, 0.01,
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+    BALANCED_MOST_CELLS = "Performance" "balanced_most_cells" "Balanced: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
+        "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     BALANCED_SPARKLES = "Performance" "balanced_sparkles" "Balanced: sparkles" 1.0, 0.1, 1.0, 0.01,
         "The share of the sparkles the liquid carries at this level.";
     SMOOTH_FPS = "Performance" "smooth_fps" "Smooth: frame rate" 240.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     SMOOTH_STEPS = "Performance" "smooth_steps" "Smooth: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
-    SMOOTH_DETAIL = "Performance" "smooth_detail" "Smooth: detail" 1.3, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    SMOOTH_DETAIL = "Performance" "smooth_detail" "Smooth: cell size" 1.3, 0.5, 8.0, 0.01,
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+    SMOOTH_MOST_CELLS = "Performance" "smooth_most_cells" "Smooth: most cells" 250000.0, 20000.0, 1000000.0, 10000.0,
+        "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     SMOOTH_SPARKLES = "Performance" "smooth_sparkles" "Smooth: sparkles" 1.0, 0.1, 1.0, 0.01,
         "The share of the sparkles the liquid carries at this level.";
     ULTRA_FPS = "Performance" "ultra_fps" "Ultra: frame rate" 240.0, 24.0, 240.0, 1.0,
         "The most frames a second at this level (the screen's own rate caps it). The engine drops below it only when the device can't keep up, never under 24.";
     ULTRA_STEPS = "Performance" "ultra_steps" "Ultra: liquid steps" 240.0, 10.0, 240.0, 1.0,
         "The most times a second the liquid moves on at this level: at or above the frame rate, every frame; below it, frames in between show the liquid as it was.";
-    ULTRA_DETAIL = "Performance" "ultra_detail" "Ultra: detail" 0.8, 0.5, 8.0, 0.01,
-        "How fine the liquid is worked out at this level, px a cell (smaller is finer and costs more). It doesn't change the liquid, only how sharply it is drawn; held between Feature size / 40 and Feature size / 3.1.";
+    ULTRA_DETAIL = "Performance" "ultra_detail" "Ultra: cell size" 0.8, 0.5, 8.0, 0.01,
+        "How big a cell of the grid the liquid is worked out on is at this level, px: smaller is finer and costs more (half as big, four times the cells). It alone sets the grid, up to Most cells. The liquid stays the same, drawn sharper or softer, but Feature size is counted in these cells and follows it.";
+    ULTRA_MOST_CELLS = "Performance" "ultra_most_cells" "Ultra: most cells" 1000000.0, 20000.0, 1000000.0, 10000.0,
+        "The most cells the grid may have at this level: a shape so big that Cell size would need more gets bigger cells instead (the size in use shows by Cell size). On the processor at most 40,000, whatever this says.";
     ULTRA_SPARKLES = "Performance" "ultra_sparkles" "Ultra: sparkles" 1.0, 0.0, 3.0, 0.01,
         "The share of the sparkles the liquid carries at this level: 1 as many as Smooth, 3 three times as many.";
 }
@@ -394,6 +406,13 @@ pub fn liquid_uses(name: &str) -> bool {
     !NOT_LIQUID
         .iter()
         .any(|s| SETTINGS[*s as usize].name == name)
+}
+
+/// Feature size in cells for one saved in px, as it was until engine 0.53 (setting "feature"), at
+/// the Cell size `cell` it was used with: the same size on the screen, to the slider's step.
+pub fn feature_cells_of(px: f32, cell: f32) -> f32 {
+    let d = &SETTINGS[S::FEATURE_CELLS as usize];
+    ((px / cell.max(0.05) * 10.0).round() / 10.0).clamp(d.min, d.max)
 }
 
 /// Settings whose slider runs evenly over the value's logarithm (they span decades).

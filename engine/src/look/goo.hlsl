@@ -61,7 +61,7 @@
 // @host float4 hgtAt(float2 g)    the height map at g
 // @host float4 inkAt(float2 g)    the dye map at g (premultiplied)
 // @host float4 glintAt(float2 c)  the sparkles' map's cell c (whole numbers)
-// @host float4 accentTaps(float2 p, float e, float r)  the shapes' field at p plus (e, 0), minus (e, 0), plus (0, e), minus (0, e)
+// @host float4 accentTaps(float2 p, float e, float r)  the shapes' field (as [da]: domeDepth) at p plus (e, 0), minus (e, 0), plus (0, e), minus (0, e)
 // @host bool mapsOn()             whether the liquid's maps are bound
 
 // The least of the goo dot's coverage its surface, sparkles, liquid and gel are worked out at (see main).
@@ -494,6 +494,27 @@ float skinSpec(float3 n, float a2) {
     return s * s;
 }
 
+// The skin's dome over any shape: a membrane held at the shape's outline and pushed up evenly from
+// below (engine::look::dome), smooth everywhere. A distance to the nearest edge folds along the
+// lines as far from two edges (a square's diagonals), and a dome drawn from it shows them as a
+// faint cross (Olex 2026-12-24, Swipely's small goo). So the app reads the shape's dome map (the
+// engine makes it once for a shape), and hands [look] and gives back from [accentTaps] the depth
+// domeDepth makes of it, in place of its distance; only the coverage [ac] is the distance's.
+// A circle's distance is its dome's already, and needs no map.
+// The cells of a box's map across half its smaller side, and how far below the outline a map goes.
+static const float DOME_CELLS = 40.0;
+static const float DOME_LOW = 0.25;
+// The membrane's height as a map holds it, 16 bits over red and green: 1 at its top, 0 on the
+// outline, less past it.
+float domeHeight(float4 t) {
+    return (t.r * 256.0 + t.g) * (255.0 / 65535.0) * (1.0 + DOME_LOW) - DOME_LOW;
+}
+// How deep under the outline a round drop [wl] wide stands as high as that ([h], domeHeight), as
+// domeAt takes it; past the outline, the distance [d] itself.
+float domeDepth(float d, float h, float wl) {
+    return d < 0.0 ? wl * (sqrt(clamp(1.0 - h, 0.0, 1.0)) - 1.0) : d;
+}
+
 // How high the skin's dome stands at a point [d] from the edge (negative inside) of a part
 // [wl] wide (its half width there): 0 on the edge, 1 along its middle, round as a drop between.
 float domeAt(float d, float wl) {
@@ -625,9 +646,8 @@ float3 dyeFilter(float4 c, float4 b, float pa, float s, float hgt, float2 dep) {
 // light and sky, the crescent, glints, pearl and sparkles, each as strong
 // as it is there). A clear body shows no body colour and no darkening, only the light.
 float4 gelLit(float4 c, float2 p, float d, float rr, float wl, float2 ce, float r, float3 sf, float ss, float2 kr, float sp, float4 lq, float pa, float3 fk, float2 dep) {
-    // The slope over a fifth of its radius each way, not a pixel: a distance field creases where
-    // its nearest edge changes (a rounded shape's diagonals), and a pixel's slope would light
-    // that crease as a line. Leaned toward its middle's outward way too, as a round drop's is.
+    // The slope over a fifth of its radius each way, not a pixel, so where shapes melt together no
+    // seam of their fields is lit as a line. Leaned toward its middle's outward way too, as a round drop's is.
     float e = clamp(rr * 0.2, 1.5, 14.0);
     // Only the dome's shading and its surface read the slope: sparkles and pearl alone
     // skip its four extra looks at the whole shape.
@@ -961,7 +981,7 @@ float4 glowOn(float4 dst, float3 e, float t) {
 
 // The goo at pixel p (px), over [o] (what the app drew under it, premultiplied), from the shape the
 // app worked out there; it gives back the goo drawn over [o], premultiplied. The shape:
-//  da  its distance at p (px, negative inside)       ca  its colour, the water's dye (unpremultiplied)
+//  da  its depth at p (px, negative inside: domeDepth; a circle's distance)       ca  its colour, the water's dye (unpremultiplied)
 //  pa  its level's opacity                           ow  1 where it is the liquid's own shape, else 0
 //  ia  its skin glow's shell (px), sa how strong     ga  the skin glow's colour
 //  ce  its middle (where the dome leans its normal)  rr  its radius, wl its half width here (px)

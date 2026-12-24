@@ -79,7 +79,7 @@ impl Default for EngineGoo {
 /// The engine's settings for Oryx: its "oryx-win" profile (Goo lab's Oryx tab), each setting
 /// the profile lacks as made.
 pub fn engine_settings() -> Vec<f32> {
-    engine::link::profile("oryx-win")
+    engine::host::profile::values("oryx-win")
         .filter(|v| v.len() == SETTINGS.len())
         .unwrap_or_else(|| SETTINGS.iter().map(|s| s.default).collect())
 }
@@ -100,15 +100,20 @@ pub fn base_liquid(vals: &[f32]) -> Bucket {
 }
 
 /// What the engine's Performance level spends with settings `vals` and Windows' power mode
-/// `power` (Power: Follow system): its frame rate, liquid steps, detail and sparkles.
+/// `power` (Power: Follow system): its frame rate, liquid steps, Cell size and sparkles.
 pub fn budget(vals: &[f32], power: engine::governor::Mode) -> engine::host::perf::Budget {
     engine::host::perf::budget(vals, engine::host::perf::Level::of(vals, power))
 }
 
+/// Feature size in px: so many of the level's cells (`engine::host::Host::ripple_asked`).
+pub fn ripple(vals: &[f32], power: engine::governor::Mode) -> f32 {
+    setting(vals, S::FEATURE_CELLS) * budget(vals, power).detail
+}
+
 /// The engine's cells across its dot (5.2 ripples) as Goo lab's (`engine::host::Host::dot_cells`):
-/// as many cells a ripple as Feature size holds cells of the level's detail (px a cell), 3.1 to 40.
+/// Feature size's cells a ripple.
 pub fn grid_cells(vals: &[f32], power: engine::governor::Mode) -> i32 {
-    budget(vals, power).dot_cells(setting(vals, S::FEATURE))
+    budget(vals, power).dot_cells(ripple(vals, power))
 }
 
 /// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
@@ -135,7 +140,7 @@ pub struct Costing {
 }
 
 impl Costing {
-    /// See [`EngineGoo::step_costs`]: each level's cells across 5.2 ripples, as Detail makes them.
+    /// See [`EngineGoo::step_costs`]: each level's cells across 5.2 ripples, as Cell size makes them.
     pub fn measure(&self) -> Vec<(i32, f32)> {
         const WARM: usize = 3;
         const TIMED: usize = 6;
@@ -145,9 +150,11 @@ impl Costing {
             let mut g = EngineGoo::default();
             let mut vals = self.vals.clone();
             // The level the goo runs at (Balanced: Windows' power mode as it is on a plugged-in PC).
-            vals[S::DETAIL as usize] =
-                setting(&vals, S::FEATURE) * 2.0 * engine::fluid::FluidCore::MIN_R / cells as f32;
+            // The ripple stays as big: only the cells it is counted in change.
             vals[S::POWER as usize] = 2.0;
+            let across = cells as f32 / (2.0 * engine::fluid::FluidCore::MIN_R);
+            vals[S::DETAIL as usize] = ripple(&vals, engine::governor::Mode::Normal) / across;
+            vals[S::FEATURE_CELLS as usize] = across;
             g.set_engine(&vals);
             g.fit(&self.shape, self.at, self.half);
             g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
@@ -681,7 +688,7 @@ impl Gel {
     /// The look as the engine's Oryx profile has it (Goo lab's Look and Lamp settings), the rest
     /// as [`Gel::default`].
     pub fn profiled() -> Gel {
-        match engine::link::profile("oryx-win") {
+        match engine::host::profile::values("oryx-win") {
             Some(vals) if vals.len() == SETTINGS.len() => Gel::from_engine(&vals),
             _ => Gel::default(),
         }
@@ -907,8 +914,9 @@ mod tests {
             out += &format!("{:?}{:?}{:?}", g.uniforms(&LOOK_NAMES[..]), g.layer(), g.gel);
             // The text's zone, which the look draws its dip from (the text's settings work there).
             out += &format!("{:?}", g.host.maps[4].rgba);
-            // The tab's gel body (the Gel body group), as the frame's spring takes it.
-            out += &format!("{:?}", crate::goo::Physics::from_engine(vals).body);
+            // The tab's gel body (the Gel body group).
+            out += &format!("{:?}", engine::host::gel::physics(vals, &Default::default()));
+            out += &format!("{}", vals[S::GEL_SOFTNESS as usize]);
             // What the Performance level spends (the launcher's governor aims at its frame rate).
             out += &format!("{:?}", g.host.budget());
             out
@@ -919,7 +927,9 @@ mod tests {
         base[S::SURFACE_STRENGTH as usize] = 0.5;
         let mut dead = Vec::new();
         for (i, d) in SETTINGS.iter().enumerate() {
-            if engine::host::settings::lab_only(d.name) || !engine::host::settings::shown(i, &base) {
+            // (Bigger cells when slow: Oryx's liquid keeps its cells, only its frame rate drops.)
+            if d.name == "brake" || engine::host::settings::lab_only(d.name) || !engine::host::settings::shown(i, &base)
+            {
                 continue;
             }
             let mut from = base.clone();
@@ -1187,7 +1197,7 @@ mod tests {
     #[test]
     fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
         assert_eq!(Gel::profiled(), Gel::default());
-        // All but the grid, which is now Feature size over the level's detail (as Goo lab's).
+        // All but the grid, which is now Feature size's cells (as Goo lab's).
         let vals = engine_settings();
         assert_eq!(
             Physics::profiled(),
@@ -1196,23 +1206,22 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_is_feature_size_over_the_levels_detail_as_in_goo_lab() {
+    fn feature_size_is_counted_in_the_levels_cells_as_in_goo_lab() {
         let mut vals = engine_settings();
-        vals[S::FEATURE as usize] = 14.0;
+        vals[S::FEATURE_CELLS as usize] = 7.7;
         vals[S::DETAIL as usize] = 1.82;
-        // Balanced's detail (Windows' normal power mode): 14 / 1.82 cells a ripple, across the dot's 5.2 ripples.
+        // Balanced's cells (Windows' normal power mode): 7.7 a ripple, across the dot's 5.2 ripples.
         assert_eq!(grid_cells(&vals, Mode::Normal), 40);
-        vals[S::DETAIL as usize] = 0.91;
-        assert_eq!(grid_cells(&vals, Mode::Normal), 80, "half the px a cell, twice the cells");
-        vals[S::DETAIL as usize] = 8.0;
-        assert_eq!(grid_cells(&vals, Mode::Normal), 16, "held at 3.1 cells a ripple");
+        vals[S::DETAIL as usize] = 4.0;
+        assert_eq!(grid_cells(&vals, Mode::Normal), 40, "bigger cells, a bigger ripple");
         let p = Physics::from_engine(&vals);
-        assert_eq!((p.ripple, p.detail), (14.0, 16.0));
-        // Energy saver: the Battery saver level's own detail; Power can pick a level whatever the mode.
-        vals[S::SAVER_DETAIL as usize] = 3.64;
-        assert_eq!(grid_cells(&vals, Mode::Battery), 20);
+        assert!((p.ripple - 30.8).abs() < 1e-3, "{}", p.ripple);
+        assert_eq!(p.detail, 40.0);
+        // Energy saver: the Battery saver level's own cells; Power can pick a level whatever the mode.
+        vals[S::SAVER_DETAIL as usize] = 3.0;
+        assert!((ripple(&vals, Mode::Battery) - 23.1).abs() < 1e-3);
         vals[S::POWER as usize] = 1.0;
-        assert_eq!(grid_cells(&vals, Mode::Normal), 20);
+        assert!((ripple(&vals, Mode::Normal) - 23.1).abs() < 1e-3);
     }
 
     #[test]
@@ -1228,13 +1237,13 @@ mod tests {
     fn engine_settings_saved_in_oryx_reach_its_liquid() {
         let mut config = crate::config::Config::default();
         config.set_engine("detail", 0.91);
-        config.set_engine("feature", 20.0);
+        config.set_engine("feature_cells", 20.0);
         config.set_engine("nu", 1e9);
         let vals = config.engine_vals();
         assert_eq!(vals[S::DETAIL as usize], 0.91);
         assert_eq!(vals[S::NU as usize], SETTINGS[S::NU as usize].max, "held to its range");
         let p = config.goo_physics();
-        assert_eq!(p.ripple, 20.0);
+        assert!((p.ripple - 18.2).abs() < 1e-3, "{}", p.ripple);
         assert_eq!(p.detail, grid_cells(&vals, Mode::Normal) as f32);
         let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
         g.set_engine(&vals);

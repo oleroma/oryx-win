@@ -180,7 +180,7 @@ impl Launcher {
         let deck = self.render_deck(&widths, cx);
         let reply = self.reply.as_ref().map(|reply| self.render_reply(reply, cx));
         let glow = self.glow();
-        let physics = self.governed(Store::get(cx).config.goo_physics());
+        let physics = self.governed(Store::get(cx).config.goo_physics(), cx);
         self.goo.set_physics(physics);
         self.tick_glow(glow, window);
         let style = Store::get(cx).config.glow_style();
@@ -313,8 +313,7 @@ impl Launcher {
         // Where the tab meets the frame it bends round the pill beside it, the same gap
         // from it all the way: one centre with that pill's end.
         let fillet = round + PILL_GAP;
-        let liquid = Store::get(cx).config.goo_physics();
-        let body = liquid.body;
+        self.liquid.tab_spring.set(&Store::get(cx).config.engine_values());
         let pill = self.deck_spots.tab_at.get();
         let top = pill.map(|(_, _, top)| top);
         self.liquid.tab_spring.aim(
@@ -328,8 +327,8 @@ impl Launcher {
         // The liquid inside pushes the tab back as it sloshes.
         let pill_height = self.deck_look.cell_height() - PILL_GAP;
         let (along, flat) = self.liquid.goo_shown.push;
-        self.liquid.tab_spring.liquid(along, flat, dt, &body, pill_height);
-        self.liquid.tab_spring.step(dt, &body);
+        self.liquid.tab_spring.liquid(along, flat, dt, pill_height);
+        self.liquid.tab_spring.step(dt);
         let tab = pill.and_then(|(left, right, top)| {
             // A tab clear of the frame's corner stays clear of it, so its curve into the
             // frame never flips to a flush side and back as it lands.
@@ -340,7 +339,7 @@ impl Launcher {
                 if high - right >= clear { high - clear } else { high },
             );
             let height = self.deck_look.cell_height() - PILL_GAP;
-            let (left, right) = self.liquid.tab_spring.drawn(&body, height, round * 2.0, bounds)?;
+            let (left, right) = self.liquid.tab_spring.drawn(height, round * 2.0, bounds)?;
             Some((left, right, top))
         });
         oryx_win::shape::inset_tab_frame(
@@ -425,10 +424,9 @@ impl Launcher {
         let count = self.deck.items.len();
         let index =
             self.chip.as_ref().and_then(|id| self.deck.items.iter().position(|item| &item.id == id)).unwrap_or(0);
-        let liquid = Store::get(cx).config.goo_physics();
-        let physics = liquid.body.physics;
+        self.sound.set(&Store::get(cx).config.engine_values());
         let now = self.liquid.sound_epoch.elapsed().as_millis() as i64;
-        self.sound.switch(index, count, 1.0, None, physics, now);
+        self.sound.switch(index, count, 1.0, None, now);
     }
 
     /// Neon light from behind pinned pills, where something is kept going: rainbow inside each,

@@ -1,11 +1,11 @@
 // Oryx (Rune)'s own part of the goo's shader: the input's frame (the well and the chosen pill's tab)
 // as the GPUI Oryx draws it, pixel for pixel. How the goo is lit and coloured (the look) is the
-// engine's (engine/shader/goo.look, made into WGSL as the engine's look/goo.wgsl), put in at the
-// "// @look" line. What's the frame's own is the GPUI Oryx's `win/goo.hlsl`, and its pictures round
+// engine's, with the liquid's maps it reads (engine/shader/goo.look, made into WGSL as the engine's
+// look/goo.wgsl, and look/maps.wgsl), put in at the "// @look" line as the engine in use has them. What's the frame's own is the GPUI Oryx's `win/goo.hlsl`, and its pictures round
 // the goo (`raster::panel`, `raster::top_shade`, `raster::outer_shadow`, `raster::glow`):
 //  - the frame's distance is read from its own distance field (fieldTex.r, pixels inside its edge),
 //    worked out on the processor from its outline as the GPUI Oryx does, with Shallows' cover in g;
-//  - the liquid's maps are the engine's, as the GPUI Oryx's runner hands them;
+//  - the liquid's maps are the engine's own (its second group: `engine::link::maps::Bound`);
 //  - it draws straight into Rune's pass at two effect slots, over the frame's box: the plate
 //    (`fs_plate`: the frame's fill and border with the deck's shade over its top) under the deck's
 //    pills, and the goo (`fs_goo`: the goo with its rim light and the tab's shadow on the pills
@@ -18,8 +18,6 @@ struct Frame {
     skin: vec4f,      // its half width (px), pa, unused, unused
     accent: vec4f,    // the water's colour (rgb) and how solid it is (a)
     glowCol: vec4f,   // ga: the skin glow's colour
-    reach: vec4f,     // the liquid's reach each way (radii), its cells across and down
-    glint: vec4f,     // the sparkles' cells across and down, a cell's size (radii)
     light: array<vec4f, 24>, // the rim's light, per layer: colour (straight alpha), then full for, fading over (px)
     lightN: vec4f,    // how many layers, how far in it reaches at most (px), and with the flicker (px), flicker on (1)
     line: vec4f,      // the plate's border (straight alpha); its width (px) in the shade's w
@@ -31,36 +29,9 @@ struct Frame {
 };
 @group(0) @binding(8) var<uniform> F: Frame;
 @group(0) @binding(1) var fieldTex: texture_2d<f32>;   // r: pixels inside the edge, g: Shallows' cover
-@group(0) @binding(2) var liqMap: texture_2d<f32>;
-@group(0) @binding(3) var inkMap: texture_2d<f32>;
-@group(0) @binding(4) var hgtMap: texture_2d<f32>;
-@group(0) @binding(5) var glintMap: texture_2d<f32>;
-@group(0) @binding(6) var linearClamp: sampler;
 @group(0) @binding(7) var depthTex: texture_2d<f32>;   // r: how deep inside, creases rounded (`smooth_depths`)
 @group(0) @binding(9) var reliefTex: texture_2d<f32>;  // the light's flicker every 4 px: r bright, g deep
 @group(0) @binding(10) var topTex: texture_2d<f32>;    // per column: where the deck's shade falls from, and the shape's first row
-
-fn evalMap(m: texture_2d<f32>, g: vec2f) -> vec4f {
-    let s = vec2f(textureDimensions(m));
-    return textureSampleLevel(m, linearClamp, g / s, 0.0);
-}
-
-fn flowN2() -> vec2f { return F.reach.zw; }
-fn reach2() -> vec2f { return F.reach.xy; }
-fn gridAt(q: vec2f) -> vec2f {
-    let g = (q + reach2()) * (0.5 * flowN2() / reach2()) + 1.0;
-    return clamp(g, vec2f(0.5), flowN2() + 1.5);
-}
-fn cellR() -> f32 { return 2.0 * reach2().x / max(flowN2().x, 1.0); }
-fn glintN2() -> vec2f { return F.glint.xy; }
-fn glintCell() -> f32 { return F.glint.z; }
-fn liqAt(g: vec2f) -> vec4f { return evalMap(liqMap, g); }
-fn hgtAt(g: vec2f) -> vec4f { return evalMap(hgtMap, g); }
-fn inkAt(g: vec2f) -> vec4f { return evalMap(inkMap, g); }
-fn glintAt(c: vec2f) -> vec4f {
-    let n = vec2i(textureDimensions(glintMap));
-    return textureLoad(glintMap, clamp(vec2i(c), vec2i(0), n - 1), 0);
-}
 
 fn mapsOn() -> bool { return U.flowK.w > 0.5; }
 

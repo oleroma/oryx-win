@@ -175,8 +175,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         launcher.update(|c| c.set_pinned_chips(&[]));
         let saved = Config::load(&path).config;
-        let margin = saved.engine_vals()[engine::host::settings::S::SHALLOW_MARGIN as usize];
-        assert_eq!(margin, 12.0, "the Settings window's change was written over");
+        let margin = saved.engine_values().get("shallow_margin");
+        assert_eq!(margin, Some(12.0), "the Settings window's change was written over");
         _ = std::fs::remove_dir_all(&dir);
     }
 }

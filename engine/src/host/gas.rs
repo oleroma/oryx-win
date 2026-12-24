@@ -3,7 +3,7 @@
 //! settings mean the same in every app, and an app uses those that apply to it (a gas has no
 //! layer: Wave speed for its Layer depth and Gravity; it rises along the screen; a solid moves
 //! through it). An app sets them by name each frame, as its scene says, and steps each gas by its
-//! key. The grid's cells are a Performance level's Detail ([`cell_of`]). The source that pours it
+//! key. The grid's cells are a Performance level's Cell size ([`cell_of`]). The source that pours it
 //! is the app's WGSL.
 
 use super::settings::{S, SETTINGS};
@@ -19,7 +19,7 @@ pub const MIXING_LENGTH: f32 = 0.075;
 /// names, units and ranges (Olex 2026-12-18: "nothing that controls simulation should be app
 /// specific").
 pub const USES: [S; 19] = [
-    S::FEATURE,
+    S::FEATURE_CELLS,
     S::NU,
     S::FLOW,
     S::WAVE,
@@ -66,7 +66,7 @@ pub struct GasPlace {
     pub colour: bool,
 }
 
-/// The design units a grid cell is at a Performance level's Detail `detail` (CSS px a cell, as the
+/// The design units a grid cell is at a Performance level's Cell size `detail` (CSS px a cell, as the
 /// liquid's) on a screen of `mm` millimetres a design unit.
 pub fn cell_of(detail: f32, mm: f32) -> f32 {
     detail.max(0.1) * crate::material::MM_PER_DIP / mm.max(1e-6)
@@ -103,10 +103,11 @@ impl Gases {
     }
 
     /// What gas `key`'s settings make of the engine's fluid effects, on a screen of `mm`
-    /// millimetres a design unit (the effects are in design units).
-    pub fn effects(&self, key: &str, mm: f32, colour: bool) -> Effects {
+    /// millimetres a design unit (the effects are in design units), its grid's cells `cell` design
+    /// units big.
+    pub fn effects(&self, key: &str, mm: f32, cell: f32, colour: bool) -> Effects {
         let d = gas_defaults();
-        effects_of(self.vals.get(key).unwrap_or(&d), mm, colour)
+        effects_of(self.vals.get(key).unwrap_or(&d), mm, cell, colour)
     }
 
     /// How fast gas `key` thins away, a share a second ([`fade_of`]).
@@ -148,7 +149,7 @@ impl Gases {
             drag: g(S::DRAG),
             body: at.body,
         };
-        let e = self.effects(key, at.mm, at.colour);
+        let e = self.effects(key, at.mm, step.cell_across(), at.colour);
         self.fluid.step_with(device, queue, key, wgsl, &step, &e, t)
     }
 
@@ -169,9 +170,9 @@ impl Gases {
 }
 
 /// What settings `v` ([`SETTINGS`]' order) make of the engine's fluid effects for a gas, on a
-/// screen of `mm` millimetres a design unit (the effects are in design units); `colour`: it
-/// carries the colour its source pours.
-pub fn effects_of(v: &[f32], mm: f32, colour: bool) -> Effects {
+/// screen of `mm` millimetres a design unit (the effects are in design units), its grid's cells
+/// `cell` design units big; `colour`: it carries the colour its source pours.
+pub fn effects_of(v: &[f32], mm: f32, cell: f32, colour: bool) -> Effects {
     let g = |s: S| v[s as usize];
     let mm = mm.max(1e-6);
     // mm² a second as design units² a second; mm a second (and a second²) as design units.
@@ -193,12 +194,7 @@ pub fn effects_of(v: &[f32], mm: f32, colour: bool) -> Effects {
         colour: colour.then(|| area(g(S::COLOUR_MIX).max(0.0))),
         cling: length(g(S::CLING)),
         // Prandtl's mixing length: a jet's eddies are 0.075 × its width.
-        turbulence: length(
-            g(S::TURBULENCE).max(0.0)
-                * MIXING_LENGTH
-                * g(S::FEATURE).max(0.0)
-                * crate::material::MM_PER_DIP,
-        ),
+        turbulence: g(S::TURBULENCE).max(0.0) * MIXING_LENGTH * g(S::FEATURE_CELLS).max(0.0) * cell,
         backscatter: g(S::BACKSCATTER).max(0.0),
         // What a layer has besides (a floor under it, its depth; shallows) stays off: a gas has
         // none.
@@ -233,7 +229,7 @@ mod tests {
             } else {
                 (d.default + d.max) / 2.0
             };
-            let moved = effects_of(&v, 0.2, true) != effects_of(&base, 0.2, true)
+            let moved = effects_of(&v, 0.2, 2.0, true) != effects_of(&base, 0.2, 2.0, true)
                 || fade_of(&v) != fade_of(&base)
                 || matches!(s, S::SWIRL | S::DRAG);
             assert!(moved, "{}", d.name);
@@ -258,8 +254,8 @@ mod tests {
         set("colour_mix", 3.0);
         set("swirl_size", 2.0);
         set("turbulence", 2.0);
-        set("feature", 10.0);
-        let e = effects_of(&v, 0.05, true);
+        set("feature_cells", 10.0);
+        let e = effects_of(&v, 0.05, 3.175, true);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3 * b.abs().max(1.0);
         assert!(near(e.viscosity, 400.0), "{}", e.viscosity);
         assert!(near(e.spread, 800.0));
@@ -267,17 +263,17 @@ mod tests {
         assert!(near(e.wave, 2000.0) && near(e.lift, 200.0) && near(e.cling, 100.0));
         assert!(near(fade_of(&v), 0.25));
         assert!(near(e.swirl_size, 40.0), "swirls a size, not cells");
-        // 2 × 0.075 × 10 px (1.5875 mm) = 0.238 mm, 4.76 design units.
+        // 2 × 0.075 × 10 cells of 3.175 (a px on this screen) = 4.76 design units.
         assert!(
             near(e.turbulence, 4.7625),
             "eddies a size: {}",
             e.turbulence
         );
         // Twice the design units a millimetre: twice as far, four times the area.
-        assert!(near(effects_of(&v, 0.025, true).viscosity, 1600.0));
+        assert!(near(effects_of(&v, 0.025, 6.35, true).viscosity, 1600.0));
         v[S::INK_FADE as usize] = 0.0;
         assert_eq!(fade_of(&v), 0.0, "0 never fades");
-        // A Performance level's Detail as cells: 1 px (0.159 mm) on a 0.0565 mm a unit screen.
+        // A Performance level's Cell size: 1 px (0.159 mm) on a 0.0565 mm a unit screen.
         assert!(near(cell_of(1.0, 0.0565), 2.81));
     }
 }

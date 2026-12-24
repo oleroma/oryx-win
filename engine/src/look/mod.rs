@@ -12,6 +12,7 @@
 // Made by the generator, laid out as it writes it.
 #[rustfmt::skip]
 pub mod goo;
+pub mod dome;
 pub mod golden;
 pub mod rt;
 
@@ -21,6 +22,20 @@ pub const AGSL: &str = include_str!("goo.agsl");
 pub const HLSL: &str = include_str!("goo.hlsl");
 /// The look as WGSL, for WebGPU.
 pub const WGSL: &str = include_str!("goo.wgsl");
+/// The liquid's maps and how the look reads them, as WGSL: the shader's second group, for an app
+/// that takes the maps through [`crate::link`]. It goes in just before [`WGSL`].
+pub const MAPS_WGSL: &str = include_str!("maps.wgsl");
+/// What each of [`MAPS_WGSL`]'s maps holds where nothing was drawn yet (RGBA): no flow, no dye, a
+/// flat surface, no glint.
+pub const MAPS_EMPTY: [[u8; 4]; 4] = [
+    [0x80, 0x80, 0x00, 0xFF],
+    [0; 4],
+    [0x80, 0x80, 0x00, 0xFF],
+    [0; 4],
+];
+
+/// [`MAPS_WGSL`]'s `MAPS` block then: one cell each way, over the liquid's least reach.
+pub const MAPS_EMPTY_UNIFORM: [f32; 8] = [2.6, 2.6, 1.0, 1.0, 1.0, 1.0, 5.2, 0.0];
 
 /// The uniforms of [`WGSL`]'s block, in its order: each one's name. The app fills four floats a
 /// uniform, its values first (a float in x, a float2 in xy, …).

@@ -6,8 +6,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use engine::governor::Mode;
+use engine::link::tools::Values;
 
 use crate::frame::GlowState;
+use crate::liquid::{APP, Runner};
 
 /// Something the liquid is still to feel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,10 +50,11 @@ pub struct Look {
     /// points), and the caret.
     pub text: crate::words::Lying,
     pub caret: (f32, f32),
-    /// The goo's settings (Settings → Animation) as the governor lets them run.
-    pub physics: oryx_win::goo::Physics,
-    /// The engine's settings (Settings → Animation, Goo lab's).
-    pub engine: Vec<f32>,
+    /// The engine's settings (Settings → Animation, Goo lab's), Windows' power mode, and the
+    /// frame rate the governor lets it run at.
+    pub engine: Values,
+    pub power: Mode,
+    pub fps: i32,
     /// How many lobes the tab's rim wobbles in, as the governor lets it.
     pub lobes: i32,
     pub glow: GlowState,
@@ -76,8 +80,9 @@ impl Default for Look {
             screen: (0.0, 0.0),
             text: Default::default(),
             caret: (0.0, 0.0),
-            physics: oryx_win::goo::Physics::profiled(),
-            engine: oryx_win::liquid::engine_settings(),
+            engine: Values::of(APP),
+            power: Mode::Normal,
+            fps: 60,
             lobes: oryx_win::spring::RIM_LOBES,
             glow: GlowState::new(),
             back: [0.04, 0.04, 0.04],
@@ -87,8 +92,8 @@ impl Default for Look {
 }
 
 pub struct Shared {
-    /// The liquid, stepped on its own thread (the GPUI Oryx's runner, on the shared engine).
-    pub goo: Mutex<oryx_win::goo::Runner>,
+    /// The liquid, stepped on its own thread by the engine in use.
+    pub goo: Mutex<Runner>,
     pub look: Mutex<Look>,
     pub stirs: Mutex<Vec<Stir>>,
     /// While the launcher shows (or is being readied to), frames are drawn.
@@ -116,7 +121,7 @@ pub fn shared() -> Arc<Shared> {
     SHARED
         .get_or_init(|| {
             Arc::new(Shared {
-                goo: Mutex::new(oryx_win::goo::Runner::default()),
+                goo: Mutex::new(Runner::default()),
                 look: Mutex::new(Look::default()),
                 stirs: Mutex::new(Vec::new()),
                 showing: AtomicBool::new(false),

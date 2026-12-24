@@ -49,40 +49,50 @@ impl Level {
         }
     }
 
-    /// Its settings: frame rate, liquid steps, detail, sparkles.
-    fn settings(self) -> [S; 4] {
+    /// Its settings: frame rate, liquid steps, cell size, most cells, sparkles.
+    fn settings(self) -> [S; 5] {
         match self {
             Level::Light => [
                 S::LIGHT_FPS,
                 S::LIGHT_STEPS,
                 S::LIGHT_DETAIL,
+                S::LIGHT_MOST_CELLS,
                 S::LIGHT_SPARKLES,
             ],
             Level::Saver => [
                 S::SAVER_FPS,
                 S::SAVER_STEPS,
                 S::SAVER_DETAIL,
+                S::SAVER_MOST_CELLS,
                 S::SAVER_SPARKLES,
             ],
             Level::Balanced => [
                 S::BALANCED_FPS,
                 S::BALANCED_STEPS,
                 S::DETAIL,
+                S::BALANCED_MOST_CELLS,
                 S::BALANCED_SPARKLES,
             ],
             Level::Smooth => [
                 S::SMOOTH_FPS,
                 S::SMOOTH_STEPS,
                 S::SMOOTH_DETAIL,
+                S::SMOOTH_MOST_CELLS,
                 S::SMOOTH_SPARKLES,
             ],
             Level::Ultra => [
                 S::ULTRA_FPS,
                 S::ULTRA_STEPS,
                 S::ULTRA_DETAIL,
+                S::ULTRA_MOST_CELLS,
                 S::ULTRA_SPARKLES,
             ],
         }
+    }
+
+    /// The level's Cell size setting.
+    pub fn cell_size(self) -> S {
+        self.settings()[2]
     }
 
     /// The level as Swipely's animation quality modes number it (`frame::quality`).
@@ -93,18 +103,14 @@ impl Level {
             Level::Smooth | Level::Ultra => quality::SMOOTH,
         }
     }
-
-    /// The graphics chip's cost limit at this level: the grid never has more cells.
-    pub fn chip_most_cells(self) -> i32 {
-        match self {
-            Level::Ultra => super::CHIP_MOST_CELLS_ULTRA,
-            _ => super::CHIP_MOST_CELLS,
-        }
-    }
 }
 
 /// The most sparkles a level may carry, times as many as the liquid has at a share of 1.
 pub const MOST_SPARKLES: f32 = 3.0;
+
+/// Swipely's goo dot's radius as made, px (its icon's 28 px): its cells are counted for a dot this
+/// big, and the bridge makes them the real dot's from there.
+pub const DOT_R: f32 = 14.0;
 
 /// What a level may spend.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,31 +120,32 @@ pub struct Budget {
     pub fps: i32,
     /// The most liquid steps a second.
     pub steps: i32,
-    /// The detail, px a cell.
+    /// Cell size, px a cell.
     pub detail: f32,
+    /// The most cells its grid may have.
+    pub most_cells: i32,
     /// The share of the sparkles carried, 0 to [`MOST_SPARKLES`].
     pub sparkles: f32,
 }
 
 /// Level `level`'s budget as the settings `vals` have it.
 pub fn budget(vals: &[f32], level: Level) -> Budget {
-    let [fps, steps, detail, sparkles] = level.settings().map(|s| vals[s as usize]);
+    let [fps, steps, detail, most_cells, sparkles] = level.settings().map(|s| vals[s as usize]);
     Budget {
         level,
         fps: fps.round().max(24.0) as i32,
         steps: steps.round().max(10.0) as i32,
         detail: detail.max(0.05),
+        most_cells: most_cells.round().max(256.0) as i32,
         sparkles: sparkles.clamp(0.0, MOST_SPARKLES),
     }
 }
 
 impl Budget {
-    /// The engine's cells across a dot (5.2 ripples) at this detail, for Feature size `feature`
-    /// px: as many cells a ripple as Feature size holds cells of the detail (3.1 to 40).
-    pub fn dot_cells(&self, feature: f32) -> i32 {
-        Host::dot_cells_of(
-            (feature / self.detail).clamp(super::CELLS_A_RIPPLE.0, super::CELLS_A_RIPPLE.1),
-        )
+    /// The engine's cells across a dot (5.2 radii) of radius `r` px at this Cell size, held to
+    /// what a dot's grid takes.
+    pub fn dot_cells(&self, r: f32) -> i32 {
+        Host::dot_cells_of(r / self.detail)
     }
 
     /// The budget as Swipely's animation quality (`frame::quality::AnimQuality`), its liquid
@@ -221,7 +228,7 @@ mod tests {
             assert!(w[0].detail > w[1].detail, "{w:?}");
             assert!(w[0].fps <= w[1].fps && w[0].steps <= w[1].steps, "{w:?}");
             assert!(w[0].sparkles <= w[1].sparkles, "{w:?}");
-            assert!(w[0].level.chip_most_cells() <= w[1].level.chip_most_cells());
+            assert!(w[0].most_cells <= w[1].most_cells);
         }
         assert_eq!(levels[0].sparkles, 0.0);
     }
@@ -233,11 +240,11 @@ mod tests {
         vals[S::SAVER_DETAIL as usize] = 3.0;
         let b = budget(&vals, Level::Saver);
         assert_eq!((b.fps, b.detail), (40, 3.0));
-        // The balanced level's detail is the one Goo lab has always had (Detail, 1.82: 40 cells).
-        assert_eq!(budget(&vals, Level::Balanced).dot_cells(14.0), 40);
-        assert!(budget(&vals, Level::Smooth).dot_cells(14.0) > 40);
-        assert!(b.dot_cells(14.0) < 40);
-        let q = b.quality(b.dot_cells(14.0));
+        // The balanced level's cell size is the one Goo lab has always had (1.82 px: 40 cells).
+        assert_eq!(budget(&vals, Level::Balanced).dot_cells(DOT_R), 40);
+        assert!(budget(&vals, Level::Smooth).dot_cells(DOT_R) > 40);
+        assert!(b.dot_cells(DOT_R) < 40);
+        let q = b.quality(b.dot_cells(DOT_R));
         assert_eq!((q.fps_cap, q.rim_lobes, q.liquid_rim), (40, 2, false));
     }
 }

@@ -184,7 +184,7 @@ impl Page {
             label: TextEdit::new(""),
             template: TextEdit::new(""),
             glyph: TextEdit::new(""),
-            liquid_group: "Grid",
+            liquid_group: "Performance",
             app_search: TextEdit::new(""),
             recording: None,
             key_note: None,
