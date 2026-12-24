@@ -46,7 +46,7 @@ mod tests {
     fn a_timer_goes_on_after_a_restart() {
         let tea = Kept { label: "Tea".into(), seconds: 300, ends: 1_000 };
         let kept = parse(&to_json(std::slice::from_ref(&tea)));
-        assert_eq!(kept, [tea.clone()]);
+        assert_eq!(kept, std::slice::from_ref(&tea));
         assert_eq!(tea.back(900), Back::Running(100));
         assert_eq!(tea.back(1_000), Back::Over);
         assert_eq!(tea.back(5_000), Back::Over);
