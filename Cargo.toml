@@ -11,6 +11,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 roxmltree = "0.20"
 unicode-normalization = "0.1"
+# "Update engine": the signature and hash of a downloaded engine (src/engine_update).
+base64 = "0.22"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
+sha2 = "0.10"
 # The goo's picture is drawn a row a thread (already built: GPUI uses it).
 rayon = "1"
 

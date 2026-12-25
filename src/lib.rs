@@ -10,6 +10,7 @@ pub mod deck;
 pub mod deck_row;
 pub mod drag;
 pub mod duration;
+pub mod engine_update;
 pub mod frame_gov;
 pub mod gel_shader;
 pub mod glow;

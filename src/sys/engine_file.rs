@@ -1,21 +1,28 @@
 //! The engine as a file of its own next to Oryx: `engine.dll`, which modules' `engine/dev.sh
-//! oryx-win` builds and puts there, so an engine change needs no Oryx build. Oryx looks at the file
+//! oryx-win` builds and puts there, or "Update engine" downloads (`sys::engine_update`), so an engine change needs no Oryx build. Oryx looks at the file
 //! about twice a second and swaps to a new one while it runs: the liquid starts again from calm in
 //! it, and the goo's look comes from it too (`engine::link`).
 //!
 //! Oryx runs its own built-in engine whenever there is no file, the file is older than Oryx itself
-//! (a newer Oryx build always wins), speaks another `engine::pack::API`, or fails a call. The debug
-//! line says which engine runs, and why.
+//! (a newer Oryx build always wins), speaks another `engine::pack::API`, or fails a call; also when
+//! Oryx ended right after taking that file twice in a row, so an engine that crashes Oryx can't keep
+//! it from starting. The debug line says which engine runs, and why.
 //!
 //! A file is loaded from a copy in the temp folder, so the file itself is never locked and can be
 //! replaced; a loaded copy is never unloaded (nothing can still be running in it).
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const NAME: &str = "engine.dll";
+use crate::engine_update::{tries, tries_text};
+
+pub const NAME: &str = "engine.dll";
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// An engine file Oryx ran this long with doesn't crash it.
+const PROVEN_AFTER: Duration = Duration::from_secs(20);
+/// How often Oryx may end sooner than that before it leaves the file alone.
+const MOST_TRIES: u32 = 2;
 
 /// Takes the `engine.dll` next to the running exe, if there is one, and from then on looks at it on
 /// a thread of its own, saying each time that the engine `changed`. Call it after live tuning
@@ -27,12 +34,20 @@ pub fn start(changed: impl Fn() + Send + 'static) {
     clean_copies();
     let mut seen = modified(&file);
     take(&file, seen, built);
+    let mut proving = Some(Instant::now());
     let looking = std::thread::Builder::new().name("engine-file".into()).spawn(move || {
         loop {
             std::thread::sleep(LOOK_EVERY);
+            if proving.is_some_and(|since| since.elapsed() >= PROVEN_AFTER) {
+                proving = None;
+                if engine::link::in_file() {
+                    let _ = std::fs::remove_file(tries_file(&file));
+                }
+            }
             let now = modified(&file);
             if seen != now {
                 seen = now;
+                proving = Some(Instant::now());
                 take(&file, now, built);
                 changed();
             }
@@ -67,6 +82,20 @@ fn take(file: &Path, at: Option<SystemTime>, built: Option<SystemTime>) {
     }
 }
 
+fn tries_file(file: &Path) -> PathBuf {
+    file.with_extension("tries")
+}
+
+/// Counts this try of the file of time `stamp`; Err when it has had its last.
+fn count_try(file: &Path, stamp: u128) -> Result<(), String> {
+    let kept = tries_file(file);
+    let so_far = tries(&std::fs::read_to_string(&kept).unwrap_or_default(), stamp);
+    if so_far >= MOST_TRIES {
+        return Err(format!("Oryx ended right after taking it, {so_far} times"));
+    }
+    std::fs::write(&kept, tries_text(stamp, so_far + 1)).map_err(|e| format!("can't write {}: {e}", kept.display()))
+}
+
 fn copies() -> PathBuf {
     std::env::temp_dir().join("oryx-engine")
 }
@@ -75,6 +104,7 @@ fn copies() -> PathBuf {
 fn load(file: &Path, at: SystemTime) -> Result<engine::link::Link, String> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let stamp = at.duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    count_try(file, stamp)?;
     let dir = copies();
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     let copy = dir.join(format!("engine-{stamp}.dll"));

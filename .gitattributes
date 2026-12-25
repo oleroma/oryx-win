@@ -1,0 +1,2 @@
+# Signed byte for byte: Windows must not change its line ends.
+src/engine_update/phone.txt -text

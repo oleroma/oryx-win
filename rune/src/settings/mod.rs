@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use oryx_win::config::{Choice, Config};
 use oryx_win::hotkey::HotkeyFor;
-use oryx_win::sys::{ai, kiwix};
+use oryx_win::sys::{ai, engine_update, kiwix};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, KeyEvent, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, WindowSpec, col, el, row,
     text, text_input,
@@ -151,8 +151,8 @@ pub struct Page {
     /// A slider being moved whose setting is saved once it's let go: its key and value.
     pub(crate) sliding: Option<(&'static str, f32)>,
     pub(crate) drag: Option<Dragging>,
-    /// The model server's, the sources' and the file icons' versions last drawn.
-    seen: (u64, u64, u64),
+    /// The model server's, the sources', the file icons' and the engine update's versions last drawn.
+    seen: (u64, u64, u64, u64),
     looked: Option<Instant>,
 }
 
@@ -191,7 +191,7 @@ impl Page {
             deleting: None,
             sliding: None,
             drag: None,
-            seen: (0, 0, 0),
+            seen: (0, 0, 0, 0),
             looked: None,
         }
     }
@@ -223,7 +223,7 @@ fn poll(page: &mut Page, _: f64, tx: &mut Tx) -> bool {
         page.looked = Some(Instant::now());
         ai::look(ai::Setup::from(&page.store.config));
     }
-    let now = (ai::version(), kiwix::version(), crate::file_icon::version());
+    let now = (ai::version(), kiwix::version(), crate::file_icon::version(), engine_update::version());
     if now != page.seen {
         page.seen = now;
         changed = true;

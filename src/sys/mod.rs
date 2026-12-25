@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod catalog;
 pub mod command;
 pub mod engine_file;
+pub mod engine_update;
 pub mod gpu_load;
 pub mod handoff;
 pub mod hold;
