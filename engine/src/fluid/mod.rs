@@ -244,9 +244,12 @@ pub struct FluidInput {
     /// One cell of a [`Domain`]'s grid, radii: exactly this big, however few of them a radius holds
     /// (0: as `cells` across the dot make it).
     pub cell: f32,
-    /// How big what touches the liquid is, radii (Feature size): how far a finger and a pour reach.
-    /// 1 where a radius is one (a [`Domain`]); the dot's radius is its own size.
-    pub feature: f32,
+    /// How wide what stirs the liquid is, radii, each its own setting ([`crate::host::Host::widths`]):
+    /// a push at a spot (a finger's, a typed character's, a stream's) across at half its
+    /// strength, a pour, and the random swirls a throw leaves, on average.
+    pub finger_width: f32,
+    pub pour_width: f32,
+    pub swirl_width: f32,
     /// The length the pushes are measured in ([`crate::pushes::UNIT`]) in radii: how hard and how
     /// fast a [`Domain`]'s liquid may slosh goes by it, not by the radius (1: the radius).
     pub push_unit: f32,
@@ -344,7 +347,9 @@ impl Default for FluidInput {
             slow: 1.0,
             cells: FluidCore::CELLS as i32,
             cell: 0.0,
-            feature: 1.0,
+            finger_width: 1.0,
+            pour_width: 1.0,
+            swirl_width: Self::SWIRL_WIDTH,
             push_unit: 1.0,
             fresh: false,
             forget: false,
@@ -377,6 +382,8 @@ impl Default for FluidInput {
 
 impl FluidInput {
     pub const TICKS: usize = 8;
+    /// How wide a throw's random swirls are as made, radii ([`FluidInput::swirl_width`]).
+    pub const SWIRL_WIDTH: f32 = 0.5;
     /// The most buckets you may pour from.
     pub const BUCKETS: usize = 8;
 }
@@ -589,6 +596,7 @@ impl FluidCore {
     /// it looks the same, at a fraction of the cost. The dot's moves every step, as swipely's.
     pub const INK_EVERY: f32 = 2.0;
     pub const DIFFUSION: f32 = 1.0;
+    /// How far a pour reaches, of its width.
     pub const POUR_R: f32 = 0.6;
     pub const POUR_FAST: f32 = 24.0;
     pub const SOLID: f32 = 6.0;
@@ -612,7 +620,7 @@ impl FluidCore {
     pub const WALL_GRIP: f32 = 6.0;
     pub const WALL_SLIP: f32 = 0.7;
     pub const TURBULENCE: f32 = 0.6;
-    /// How far a finger's push reaches, radii.
+    /// How far a finger's push reaches (to 1/e), of its width at half strength.
     pub const FINGER_REACH: f32 = 0.6;
     pub const EDDY_TURN: f32 = 0.5;
     pub const SWIRL_KEEP: f32 = 3.0;

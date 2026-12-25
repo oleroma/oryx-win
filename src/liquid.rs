@@ -105,15 +105,10 @@ pub fn budget(vals: &[f32], power: engine::governor::Mode) -> engine::host::perf
     engine::host::perf::budget(vals, engine::host::perf::Level::of(vals, power))
 }
 
-/// Feature size in px: so many of the level's cells (`engine::host::Host::ripple_asked`).
-pub fn ripple(vals: &[f32], power: engine::governor::Mode) -> f32 {
-    setting(vals, S::FEATURE_CELLS) * budget(vals, power).detail
-}
-
-/// The engine's cells across its dot (5.2 ripples) as Goo lab's (`engine::host::Host::dot_cells`):
-/// Feature size's cells a ripple.
+/// The engine's cells across its dot (5.2 ripples) at the level's Cell size, as Goo lab's
+/// (`engine::host::Host::dot_cells`).
 pub fn grid_cells(vals: &[f32], power: engine::governor::Mode) -> i32 {
-    budget(vals, power).dot_cells(ripple(vals, power))
+    budget(vals, power).dot_cells(engine::host::perf::DOT_R)
 }
 
 /// The look's Liquid glow (`glw`) as the engine's settings make it (Glow › From depth, From
@@ -150,11 +145,9 @@ impl Costing {
             let mut g = EngineGoo::default();
             let mut vals = self.vals.clone();
             // The level the goo runs at (Balanced: Windows' power mode as it is on a plugged-in PC).
-            // The ripple stays as big: only the cells it is counted in change.
             vals[S::POWER as usize] = 2.0;
             let across = cells as f32 / (2.0 * engine::fluid::FluidCore::MIN_R);
-            vals[S::DETAIL as usize] = ripple(&vals, engine::governor::Mode::Normal) / across;
-            vals[S::FEATURE_CELLS as usize] = across;
+            vals[S::DETAIL as usize] = engine::host::perf::DOT_R / across;
             g.set_engine(&vals);
             g.fit(&self.shape, self.at, self.half);
             g.switch(true, (self.size.0 * 0.3, self.size.1 * 0.5), Some([0.0, 0.8, 0.2]));
@@ -189,8 +182,7 @@ impl EngineGoo {
         }
     }
 
-    /// DIPs to one of the engine's radii (a ripple): Feature size, at most half the box, as Goo
-    /// lab's.
+    /// DIPs to one of the engine's radii (a ripple): 14, at most half the box, as Goo lab's.
     fn radius(&self) -> f32 {
         self.host.ripple(&self.shape_box()).max(1e-3)
     }
@@ -1197,7 +1189,7 @@ mod tests {
     #[test]
     fn the_engines_oryx_profile_is_oryxs_look_and_liquid() {
         assert_eq!(Gel::profiled(), Gel::default());
-        // All but the grid, which is now Feature size's cells (as Goo lab's).
+        // All but the grid, which is now the level's Cell size (as Goo lab's).
         let vals = engine_settings();
         assert_eq!(
             Physics::profiled(),
@@ -1206,22 +1198,19 @@ mod tests {
     }
 
     #[test]
-    fn feature_size_is_counted_in_the_levels_cells_as_in_goo_lab() {
+    fn the_grid_is_the_levels_cell_size_as_in_goo_lab() {
         let mut vals = engine_settings();
-        vals[S::FEATURE_CELLS as usize] = 7.7;
         vals[S::DETAIL as usize] = 1.82;
-        // Balanced's cells (Windows' normal power mode): 7.7 a ripple, across the dot's 5.2 ripples.
+        // Balanced's cells (Windows' normal power mode), across the dot's 5.2 ripples of 14 px.
         assert_eq!(grid_cells(&vals, Mode::Normal), 40);
-        vals[S::DETAIL as usize] = 4.0;
-        assert_eq!(grid_cells(&vals, Mode::Normal), 40, "bigger cells, a bigger ripple");
-        let p = Physics::from_engine(&vals);
-        assert!((p.ripple - 30.8).abs() < 1e-3, "{}", p.ripple);
-        assert_eq!(p.detail, 40.0);
+        assert_eq!(Physics::from_engine(&vals).detail, 40.0);
+        vals[S::DETAIL as usize] = 2.8;
+        assert_eq!(grid_cells(&vals, Mode::Normal), 26);
         // Energy saver: the Battery saver level's own cells; Power can pick a level whatever the mode.
-        vals[S::SAVER_DETAIL as usize] = 3.0;
-        assert!((ripple(&vals, Mode::Battery) - 23.1).abs() < 1e-3);
+        vals[S::SAVER_DETAIL as usize] = 1.82;
+        assert_eq!(grid_cells(&vals, Mode::Battery), 40);
         vals[S::POWER as usize] = 1.0;
-        assert!((ripple(&vals, Mode::Normal) - 23.1).abs() < 1e-3);
+        assert_eq!(grid_cells(&vals, Mode::Normal), 40);
     }
 
     #[test]
@@ -1237,13 +1226,11 @@ mod tests {
     fn engine_settings_saved_in_oryx_reach_its_liquid() {
         let mut config = crate::config::Config::default();
         config.set_engine("detail", 0.91);
-        config.set_engine("feature_cells", 20.0);
         config.set_engine("nu", 1e9);
         let vals = config.engine_vals();
         assert_eq!(vals[S::DETAIL as usize], 0.91);
         assert_eq!(vals[S::NU as usize], SETTINGS[S::NU as usize].max, "held to its range");
         let p = config.goo_physics();
-        assert!((p.ripple - 18.2).abs() < 1e-3, "{}", p.ripple);
         assert_eq!(p.detail, grid_cells(&vals, Mode::Normal) as f32);
         let mut g = EngineGoo { chip: true, ..EngineGoo::default() };
         g.set_engine(&vals);

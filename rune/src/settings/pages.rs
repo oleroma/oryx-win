@@ -1085,7 +1085,7 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
             vec![ui.switch(
                 "Engine debug line",
                 "Under the input, Goo lab's readout of the liquid (frames and steps a second, a step's time, the grid, \
-                 the Cell size and Feature size it's drawn at), then the frame-time governor as it runs (power mode, frame \
+                 the Cell size it's drawn at), then the frame-time governor as it runs (power mode, frame \
                  rate, liquid cells, the frame's work against its budget) and how far the frame record has got. The \
                  record itself is always kept, in %LOCALAPPDATA%\\Oryx\\engine-frames.csv.",
                 Config::engine_debug,
@@ -1101,7 +1101,7 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
     let vals = ui.config().engine_values();
     let mut items = Vec::new();
-    // What a setting comes to where that isn't its number (Feature size in px, bigger cells) is
+    // What a setting comes to where that isn't its number (Finger width in px, bigger cells) is
     // said beside it: no setting silently changes another (Olex 2026-12-24).
     let notes = crate::liquid::notes(&vals);
     for (d, shown) in vals.settings().iter().zip(vals.shown()) {
