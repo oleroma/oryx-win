@@ -1,0 +1,2 @@
+{"format":1,"build":1,"version":"0.56.0","kind":"release","ref":"engine-v0.56.0","commit":"1e0b50f3d6ae26b5120d09025e11f3c08a217b1f","built":"2026-12-25T06:33:00Z","api":27,"abi":"arm64-v8a","file":"libengine_jni-1.so","size":4642768,"sha256":"443df5581c91edef89e387055daad41189650a28bae16236b4f998690a6c4987"}
+MEUCIDrnoXNSFHZx7DknRhEd+VFYynuTFGhNa474CdljPX9mAiEAp1AsSHJNjPRNM+QN/6Zi9R5sict82uljSByBB3svuQk=

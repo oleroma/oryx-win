@@ -41,12 +41,14 @@ so does a click elsewhere unless Settings > Look says otherwise.
   (`engine/`) and drawn on the integrated GPU when there is one, with its click sounds. The
   engine's Performance level (Settings → Animation → Performance) sets its frame rate, liquid
   steps, Cell size, most cells and sparkles; with Power at Follow system it follows Windows' power mode.
-- **A new engine without a new Oryx.** Put an `engine.dll` next to Oryx (Rune) (modules'
-  `engine/dev.sh oryx-win` builds and puts it there) and Oryx goes over to it within a second,
+- **A new engine without a new Oryx.** Settings → Animation → "Update engine" downloads the newest
+  engine modules published, checks its signature and puts it next to Oryx (Rune) as `engine.dll`
+  (modules' `engine/dev.sh oryx-win` puts one there by hand). Oryx goes over to it within a second,
   while it runs: the liquid, its look, the tab's motion, the click sounds, the frame-rate governor
   and the settings on the Animation page are all the file's. The liquid starts again from calm.
   Oryx runs the engine it was built with when there is no file, when the file is older than Oryx,
-  and when the file fails; the engine debug line says which one runs, and why.
+  when the file fails, and when Oryx ended right after taking it twice in a row; the engine debug
+  line says which one runs, and why.
 
 ## Settings
 
@@ -61,7 +63,7 @@ saved at once. Pages:
 | AI | Server, models folder and downloads, Popup and Answer window models and GPU placement, memory, search by meaning, answers as you type, the instruction |
 | Sources | Offline sources: your books, the Kiwix library, whether answers use them |
 | Look | Theme, deck labels, the answer popup, how the launcher moves and closes, corners, gaps, glow |
-| Animation | The liquid as Goo lab sets it: a tab for each of the engine's categories (Liquid; Sparkles; Base liquid; Pouring; Glow; Body; Skin; Light; Gel body, the tab's as Swipely's dot's; Moving; Surface; Shallows, whose Margin the tab's icon and label lie out to as the typed text does; Performance: Power, Follow system or a level, and each level's frame rate, liquid steps, Cell size in px, most cells and sparkles), what a setting comes to beside it where that isn't its number (Finger width, Pour width and Snap swirl size in px, bigger cells), the engine debug line. Settings that do nothing on a liquid layer (Cling, Colour mixing) aren't shown |
+| Animation | The liquid as Goo lab sets it: a tab for each of the engine's categories (Liquid; Sparkles; Base liquid; Pouring; Glow; Body; Skin; Light; Gel body, the tab's as Swipely's dot's; Moving; Surface; Shallows, whose Margin the tab's icon and label lie out to as the typed text does; Performance: Power, Follow system or a level, and each level's frame rate, liquid steps, Cell size in px, most cells and sparkles), what a setting comes to beside it where that isn't its number (Finger width, Pour width and Snap swirl size in px, bigger cells), which engine runs and "Update engine", the engine debug line. Settings that do nothing on a liquid layer (Cling, Colour mixing) aren't shown |
 | Files | Open the settings or logs folder, export settings |
 | Deck | The deck editor: each item's type, name, icon, what it opens and what happens to the text |
 
