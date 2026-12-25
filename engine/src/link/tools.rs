@@ -28,6 +28,8 @@ impl Serve for Served {
             }
             "tune.status" => out.text("", "status", &crate::tune::status()),
             "settings" => put_settings(&said(input, "app")?, out)?,
+            "json" => out.text("", "json", &settings::json()),
+            "budget" => put_budget(input, out)?,
             "shown" => {
                 let vals = read_vals(input)?;
                 for (k, d) in SETTINGS.iter().enumerate() {
@@ -83,6 +85,25 @@ fn put_settings(app: &str, out: &mut Pack) -> Result<(), String> {
         }
         out.bs("", d.name, p.bytes());
     }
+    Ok(())
+}
+
+/// What the level the settings pick spends ([`perf::budget`]).
+fn put_budget(input: &[u8], out: &mut Pack) -> Result<(), String> {
+    let (mut vals, mut mode) = (Ok(Vec::new()), Mode::Normal);
+    pack::read(input, |n, v| match n {
+        "settings" => vals = read_vals(v.bytes()),
+        "mode" => mode = read_mode(&v),
+        _ => {}
+    })?;
+    let vals = vals?;
+    if vals.is_empty() {
+        return Err("no settings given".into());
+    }
+    let b = perf::budget(&vals, perf::Level::of(&vals, mode));
+    out.i("", "fps", i64::from(b.fps));
+    out.i("", "steps", i64::from(b.steps));
+    out.f("", "detail", b.detail);
     Ok(())
 }
 
@@ -325,6 +346,45 @@ pub fn look() -> Look {
         },
     );
     l
+}
+
+/// The settings list as JSON ([`settings::json`]), of the engine in use.
+pub fn settings_json() -> String {
+    let mut s = String::new();
+    ask("json", |_| {}, |_, v| s = v.text());
+    s
+}
+
+/// What a performance level spends: the most frames and steps a second, and Cell size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spends {
+    pub fps: i32,
+    pub steps: i32,
+    pub detail: f32,
+}
+
+/// What the level spends that `set` (settings by name, the rest as made) and the system's power
+/// mode pick, in the engine in use.
+pub fn budget(set: &[(&str, f32)], mode: Mode) -> Spends {
+    let mut b = Spends::default();
+    ask(
+        "budget",
+        |p| {
+            let mut s = Pack::new();
+            for (name, v) in set {
+                s.f("", name, *v);
+            }
+            p.bs("", "settings", s.bytes());
+            put_mode(mode, p);
+        },
+        |n, v| match n {
+            "fps" => b.fps = v.i64().unwrap_or(0) as i32,
+            "steps" => b.steps = v.i64().unwrap_or(0) as i32,
+            "detail" => b.detail = v.f32().unwrap_or(0.0),
+            _ => {}
+        },
+    );
+    b
 }
 
 /// What live tuning is doing (`crate::tune::status`), in the engine in use.

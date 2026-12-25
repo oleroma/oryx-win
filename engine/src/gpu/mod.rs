@@ -33,6 +33,8 @@ pub mod liquid;
 /// The liquid carried from one grid onto the next.
 mod regrid;
 mod rest;
+#[cfg(feature = "share-vulkan")]
+pub mod same_device;
 /// The liquid's sparkles and readings on the card.
 pub mod sparkles;
 
@@ -350,7 +352,7 @@ const GRID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const PRESSURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 const GAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The grid shaders read: half floats, which every device filters.
-const READ_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const READ_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The pressure solve, a multigrid cycle a step: sweeps (each a red and a black half) on each
 /// grid on the way down and on the way up, and on the coarsest. One each way is enough with a
 /// cycle every step (the last step's pressure is where it starts), and each pass costs.

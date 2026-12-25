@@ -10,6 +10,8 @@ publish = false
 # The fluid on the graphics card (src/gpu), for apps that draw with wgpu (Wall, Goo lab, Oryx):
 # the same wgpu as Rune's. Off for swipely's library.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"], optional = true }
+# Vulkan's handles, for a gas on the app's own device (src/gpu/same_device.rs): wgpu's own version.
+ash = { version = "0.38", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # wgpu's own, for the maps shared with an app on its Direct3D 12 device (src/gpu/handoff.rs).
@@ -26,6 +28,9 @@ gpu = ["dep:wgpu"]
 # The liquid on a device of the engine's own, its maps shared with the app's (Oryx through
 # engine::link, engine.dll).
 share = ["gpu", "dep:windows", "wgpu/dx12"]
+# A gas in an engine file on the app's own Vulkan device (Wall through engine::link::gas, the
+# phone's library).
+share-vulkan = ["gpu", "dep:ash", "wgpu/vulkan"]
 # The gpu tests: a real device (Vulkan on Linux, such as Mesa's lavapipe; DirectX 12 on Windows).
 gpu-test = ["gpu", "wgpu/vulkan", "wgpu/dx12"]
 

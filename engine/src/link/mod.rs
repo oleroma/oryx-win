@@ -9,6 +9,7 @@
 //! part here:
 //!  - [`liquid::Liquid`]: the liquid in its shape, on the graphics chip, and what draws it (its
 //!    maps, the look's numbers, the text's zone);
+//!  - `gas::Gas` (feature `share-vulkan`): an app's gases, on the app's own graphics device;
 //!  - [`tools`]: the settings list and what the settings come to, and the look's shader;
 //!  - [`motion`]: the tab's trail and the frame-rate governor;
 //!  - [`sound`]: the sound's player and mixer.
@@ -19,6 +20,8 @@
 //! speaks another format ([`crate::pack::API`]) isn't taken, and one whose call fails is left for
 //! the built-in engine. A file is never unloaded, so nothing can still be running in it.
 
+#[cfg(feature = "share-vulkan")]
+pub mod gas;
 pub mod liquid;
 pub mod maps;
 pub mod motion;
@@ -26,12 +29,14 @@ pub mod sound;
 pub mod tools;
 
 use crate::pack::{self, Pack, Val};
+#[cfg(feature = "share-vulkan")]
+use maps::Freed;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The engine release this crate is: `engine/VERSION` (a test keeps them the same).
-pub const VERSION: &str = "0.56.0";
+pub const VERSION: &str = "0.57.0";
 
 /// The table an engine file gives. `call` returns 0 when it worked; its output stays valid until
 /// the next call on the same object.
@@ -107,6 +112,8 @@ unsafe extern "C" fn obj_make(kind: *const u8, kind_len: usize) -> *mut c_void {
     let made = std::panic::catch_unwind(|| -> Option<Box<dyn Serve>> {
         Some(match kind {
             b"liquid" => Box::new(liquid::Served::default()),
+            #[cfg(feature = "share-vulkan")]
+            b"gas" => Box::new(gas::Served::default()),
             b"tools" => Box::new(tools::Served),
             b"trail" => Box::new(motion::ServedTrail::default()),
             b"governor" => Box::new(motion::ServedGovernor::default()),
@@ -223,6 +230,39 @@ impl Link {
             api,
             name: Arc::from(format!("{version} from {from}").as_str()),
         })
+    }
+
+    /// The engine file at `path` (a `.so`), named after `from` ([`Link::new`]).
+    ///
+    /// # Safety
+    /// The file is an engine's, checked by the app: loading it runs it.
+    #[cfg(unix)]
+    pub unsafe fn load(path: &std::path::Path, from: &str) -> Result<Link, String> {
+        use std::ffi::{c_char, c_int, CStr, CString};
+        extern "C" {
+            fn dlopen(path: *const c_char, how: c_int) -> *mut c_void;
+            fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+            fn dlerror() -> *const c_char;
+        }
+        // Every symbol found at once, and none given to other libraries (the same in every libc).
+        const RTLD_NOW: c_int = 2;
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
+            let lib = dlopen(name.as_ptr(), RTLD_NOW);
+            if lib.is_null() {
+                let why = dlerror();
+                return Err(match why.is_null() {
+                    true => "the engine file didn't load".into(),
+                    false => CStr::from_ptr(why).to_string_lossy().into_owned(),
+                });
+            }
+            let api = dlsym(lib, c"engine_api".as_ptr());
+            if api.is_null() {
+                return Err("the engine file has no table".into());
+            }
+            let api: extern "C" fn() -> *const Api = std::mem::transmute(api);
+            Link::new(api(), from)
+        }
     }
 
     /// An object of the engine's, by its kind.
