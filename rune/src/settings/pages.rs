@@ -7,6 +7,7 @@ use oryx_win::config::{
 use oryx_win::hotkey::{Hotkey, HotkeyFor};
 use oryx_win::remap::{IfRunning, RemapEntry};
 use oryx_win::shellcmd::Shell;
+use oryx_win::sys::engine_update::{self, State};
 use oryx_win::sys::shell::{self, ShellEvent};
 use oryx_win::sys::{paths, rates};
 use rune::{El, FileDialogOptions, Key, KeyEvent, Tx, col, el, row, text};
@@ -1078,22 +1079,35 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
     };
     let mut out = vec![tabs];
     out.extend(shown);
-    out.push(
-        ui.group(
-            "Debug",
-            "",
-            vec![ui.switch(
-                "Engine debug line",
-                "Under the input, Goo lab's readout of the liquid (frames and steps a second, a step's time, the grid, \
-                 the Cell size and Feature size it's drawn at), then the frame-time governor as it runs (power mode, frame \
+    out.push(engine_group(ui));
+    out.push(ui.group(
+        "Debug",
+        "",
+        vec![ui.switch(
+            "Engine debug line",
+            "Under the input, Goo lab's readout of the liquid (frames and steps a second, a step's time, the grid, \
+                 the Cell size it's drawn at), then the frame-time governor as it runs (power mode, frame \
                  rate, liquid cells, the frame's work against its budget) and how far the frame record has got. The \
                  record itself is always kept, in %LOCALAPPDATA%\\Oryx\\engine-frames.csv.",
-                Config::engine_debug,
-                "engineDebug",
-            )],
-        ),
-    );
+            Config::engine_debug,
+            "engineDebug",
+        )],
+    ));
     out
+}
+
+/// Which engine runs, and the button that gets the newest one.
+fn engine_group(ui: &Ui) -> El {
+    let state = engine_update::state();
+    let about = match &state {
+        State::Idle => "Downloads the newest engine and goes over to it at once. Oryx keeps running.".to_string(),
+        State::Busy(words) | State::Done(words) => words.clone(),
+        State::Failed(why) => format!("The engine wasn't updated: {why}."),
+    };
+    let busy = matches!(state, State::Busy(_));
+    let button = ui.button_off("Update engine", busy, |_, _| engine_update::start());
+    let running = format!("Running: {}", engine::link::status());
+    ui.group("Engine", &running, vec![ui.item("Update engine", &about, button)])
 }
 
 /// Engine group `group`'s rows: a slider each (over the logarithm for those spanning decades),
@@ -1101,7 +1115,7 @@ pub(super) fn animation(ui: &mut Ui) -> Vec<El> {
 fn engine_rows(ui: &mut Ui, group: &str) -> Vec<El> {
     let vals = ui.config().engine_values();
     let mut items = Vec::new();
-    // What a setting comes to where that isn't its number (Feature size in px, bigger cells) is
+    // What a setting comes to where that isn't its number (Finger width in px, bigger cells) is
     // said beside it: no setting silently changes another (Olex 2026-12-24).
     let notes = crate::liquid::notes(&vals);
     for (d, shown) in vals.settings().iter().zip(vals.shown()) {

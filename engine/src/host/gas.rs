@@ -12,14 +12,15 @@ use std::collections::HashMap;
 
 /// A free shear flow's mixing length over its width (Prandtl's, a round jet's).
 pub const MIXING_LENGTH: f32 = 0.075;
+/// The width of the jet Turbulence mixes as at 1, mm on the screen (14 px).
+pub const MIXING_WIDTH_MM: f32 = crate::pushes::UNIT * crate::material::MM_PER_DIP;
 
 /// The settings a gas runs on ([`effects_of`], [`fade_of`], [`Gases::step`]), in the order an
 /// app shows them: every one that controls a fluid but what needs a layer under it (Layer depth,
 /// Shallows) or a liquid's buckets and finger. An app with a gas shows these, with the engine's
 /// names, units and ranges (Olex 2026-12-18: "nothing that controls simulation should be app
 /// specific").
-pub const USES: [S; 19] = [
-    S::FEATURE_CELLS,
+pub const USES: [S; 18] = [
     S::NU,
     S::FLOW,
     S::WAVE,
@@ -103,11 +104,10 @@ impl Gases {
     }
 
     /// What gas `key`'s settings make of the engine's fluid effects, on a screen of `mm`
-    /// millimetres a design unit (the effects are in design units), its grid's cells `cell` design
-    /// units big.
-    pub fn effects(&self, key: &str, mm: f32, cell: f32, colour: bool) -> Effects {
+    /// millimetres a design unit (the effects are in design units).
+    pub fn effects(&self, key: &str, mm: f32, colour: bool) -> Effects {
         let d = gas_defaults();
-        effects_of(self.vals.get(key).unwrap_or(&d), mm, cell, colour)
+        effects_of(self.vals.get(key).unwrap_or(&d), mm, colour)
     }
 
     /// How fast gas `key` thins away, a share a second ([`fade_of`]).
@@ -149,7 +149,7 @@ impl Gases {
             drag: g(S::DRAG),
             body: at.body,
         };
-        let e = self.effects(key, at.mm, step.cell_across(), at.colour);
+        let e = self.effects(key, at.mm, at.colour);
         self.fluid.step_with(device, queue, key, wgsl, &step, &e, t)
     }
 
@@ -170,9 +170,8 @@ impl Gases {
 }
 
 /// What settings `v` ([`SETTINGS`]' order) make of the engine's fluid effects for a gas, on a
-/// screen of `mm` millimetres a design unit (the effects are in design units), its grid's cells
-/// `cell` design units big; `colour`: it carries the colour its source pours.
-pub fn effects_of(v: &[f32], mm: f32, cell: f32, colour: bool) -> Effects {
+/// screen of `mm` millimetres a design unit (the effects are in design units); `colour`: it carries the colour its source pours.
+pub fn effects_of(v: &[f32], mm: f32, colour: bool) -> Effects {
     let g = |s: S| v[s as usize];
     let mm = mm.max(1e-6);
     // mm² a second as design units² a second; mm a second (and a second²) as design units.
@@ -194,7 +193,7 @@ pub fn effects_of(v: &[f32], mm: f32, cell: f32, colour: bool) -> Effects {
         colour: colour.then(|| area(g(S::COLOUR_MIX).max(0.0))),
         cling: length(g(S::CLING)),
         // Prandtl's mixing length: a jet's eddies are 0.075 × its width.
-        turbulence: g(S::TURBULENCE).max(0.0) * MIXING_LENGTH * g(S::FEATURE_CELLS).max(0.0) * cell,
+        turbulence: length(g(S::TURBULENCE).max(0.0) * MIXING_LENGTH * MIXING_WIDTH_MM),
         backscatter: g(S::BACKSCATTER).max(0.0),
         // What a layer has besides (a floor under it, its depth; shallows) stays off: a gas has
         // none.
@@ -229,7 +228,7 @@ mod tests {
             } else {
                 (d.default + d.max) / 2.0
             };
-            let moved = effects_of(&v, 0.2, 2.0, true) != effects_of(&base, 0.2, 2.0, true)
+            let moved = effects_of(&v, 0.2, true) != effects_of(&base, 0.2, true)
                 || fade_of(&v) != fade_of(&base)
                 || matches!(s, S::SWIRL | S::DRAG);
             assert!(moved, "{}", d.name);
@@ -254,8 +253,7 @@ mod tests {
         set("colour_mix", 3.0);
         set("swirl_size", 2.0);
         set("turbulence", 2.0);
-        set("feature_cells", 10.0);
-        let e = effects_of(&v, 0.05, 3.175, true);
+        let e = effects_of(&v, 0.05, true);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3 * b.abs().max(1.0);
         assert!(near(e.viscosity, 400.0), "{}", e.viscosity);
         assert!(near(e.spread, 800.0));
@@ -263,14 +261,14 @@ mod tests {
         assert!(near(e.wave, 2000.0) && near(e.lift, 200.0) && near(e.cling, 100.0));
         assert!(near(fade_of(&v), 0.25));
         assert!(near(e.swirl_size, 40.0), "swirls a size, not cells");
-        // 2 × 0.075 × 10 cells of 3.175 (a px on this screen) = 4.76 design units.
+        // 2 × 0.075 × 2.2225 mm (14 px) = 6.67 design units.
         assert!(
-            near(e.turbulence, 4.7625),
+            near(e.turbulence, 6.6675),
             "eddies a size: {}",
             e.turbulence
         );
         // Twice the design units a millimetre: twice as far, four times the area.
-        assert!(near(effects_of(&v, 0.025, 6.35, true).viscosity, 1600.0));
+        assert!(near(effects_of(&v, 0.025, true).viscosity, 1600.0));
         v[S::INK_FADE as usize] = 0.0;
         assert_eq!(fade_of(&v), 0.0, "0 never fades");
         // A Performance level's Cell size: 1 px (0.159 mm) on a 0.0565 mm a unit screen.

@@ -132,22 +132,26 @@ impl Sparkles {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |entry: &str| {
+        let pipeline = |entry: &&str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
+                label: Some(*entry),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some(entry),
+                entry_point: Some(*entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let [project, sparkle, glints_pass, read] = super::all_of(
+            ["cs_project", "cs_sparkle", "cs_glints", "cs_read"],
+            pipeline,
+        );
         let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         Sparkles {
-            project: pipeline("cs_project"),
-            sparkle: pipeline("cs_sparkle"),
-            glints_pass: pipeline("cs_glints"),
-            read: pipeline("cs_read"),
+            project,
+            sparkle,
+            glints_pass,
+            read,
             layout,
             uniforms: buffer(
                 device,

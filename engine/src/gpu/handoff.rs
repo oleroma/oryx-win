@@ -227,6 +227,7 @@ mod d3d12 {
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COMMON,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 
     /// The most sets of maps: the one being drawn into, those of the frames the app's queue still
     /// draws, the newest waiting to be shown, and one spare.
@@ -444,12 +445,25 @@ mod d3d12 {
 
     /// The graphics card `on` is the device of, through an instance of the engine's own, which
     /// compiles its shaders as the app's does.
+    /// The graphics card `on` stands on, and no other: `wgpu` asked for its list makes a device on
+    /// every card to describe it, which on a laptop wakes the big one Oryx doesn't draw with.
     pub(super) fn adapter_of(on: &ID3D12Device) -> Result<wgpu::Adapter, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
         desc.backend_options.dx12.shader_compiler = compiler();
         let instance = wgpu::Instance::new(desc);
         let luid = unsafe { on.GetAdapterLuid() };
+        let factory: IDXGIFactory4 =
+            unsafe { CreateDXGIFactory1() }.map_err(|e| format!("no list of cards: {e}"))?;
+        let card: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }
+            .map_err(|e| format!("the app's graphics card isn't there: {e}"))?;
+        let exposed = {
+            let hal = unsafe { instance.as_hal::<Dx12>() }.ok_or("no Direct3D 12")?;
+            unsafe { hal.expose_adapter(&card) }
+        };
+        if let Some(exposed) = exposed {
+            return Ok(unsafe { instance.create_adapter_from_hal(exposed) });
+        }
         pollster_block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
             .find(|a| {
@@ -459,4 +473,18 @@ mod d3d12 {
             })
             .ok_or_else(|| "the app's graphics card isn't there".into())
     }
+
+    /// `expose_adapter` is in Rune's copy of wgpu-hal, which Oryx and engine.dll are built with
+    /// (`[patch.crates-io]`); a method of its own wins over this one. Built with the published
+    /// wgpu-hal (this repo's tests), there is none, and `wgpu`'s list is asked.
+    #[allow(dead_code)]
+    trait ExposeAdapter {
+        unsafe fn expose_adapter(
+            &self,
+            _: &IDXGIAdapter1,
+        ) -> Option<wgpu::hal::ExposedAdapter<Dx12>> {
+            None
+        }
+    }
+    impl ExposeAdapter for wgpu::hal::dx12::Instance {}
 }

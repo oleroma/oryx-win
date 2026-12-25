@@ -118,19 +118,28 @@ impl Regrid {
             label: Some("liquid regrid"),
             source: wgpu::ShaderSource::Wgsl(include_str!("regrid.wgsl").into()),
         });
-        let pipeline = |entry: &str| {
+        let pipeline = |entry: &&str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
+                label: Some(*entry),
                 layout: None,
                 module: &module,
-                entry_point: Some(entry),
+                entry_point: Some(*entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let entries = [
+            "cs_flow",
+            "cs_aux",
+            "cs_push",
+            "cs_height",
+            "cs_mass",
+            "cs_fields",
+        ];
+        let [flow, aux, push, height, mass, fields] = super::all_of(entries, pipeline);
         Regrid {
-            passes: ["cs_flow", "cs_aux", "cs_push", "cs_height", "cs_mass"].map(pipeline),
-            fields: pipeline("cs_fields"),
+            passes: [flow, aux, push, height, mass],
+            fields,
             uniforms: uniform_buffer(device, "liquid regrid", UNIFORM_BYTES),
         }
     }

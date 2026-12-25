@@ -97,8 +97,7 @@ impl FluidCore {
         &mut self,
         dt: f32,
         f: &FluidLook,
-        base: i32,
-        ink: i32,
+        i: &FluidInput,
         fresh: bool,
         o: &mut FluidOutput,
     ) {
@@ -107,7 +106,7 @@ impl FluidCore {
             o.ink_unrest = 0.0;
             return;
         }
-        self.ink_dyes(f, base, ink, fresh);
+        self.ink_dyes(f, i.base_color, i.ink_color, fresh);
         let d = dt / self.g.h;
         let blur = crate::fluid::FluidCore::DIFFUSION * f.ink_diffusion * f.ink_diffusion * dt
             / (self.g.h * self.g.h);
@@ -115,7 +114,7 @@ impl FluidCore {
             self.carry_dye(c, d, blur);
         }
         self.depth.dep_was.copy_from_slice(&self.depth.dep);
-        let far = self.pour(dt, f);
+        let far = self.pour(dt, f, i.pour_width);
         o.ink_unrest = if self.ink.ink_far < 0.0 {
             0.0
         } else {
@@ -247,12 +246,13 @@ impl FluidCore {
         }
     }
 
-    /// Ink poured round (`pour_x`, `pour_y`), and how far the liquid is from the ink's colour:
+    /// Ink poured round (`pour_x`, `pour_y`), `width` radii wide, and how far the liquid is from the ink's colour:
     /// its share of a SOLID dye, over the open cells.
-    pub(super) fn pour(&mut self, dt: f32, f: &FluidLook) -> f32 {
+    pub(super) fn pour(&mut self, dt: f32, f: &FluidLook, width: f32) -> f32 {
         let (nx, ny, w) = (self.g.nx, self.g.ny, self.g.w);
         let rate = dt * Self::POUR_FAST * f.ink_pour * f.ink_pour;
-        let r2 = Self::POUR_R * Self::POUR_R;
+        let r = Self::POUR_R * width;
+        let r2 = r * r;
         let mut far = 0f32;
         let mut open = 0i32;
         let pd = self.ink.pour_dye;

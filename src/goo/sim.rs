@@ -235,7 +235,7 @@ impl Goo {
                     .filter(|(_, w)| *w)
                     .fold((0.0f32, 0.0f32), |n, (d, _)| (n.0 - d.0 as f32, n.1 - d.1 as f32));
                 let size = normal.0.hypot(normal.1);
-                (size > 0.0).then(|| (i, (normal.0 / size, normal.1 / size)))
+                (size > 0.0).then_some((i, (normal.0 / size, normal.1 / size)))
             })
             .collect();
         self.place_flakes(false);
