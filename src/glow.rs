@@ -231,34 +231,6 @@ pub fn on_light(layers: &[Layer]) -> Vec<Layer> {
         .collect()
 }
 
-/// A layer as a CSS `box-shadow` value, for the glow drawn over a web page. CSS takes a blur
-/// as twice the Gaussian's standard deviation.
-pub fn css(layers: &[Layer]) -> String {
-    // CSS draws the first shadow on top, so the tightest, brightest layers go first.
-    let mut out: Vec<String> = layers
-        .iter()
-        .rev()
-        .map(|l| {
-            let [r, g, b, a] = l.color;
-            format!(
-                "inset {:.2}px {:.2}px {:.2}px {:.2}px rgba({:.0},{:.0},{:.0},{:.3})",
-                l.offset[0],
-                l.offset[1],
-                l.blur * 2.0,
-                l.spread,
-                r * 255.0,
-                g * 255.0,
-                b * 255.0,
-                a
-            )
-        })
-        .collect();
-    if out.is_empty() {
-        out.push("none".into());
-    }
-    out.join(", ")
-}
-
 /// Two glows drawn together while one gives way to the other over `mix` 0 → 1.
 pub fn blend(from: Vec<Layer>, to: Vec<Layer>, mix: f32) -> Vec<Layer> {
     let mix = ease(mix);
@@ -395,16 +367,6 @@ mod tests {
     #[test]
     fn off_when_dark() {
         assert!(layers(Light::Writing, 1.0, 1.0, Style { brightness: 0.0, ..Style::default() }).is_empty());
-        assert_eq!(css(&[]), "none");
-    }
-
-    #[test]
-    fn css_lists_every_layer_inset_brightest_first() {
-        let all = glow(Light::Writing, 2.0);
-        let css = css(&all);
-        assert_eq!(css.matches("inset ").count(), all.len());
-        // The burn line's blur, doubled for CSS, comes first.
-        assert!(css.starts_with(&format!("inset 0.00px 0.00px {:.2}px", BURN_BLUR * 2.0)), "{css}");
     }
 
     #[test]

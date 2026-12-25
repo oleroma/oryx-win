@@ -211,8 +211,8 @@ impl TabSpring {
     }
 
     /// The liquid inside pushes the body back over `dt` seconds, as swipely's: `along` is how
-    /// fast it flows along the row and `flat` how it moves at the walls (see `goo::Field::push`),
-    /// both in the frame's half thickness a second, for pills `pill` high, whose half height is
+    /// fast it flows along the row and `flat` how it moves at the walls, both in the frame's half
+    /// thickness a second, for pills `pill` high, whose half height is
     /// that thickness (one of the engine's radii).
     pub fn liquid(&mut self, along: f32, flat: f32, dt: f32, pill: f32) {
         let Some(to) = self.pill() else { return };

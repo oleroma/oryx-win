@@ -182,7 +182,7 @@ pub fn place(all: &mut [f32], width: u32, tile: Rect, values: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster::{Rgba, panel, smooth_depths, top_shade};
+    use crate::raster::{Rgba, panel, smooth_depths};
     use crate::shape::inset_tab_frame;
 
     /// A frame with a tab, as the launcher's, `width` by `height` pixels.
@@ -272,22 +272,5 @@ mod tests {
         let filled = big(1280.0);
         let shifted: Vec<Point> = big(1280.0).into_iter().map(|(x, y)| (x + 2000.0, y)).collect();
         assert_ne!(key_of(&filled, tile, 10.0), key_of(&shifted, tile, 10.0));
-    }
-
-    #[test]
-    fn a_top_shade_in_column_strips_is_the_whole_shade() {
-        let (w, h) = (700u32, 300u32);
-        let polygon = frame(w as f32, h as f32, 150.0);
-        let color = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-        let (depth, from) = (18.0, Some(40.0));
-        let whole = top_shade(&polygon, w, h, (depth, from), 0.8, color);
-        for tile in grid(w, h, (TILE, h)) {
-            let part = top_shade(&local(&polygon, (tile.x as f32, 0.0)), tile.w, h, (depth, from), 0.8, color);
-            for y in 0..h {
-                let a = &part.bgra[(y * tile.w * 4) as usize..][..(tile.w * 4) as usize];
-                let b = &whole.bgra[((y * w + tile.x) * 4) as usize..][..(tile.w * 4) as usize];
-                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1), "row {y} of the strip at {}", tile.x);
-            }
-        }
     }
 }

@@ -3,18 +3,11 @@
 use crate::config::ShowOn;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
-use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
-    SetProcessInformation,
-};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,7 +15,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
     SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
 };
-use windows::core::BOOL;
 
 /// The panel's width in DIPs, and how far down the work area the window's top sits.
 pub const WIDTH: f32 = 680.0;
@@ -61,12 +53,6 @@ pub fn handle_gap() -> f32 {
     gap(1)
 }
 
-/// Room between the panel and the popup: none, as the two are one shape, one window drawn
-/// round both.
-pub fn popup_gap() -> f32 {
-    0.0
-}
-
 /// The see-through room at each side of the panel, in DIPs.
 pub fn margin() -> f32 {
     f32::from_bits(SIDE.load(std::sync::atomic::Ordering::Relaxed))
@@ -83,107 +69,6 @@ const TOP: f32 = 0.25;
 /// The tallest the window may grow, as a share of the work area.
 pub const MAX_HEIGHT: f32 = 0.74;
 
-/// Windows 11 throttles background processes (EcoQoS), which can slow the first frame after
-/// the hotkey. Oryx is idle while hidden anyway, so it opts out.
-pub fn opt_out_of_power_throttling() {
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
-    };
-    let result = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
-    if let Err(err) = result {
-        log::warn!("power throttling: couldn't opt out: {err}");
-    }
-}
-
-pub fn round_corners(hwnd: HWND) {
-    // The window is see-through and its panels round their own corners: Windows adds no
-    // corners or border of its own.
-    let preference = DWMWCP_DONOTROUND;
-    let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
-    // Windows also draws its frame's shadow around the whole see-through window, a grey haze
-    // where only the glow should be. Turning off frame drawing takes the shadow away.
-    let no_frame: u32 = 1; // DWMNCRP_DISABLED
-    unsafe {
-        _ = DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_NCRENDERING_POLICY,
-            (&no_frame as *const u32).cast(),
-            size_of_val(&no_frame) as u32,
-        );
-    }
-    unsafe {
-        _ = DwmSetWindowAttribute(
-            hwnd,
-            windows::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR,
-            (&no_border as *const u32).cast(),
-            size_of_val(&no_border) as u32,
-        );
-    }
-    unsafe {
-        _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of_val(&preference) as u32,
-        );
-    }
-}
-
-/// GPUI asks Windows for a "transparent gradient" accent on see-through windows, which some
-/// Windows versions draw as a faint tint behind the whole window. The window's pixels already
-/// carry their own transparency, so the accent is switched off.
-pub fn clear_accent(hwnd: HWND) {
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
-    }
-    #[repr(C)]
-    struct CompositionData {
-        attrib: u32,
-        data: *mut std::ffi::c_void,
-        size: usize,
-    }
-    type SetAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
-    unsafe {
-        let Ok(user32) = GetModuleHandleW(windows::core::w!("user32.dll")) else {
-            return;
-        };
-        let Some(raw) = GetProcAddress(user32, windows::core::s!("SetWindowCompositionAttribute")) else {
-            return;
-        };
-        let set: SetAttribute = std::mem::transmute(raw);
-        let mut accent = AccentPolicy { accent_state: 0, accent_flags: 0, gradient_color: 0, animation_id: 0 };
-        let mut data = CompositionData {
-            attrib: 0x13, // WCA_ACCENT_POLICY
-            data: (&mut accent as *mut AccentPolicy).cast(),
-            size: size_of::<AccentPolicy>(),
-        };
-        _ = set(hwnd, &mut data);
-    }
-}
-
-/// A cloaked window is shown and drawn, but DWM doesn't put it on screen. Showing cloaked and
-/// uncloaking after the first frame means no stale frame from the last time ever flashes.
-pub fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value = BOOL::from(cloaked);
-    unsafe {
-        _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&value as *const BOOL).cast(), size_of::<BOOL>() as u32);
-    }
-}
-
 pub fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }
@@ -197,10 +82,6 @@ pub fn is_gone(hwnd: HWND) -> bool {
         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32)
     };
     !is_visible(hwnd) || (read.is_ok() && cloaked != 0)
-}
-
-pub fn is_foreground(hwnd: HWND) -> bool {
-    unsafe { GetForegroundWindow() == hwnd }
 }
 
 /// Where the launcher opens: on which display, and how far sideways from its middle and down
@@ -286,11 +167,6 @@ fn monitor_for(on: ShowOn) -> Option<(RECT, f32, u32)> {
         _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         Some((info.rcWork, dpi_x as f32 / 96.0, dpi_x))
     }
-}
-
-/// The height limit for the window where it is now, in DIPs.
-pub fn current_max_height(hwnd: HWND, zone: f32) -> f32 {
-    spot(hwnd).map_or(600.0, |spot| max_height_for(spot.top, spot.work_height, spot.work_height * zone))
 }
 
 /// Whether the cursor is on another monitor than the window.
@@ -457,39 +333,6 @@ pub fn set_left(hwnd: HWND, left: f32) {
     }
 }
 
-/// Moves the window's corner to `left` and `top` DIPs from its work area's corner and makes it
-/// `height` DIPs tall, in one step, so its bottom doesn't jump: the bottom is rounded to its
-/// own pixel, not the top's plus the height's, and the window draws its new layout at once,
-/// before Windows shows the old one at the new size.
-pub fn set_spot(hwnd: HWND, left: f32, top: f32, height: f32) {
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let mut window = RECT::default();
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
-            return;
-        }
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let x = info.rcWork.left + (left * scale).round() as i32;
-        let y = info.rcWork.top + (top * scale).round() as i32;
-        let h = info.rcWork.top + ((top + height) * scale).round() as i32 - y;
-        if (x, y, h) == (window.left, window.top, window.bottom - window.top) {
-            return;
-        }
-        shift_clip(hwnd, window.left - x, window.top - y);
-        _ = SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            window.right - window.left,
-            h,
-            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-        );
-        _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
-    }
-}
-
 /// Places the window on its display and shows it without activating it: from as high as the
 /// launcher may ever rise, the push zone's line near the screen's top, down to as low as it may
 /// reach, so the launcher grows and shrinks inside it, only drawn, and the window never moves
@@ -594,20 +437,6 @@ pub struct Shown {
     pub frame: Option<(f32, f32)>,
 }
 
-/// The Win32 half of showing: place, show cloaked, bring to front. Must run outside any GPUI
-/// update, because Windows delivers the resulting messages to GPUI's window synchronously.
-pub fn begin_show(hwnd: HWND, height: f32, at: Place, heard: Instant, by: &'static str) -> Shown {
-    let cloaked = !is_visible(hwnd);
-    let (max_height, frame) = if cloaked {
-        set_cloaked(hwnd, true);
-        place_and_show(hwnd, height, at)
-    } else {
-        (current_max_height(hwnd, at.zone), None)
-    };
-    let in_front = bring_to_front(hwnd);
-    Shown { heard, by, cloaked, in_front, max_height, frame }
-}
-
 fn class_name(hwnd: HWND) -> String {
     if hwnd.is_invalid() {
         return "(none)".into();
@@ -657,33 +486,6 @@ pub fn tighten(hwnd: HWND) {
             SetWindowRgn(hwnd, Some(copy), true);
         }
     }
-}
-
-/// Moves the window's cut by `dx`, `dy` pixels before the window itself moves the other way,
-/// so the cut stays on what's drawn, which keeps its place on the screen: otherwise, until the
-/// next clip, the cut sits where the panels were in the window and chops them for a frame.
-fn shift_clip(hwnd: HWND, dx: i32, dy: i32) {
-    use windows::Win32::Graphics::Gdi::{
-        CreateRectRgn, DeleteObject, GetWindowRgn, OffsetRgn, RGN_ERROR, SetWindowRgn,
-    };
-    if (dx, dy) == (0, 0) {
-        return;
-    }
-    unsafe {
-        let region = CreateRectRgn(0, 0, 0, 0);
-        if GetWindowRgn(hwnd, region) == RGN_ERROR {
-            _ = DeleteObject(region.into());
-            return;
-        }
-        OffsetRgn(region, dx, dy);
-        // The window owns the region from here on.
-        SetWindowRgn(hwnd, Some(region), false);
-        if let Some(tight) = TIGHT.get() {
-            OffsetRgn(tight, dx, dy);
-        }
-    }
-    // The next clip sets the cut again even if it's the same as before, now in the moved window.
-    CLIP.with(|c| c.borrow_mut().clear());
 }
 
 /// Cuts the window to its parts' shapes: whatever lies in a part's box but outside its

@@ -15,31 +15,13 @@ unicode-normalization = "0.1"
 base64 = "0.22"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
 sha2 = "0.10"
-# The goo's picture is drawn a row a thread (already built: GPUI uses it).
+# Pictures are drawn a row a thread.
 rayon = "1"
 
-# The app itself is Windows only. Everything that can be tested on Linux lives in the
-# platform-neutral library (src/lib.rs), so the Linux checks never build GPUI.
-[features]
-default = ["app"]
-# The GPUI app (src/win). Oryx (Rune) (rune/) uses the library without it, so it never builds GPUI.
-app = ["dep:gpui", "dep:gpui_platform", "dep:gpui-component", "dep:gpui-kit-assets"]
-# A build that can draw the launcher's states into pictures (`--snapshot <folder>`), to check how
-# it looks without showing it. Not in the builds that ship.
-snapshot = ["app", "gpui/test-support", "dep:gpui_windows", "gpui_windows/test-support"]
-
 [target.'cfg(windows)'.dependencies]
-gpui_windows = { package = "gpui-pre-windows", version = "=0.3.10", optional = true }
-anyhow = "1"
 futures = "0.3"
-log = "0.4"
-# GPUI comes in incompatible builds; gpui-component pins gpui-pre exactly, so pin all three.
-gpui = { package = "gpui-pre", version = "=0.3.10", optional = true }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", default-features = false, optional = true }
-gpui-component = { version = "=0.8.1", optional = true }
-gpui-kit-assets = { version = "=0.8.1", optional = true }
+log = { version = "0.4", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-raw-window-handle = "0.6"
 # The page view in the answer popup: a WebView2 child window.
 wry = { version = "=0.58.2", default-features = false }
 # WebView2 settings wry doesn't reach: page dialogs and muting. The same version wry uses.
@@ -53,9 +35,6 @@ features = [
     "Foundation",
     "Foundation_Collections",
     "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -63,6 +42,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
+    "Win32_Security",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
@@ -89,15 +69,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[[bin]]
-name = "oryx-win"
-path = "src/main.rs"
-required-features = ["app"]
-
-[build-dependencies]
-embed-resource = "3"
-
-# Unoptimised GPUI is visibly sluggish, so dependencies are optimised even in dev builds.
+# Dependencies are optimised even in dev builds.
 [profile.dev.package."*"]
 opt-level = 3
 

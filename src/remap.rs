@@ -1,6 +1,6 @@
 //! Shortcut remaps, such as Alt+J → Down: the rules as the config writes them, and the engine
 //! that the keyboard hook runs for every key. The engine is plain logic so it's tested on any OS;
-//! `src/win/remapper.rs` feeds it keys and sends what it asks for.
+//! `src/sys/remapper.rs` feeds it keys and sends what it asks for.
 //!
 //! The engine is on the path of every keystroke, so a key that no remap uses costs a few
 //! comparisons and nothing else: no allocation, no lock, no system call.

@@ -180,6 +180,7 @@ fn every_setting_oryx_shows_reaches_its_liquid() {
     // A surface pattern on, so its own settings do something.
     let mut base = Values::of(APP);
     assert!(base.set("surface", 1.0) && base.set("surface_strength", 0.5));
+    let base_ran = run(&base);
     let mut dead = Vec::new();
     for (d, shown) in base.settings().iter().zip(base.shown()) {
         if !d.liquid || !shown || NOT_HERE.contains(&d.name.as_str()) {
@@ -210,7 +211,9 @@ fn every_setting_oryx_shows_reaches_its_liquid() {
         };
         let mut vals = from.clone();
         vals.set(&d.name, to);
-        if run(&vals) == run(&from) {
+        // Most start from the base itself: it runs once.
+        let from_ran = if from == base { base_ran.clone() } else { run(&from) };
+        if run(&vals) == from_ran {
             dead.push(d.name.as_str());
         }
     }
