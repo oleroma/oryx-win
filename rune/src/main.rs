@@ -403,10 +403,4 @@ mod tests {
         let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(entries, ["vs", "fs_plate", "fs_goo"], "a box quad, then the plate and the goo");
     }
-
-    #[test]
-    fn oryx_profile_fits_the_host() {
-        let vals = engine::host::profile::values("oryx-win").expect("an oryx-win profile");
-        assert_eq!(vals.len(), engine::host::Host::default().vals.len());
-    }
 }

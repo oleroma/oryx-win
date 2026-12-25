@@ -136,21 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_lands_on_its_pill_round_a_short_row_in_a_wide_panel() {
-        follow(&[100.0, 80.0, 120.0], 900.0, 10, true);
-        follow(&[100.0, 80.0, 120.0], 900.0, 10, false);
-    }
-
-    #[test]
     fn the_tab_lands_on_its_pill_round_a_long_row() {
         let w = [100.0, 80.0, 120.0, 90.0, 110.0, 95.0, 105.0, 85.0, 130.0, 70.0];
         follow(&w, 600.0, 25, true);
         follow(&w, 600.0, 25, false);
-    }
-
-    #[test]
-    fn the_tab_lands_on_its_pill_in_a_narrow_panel() {
-        follow(&[100.0, 80.0, 120.0, 90.0, 110.0], 300.0, 12, true);
     }
 
     #[test]

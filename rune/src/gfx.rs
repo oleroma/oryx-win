@@ -478,8 +478,8 @@ impl GooPaint {
         let reach = GLOW_REACH * scale * raster::DEEPEST + rounding as f32 * 2.0 + 1.0;
         let made = self.fields.fields((pw, ph), &placed, reach, rounding);
         let bounds = extent(&placed);
-        let (l, t, r, b) = bounds;
-        let shoal = flow.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t), scale));
+        let (l, t, ..) = bounds;
+        let shoal = flow.shoal.as_ref().map(|s| oryx_win::shallows::pixels(s, pw, ph, (l, t)));
         // The field with Shallows' cover, the depths and the columns' tops, when the frame or
         // what lies on it changed.
         let from = (look.rim.shade.0 - origin.1) * scale;
@@ -505,10 +505,9 @@ impl GooPaint {
         // The rim's light: its layers, how far it reaches, and its flicker.
         let lights = lights_of(look, scale);
         let light_reach = lights.iter().map(raster::Light::reach).fold(0.0, f32::max).min(GLOW_REACH * scale);
-        let cell = (r - l, b - t);
-        let relief = raster::Relief { amount: look.glow.style.flicker, field: flow.stir.clone(), origin: (l, t), cell };
+        let relief = raster::Relief { amount: look.glow.style.flicker, stir: flow.stir };
         let flicker = relief.amount > 0.0 && !lights.is_empty();
-        let ((across, down), relief_px, deepest) = relief_pixels(flicker.then_some(&relief), (pw, ph));
+        let ((across, down), relief_px, deepest) = relief_pixels(flicker.then_some(relief), (pw, ph));
         card.put(gpu.queue, Slot::Relief, (across as u32, down as u32), &relief_px);
         look_block(&card.look.uniforms, &flow.look, (l, t), &mut self.look_u);
         let block = FrameBlock {
@@ -575,21 +574,14 @@ fn column_tops(field: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
         .collect()
 }
 
-/// The light's flicker every 4 px (`raster::ReliefGrid`), none when it doesn't flicker: the
+/// The light's flicker every 4 px (`raster::Relief`), none when it doesn't flicker: the
 /// grid's size, its brightness and depth pairs, and the deepest it reaches.
-fn relief_pixels(relief: Option<&raster::Relief>, (pw, ph): (u32, u32)) -> ((usize, usize), Vec<f32>, f32) {
+fn relief_pixels(relief: Option<raster::Relief>, (pw, ph): (u32, u32)) -> ((usize, usize), Vec<f32>, f32) {
     const STEP: usize = 4;
     let (across, down) = (pw as usize / STEP + 2, ph as usize / STEP + 2);
     let Some(relief) = relief else { return ((across, down), vec![1.0; across * down * 2], 1.0) };
-    let mut deepest = 1.0f32;
-    let pixels = (0..across * down)
-        .flat_map(|i| {
-            let (bright, deep) = relief.at(((i % across) * STEP) as f32, ((i / across) * STEP) as f32);
-            deepest = deepest.max(deep);
-            [bright, deep]
-        })
-        .collect();
-    ((across, down), pixels, deepest)
+    let (bright, deep) = relief.light();
+    ((across, down), [bright, deep].repeat(across * down), deep)
 }
 
 impl<St: 'static> Compositor<St> for GooPaint {

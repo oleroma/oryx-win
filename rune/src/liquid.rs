@@ -15,7 +15,6 @@ use engine::host::Part;
 use engine::link::liquid::{Liquid, Seen, Zone};
 use engine::link::maps::Maps;
 use engine::link::tools::Values;
-use oryx_win::goo::{Cell, Field};
 use oryx_win::shallows::Shoal;
 use oryx_win::shape::Point;
 
@@ -61,7 +60,7 @@ pub struct Flow {
     /// The text's zone, for the look to draw the shallows' edge to the pixel.
     pub shoal: Option<Arc<Shoal>>,
     /// How stirred it is, for the rim light's flicker.
-    pub stir: Arc<Field>,
+    pub stir: f32,
     /// Its grid, and Goo lab's readout of it: frames and steps a second and a step's time with it.
     pub grid: String,
     pub readout: String,
@@ -212,12 +211,11 @@ impl Goo {
         if !shot.zone.as_ref().map_or(self.zone.is_none(), kept) {
             self.zone = shot.zone.as_ref().map(|z| {
                 let picture = Some((z.w, z.h, Arc::new(z.cover.clone())));
-                (z.clone(), Arc::new(Shoal { picture, ..Shoal::default() }))
+                (z.clone(), Arc::new(Shoal { picture }))
             });
         }
         let s = &shot.seen;
         let stir = BY_SHEAR * s.shear / SHEARED + (1.0 - BY_SHEAR) * s.top / FAST;
-        let cells = vec![Cell { stir, ..Cell::default() }];
         Flow {
             generation: shot.generation,
             size: self.size,
@@ -227,7 +225,7 @@ impl Goo {
             look: shot.look.clone(),
             maps: shot.maps.clone(),
             shoal: self.zone.as_ref().map(|(_, s)| s.clone()),
-            stir: Arc::new(Field { width: 1, height: 1, cells, ..Field::default() }),
+            stir,
             grid: shot.grid.clone(),
             readout: format!("{}{}", self.counts.line, shot.grid),
         }
