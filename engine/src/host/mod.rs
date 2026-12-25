@@ -194,6 +194,16 @@ impl Shape {
     pub fn area(&self) -> f32 {
         4.0 * self.hx * self.hy - (4.0 - std::f32::consts::PI) * self.rc * self.rc
     }
+
+    /// Whether the place (`x`, `y`), px from its middle, is on it (NaN, a lifted finger's, never).
+    pub fn holds(&self, x: f32, y: f32) -> bool {
+        if x.is_nan() || y.is_nan() {
+            return false;
+        }
+        let rc = self.rc.min(self.half());
+        let (qx, qy) = (x.abs() - self.hx + rc, y.abs() - self.hy + rc);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) <= rc
+    }
 }
 
 /// Where the shape is drawn and what points at it, for the look's uniforms: its middle as shown
@@ -1194,9 +1204,11 @@ impl Host {
         n > 0
     }
 
-    /// One step of `dt` s in `b`. `finger`: a finger on the liquid (from the shape's middle,
-    /// CSS px, and its speed, px/s), with an extra push `(jet)` along it, px/s.
+    /// One step of `dt` s in `b`. `finger`: the finger (from the shape's middle, CSS px, and its
+    /// speed, px/s), with an extra push `(jet)` along it, px/s. It pushes only while it's on `b`:
+    /// beside the liquid it touches nothing.
     pub fn step(&mut self, dt: f32, b: &Shape, finger: Option<(Finger, (f32, f32))>) {
+        let finger = finger.filter(|(f, _)| b.holds(f.x, f.y));
         let r = self.ripple(b);
         let domain = self.domain(b, r);
         let floor = self.floor(r);
@@ -1259,7 +1271,7 @@ impl Host {
 
     /// What moves the liquid this step of `dt` s, into its input `i` (`i.cx`, `i.cy` set first):
     /// the shape's moving (or `body`'s, a body that moves by itself, as swipely's dot), `finger`
-    /// (px from the shape's middle), a switch, typing, a burst and being kept stirred, as the
+    /// (px from the shape's middle; one beside the shape is no finger: [`Shape::holds`]), a switch, typing, a burst and being kept stirred, as the
     /// settings say; and the liquid's surface motion (`i.look.motion`). `r`: one
     /// [`UNIT`](crate::pushes::UNIT) on the screen, px (`i.r`, a ripple, set first).
     /// [`Host::step`] runs it; an app that steps its liquid itself runs it too, then hands

@@ -290,35 +290,31 @@ impl FluidCore {
         );
     }
 
-    /// The finger on the liquid, pushing it as it moves against the body.
+    /// The finger on the liquid, pushing it as it moves against the body. One beside the liquid
+    /// pushes nothing (Olex 2026-12-25: in Swipely the "finger never is on top of the goo").
     pub(super) fn driven(&mut self, i: &FluidInput, rr: f32) {
         let m = i.look.motion;
         let (fx, fy) = (i.finger_x, i.finger_y);
         if fx.is_nan() || fy.is_nan() || !(m.drive > 0.0) {
             return;
         }
-        let mut lx = (fx - i.cx) / rr;
-        let mut ly = (fy - i.cy) / rr;
-        let ll = jm::hypot(lx, ly);
+        let lx = (fx - i.cx) / rr;
+        let ly = (fy - i.cy) / rr;
         let outside = match &self.domain {
             Some(d) => d.at(lx, ly) > 0.0,
-            None => {
-                if ll > 0.9 * self.g.r {
-                    lx *= 0.9 * self.g.r / ll;
-                    ly *= 0.9 * self.g.r / ll;
-                }
-                ll > self.g.r
-            }
+            None => jm::hypot(lx, ly) > self.g.r,
         };
-        let near = if outside { 0.4 } else { 1.0 };
+        if outside {
+            return;
+        }
         let mvx = i.finger_vx / rr - self.last_vx;
         let mvy = i.finger_vy / rr - self.last_vy;
         self.splat(
             lx,
             ly,
             Self::FINGER_REACH * i.finger_width,
-            mvx * m.drive * 0.8 * near,
-            mvy * m.drive * 0.8 * near,
+            mvx * m.drive * 0.8,
+            mvy * m.drive * 0.8,
         );
     }
 
