@@ -478,7 +478,7 @@ impl Passes {
                 },
             ],
         });
-        let pipeline = |bgl: &wgpu::BindGroupLayout, entry: &str| {
+        let pipeline = |&(bgl, entry): &(&wgpu::BindGroupLayout, &str)| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("liquid"),
                 bind_group_layouts: &[Some(bgl)],
@@ -493,14 +493,22 @@ impl Passes {
                 cache: None,
             })
         };
+        let entries = [
+            (&surface_layout, "cs_surface"),
+            (&carry_layout, "cs_step"),
+            (&carry_layout, "cs_ink"),
+            (&maps_layout, "cs_maps"),
+            (&fastest_layout, "cs_fastest"),
+        ];
+        let [surface, step, ink, maps, fastest] = super::all_of(entries, pipeline);
         Passes {
-            surface: pipeline(&surface_layout, "cs_surface"),
+            surface,
             surface_layout,
-            step: pipeline(&carry_layout, "cs_step"),
-            ink: pipeline(&carry_layout, "cs_ink"),
+            step,
+            ink,
             carry_layout,
-            maps: pipeline(&maps_layout, "cs_maps"),
-            fastest: pipeline(&fastest_layout, "cs_fastest"),
+            maps,
+            fastest,
             fastest_layout,
             maps_layout,
             uniforms: uniform_buffer(device, "liquid maps", MAPS_BYTES),
@@ -1413,7 +1421,7 @@ fn uniforms(
         pour = [a * ch(16), a * ch(8), a * ch(0), a];
     }
     let pouring = if i.ink_color != 0 { 1.0 } else { 0.0 };
-    let pour_r = FluidCore::POUR_R * i.feature;
+    let pour_r = FluidCore::POUR_R * i.pour_width;
     // How fast the inks fade, a share a second (0: never).
     let fade = if i.ink_fade > 0.0 {
         1.0 / i.ink_fade

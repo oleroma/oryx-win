@@ -121,7 +121,7 @@ impl Default for Physics {
             ink_pour: 1.0,
             ink_spread: 1.0,
             ink_saturation: 0.93,
-            ripple: 14.014,
+            ripple: 14.0,
             power: engine::governor::Mode::Normal,
         }
     }
@@ -277,8 +277,8 @@ impl Physics {
     }
 
     /// The liquid as the engine's settings `vals` make it (Settings → Animation, Goo lab's
-    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples as Feature size,
-    /// so many of the Performance level's cells (Windows' normal power mode here; the launcher
+    /// groups): each of [`KNOBS`] the engine has a setting for, its ripples 14 px as the
+    /// engine's, its grid the Performance level's Cell size (Windows' normal power mode here; the launcher
     /// picks the level for the mode it is in); the rest (Oryx's own: frame rates) as [`Physics::default`].
     pub fn from_engine(vals: &[f32]) -> Physics {
         let mut p = Physics::default();
@@ -287,7 +287,7 @@ impl Physics {
                 (knob.set)(&mut p, v.clamp(knob.min, knob.max));
             }
         }
-        p.ripple = crate::liquid::ripple(vals, p.power);
+        p.ripple = engine::pushes::UNIT;
         p.detail = crate::liquid::grid_cells(vals, p.power) as f32;
         p
     }

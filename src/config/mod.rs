@@ -421,24 +421,41 @@ impl Config {
     /// the engine in use, each one saved under "engine" instead, held to its range. Unsaved ones
     /// take the profile, so a new engine moves them.
     pub fn engine_values(&self) -> Values {
-        let mut vals = Values::of("oryx-win");
-        for s in vals.settings() {
-            if let Some(v) = self.saved_engine(&s.name) {
-                vals.set(&s.name, v);
-            }
-        }
+        let mut vals = self.engine_saved();
         // Gravity, saved before Wave speed replaced it (engine 0.48.0, one fluid model): the
         // waves it gave at the Layer depth, until Wave speed is saved anew.
         if let (Some(gravity), None) = (self.saved_engine("gravity"), self.saved_engine("wave")) {
             let depth = vals.get("depth").unwrap_or_default();
             vals.set("wave", engine::material::Layer::wave_of(gravity, depth));
         }
-        // Feature size, saved in px before it was counted in cells (engine 0.53.0): as big, in the
-        // cells of the level Power picks (Balanced's when it follows Windows), until it's saved anew.
-        if let (Some(px), None) = (self.saved_engine("feature"), self.saved_engine("feature_cells")) {
-            let level = vals.get("power").unwrap_or_default().round() as usize;
-            let cell = vals.get(LEVEL_CELLS.get(level).unwrap_or(&"detail")).unwrap_or(1.0);
-            vals.set("feature_cells", engine::host::settings::feature_cells_of(px, cell));
+        for (name, v) in self.feature_carried(&vals) {
+            vals.set(name, v);
+        }
+        vals
+    }
+
+    /// What a saved Feature size set (until engine 0.54.0 split it), as the settings that do its
+    /// work now, so the liquid stays as it was: at the Cell size of the level Power picks
+    /// (Balanced's when it follows Windows) in `vals`, the saved settings. None once
+    /// [`Config::set_engine`] has saved them.
+    fn feature_carried(&self, vals: &Values) -> Vec<(&'static str, f32)> {
+        use engine::host::settings::{FeatureSize, S, SETTINGS};
+        let saved = |name: &str| self.saved_engine(name);
+        let Some(size) = FeatureSize::saved(saved) else { return Vec::new() };
+        let level = vals.get("power").unwrap_or_default().round() as usize;
+        let cell = vals.get(LEVEL_CELLS.get(level).unwrap_or(&"detail")).unwrap_or(1.0);
+        let mut all: Vec<f32> = SETTINGS.iter().map(|d| vals.get(d.name).unwrap_or(d.default)).collect();
+        size.carry(saved, cell, true, &mut all);
+        [S::FINGER_WIDTH, S::POUR_WIDTH, S::SPARKLE_SIZE].map(|s| (SETTINGS[s as usize].name, all[s as usize])).to_vec()
+    }
+
+    /// The Oryx profile with the settings as they are saved, none of an older engine's carried over.
+    fn engine_saved(&self) -> Values {
+        let mut vals = Values::of("oryx-win");
+        for s in vals.settings() {
+            if let Some(v) = self.saved_engine(&s.name) {
+                vals.set(&s.name, v);
+            }
         }
         vals
     }
@@ -459,8 +476,22 @@ impl Config {
         engine::host::settings::SETTINGS.iter().map(|d| vals.get(d.name).unwrap_or(d.default)).collect()
     }
 
-    /// Saves engine setting `name` (see [`Config::engine_vals`]).
+    /// Saves engine setting `name` (see [`Config::engine_vals`]). A Feature size saved before is
+    /// saved as the settings it became first: it would multiply a new Sparkles › Size otherwise,
+    /// and change with a new Cell size.
     pub fn set_engine(&mut self, name: &str, value: f32) {
+        let carried = self.feature_carried(&self.engine_saved());
+        for (name, v) in carried {
+            self.save_engine(name, v);
+        }
+        if let Some(saved) = self.root.get_mut("engine").and_then(Value::as_object_mut) {
+            saved.remove("feature");
+            saved.remove("feature_cells");
+        }
+        self.save_engine(name, value);
+    }
+
+    fn save_engine(&mut self, name: &str, value: f32) {
         let saved = self.root.entry("engine").or_insert_with(|| Value::Object(Default::default()));
         if !saved.is_object() {
             *saved = Value::Object(Default::default());
@@ -1004,16 +1035,21 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_size_saved_in_px_stays_as_big_until_its_saved_in_cells() {
-        // Engine 0.53 counts Feature size in cells: the px saved before was dropped.
-        let cells = |config: &Config| config.engine_vals()[engine::host::settings::S::FEATURE_CELLS as usize];
-        let mut config = Config::parse(r#"{"engine": {"feature": 20.0, "detail": 2.0}}"#).unwrap();
-        assert_eq!(cells(&config), 10.0);
-        config.set_engine("power", 5.0);
+    fn a_saved_feature_size_goes_on_as_the_settings_it_became() {
+        // Engine 0.54 split Feature size: Finger width and Pour width (in cells), and the sparkles' Size.
+        let widths =
+            |c: &Config| ["finger_width", "pour_width", "sparkle_size"].map(|n| c.engine_values().get(n).unwrap());
+        let config = Config::parse(r#"{"engine": {"feature": 28.0, "detail": 2.0, "sparkle_size": 0.5}}"#).unwrap();
+        assert_eq!(widths(&config), [14.0, 14.0, 1.0], "px, as saved before 0.53");
+        let text = r#"{"engine": {"feature_cells": 14.0, "power": 5.0, "ultra_detail": 2.0, "sparkle_size": 0.5, "pour_width": 5.0}}"#;
+        let mut config = Config::parse(text).unwrap();
+        assert_eq!(widths(&config), [14.0, 5.0, 1.0], "cells, of Ultra's; the saved Pour width wins");
+        // From then on each is a setting of its own.
         config.set_engine("ultra_detail", 0.8);
-        assert_eq!(cells(&config), 25.0, "at Ultra, in Ultra's cells");
-        config.set_engine("feature_cells", 5.0);
-        assert_eq!(cells(&config), 5.0, "the saved one wins");
+        assert_eq!(widths(&config), [14.0, 5.0, 1.0], "a new Cell size changes none of them");
+        config.set_engine("sparkle_size", 0.7);
+        assert_eq!(widths(&config), [14.0, 5.0, 0.7], "the saved one is what's shown");
+        assert_eq!(config.saved_engine("feature_cells"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! them in ([`Host::set_power`]), then hands in each frame's work ([`Host::frame_time`]) and draws
 //! at [`Host::fps`]. The governor drops the frame rate first, down to 24; only when even that
 //! can't be held does it brake: the liquid's grid one level coarser for the rest of the session
-//! ([`Host::braked`]), the liquid itself unchanged (Feature size and the liquid's settings stay).
+//! ([`Host::braked`]), the liquid itself unchanged (the liquid's settings stay).
 
 use super::Host;
 use crate::governor::{self, Base, Governor, Mode, Plan, Step};

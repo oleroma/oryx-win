@@ -294,25 +294,20 @@ impl Served {
         ]
     }
 
-    /// The grid and the Cell size and Feature size it's drawn at, and why when not the ones asked
+    /// The grid and the Cell size it's drawn at, and why when not the ones asked
     /// for: Goo lab's readout.
     fn grid(&self) -> String {
         let (h, b) = (&self.host, &self.shape);
         let u = self.maps_uniform();
-        let (asked, ripple, feature) = (h.budget().detail, h.ripple(b), h.ripple_asked());
-        let cell = 2.0 * u[0] / u[2].max(1.0) * ripple;
+        let asked = h.budget().detail;
+        let cell = 2.0 * u[0] / u[2].max(1.0) * h.ripple(b);
         let coarser = if cell > asked * 1.01 {
             format!(" (asked {asked:.2}: at most {} cells)", h.most_cells())
         } else {
             String::new()
         };
-        let capped = if ripple < feature * 0.99 {
-            " (capped: half the shape)"
-        } else {
-            ""
-        };
         format!(
-            "grid {}×{} · cell size {cell:.2} px{coarser} · feature {ripple:.1} px{capped}",
+            "grid {}×{} · cell size {cell:.2} px{coarser}",
             u[2] as i32, u[3] as i32
         )
     }

@@ -508,7 +508,7 @@ pub fn grow(polygon: &[Point], by: f32) -> Vec<Point> {
     let normal = |a: Point, b: Point| -> Option<Point> {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let length = (dx * dx + dy * dy).sqrt();
-        (length > 1e-4).then(|| (side * dy / length, -side * dx / length))
+        (length > 1e-4).then_some((side * dy / length, -side * dx / length))
     };
     (0..n)
         .map(|i| {

@@ -20,7 +20,7 @@ struct Maps {
     // depth; 0 no text), how fast the inks fade (a share a second; 0 never)
     k3: vec4<f32>,
     // the flow map's unit in radii (the pushes' own, a size on the screen, so the look's glow
-    // from the flow follows how fast it is there, whatever Feature size is), unused, the first field that starts afresh (a new bucket's), the field the pour
+    // from the flow follows how fast it is there, whatever the grid is), unused, the first field that starts afresh (a new bucket's), the field the pour
     // pours into
     k4: vec4<f32>,
     // how many liquids pour (the base liquid and the buckets: the fields' 0 to that less 1), how
