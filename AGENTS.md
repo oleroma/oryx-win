@@ -63,7 +63,7 @@ Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`)
 - In the cloud, check the Windows code before handing a build to the PC with the `windows-check` skill. It works in debug only: a release build needs GPUI's compiled Windows shaders.
 
 ## Traps
-- `engine/` is a copy of `oleroma/modules` (`engine/rust`). Never edit it here; it changes only through the "Engine <version>" PR that modules opens (`.agents/docs/modules.md`).
+- `engine/` is a copy of `oleroma/modules` (`engine/rust`). Never edit it here; only modules changes it (`.agents/docs/modules.md`).
 - A Claude Code shell on the PC reads stale copies of `%APPDATA%` and `%LOCALAPPDATA%\Oryx` (the desktop app's package redirect). Read Oryx's real config and logs at `\\localhost\C$\Users\alexa\AppData\…`.
 - PC allow rules live in `D:\dev\.claude\settings.local.json`. Hand the PC plain commands (no `cd` prefix, no redirects) so they match them.
 - The launcher window opens tall and never moves or resizes while open (its region is cut to the launcher box): moving it blips the last frame.
