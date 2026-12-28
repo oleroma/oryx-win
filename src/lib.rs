@@ -1,4 +1,4 @@
-//! Platform-neutral parts of Oryx, tested on any OS. The Windows app is in `src/win/`.
+//! Platform-neutral parts of Oryx, tested on any OS. The app is in `rune/`.
 
 pub mod agent;
 pub mod ai;
@@ -12,16 +12,13 @@ pub mod drag;
 pub mod duration;
 pub mod engine_update;
 pub mod frame_gov;
-pub mod gel_shader;
 pub mod glow;
-pub mod goo;
 pub mod hotkey;
 pub mod icons;
 pub mod kiwix;
 pub mod labels;
 pub mod latency;
 pub mod links;
-pub mod liquid;
 pub mod meaning;
 pub mod prompt;
 pub mod raster;
@@ -41,5 +38,4 @@ pub mod taps;
 pub mod tiles;
 pub mod timers;
 pub mod units;
-pub mod update;
 pub mod wheel;

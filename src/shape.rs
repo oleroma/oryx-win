@@ -75,18 +75,6 @@ pub fn outline_corners(width: f32, height: f32, radii: [f32; 4], smoothing: f32)
     (start, segments)
 }
 
-/// How far in from both sides a corner `radius` round reaches where it crosses the corner's
-/// diagonal, on a `width` by `height` rectangle blended by `smoothing`: where a grip sits on
-/// the curve itself. A quarter circle's is about 0.29 of its radius.
-pub fn diagonal_inset(width: f32, height: f32, radius: f32, smoothing: f32) -> f32 {
-    let (start, segments) = outline(width, height, radius, smoothing);
-    points(start, &segments, 64)
-        .into_iter()
-        .filter(|&(x, y)| x <= width / 2.0 && y <= height / 2.0)
-        .min_by(|a, b| (a.0 - a.1).abs().total_cmp(&(b.0 - b.1).abs()))
-        .map_or(0.0, |(x, y)| (x + y) / 2.0)
-}
-
 /// Points along an outline, `per_curve` along each curve: a polygon close to it, for where only
 /// straight edges will do, like a window's region.
 pub fn points(start: Point, segments: &[Segment], per_curve: usize) -> Vec<Point> {
@@ -167,45 +155,6 @@ pub fn band(polygon: &[Point], top: f32, bottom: f32) -> Vec<Point> {
         return below;
     }
     clip(&below, |p| p.1 <= bottom, at(bottom))
-}
-
-/// How far inside a `width` by `height` rectangle with corners `radius` round a point is,
-/// negative outside: about, for a blended corner.
-pub fn depth_inside(width: f32, height: f32, radius: f32, (x, y): Point) -> f32 {
-    let radius = radius.clamp(0.0, width.min(height) / 2.0);
-    let (hw, hh) = (width / 2.0, height / 2.0);
-    let qx = (x - hw).abs() - (hw - radius);
-    let qy = (y - hh).abs() - (hh - radius);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    -(outside + qx.max(qy).min(0.0) - radius)
-}
-
-/// Points along each corner's curve on a polygon of the outline of a `width` by `height`
-/// rectangle, about `spacing` apart, with the corner each is on: 0 top left, 1 top right,
-/// 2 bottom right, 3 bottom left. Points on the straight sides are left out.
-pub fn along_corners(polygon: &[Point], width: f32, height: f32, spacing: f32) -> Vec<(Point, usize)> {
-    let mut out: Vec<(Point, usize)> = Vec::new();
-    for &(x, y) in polygon {
-        let straight = x.abs() < 0.5 || y.abs() < 0.5 || (x - width).abs() < 0.5 || (y - height).abs() < 0.5;
-        if straight {
-            continue;
-        }
-        let corner = match (x < width / 2.0, y < height / 2.0) {
-            (true, true) => 0,
-            (false, true) => 1,
-            (false, false) => 2,
-            (true, false) => 3,
-        };
-        let far = out
-            .iter()
-            .rev()
-            .find(|(_, c)| *c == corner)
-            .is_none_or(|&((px, py), _)| ((px - x).powi(2) + (py - y).powi(2)).sqrt() >= spacing);
-        if far {
-            out.push(((x, y), corner));
-        }
-    }
-    out
 }
 
 /// One corner's shape, after Figma's corner smoothing: a straight-to-curved blend, the middle
@@ -379,58 +328,6 @@ pub fn inset_tab_frame(
     }
     arc(&mut out, (right - r, bottom - r), r, 0.0, 90.0);
     arc(&mut out, (left + r, bottom - r), r, 90.0, 180.0);
-    out
-}
-
-/// A tab rising out of the straight top edge of `body` (a clockwise polygon whose top edge
-/// lies at `top`), as a browser's tab rises out of its toolbar: from `left` to `right`, up to
-/// `tab_top`, its top corners `round` round, meeting the edge in curves `fillet` round that
-/// bend the other way. One outline for both, clockwise. Where the tab doesn't fit across the
-/// edge, it's narrowed to fit; with no top edge, `body` comes back as it is.
-pub fn with_tab(
-    body: &[Point],
-    top: f32,
-    (left, right, tab_top): (f32, f32, f32),
-    round: f32,
-    fillet: f32,
-) -> Vec<Point> {
-    let n = body.len();
-    let Some(at) = (0..n).find(|&i| {
-        let (a, b) = (body[i], body[(i + 1) % n]);
-        (a.1 - top).abs() < 0.01 && (b.1 - top).abs() < 0.01 && b.0 > a.0 + 0.5
-    }) else {
-        return body.to_vec();
-    };
-    let (edge_left, edge_right) = (body[at].0, body[(at + 1) % n].0);
-    let (left, right) = (left.max(edge_left), right.min(edge_right));
-    let high = top - tab_top;
-    if right - left < 1.0 || high < 0.5 {
-        return body.to_vec();
-    }
-    let round = round.min((right - left) / 2.0).min(high).max(0.0);
-    // The bends into the edge, narrower where the tab nears the edge's ends.
-    let fillet_left = fillet.min(left - edge_left).min(high - round).max(0.0);
-    let fillet_right = fillet.min(edge_right - right).min(high - round).max(0.0);
-    let arc = |centre: Point, radius: f32, from: f32, to: f32, out: &mut Vec<Point>| {
-        const STEPS: usize = 12;
-        for i in 0..=STEPS {
-            let turn = from + (to - from) * i as f32 / STEPS as f32;
-            out.push((centre.0 + radius * turn.cos(), centre.1 + radius * turn.sin()));
-        }
-    };
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let mut tab = Vec::new();
-    // Up out of the edge on the left, bending the other way.
-    arc((left - fillet_left, top - fillet_left), fillet_left, FRAC_PI_2, 0.0, &mut tab);
-    // The top corners.
-    arc((left + round, tab_top + round), round, PI, PI + FRAC_PI_2, &mut tab);
-    arc((right - round, tab_top + round), round, -FRAC_PI_2, 0.0, &mut tab);
-    // Down into the edge on the right.
-    arc((right + fillet_right, top - fillet_right), fillet_right, PI, FRAC_PI_2, &mut tab);
-    let mut out = Vec::with_capacity(n + tab.len());
-    out.extend_from_slice(&body[..=at]);
-    out.extend(tab);
-    out.extend_from_slice(&body[at + 1..]);
     out
 }
 
@@ -716,15 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_where_the_corner_crosses_its_diagonal() {
-        let circle = diagonal_inset(400.0, 300.0, 100.0, 0.0);
-        assert!((circle - 29.3).abs() < 0.5, "{circle}");
-        assert_eq!(diagonal_inset(400.0, 300.0, 0.0, 0.6), 0.0);
-        // A blended corner sits further in.
-        assert!(diagonal_inset(400.0, 300.0, 100.0, 0.6) > circle);
-    }
-
-    #[test]
     fn cuts_a_band_across_and_finds_spans() {
         let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let cut = band(&square, 2.0, 5.0);
@@ -738,25 +626,6 @@ mod tests {
         assert!((b - a - 100.0).abs() < 0.5);
         let (a, b) = span_at(&circle, 10.0).unwrap();
         assert!((b - a - 60.0).abs() < 1.0, "{a} {b}");
-    }
-
-    #[test]
-    fn tells_how_deep_inside_a_point_is() {
-        assert!((depth_inside(100.0, 60.0, 0.0, (50.0, 30.0)) - 30.0).abs() < 1e-4);
-        assert!((depth_inside(100.0, 60.0, 10.0, (50.0, 5.0)) - 5.0).abs() < 1e-4);
-        // Beyond a round corner, outside.
-        assert!(depth_inside(100.0, 60.0, 30.0, (2.0, 2.0)) < 0.0);
-        assert!(depth_inside(100.0, 60.0, 30.0, (30.0, 30.0)) > 0.0);
-    }
-
-    #[test]
-    fn spreads_points_along_the_corners() {
-        let (start, segments) = outline(200.0, 100.0, 40.0, 0.6);
-        let polygon = points(start, &segments, 24);
-        let along = along_corners(&polygon, 200.0, 100.0, 10.0);
-        for corner in 0..4 {
-            assert!(along.iter().filter(|(_, c)| *c == corner).count() >= 4);
-        }
     }
 
     #[test]
@@ -810,23 +679,6 @@ mod tests {
         let close = |a: f32, b: f32| (a - b).abs() < 0.05;
         assert!(close(l, 8.0) && close(r, 32.0) && close(t, 8.0) && close(b, 12.0), "{l} {t} {r} {b}");
         assert_eq!(super::span_at(&shape, 10.0).map(|(a, b)| (a.round(), b.round())), Some((8.0, 32.0)));
-    }
-
-    #[test]
-    fn a_tab_rises_out_of_the_top_edge() {
-        let body = vec![(0.0, 50.0), (200.0, 50.0), (200.0, 100.0), (0.0, 100.0)];
-        let tabbed = super::with_tab(&body, 50.0, (60.0, 120.0, 10.0), 20.0, 8.0);
-        assert!(tabbed.len() > body.len());
-        let highest = tabbed.iter().map(|p| p.1).fold(f32::MAX, f32::min);
-        assert!((highest - 10.0).abs() < 0.01);
-        // Nothing of the tab reaches outside its own span and fillets.
-        for &(x, y) in &tabbed {
-            if y < 50.0 - 0.01 {
-                assert!((52.0 - 0.01..=128.0 + 0.01).contains(&x), "{x},{y}");
-            }
-        }
-        // No tab without a top edge to rise from.
-        assert_eq!(super::with_tab(&body, 40.0, (60.0, 120.0, 10.0), 20.0, 8.0), body);
     }
 
     #[test]

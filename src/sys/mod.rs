@@ -1,5 +1,5 @@
 //! Oryx's Windows parts that draw nothing: finding and starting apps, the AI server, Kiwix, the
-//! page view, paths, power, timers and the rest. Shared by the GPUI Oryx (src/win) and Oryx (Rune).
+//! page view, paths, power, timers and the rest. Used by Oryx (Rune), in `rune/`.
 
 pub mod ai;
 pub mod answers;
@@ -30,7 +30,6 @@ pub mod shell;
 pub mod suggest;
 pub mod timers;
 pub mod toasts;
-pub mod update;
 
 /// Which Oryx this process is, so two can run side by side: the GPUI Oryx by default; Oryx
 /// (Rune) names its own shell window, instance lock, tray tip and start-at-login entry.

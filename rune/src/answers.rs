@@ -1,6 +1,6 @@
 //! The answer page: a conversation with follow-up questions, Deep answers that read many
 //! sources in the background, and the history of earlier answers to search, reopen and save as
-//! Markdown. The same page as the GPUI Oryx's (`src/win/answer_window.rs`), on the same history.
+//! Markdown. The same page as the GPUI Oryx's, on the same history.
 
 use std::cell::RefCell;
 use std::time::Duration;

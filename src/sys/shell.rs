@@ -272,14 +272,11 @@ fn close_share_window() {
     }
 }
 
-/// The shell window, for calls from the GPUI thread.
+/// The shell window, for calls from the app's thread.
 #[derive(Clone, Copy)]
 pub struct Shell {
     hwnd: isize,
 }
-
-#[cfg(feature = "app")]
-impl gpui::Global for Shell {}
 
 impl Shell {
     /// Starts the thread and waits until its window and tray icon exist.

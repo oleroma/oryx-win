@@ -94,7 +94,7 @@ You need [Rust](https://rustup.rs/) and the Visual Studio C++ build tools.
 Builds run on the PC in Git Bash, with `bash .agents/agent-build pc <branch>`
 from `D:\dev\oryx-win` ([How builds run on Windows](.agents/docs/building.md)
 explains the steps every repo shares): it runs the tests, builds the committed branch and puts
-the newest `oryx-win.exe` in `build\` (ignored by git), keeping the last 4
+the newest `oryx-rune.exe` in `build\` (ignored by git), keeping the last 4
 builds in `build\builds\<version>-<commit>\`. The repo's own steps are in
 `.agents/hooks/` (`quick-test`, `build`, `full-check`). When the PC is offline
 the build waits for it; the `fallback.yml` workflow builds on GitHub only when
@@ -102,9 +102,6 @@ Olex asks for CI.
 
 ## Install and updates
 
-On the PC, the `install` hook puts the exe in `%LOCALAPPDATA%\Programs\Oryx` and adds
-Oryx to the Start menu. It never starts or stops Oryx. When Oryx is running, the new
-build waits next to it as `oryx-win.exe.new`; Oryx notices it within a few seconds,
-once the launcher and the settings window are closed, moves itself aside to
-`oryx-win.exe.old`, moves the new build in and restarts hidden in the tray. When Oryx
-isn't running, the exe is replaced and the new build runs the next time Oryx starts.
+On the PC, the `install` hook puts the exe in `%LOCALAPPDATA%\Programs\Oryx (Rune)` and adds
+Oryx (Rune) to the Start menu. When Oryx is running, the hook closes it, replaces the exe and
+starts the new one; when it isn't, the new build runs the next time Oryx starts.

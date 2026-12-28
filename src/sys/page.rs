@@ -278,17 +278,6 @@ thread_local! {
     static PLACED: Cell<Option<Bounds>> = const { Cell::new(None) };
 }
 
-/// Makes the page `by` physical pixels taller at once, ahead of the launcher's next frame, when
-/// the window grows by that much under it: a handle dragged fast otherwise leaves the page a
-/// frame or two behind its panel. The frame then places it exactly.
-pub fn stretch(by: f32) {
-    if let Some(bounds) = PLACED.with(Cell::get)
-        && by.abs() >= 1.0
-    {
-        place(Bounds { height: (bounds.height + by).max(1.0), ..bounds });
-    }
-}
-
 /// Scrolls the page by the mouse wheel turned at `position` in the launcher window, both in
 /// DIPs, with the window's `scale`.
 pub fn scroll(position: (f32, f32), delta: (f32, f32), scale: f32) {

@@ -17,6 +17,16 @@ pub const GAP_MAX: u64 = 40;
 /// Each Performance level's Cell size setting, by Power's value (0, Follow system: Balanced's).
 const LEVEL_CELLS: [&str; 6] = ["detail", "saver_detail", "detail", "smooth_detail", "light_detail", "ultra_detail"];
 
+/// The old liquid's own settings, which the engine's replaced: only cleared by a reset.
+const OLD_LIQUID: [&str; 35] = [
+    "gooDensity", "gooViscosity", "gooFlowIndex", "gooCompress", "gooTemperature", "gooSeeThrough",
+    "gooEdgeSoftness", "gooRipple", "gooSlip", "gooLiquidEddies", "gooShake", "gooCarry", "gooMoveSwirls",
+    "gooTyping", "gooShallow", "gooShallowDrag", "gooShallowSoftness", "gooShallowRise", "gooShallowBlend",
+    "gooShallowSize", "gooSparkles", "gooSparkleNumber", "gooSparkleSize", "gooTwinkle", "gooGlint", "gooInkPour",
+    "gooInkSpread", "gooInkSaturation", "gooLiquidCells", "gooRate", "gooFps", "gooSaverFps", "gooSaverCells",
+    "gooSaverRate", "gooFullDetailUpTo",
+];
+
 /// The tab's gel body as Oryx kept it before the engine's Gel body group (#25 Single entry point):
 /// each old key and the engine setting it is now, read from the old key until that setting is
 /// saved anew.
@@ -471,12 +481,13 @@ impl Config {
     }
 
     /// [`Config::engine_values`] in the order of the engine built into Oryx.
-    pub fn engine_vals(&self) -> Vec<f32> {
+    #[cfg(test)]
+    fn engine_vals(&self) -> Vec<f32> {
         let vals = self.engine_values();
         engine::host::settings::SETTINGS.iter().map(|d| vals.get(d.name).unwrap_or(d.default)).collect()
     }
 
-    /// Saves engine setting `name` (see [`Config::engine_vals`]). A Feature size saved before is
+    /// Saves engine setting `name` (see [`Config::engine_values`]). A Feature size saved before is
     /// saved as the settings it became first: it would multiply a new Sparkles › Size otherwise,
     /// and change with a new Cell size.
     pub fn set_engine(&mut self, name: &str, value: f32) {
@@ -503,18 +514,11 @@ impl Config {
         }
     }
 
-    /// How the goo's liquid behaves and looks: as the engine's settings make it (every one of
-    /// them the engine's: Olex 2026-12-18, "nothing that controls simulation should be app
-    /// specific").
-    pub fn goo_physics(&self) -> crate::goo::Physics {
-        crate::goo::Physics::from_engine(&self.engine_vals())
-    }
-
     /// Puts the liquid back to its defaults: the engine's settings and Oryx's own.
     pub fn reset_goo(&mut self) {
         self.root.remove("engine");
-        for knob in &crate::goo::KNOBS {
-            self.root.remove(knob.key);
+        for key in OLD_LIQUID {
+            self.root.remove(key);
         }
         for (key, _, _) in OLD_GEL {
             self.root.remove(key);
@@ -767,15 +771,6 @@ impl Config {
         self.root.get(key).and_then(Value::as_u64)
     }
 
-    /// A whole number that may be below 0, as the liquid's viscosity step.
-    pub fn signed_of(&self, key: &str) -> Option<i64> {
-        self.root.get(key).and_then(Value::as_i64)
-    }
-
-    pub fn set_signed(&mut self, key: &str, value: i64) {
-        self.root.insert(key.into(), Value::from(value));
-    }
-
     pub fn set_number(&mut self, key: &str, value: u64) {
         self.root.insert(key.into(), Value::from(value));
     }
@@ -1019,7 +1014,7 @@ mod tests {
         config.set_engine("gel_softness", 10.0);
         assert_eq!(config.engine_vals()[S::GEL_SOFTNESS as usize], 10.0, "the saved one wins");
         config.reset_goo();
-        assert_eq!(config.engine_vals(), crate::liquid::engine_settings());
+        assert_eq!(config.engine_vals(), Config::default().engine_vals());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The launcher: what it holds and what each key, click and answer does. The same rules as the
-//! GPUI Oryx's launcher (`src/win/launcher/`), on Oryx's shared library and its Windows parts
+//! GPUI Oryx's launcher, on Oryx's shared library and its Windows parts
 //! (`oryx_win::sys`); how it looks is in `view/`.
 
 use std::collections::{HashMap, HashSet};
