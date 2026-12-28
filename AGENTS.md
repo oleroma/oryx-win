@@ -64,8 +64,12 @@ Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`)
 - Quick tests (every build): `cargo test --release --locked --lib`. Full checks (before merge): `.agents/hooks/full-check`. Both keep Cargo's output in `build/target` (`CARGO_TARGET_DIR`).
 - In the cloud, check the Windows code before handing a build to the PC with the `windows-check` skill. It works in debug only: a release build needs GPUI's compiled Windows shaders.
 
+## Shared engine
+- Never edit the engine's copy here (`engine/`, from `oleroma/modules`). When a feature needs an engine change, tell Olex: the Engine project makes it.
+- When this app must change for a new engine, the Engine project opens a PR here with the engine already in it, and messages what to change and how. Make the change in that PR, then build, test and merge it like a feature. While its title starts with `TEST`, the engine isn't released and `agent-merge` refuses it.
+- When the app stays the same, the Engine project puts the engine Olex tested on `main` itself.
+
 ## Traps
-- `engine/` is a copy of `oleroma/modules` (`engine/rust`). Never edit it here; only modules changes it (`.agents/docs/modules.md`).
 - A Claude Code shell on the PC reads stale copies of `%APPDATA%` and `%LOCALAPPDATA%\Oryx` (the desktop app's package redirect). Read Oryx's real config and logs at `\\localhost\C$\Users\alexa\AppData\…`.
 - PC allow rules live in `D:\dev\.claude\settings.local.json`. Hand the PC plain commands (no `cd` prefix, no redirects) so they match them.
 - The launcher window opens tall and never moves or resizes while open (its region is cut to the launcher box): moving it blips the last frame.
@@ -81,7 +85,6 @@ Oryx for Windows: a Rust/GPUI port of the Android launcher Oryx (`oleroma/oryx`)
 ## Docs
 - `.agents/docs/pc.md`: before working on the PC or the phone.
 - `.agents/docs/pipeline.md`: before changing hooks, workflows, build numbers or releases.
-- `.agents/docs/modules.md`: when a feature touches `engine/` or other shared module code.
 - `engine/README.md`, `engine/spec/`: what the engine copy is and its reference scenes.
 - `README.md`: what Oryx does, its settings pages and files, building, installing and how it updates itself. Update it when a feature or setting changes.
 - `.claude/skills/windows-check/`: checking Windows code from a cloud session.
